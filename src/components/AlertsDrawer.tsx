@@ -38,8 +38,12 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
 }) => {
   if (!isOpen) return null;
 
+  const [activeTab, setActiveTab] = React.useState<'pending' | 'history'>('pending');
+
   const techActivities = alerts?.technicianActivities || [];
   const unreadTechCount = alerts?.unreadTechnicianCount ?? techActivities.filter((a) => !a.is_read).length;
+  const readTechActivities = techActivities.filter((a) => a.is_read);
+  const pendingTechActivities = techActivities.filter((a) => !a.is_read);
 
   const markTechRead = async (payload: { id?: number; all?: boolean }) => {
     try {
@@ -51,6 +55,20 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
     } catch {
       // ignore
     }
+  };
+
+  const deleteLogItem = async (id: number) => {
+    try {
+      await apiFetch(`/api/alerts/technician-log/${id}`, { method: 'DELETE' });
+      onRefresh();
+    } catch {}
+  };
+
+  const clearLogsMode = async (mode: 'read' | 'all') => {
+    try {
+      await apiFetch(`/api/alerts/technician-log?mode=${mode}`, { method: 'DELETE' });
+      onRefresh();
+    } catch {}
   };
 
   return (
@@ -110,15 +128,41 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
           )}
 
           {techActivities.length > 0 && (
-            <div className="space-y-2">
+            <div className="space-y-3">
+              {/* Tab selector */}
+              <div className="flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1 font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('pending')}
+                  className={`flex-1 py-1.5 px-2 rounded-lg text-center transition ${
+                    activeTab === 'pending'
+                      ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                  }`}
+                >
+                  Pendentes ({pendingTechActivities.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('history')}
+                  className={`flex-1 py-1.5 px-2 rounded-lg text-center transition ${
+                    activeTab === 'history'
+                      ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+                  }`}
+                >
+                  Lidas / Histórico ({readTechActivities.length})
+                </button>
+              </div>
+
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
                   <UserCheck className="w-3.5 h-3.5" />
                   <span>
-                    Atividade dos Técnicos ({unreadTechCount > 0 ? `${unreadTechCount} nova(s)` : techActivities.length})
+                    {activeTab === 'pending' ? 'Atividades Pendentes' : 'Histórico de Atividades (Lidas)'}
                   </span>
                 </div>
-                {unreadTechCount > 0 && (
+                {activeTab === 'pending' && unreadTechCount > 0 && (
                   <button
                     type="button"
                     onClick={() => void markTechRead({ all: true })}
@@ -128,72 +172,105 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                     Marcar lidas
                   </button>
                 )}
-              </div>
-              <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
-                {techActivities.map((act) => (
-                  <div
-                    key={act.id}
-                    className={`p-2.5 rounded-xl border flex items-start justify-between gap-2 ${
-                      act.is_read
-                        ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 opacity-80'
-                        : 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30'
-                    }`}
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                            act.action_type === 'ENTRADA'
-                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                              : act.action_type === 'ANEXO'
-                              ? 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300'
-                              : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                          }`}
-                        >
-                          {act.action_type}
-                        </span>
-                        <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
-                          {act.user_name}
-                        </span>
-                        {act.rg && (
-                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                            RG {act.rg}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-700 dark:text-slate-200 leading-snug">
-                        {act.summary}
-                      </div>
-                      <div className="text-[10px] text-slate-400 font-mono">
-                        {act.created_at ? new Date(act.created_at).toLocaleString('pt-BR') : ''}
-                      </div>
-                    </div>
-                    <div className="flex flex-col items-end gap-1 shrink-0">
-                      {act.rg && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (!act.is_read) void markTechRead({ id: act.id });
-                            onOpenOficina(act.rg);
-                            onClose();
-                          }}
-                          className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-semibold text-[11px]"
-                        >
-                          Ver OS
-                        </button>
-                      )}
-                      {!act.is_read && (
-                        <button
-                          type="button"
-                          onClick={() => void markTechRead({ id: act.id })}
-                          className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
-                        >
-                          Marcar lida
-                        </button>
-                      )}
-                    </div>
+                {activeTab === 'history' && readTechActivities.length > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void clearLogsMode('read')}
+                      className="px-2 py-0.5 rounded-lg bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300 font-semibold text-[10px] hover:bg-rose-200"
+                    >
+                      Limpar lidas
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void clearLogsMode('all')}
+                      className="px-2 py-0.5 rounded-lg bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-200 font-semibold text-[10px] hover:bg-slate-300"
+                    >
+                      Limpar tudo
+                    </button>
                   </div>
-                ))}
+                )}
+              </div>
+
+              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                {(activeTab === 'pending' ? pendingTechActivities : readTechActivities).length === 0 ? (
+                  <div className="py-8 text-center text-slate-400 text-xs">
+                    {activeTab === 'pending' ? 'Nenhuma atividade pendente.' : 'Nenhum histórico de leitura encontrado.'}
+                  </div>
+                ) : (
+                  (activeTab === 'pending' ? pendingTechActivities : readTechActivities).map((act) => (
+                    <div
+                      key={act.id}
+                      className={`p-2.5 rounded-xl border flex items-start justify-between gap-2 ${
+                        act.is_read
+                          ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 opacity-85'
+                          : 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30'
+                      }`}
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              act.action_type === 'ENTRADA'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                : act.action_type === 'ANEXO'
+                                ? 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300'
+                                : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                            }`}
+                          >
+                            {act.action_type}
+                          </span>
+                          <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {act.user_name}
+                          </span>
+                          {act.rg && (
+                            <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                              RG {act.rg}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-700 dark:text-slate-200 leading-snug">
+                          {act.summary}
+                        </div>
+                        <div className="text-[10px] text-slate-400 font-mono">
+                          {act.created_at ? new Date(act.created_at).toLocaleString('pt-BR') : ''}
+                        </div>
+                      </div>
+                      <div className="flex flex-col items-end gap-1 shrink-0">
+                        {act.rg && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!act.is_read) void markTechRead({ id: act.id });
+                              onOpenOficina(act.rg);
+                              onClose();
+                            }}
+                            className="px-2 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-semibold text-[11px]"
+                          >
+                            Ver OS
+                          </button>
+                        )}
+                        {!act.is_read && (
+                          <button
+                            type="button"
+                            onClick={() => void markTechRead({ id: act.id })}
+                            className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
+                          >
+                            Marcar lida
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void deleteLogItem(act.id)}
+                          className="text-[10px] font-semibold text-rose-600 hover:text-rose-800 dark:text-rose-400"
+                          title="Apagar este registro"
+                        >
+                          Apagar
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
           )}

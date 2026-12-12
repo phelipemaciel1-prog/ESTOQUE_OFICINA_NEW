@@ -10,8 +10,10 @@ import {
   DEFAULT_QR_LABEL_TYPES,
   DEFAULT_OFICINA_COLUMNS,
   DEFAULT_CHECKLIST_PDF_CONFIG,
+  DEFAULT_TECHNICIAN_PERMISSIONS,
   FeatureTogglesConfig,
   SituationColorsConfig,
+  TechnicianPermissionsConfig,
 } from '../types';
 import { mergeOficinaColumns } from '../utils/storageMigration';
 import {
@@ -31,6 +33,8 @@ import {
   ArrowDown,
   Eye,
   EyeOff,
+  UserCheck,
+  Database,
 } from 'lucide-react';
 
 interface SettingsModalProps {
@@ -153,6 +157,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         tableZoom: config.tableZoom ?? 100,
         technicianFilterMode: config.technicianFilterMode === 'SELECIONADOS' ? 'SELECIONADOS' : 'TODOS',
         technicianVisibleRgs: Array.isArray(config.technicianVisibleRgs) ? [...config.technicianVisibleRgs] : [],
+        technicianPermissions: {
+          ...DEFAULT_TECHNICIAN_PERMISSIONS,
+          ...(config.technicianPermissions || {}),
+        },
         oficinaColumns: mergeOficinaColumns(config.oficinaColumns),
         checklistPdfConfig: {
           ...DEFAULT_CHECKLIST_PDF_CONFIG,
@@ -941,6 +949,79 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Permissões Detalhadas do Técnico */}
+              <div className="p-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 space-y-2.5 md:col-span-2 lg:col-span-3">
+                <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                  <UserCheck className="w-4 h-4 text-indigo-600" />
+                  <span>Permissões Detalhadas do Técnico (O que o técnico pode ou não fazer)</span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-2 text-xs">
+                  {[
+                    { key: 'canCreateOs', label: 'Criar nova OS' },
+                    { key: 'canEditOs', label: 'Editar dados da OS' },
+                    { key: 'canChangeStatus', label: 'Alterar status' },
+                    { key: 'canSelectParts', label: 'Marcar peças / oficina' },
+                    { key: 'canUploadPhotos', label: 'Enviar fotos' },
+                    { key: 'canDeletePhotos', label: 'Apagar fotos' },
+                    { key: 'canCloseOs', label: 'Encerrar / Concluir OS' },
+                  ].map((perm) => {
+                    const currentPerms = localConfig.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS;
+                    const checked = Boolean((currentPerms as any)[perm.key]);
+                    return (
+                      <label key={perm.key} className="flex items-center space-x-2 p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const val = e.target.checked;
+                            setLocalConfig((prev) => ({
+                              ...prev,
+                              technicianPermissions: {
+                                ...(prev.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS),
+                                [perm.key]: val,
+                              },
+                            }));
+                          }}
+                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4"
+                        />
+                        <span className="font-medium text-slate-700 dark:text-slate-200">{perm.label}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Atualizador & Backup do Programa (.exe) */}
+              <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-2 md:col-span-2 lg:col-span-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 font-bold text-emerald-900 dark:text-emerald-200">
+                    <Database className="w-4 h-4 text-emerald-600" />
+                    <span>Atualizador & Backup do Programa (.exe)</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify({ config: localConfig, exportDate: new Date().toISOString() }, null, 2));
+                        const dlAnchor = document.createElement('a');
+                        dlAnchor.setAttribute("href", dataStr);
+                        dlAnchor.setAttribute("download", `backup_sistema_oficina_${new Date().toISOString().slice(0, 10)}.json`);
+                        document.body.appendChild(dlAnchor);
+                        dlAnchor.click();
+                        dlAnchor.remove();
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow"
+                    >
+                      Baixar Backup JSON Completo
+                    </button>
+                  </div>
+                </div>
+                <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                  Para atualizar seu programa no PC (.exe) sem perder nenhum dado: baixe o atualizador mais recente ou substitua o executável mantendo o arquivo do banco de dados <code className="bg-emerald-100 dark:bg-emerald-900 px-1 py-0.5 rounded font-mono">tec_estoque.db</code> na mesma pasta. Seus dados e históricos estarão 100% preservados!
+                </p>
+              </div>
+
               {/* 9. Nomes, Ordem e Visibilidade das Colunas da Oficina */}
               <div className="p-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 space-y-2.5 md:col-span-2 lg:col-span-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">

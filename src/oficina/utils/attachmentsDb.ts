@@ -582,7 +582,7 @@ export async function getAllAttachmentRecords(): Promise<StoredAttachmentRecord[
   });
 }
 
-export async function deleteAttachmentFile(orderId: string, slot: AttachmentSlotKey): Promise<void> {
+export async function deleteAttachmentFile(orderId: string, slot: AttachmentSlotKey, rg = ''): Promise<void> {
   const db = await openDB();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE_ATTACHMENTS, 'readwrite');
@@ -590,7 +590,15 @@ export async function deleteAttachmentFile(orderId: string, slot: AttachmentSlot
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
-  await deleteServerAttachment(orderId, slot);
+  const sourceOrderId = slotSourceOrderIdsRef[makeAttachmentId(orderId, slot)] || orderId;
+  await deleteServerAttachment(sourceOrderId, slot, rg);
+  await deleteServerAttachment(orderId, slot, rg);
+}
+
+const slotSourceOrderIdsRef: Record<string, string> = {};
+
+export function registerSlotSourceOrderId(orderId: string, slot: AttachmentSlotKey, sourceId: string) {
+  slotSourceOrderIdsRef[makeAttachmentId(orderId, slot)] = sourceId;
 }
 
 export async function deleteAllOrderAttachments(orderId: string): Promise<void> {

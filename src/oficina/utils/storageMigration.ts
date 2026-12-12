@@ -10,6 +10,7 @@ import {
   DEFAULT_REFRIGERATION_CHECKLIST,
   DEFAULT_QR_LABEL_TYPES,
   DEFAULT_OFICINA_COLUMNS,
+  DEFAULT_TECHNICIAN_PERMISSIONS,
   OficinaColumnConfig,
 } from '../types';
 
@@ -234,6 +235,10 @@ export function mergeWithDefaultConfig(raw: Partial<AppConfig> | null | undefine
     technicianVisibleRgs: Array.isArray(raw.technicianVisibleRgs)
       ? raw.technicianVisibleRgs.map((r) => String(r || '').trim().toUpperCase()).filter(Boolean)
       : [],
+    technicianPermissions: {
+      ...DEFAULT_TECHNICIAN_PERMISSIONS,
+      ...(raw.technicianPermissions || {}),
+    },
     oficinaColumns: mergeOficinaColumns(raw.oficinaColumns),
     checklistPdfConfig: {
       ...DEFAULT_CHECKLIST_PDF_CONFIG,

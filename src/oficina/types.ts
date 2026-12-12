@@ -223,6 +223,7 @@ export interface AppConfig {
   lastManualBackupAt?: string;
   technicianFilterMode?: 'TODOS' | 'SELECIONADOS';
   technicianVisibleRgs?: string[];
+  technicianPermissions?: TechnicianPermissionsConfig;
   oficinaColumns?: OficinaColumnConfig[];
   checklistPdfConfig?: ChecklistPdfConfig;
 }
@@ -570,8 +571,29 @@ export function getRowSituationStyle(
   };
 }
 
+export interface TechnicianPermissionsConfig {
+  canCreateOs: boolean;
+  canEditOs: boolean;
+  canChangeStatus: boolean;
+  canSelectParts: boolean;
+  canUploadPhotos: boolean;
+  canDeletePhotos: boolean;
+  canCloseOs: boolean;
+}
+
+export const DEFAULT_TECHNICIAN_PERMISSIONS: TechnicianPermissionsConfig = {
+  canCreateOs: true,
+  canEditOs: true,
+  canChangeStatus: true,
+  canSelectParts: true,
+  canUploadPhotos: true,
+  canDeletePhotos: true,
+  canCloseOs: true,
+};
+
 export const DEFAULT_CONFIG: AppConfig = {
   cdds: [],
+  technicianPermissions: DEFAULT_TECHNICIAN_PERMISSIONS,
   pareceres: [
     'AGUARDANDO DIAGNÓSTICO',
     'HIGIENIZAÇÃO',

@@ -1672,22 +1672,18 @@ export const TableView: React.FC<TableViewProps> = ({
             case 'osOrcamento':
               return (
                 <td key={col.key} className="py-2 px-2 font-mono font-bold text-amber-800 whitespace-nowrap">
-                  {order.id.startsWith('stock-virtual-') ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const eq = stockMaintenanceEquipments.find((e) => e.rg === order.rg);
-                        if (eq && onOpenOrCreateForStockEq) onOpenOrCreateForStockEq(eq);
-                        else onEdit(order);
-                      }}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-700 text-[11px] font-bold"
-                      title="Equipamento do estoque em manutenção sem OS. Clique para lançar a OS manual."
-                    >
-                      <Plus className="w-3 h-3 text-amber-700 dark:text-amber-300" />
-                      <span>Cadastrar OS</span>
-                    </button>
-                  ) : (
-                    renderInlineInput(order, 'osOrcamento', <span>{order.osOrcamento || '-'}</span>, 'w-24')
+                  {renderInlineInput(
+                    order,
+                    'osOrcamento',
+                    order.id.startsWith('stock-virtual-') ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/50 dark:text-amber-200 dark:border-amber-700 text-[11px] font-bold">
+                        <Plus className="w-3 h-3 text-amber-700 dark:text-amber-300" />
+                        <span>Cadastrar OS</span>
+                      </span>
+                    ) : (
+                      <span>{order.osOrcamento || '-'}</span>
+                    ),
+                    'w-28'
                   )}
                 </td>
               );

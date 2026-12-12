@@ -3132,6 +3132,35 @@ async def mark_technician_alerts_read(
     return {"ok": True}
 
 
+@app.delete("/api/alerts/technician-log/{log_id}")
+async def delete_technician_log_item(
+    log_id: int,
+    user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"])),
+):
+    conn = get_connection()
+    conn.execute("DELETE FROM technician_activity_logs WHERE id = ?", (int(log_id),))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("technician_activity", "delete", log_id, user["full_name"])
+    return {"ok": True}
+
+
+@app.delete("/api/alerts/technician-log")
+async def clear_technician_logs(
+    mode: str = "read",
+    user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"])),
+):
+    conn = get_connection()
+    if mode == "all":
+        conn.execute("DELETE FROM technician_activity_logs")
+    else:
+        conn.execute("DELETE FROM technician_activity_logs WHERE is_read = 1")
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("technician_activity", "clear", mode, user["full_name"])
+    return {"ok": True}
+
+
 @app.get("/api/global-search")
 def global_search(q: str = "", _user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"]))):
     nq = norm_pt_sql(q)
@@ -4066,13 +4095,19 @@ async def delete_oficina_order_attachments(
 async def delete_oficina_attachment(
     order_id: str,
     slot: str,
+    rg: str = "",
     user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "delete_os", "manage_attachments", "edit_stock"])),
 ):
     conn = get_connection()
     row = conn.execute(
-        "SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
+        "SELECT order_id, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
         (order_id.strip(), slot.strip()),
     ).fetchone()
+    if not row and rg.strip():
+        row = conn.execute(
+            "SELECT order_id, rel_path FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
+            (rg.strip(), slot.strip()),
+        ).fetchone()
     if row:
         try:
             abs_path = _resolve_oficina_file(row["rel_path"])
@@ -4080,10 +4115,12 @@ async def delete_oficina_attachment(
                 abs_path.unlink()
         except Exception:
             pass
-        conn.execute("DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?", (order_id.strip(), slot.strip()))
+        conn.execute("DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?", (row["order_id"], slot.strip()))
         conn.commit()
-    conn.close()
-    await ws_manager.broadcast("oficina", "attachment-delete", order_id.strip(), user["full_name"])
+        conn.close()
+        await ws_manager.broadcast("oficina", "attachment-delete", row["order_id"], user["full_name"])
+    else:
+        conn.close()
     return {"ok": True}
 
 

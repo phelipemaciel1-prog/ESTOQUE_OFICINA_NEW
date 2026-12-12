@@ -54,6 +54,7 @@ import {
   hasOrderBeenTouched,
   isChecklistDone,
   isOrderCompleted,
+  DEFAULT_TECHNICIAN_PERMISSIONS,
 } from '../types';
 import {
   buildAttachmentFileName,
@@ -785,6 +786,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleAttachCameraOrGallery = async (slot: AttachmentSlotKey, file: File | null) => {
     if (!file || !formData) return;
+    const techPerms = config.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS;
+    if (!techPerms.canUploadPhotos) {
+      setToastMsg('Permissão negada: Envio de fotos desativado pelo administrador.');
+      setTimeout(() => setToastMsg(''), 3000);
+      return;
+    }
     setUploadingSlot(slot);
     try {
       const initialFileName = buildAttachmentFileName(formData, slot, file.name);
@@ -872,6 +879,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleRemoveSlotPhoto = async (slot: AttachmentSlotKey) => {
     if (!formData) return;
+    const techPerms = config.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS;
+    if (!techPerms.canDeletePhotos) {
+      setToastMsg('Permissão negada: Exclusão de fotos desativada pelo administrador.');
+      setTimeout(() => setToastMsg(''), 3000);
+      return;
+    }
     try {
       await deleteAttachmentFile(formData.id, slot);
       setFormData((prev) => {
@@ -1593,19 +1606,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => togglePartSelection('SUCATA (NÃO ENVIA PEÇA)')}
-                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold border transition ${
-                      (formData.pecasSelecionadas || []).includes('SUCATA (NÃO ENVIA PEÇA)')
-                        ? 'bg-rose-600 text-white border-rose-700 shadow-sm'
-                        : 'bg-white dark:bg-slate-900 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-800'
-                    }`}
-                  >
-                    {(formData.pecasSelecionadas || []).includes('SUCATA (NÃO ENVIA PEÇA)')
-                      ? '[X] SUCATA (NÃO ENVIA PEÇA)'
-                      : 'SUCATA'}
-                  </button>
+
                   {(['ESTRUTURA', 'CARENAGEM', 'MODELO OBSOLETO'] as SucataMotivo[]).map((motivo) => {
                     const active = (formData.checklistPdfData?.sucataMotivos || []).includes(motivo);
                     return (

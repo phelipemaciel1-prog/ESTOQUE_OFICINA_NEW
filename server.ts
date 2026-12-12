@@ -3683,6 +3683,26 @@ app.post('/api/alerts/technician-read', authenticateMiddleware, requireAnyPermis
   res.json({ ok: true });
 });
 
+app.delete('/api/alerts/technician-log/:id', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  db.prepare('DELETE FROM technician_activity_logs WHERE id = ?').run(id);
+  broadcastSync('technician_activity', 'delete', id, req.user!.full_name);
+  res.json({ ok: true });
+});
+
+app.delete('/api/alerts/technician-log', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req: AuthenticatedRequest, res) => {
+  const mode = String(req.query.mode || 'read');
+  const db = getDb();
+  if (mode === 'all') {
+    db.prepare('DELETE FROM technician_activity_logs').run();
+  } else {
+    db.prepare('DELETE FROM technician_activity_logs WHERE is_read = 1').run();
+  }
+  broadcastSync('technician_activity', 'clear', mode, req.user!.full_name);
+  res.json({ ok: true });
+});
+
 // Global unified search across Active Stock, Exits, and Oficina OS
 app.get('/api/global-search', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req, res) => {
   const q = String(req.query.q || '').trim();
@@ -4805,10 +4825,16 @@ app.delete(
   (req: AuthenticatedRequest, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const slot = String(req.params.slot || '').trim();
+    const rg = String(req.query.rg || '').trim();
     const db = getDb();
-    const row = db.prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?').get(orderId, slot) as
-      | { rel_path: string }
+    let row = db.prepare('SELECT order_id, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?').get(orderId, slot) as
+      | { order_id: string; rel_path: string }
       | undefined;
+    if (!row && rg) {
+      row = db.prepare('SELECT order_id, rel_path FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1').get(rg, slot) as
+        | { order_id: string; rel_path: string }
+        | undefined;
+    }
     if (row) {
       try {
         const abs = resolveSafeSubpath(ensureTecDirectories().oficina_anexos, row.rel_path);
@@ -4816,9 +4842,9 @@ app.delete(
       } catch {
         // ignore missing file
       }
-      db.prepare('DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?').run(orderId, slot);
+      db.prepare('DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?').run(row.order_id, slot);
+      broadcastSync('oficina', 'attachment-delete', row.order_id, req.user!.full_name);
     }
-    broadcastSync('oficina', 'attachment-delete', orderId, req.user!.full_name);
     res.json({ ok: true });
   }
 );

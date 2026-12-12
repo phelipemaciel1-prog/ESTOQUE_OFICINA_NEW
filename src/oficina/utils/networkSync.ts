@@ -273,11 +273,13 @@ export async function fetchServerAttachment(
 
 export async function deleteServerAttachment(
   orderId: string,
-  slot: AttachmentSlotKey
+  slot: AttachmentSlotKey,
+  rg = ''
 ): Promise<void> {
   try {
+    const qs = rg.trim() ? `?rg=${encodeURIComponent(rg.trim())}` : '';
     await apiFetch(
-      `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}`,
+      `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}${qs}`,
       { method: 'DELETE' }
     );
   } catch {
