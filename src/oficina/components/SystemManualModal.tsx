@@ -174,11 +174,11 @@ const MANUAL_SECTIONS: ManualSection[] = [
     keywords: 'anexo arquivo pdf foto imagem checklist equip rg pronto visualizar abrir',
     items: [
       {
-        subtitle: 'Arrastar, Colar do WhatsApp (Ctrl+V) ou Procurar da Pasta',
+        subtitle: 'Arrastar, Colar (Ctrl+V) ou Procurar da Pasta',
         steps: [
           'Ao criar ou editar uma OS, você tem 7 espaços opcionais: Checklist, Foto do Equipamento, Foto/Doc. do RG, Equipamento Pronto, Outros 1, Outros 2 e Outros 3.',
           'Arrastar: arraste uma imagem/PDF direto de uma pasta do seu computador OU do navegador para cima do quadro desejado.',
-          'WhatsApp Web / Print: clique com o botão direito na imagem do Zap -> "Copiar imagem" e aperte Ctrl+V na janela da OS (ou clique no botão Colar do slot).',
+          'Colar imagem: clique com o botão direito em qualquer imagem -> "Copiar imagem" e aperte Ctrl+V na janela da OS (ou clique no botão Colar do slot).',
           'Cada arquivo é salvo automaticamente com o número da OS (ex: 14200100_CHECKLIST.pdf).',
         ],
       },
@@ -191,10 +191,10 @@ const MANUAL_SECTIONS: ManualSection[] = [
         ],
       },
       {
-        subtitle: 'Abrir PDF e Fotos dentro do próprio programa',
+        subtitle: 'Abrir PDF/Fotos e Arrastar Imagem para Outros Sites',
         steps: [
           'Clique no ícone de olho para abrir o PDF ou a imagem em tela cheia dentro do próprio sistema.',
-          'Para imagens, o visualizador permite dar zoom e girar; para PDFs, exibe o documento completo com opção de baixar.',
+          'Para imagens, o visualizador permite dar zoom, girar, copiar imagem (Ctrl+V) e arrastar a foto diretamente para outro site ou pasta do computador.',
         ],
       },
     ],
@@ -331,14 +331,14 @@ const MANUAL_SECTIONS: ManualSection[] = [
     title: '11. Módulos Avançados (Ativar, Desativar e Editar)',
     shortTitle: 'Módulos Avançados',
     icon: <Sparkles className="w-4 h-4" />,
-    summary: 'Prontuário por RG, SLA de atraso, WhatsApp, Técnico/Checklist/Linha do Tempo, Estoque, QR Code e Lembrete de Backup.',
-    keywords: 'prontuario rg sla atraso whatsapp tecnico checklist historico timeline estoque qr code etiqueta lembrete backup modulos configuravel',
+    summary: 'Prontuário por RG, SLA de atraso, Técnico/Checklist/Linha do Tempo, Estoque, QR Code e Lembrete de Backup.',
+    keywords: 'prontuario rg sla atraso tecnico checklist historico timeline estoque qr code etiqueta lembrete backup modulos configuravel',
     items: [
       {
         subtitle: 'Tudo Editável e Desativável nas Configurações',
         steps: [
           'Abra Configurações (ícone de Engrenagem) > aba "Geral, Logo & Cores" > bloco "Módulos & Recursos do Sistema".',
-          'Você pode marcar ou desmarcar individualmente cada um dos 7 módulos e ajustar prazos (SLA, dias de garantia e dias para lembrete de backup).',
+          'Você pode marcar ou desmarcar individualmente os módulos e ajustar prazos (SLA, dias de garantia e dias para lembrete de backup).',
           'Também existem abas próprias para cadastrar, editar ou remover Técnicos Responsáveis e Itens do Checklist Técnico de Refrigeração.',
         ],
       },
@@ -356,14 +356,7 @@ const MANUAL_SECTIONS: ManualSection[] = [
         ],
       },
       {
-        subtitle: '3) Enviar / Copiar Resumo para WhatsApp em 1 Clique',
-        steps: [
-          'Clique no ícone verde de WhatsApp na tabela, no resumo da OS ou dentro da edição da OS.',
-          'A mensagem traz por padrão apenas OS Orçamento, RG, Logo e, se houver, OS de Reprocesso e Status (detalhes extras são opcionais).',
-        ],
-      },
-      {
-        subtitle: '4) Técnico, Checklist Técnico de Refrigeração e Linha do Tempo',
+        subtitle: '3) Técnico, Checklist Técnico de Refrigeração e Linha do Tempo',
         steps: [
           'Atribua o Técnico Responsável pela OS (também editável na tabela e em massa), marque os testes técnicos (compressor, degelo, vedação, gás, termostato etc.) e registre a Temperatura Final.',
           'Toda alteração de status, situação ou edição fica registrada automaticamente na Linha do Tempo da OS.',

@@ -7,21 +7,25 @@ import {
   AttachmentSlotKey,
   ATTACHMENT_SLOTS,
   CHECKLIST_PARTS,
+  DOOR_TYPES,
   OrderAttachmentMeta,
   DEFAULT_TECHNICIANS,
   DEFAULT_REFRIGERATION_CHECKLIST,
   type SucataMotivo,
+  canRoleEvaluateOrder,
   formatPartsSummaryWithQuantities,
   getTodayFormatted,
   getNowTimestampPtBr,
   getEffectiveFeatures,
+  getOrderEvaluatorName,
   getOrderOpenDays,
   hasOrderBeenTouched,
   isChecklistDone,
+  isPlaceholderParecer,
   parseBrDateToDate,
   isOrderCompleted,
 } from '../types';
-import { findOrderBudgetDuplicates, normalizeOrderRg } from '../utils/orderIntegration';
+import { findOrderBudgetDuplicates, normalizeOrderRg, normalizeOrderRgForLookup, isWorkshopOrderOpen } from '../utils/orderIntegration';
 import { getStockOrderFields, type StockOrderFields } from '../utils/stockOrderFields';
 import {
   buildAttachmentFileName,
@@ -33,6 +37,12 @@ import {
   readClipboardApiImage,
   getLinkedLocalFolder,
 } from '../utils/attachmentsDb';
+import {
+  canNativeShareFile,
+  copyOrderAttachmentImage,
+  isImageAttachment,
+  shareOrderAttachmentFile,
+} from '../utils/attachmentShare';
 import { DateInput } from './DateInput';
 import {
   X,
@@ -51,12 +61,13 @@ import {
   FolderOpen,
   ClipboardPaste,
   History,
-  MessageCircle,
   Minus,
   Plus,
   QrCode,
   Thermometer,
   Clock,
+  Copy,
+  Share2,
 } from 'lucide-react';
 
 interface OrderModalProps {
@@ -76,10 +87,11 @@ interface OrderModalProps {
   onOpenFolderManager?: () => void;
   onOpenRgHistory?: (rg: string, currentOrderId?: string) => void;
   onOpenQrLabel?: (order: ServiceOrder) => void;
-  onOpenWhatsApp?: (order: ServiceOrder) => void;
   onOpenChecklistPdf?: (order: ServiceOrder) => void;
   canEdit?: boolean;
   canConclude?: boolean;
+  userRole?: string;
+  currentUserName?: string;
 }
 
 function mergeOptions(list: string[], currentValue?: string): string[] {
@@ -107,11 +119,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   onOpenFolderManager,
   onOpenRgHistory,
   onOpenQrLabel,
-  onOpenWhatsApp,
   onOpenChecklistPdf,
   canEdit = true,
   canConclude = true,
+  userRole,
+  currentUserName,
 }) => {
+  const evaluatorAllowed = canRoleEvaluateOrder(userRole);
+
   const createEmptyOrder = (): ServiceOrder => ({
     id: `os-${Date.now()}`,
     dataAvaliacao: getTodayFormatted(),
@@ -140,6 +155,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     estoqueBaixado: [],
     encerradoColdOrcamento: false,
     encerradoColdReprocesso: false,
+    avaliado: false,
+    enviadoMetalfrio: false,
+    concluidoManual: false,
+    checklistPdfData: {
+      fabricante: config.checklistPdfConfig?.fabricanteDefault || '',
+      tipoPorta: config.checklistPdfConfig?.tipoPortaDefault || '',
+    },
   });
 
   const [formData, setFormData] = useState<ServiceOrder>(createEmptyOrder);
@@ -222,6 +244,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           estoqueBaixado: initialOrder.estoqueBaixado || [],
           encerradoColdOrcamento: Boolean(initialOrder.encerradoColdOrcamento),
           encerradoColdReprocesso: Boolean(initialOrder.encerradoColdReprocesso),
+          avaliado: hasOrderBeenTouched(initialOrder),
+          enviadoMetalfrio: Boolean(initialOrder.enviadoMetalfrio),
+          concluidoManual: isOrderCompleted(initialOrder),
+          checklistPdfData: { ...(initialOrder.checklistPdfData || {}) },
         });
       } else {
         setFormData(createEmptyOrder());
@@ -406,40 +432,26 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   if (!isOpen) return null;
 
-  const handleStatusOSChange = (newStatus: string) => {
-    const upper = newStatus.trim().toUpperCase();
-    const shouldComplete = ['ENCERRADA', 'OK', 'CONCLUIDO', 'CONCLUÍDO'].includes(upper);
-    setFormData(prev => ({
-      ...prev,
-      statusOS: newStatus,
-      situacaoAtual: shouldComplete
-        ? 'CONCLUIDO'
-        : prev.situacaoAtual === 'CONCLUIDO'
-        ? 'EM ANDAMENTO'
-        : prev.situacaoAtual,
-      dataFinalizacao: shouldComplete
-        ? prev.dataFinalizacao || getTodayFormatted()
-        : prev.dataFinalizacao,
-    }));
-  };
-
   const handleSituacaoChange = (newSit: string) => {
-    const upper = newSit.trim().toUpperCase();
-    const shouldComplete =
-      upper === 'CONCLUIDO' || upper === 'CONCLUÍDO' || upper === 'PRONTO PARA RETIRADA';
-    const currentStatusUpper = (formData.statusOS || '').trim().toUpperCase();
-    const isAlreadyClosedStatus = ['ENCERRADA', 'OK', 'CONCLUIDO', 'CONCLUÍDO'].includes(
-      currentStatusUpper
-    );
-
     setFormData(prev => ({
       ...prev,
       situacaoAtual: newSit,
-      statusOS: shouldComplete && !isAlreadyClosedStatus ? 'ENCERRADA' : prev.statusOS,
-      dataFinalizacao: shouldComplete
-        ? prev.dataFinalizacao || getTodayFormatted()
-        : prev.dataFinalizacao,
+      statusOS: newSit,
     }));
+  };
+
+  const markEvaluatedIfPermitted = (draft: ServiceOrder): ServiceOrder => {
+    if (!evaluatorAllowed) return draft;
+    const stamp = getNowTimestampPtBr();
+    const who = (draft.tecnicoResponsavel || currentUserName || '').trim();
+    return {
+      ...draft,
+      avaliado: true,
+      avaliadoPor: draft.avaliadoPor || who,
+      avaliadoEm: draft.avaliadoEm || stamp,
+      avaliadoPorPerfil: draft.avaliadoPorPerfil || userRole,
+      tecnicoResponsavel: draft.tecnicoResponsavel || who,
+    };
   };
 
   const handlePartToggle = (part: string) => {
@@ -453,12 +465,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     } else {
       qtyMap[part] = Math.max(1, qtyMap[part] || 1);
     }
-    setFormData({
+    const nextDraft: ServiceOrder = {
       ...formData,
       pecasSelecionadas: updated,
       pecasQuantidades: qtyMap,
       resumoPecas: formatPartsSummaryWithQuantities(updated, qtyMap),
-    });
+    };
+    setFormData(updated.length > 0 ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
   };
 
   const handlePartQtyDelta = (part: string, delta: number) => {
@@ -473,12 +486,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       if (!updated.includes(part)) updated.push(part);
       qtyMap[part] = nextQty;
     }
-    setFormData({
+    const nextDraft: ServiceOrder = {
       ...formData,
       pecasSelecionadas: updated,
       pecasQuantidades: qtyMap,
       resumoPecas: formatPartsSummaryWithQuantities(updated, qtyMap),
-    });
+    };
+    setFormData(updated.length > 0 ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
   };
 
   const validateDuplicates = (): string | null => {
@@ -486,6 +500,20 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
     const cleanOrc = (formData.osOrcamento || '').trim().toUpperCase();
     const cleanRep = (formData.osReprocesso || '').trim().toUpperCase();
+    const cleanRg = normalizeOrderRgForLookup(formData.rg);
+
+    if (cleanRg && (cleanOrc || cleanRep)) {
+      const openConflict = existingOrders.find(o => {
+        if (o.id === formData.id) return false;
+        if (!isWorkshopOrderOpen(o)) return false; // if concluded, allowed
+        const hasOs = Boolean((o.osOrcamento || '').trim() || (o.osReprocesso || '').trim());
+        if (!hasOs) return false;
+        return normalizeOrderRgForLookup(o.rg) === cleanRg;
+      });
+      if (openConflict) {
+        return `O equipamento com RG "${formData.rg}" já possui uma OS em aberto (OS Orç: ${openConflict.osOrcamento || '-'}, OS Rep: ${openConflict.osReprocesso || '-'}). Não é permitido abrir outro registro em aberto para o mesmo RG a não ser que o anterior esteja concluído.`;
+      }
+    }
 
     if (cleanOrc) {
       const dupOrc = existingOrders.find(
@@ -509,28 +537,39 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const buildFinalOrder = (forceConclude = false): ServiceOrder => {
-    const base: ServiceOrder = forceConclude
+    const nowStamp = getNowTimestampPtBr();
+    const shouldConclude = forceConclude || Boolean(formData.concluidoManual);
+    const base: ServiceOrder = shouldConclude
       ? {
           ...formData,
-          situacaoAtual: 'CONCLUIDO',
-          statusOS: ['ENCERRADA', 'OK', 'CONCLUIDO'].includes(formData.statusOS.toUpperCase())
-            ? formData.statusOS
-            : 'ENCERRADA',
+          concluidoManual: true,
+          concluidoEm: formData.concluidoEm || nowStamp,
+          concluidoPor: formData.concluidoPor || currentUserName || 'Usuário',
+          situacaoAtual: formData.situacaoAtual || 'ENCERRADO',
+          statusOS: formData.statusOS || formData.situacaoAtual || 'ENCERRADO',
           dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
         }
       : {
           ...formData,
-          statusOS: formData.statusOS || 'ABERTA / ENTRADA',
-          situacaoAtual: formData.situacaoAtual || 'EM ABERTO',
+          concluidoManual: false,
+          statusOS: formData.statusOS || formData.situacaoAtual || 'PENDENTE',
+          situacaoAtual: formData.situacaoAtual || 'PENDENTE',
         };
 
-    if (isOrderCompleted(base)) {
-      if (!base.dataFinalizacao) {
-        base.dataFinalizacao = getTodayFormatted();
+    if (base.avaliado && evaluatorAllowed) {
+      const who = (base.avaliadoPor || base.tecnicoResponsavel || currentUserName || '').trim();
+      base.avaliadoPor = who;
+      base.avaliadoEm = base.avaliadoEm || nowStamp;
+      base.avaliadoPorPerfil = base.avaliadoPorPerfil || userRole;
+      base.tecnicoResponsavel = base.tecnicoResponsavel || who;
+      if (base.checklistPdfData || who) {
+        base.checklistPdfData = {
+          ...(base.checklistPdfData || {}),
+          tecnicoAvaliador: (base.checklistPdfData?.tecnicoAvaliador || '').trim() || who,
+        };
       }
-      if ((base.situacaoAtual || '').trim().toUpperCase() !== 'CONCLUIDO') {
-        base.situacaoAtual = 'CONCLUIDO';
-      }
+    } else if (!base.avaliado) {
+      base.avaliado = false;
     }
 
     if (features.technicianAndTimeline) {
@@ -689,7 +728,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     } else {
       setTargetPasteSlot(slot);
       setAttachNotice(
-        `Slot "${slot}" selecionado! Copie a imagem no WhatsApp Web ("Copiar imagem") e pressione Ctrl+V agora.`
+        `Slot "${slot}" selecionado! Copie a imagem ("Copiar imagem") e pressione Ctrl+V agora.`
       );
     }
   };
@@ -707,7 +746,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleDownloadAttachment = async (meta: OrderAttachmentMeta) => {
-    const rec = await getAttachmentFile(formData.id, meta.slot);
+    const rec = await getAttachmentFile(formData.id, meta.slot, formData.rg || '');
     if (!rec) return;
     const url = URL.createObjectURL(rec.blob);
     const link = document.createElement('a');
@@ -718,6 +757,30 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
+
+  const handleCopyAttachmentImage = async (meta: OrderAttachmentMeta) => {
+    setErrorMsg('');
+    const res = await copyOrderAttachmentImage(formData.id, meta.slot, formData.rg || '');
+    if (res === 'copied') {
+      setAttachNotice(`Foto "${meta.fileName}" copiada! Cole com Ctrl+V em outros sites.`);
+    } else {
+      setAttachNotice('Não foi possível copiar esta imagem — tente Baixar ou Abrir para copiar/arrastar.');
+    }
+  };
+
+  const handleShareAttachment = async (meta: OrderAttachmentMeta) => {
+    const res = await shareOrderAttachmentFile(
+      formData.id,
+      meta,
+      formData.rg || '',
+      `OS ${formData.osOrcamento || formData.rg}`
+    );
+    if (res === 'unsupported' || res === 'error') {
+      setAttachNotice('Compartilhamento direto indisponível aqui — use Copiar Foto ou Baixar.');
+    }
+  };
+
+  const canShareAttachments = canNativeShareFile();
 
   const filteredPartsForModal = allModalParts.filter(p =>
     p.toLowerCase().includes(partSearch.toLowerCase())
@@ -771,17 +834,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 <span className="hidden sm:inline">Checklist PDF</span>
               </button>
             )}
-            {features.whatsappQuickShare && onOpenWhatsApp && (formData.osOrcamento || formData.rg) && (
-              <button
-                type="button"
-                onClick={() => onOpenWhatsApp(formData)}
-                className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1 transition"
-                title="Copiar / Enviar resumo para WhatsApp"
-              >
-                <MessageCircle className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">WhatsApp</span>
-              </button>
-            )}
             {features.refrigerationChecklistAndQr && onOpenQrLabel && (formData.osOrcamento || formData.rg) && (
               <button
                 type="button"
@@ -816,8 +868,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center space-x-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
-                Esta OS está marcada como concluída ({formData.statusOS} / {formData.situacaoAtual}) e ficará na aba{' '}
-                <strong>Concluídos / Encerrados</strong>.
+                Caixinha <strong>Concluído</strong> marcada — esta OS ficará na aba <strong>OS Concluídas</strong>.
               </span>
             </div>
           )}
@@ -833,23 +884,119 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 )}
                 {hasOrderBeenTouched(formData) && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white font-bold">
-                    AVALIADO
+                    AVALIADO{getOrderEvaluatorName(formData) ? ` · ${getOrderEvaluatorName(formData)}` : ''}
                   </span>
                 )}
-                {formData.lastTouchedBy && (
+                {(formData.avaliadoEm || formData.lastTouchedAt) && (
                   <span className="text-indigo-900 dark:text-indigo-200 font-semibold">
-                    Último atendimento: {formData.lastTouchedBy}
-                    {formData.lastTouchedAt ? ` em ${formData.lastTouchedAt}` : ''}
-                    {formData.lastTouchedSummary ? ` (${formData.lastTouchedSummary})` : ''}
+                    Em {formData.avaliadoEm || formData.lastTouchedAt}
+                    {(formData.avaliadoResumo || formData.lastTouchedSummary)
+                      ? ` (${formData.avaliadoResumo || formData.lastTouchedSummary})`
+                      : ''}
                   </span>
                 )}
               </div>
             </div>
           )}
 
-          {/* Controle de Encerramento no Cold (Orçamento / Reprocesso) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-sky-50/60 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-800 rounded-xl p-3">
-            <label className="flex items-start gap-2.5 cursor-pointer text-xs">
+          {/* Controles Principais: Concluído Manual, Metalfrio, Avaliado & Cold */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 bg-slate-50/80 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 rounded-xl p-3">
+            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/20">
+              <input
+                type="checkbox"
+                disabled={!canEdit || !canConclude}
+                checked={Boolean(formData.concluidoManual)}
+                onChange={e =>
+                  setFormData({
+                    ...formData,
+                    concluidoManual: e.target.checked,
+                    concluidoEm: e.target.checked ? formData.concluidoEm || getNowTimestampPtBr() : '',
+                    concluidoPor: e.target.checked ? formData.concluidoPor || currentUserName || '' : '',
+                    dataFinalizacao: e.target.checked
+                      ? formData.dataFinalizacao || getTodayFormatted()
+                      : formData.dataFinalizacao,
+                  })
+                }
+                className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
+              />
+              <div>
+                <div className="font-extrabold text-emerald-900 dark:text-emerald-200">
+                  Concluído (Mover p/ Concluídas)
+                </div>
+                <div className="text-[11px] text-emerald-700/90 dark:text-emerald-300/80">
+                  Só sai da fila aberta quando esta caixinha estiver marcada.
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-violet-200 dark:border-violet-800/70 bg-violet-50/60 dark:bg-violet-950/20">
+              <input
+                type="checkbox"
+                disabled={!canEdit}
+                checked={Boolean(formData.enviadoMetalfrio)}
+                onChange={e =>
+                  setFormData({
+                    ...formData,
+                    enviadoMetalfrio: e.target.checked,
+                    enviadoMetalfrioEm: e.target.checked
+                      ? formData.enviadoMetalfrioEm || getNowTimestampPtBr()
+                      : '',
+                    enviadoMetalfrioPor: e.target.checked
+                      ? formData.enviadoMetalfrioPor || currentUserName || ''
+                      : '',
+                  })
+                }
+                className="mt-0.5 accent-violet-600 w-4 h-4 shrink-0"
+              />
+              <div>
+                <div className="font-extrabold text-violet-900 dark:text-violet-200">
+                  Enviado para Metalfrio
+                </div>
+                <div className="text-[11px] text-violet-700/90 dark:text-violet-300/80">
+                  {formData.enviadoMetalfrio
+                    ? `Enviado${formData.enviadoMetalfrioEm ? ` em ${formData.enviadoMetalfrioEm}` : ''}`
+                    : 'Marque após enviar os dados à Metalfrio.'}
+                </div>
+              </div>
+            </label>
+
+            <label
+              className={`flex items-start gap-2 text-xs p-2 rounded-lg border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/60 dark:bg-indigo-950/20 ${
+                evaluatorAllowed && canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'
+              }`}
+            >
+              <input
+                type="checkbox"
+                disabled={!canEdit || !evaluatorAllowed}
+                checked={Boolean(formData.avaliado)}
+                onChange={e =>
+                  setFormData({
+                    ...formData,
+                    avaliado: e.target.checked,
+                    avaliadoPor: e.target.checked
+                      ? formData.avaliadoPor || formData.tecnicoResponsavel || currentUserName || ''
+                      : '',
+                    avaliadoEm: e.target.checked ? formData.avaliadoEm || getNowTimestampPtBr() : '',
+                    avaliadoPorPerfil: e.target.checked ? userRole || formData.avaliadoPorPerfil : '',
+                  })
+                }
+                className="mt-0.5 accent-indigo-600 w-4 h-4 shrink-0"
+              />
+              <div>
+                <div className="font-extrabold text-indigo-900 dark:text-indigo-200">
+                  Avaliado (Técnico / Admin / Sup)
+                </div>
+                <div className="text-[11px] text-indigo-700/90 dark:text-indigo-300/80">
+                  {evaluatorAllowed
+                    ? formData.avaliado
+                      ? `Por ${getOrderEvaluatorName(formData) || currentUserName || 'Avaliador'}`
+                      : 'Marque para enviar à fila de Avaliações'
+                    : 'Somente Técnico, Admin ou Supervisor'}
+                </div>
+              </div>
+            </label>
+
+            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/50 dark:bg-sky-950/20">
               <input
                 type="checkbox"
                 disabled={!canEdit}
@@ -867,15 +1014,15 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               />
               <div>
                 <div className="font-bold text-slate-800 dark:text-slate-100">
-                  Encerrado no Cold (Orçamento)
+                  Encerrado Cold (Orçamento)
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Ao marcar, a OS vai para a aba <strong>Orçamentos Encerrados</strong> (mantendo o acompanhamento do Reprocesso).
+                  Move para Orçamentos Encerrados.
                 </div>
               </div>
             </label>
 
-            <label className="flex items-start gap-2.5 cursor-pointer text-xs">
+            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
               <input
                 type="checkbox"
                 disabled={!canEdit}
@@ -893,10 +1040,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               />
               <div>
                 <div className="font-bold text-slate-800 dark:text-slate-100">
-                  Encerrado no Cold (Reprocesso)
+                  Encerrado Cold (Reprocesso)
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Marca que a OS de Reprocesso já foi baixada/encerrada no sistema Cold.
+                  Reprocesso baixado no Cold.
                 </div>
               </div>
             </label>
@@ -1073,7 +1220,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               <select
                 disabled={!canEdit}
                 value={formData.parecerTecnico}
-                onChange={e => setFormData({ ...formData, parecerTecnico: e.target.value })}
+                onChange={e => {
+                  const val = e.target.value;
+                  const nextDraft = { ...formData, parecerTecnico: val };
+                  setFormData(!isPlaceholderParecer(val) ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
+                }}
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione o parecer...</option>
@@ -1084,7 +1235,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Status Checklist</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Checklist</label>
               <select
                 disabled={!canEdit}
                 value={formData.statusChecklist}
@@ -1099,30 +1250,15 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Status da OS</label>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Situação / Status</label>
               <select
                 disabled={!canEdit}
-                value={formData.statusOS}
-                onChange={e => handleStatusOSChange(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione o status da OS...</option>
-                {statusOSOptions.map((s, idx) => (
-                  <option key={idx} value={s}>{s}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Situação Atual</label>
-              <select
-                disabled={!canEdit}
-                value={formData.situacaoAtual}
+                value={formData.situacaoAtual || formData.statusOS}
                 onChange={e => handleSituacaoChange(e.target.value)}
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
               >
                 <option value="">Selecione a situação...</option>
-                {situacaoOptions.map((sit, idx) => (
+                {Array.from(new Set([...situacaoOptions, ...statusOSOptions].filter(Boolean))).map((sit, idx) => (
                   <option key={idx} value={sit}>{sit}</option>
                 ))}
               </select>
@@ -1148,13 +1284,72 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             )}
           </div>
 
+          {/* Dados do Gabinete p/ Checklist PDF: Tipo de Porta & Fabricante */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-indigo-50/40 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-800/70 rounded-xl p-3.5">
+            <div>
+              <label className="block text-xs font-bold text-indigo-900 dark:text-indigo-200 uppercase mb-1.5">
+                Tipo de Porta (Preenche no PDF Checklist)
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {DOOR_TYPES.map(tipo => {
+                  const active = (formData.checklistPdfData?.tipoPorta || '').trim().toUpperCase() === tipo;
+                  return (
+                    <button
+                      key={tipo}
+                      type="button"
+                      disabled={!canEdit}
+                      onClick={() =>
+                        setFormData(prev => ({
+                          ...prev,
+                          checklistPdfData: {
+                            ...(prev.checklistPdfData || {}),
+                            tipoPorta: active ? '' : tipo,
+                          },
+                        }))
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition ${
+                        active
+                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                      }`}
+                    >
+                      {tipo}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-indigo-900 dark:text-indigo-200 uppercase mb-1.5">
+                Fabricante (Preenche no PDF Checklist)
+              </label>
+              <input
+                type="text"
+                disabled={!canEdit}
+                value={formData.checklistPdfData?.fabricante || ''}
+                onChange={e =>
+                  setFormData(prev => ({
+                    ...prev,
+                    checklistPdfData: {
+                      ...(prev.checklistPdfData || {}),
+                      fabricante: e.target.value.toUpperCase(),
+                    },
+                  }))
+                }
+                placeholder="Ex: METALFRIO, IMBERA, GELOPAR, FRICON..."
+                className="w-full bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-1.5 text-sm font-semibold uppercase text-slate-800 dark:text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-70"
+              />
+            </div>
+          </div>
+
           {/* 7 Optional Attachments Section */}
           <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 uppercase flex items-center space-x-1.5">
                   <Paperclip className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                  <span>Anexos da OS (7 Slots — Arrastar, Colar do Zap ou Procurar na Pasta)</span>
+                  <span>Anexos da OS (7 Slots — Arrastar, Colar Ctrl+V ou Procurar na Pasta)</span>
                 </h4>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   Salvos com o número da OS (ex: <code>{(formData.osOrcamento || 'OS')}_EQUIP.jpg</code>)
@@ -1211,7 +1406,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 }`}
               >
                 <div className="text-xs text-slate-700 dark:text-slate-300">
-                  <strong className="text-indigo-900 dark:text-indigo-300">Arraste uma imagem/PDF aqui</strong> (da pasta do PC ou do navegador) ou copie uma foto do WhatsApp Web e aperte{' '}
+                  <strong className="text-indigo-900 dark:text-indigo-300">Arraste uma imagem/PDF aqui</strong> (da pasta do PC ou do navegador) ou copie uma imagem e aperte{' '}
                   <kbd className="px-1.5 py-0.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded text-[11px] font-bold">
                     Ctrl+V
                   </kbd>
@@ -1316,7 +1511,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                               handlePasteButtonClick(slotDef.key);
                             }}
                             className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-sky-600 hover:text-white text-slate-700 dark:text-slate-200 transition"
-                            title="Colar imagem copiada do WhatsApp / Print"
+                            title="Colar imagem copiada (Ctrl+V / Print)"
                           >
                             <ClipboardPaste className="w-3.5 h-3.5" />
                           </button>
@@ -1341,6 +1536,32 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
                       {existing && (
                         <>
+                          {isImageAttachment(existing.fileName, existing.mimeType) && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                void handleCopyAttachmentImage(existing);
+                              }}
+                              className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-500 hover:text-white text-amber-700 dark:text-amber-300 transition"
+                              title="Copiar foto para colar em outros sites (Ctrl+V)"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {canShareAttachments && (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                void handleShareAttachment(existing);
+                              }}
+                              className="p-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-600 hover:text-white text-sky-700 dark:text-sky-300 transition"
+                              title="Compartilhar arquivo com outros apps"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={e => {

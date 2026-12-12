@@ -6,9 +6,14 @@ import {
   isOrderCompleted,
   getEffectiveFeatures,
   getOrderOpenDays,
-  buildWhatsAppOrderMessage,
 } from '../types';
 import { getAttachmentFile } from '../utils/attachmentsDb';
+import {
+  canNativeShareFile,
+  copyOrderAttachmentImage,
+  isImageAttachment,
+  shareOrderAttachmentFile,
+} from '../utils/attachmentShare';
 import {
   printPrintableElement,
   downloadPrintableHtmlFile,
@@ -26,13 +31,13 @@ import {
   Paperclip,
   Eye,
   Download,
-  MessageCircle,
   QrCode,
   History,
   Clock,
   UserCheck,
   Thermometer,
   FileDown,
+  Share2,
 } from 'lucide-react';
 
 interface OSSummaryModalProps {
@@ -43,7 +48,6 @@ interface OSSummaryModalProps {
   onOpenAttachment: (orderId: string, meta: OrderAttachmentMeta) => void;
   onOpenRgHistory?: (rg: string, currentOrderId?: string) => void;
   onOpenQrLabel?: (order: ServiceOrder) => void;
-  onOpenWhatsApp?: (order: ServiceOrder) => void;
 }
 
 export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
@@ -54,9 +58,9 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
   onOpenAttachment,
   onOpenRgHistory,
   onOpenQrLabel,
-  onOpenWhatsApp,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [copiedAttSlot, setCopiedAttSlot] = useState<string>('');
   const printableRef = useRef<HTMLDivElement | null>(null);
 
   if (!isOpen || !order) return null;
@@ -99,7 +103,7 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
   };
 
   const handleDownloadAttachment = async (meta: OrderAttachmentMeta) => {
-    const rec = await getAttachmentFile(order.id, meta.slot);
+    const rec = await getAttachmentFile(order.id, meta.slot, order.rg || '');
     if (!rec) return;
     const url = URL.createObjectURL(rec.blob);
     const link = document.createElement('a');
@@ -111,25 +115,42 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleCopyAttImage = async (meta: OrderAttachmentMeta) => {
+    const res = await copyOrderAttachmentImage(order.id, meta.slot, order.rg || '');
+    if (res === 'copied') {
+      setCopiedAttSlot(meta.slot);
+      window.setTimeout(() => setCopiedAttSlot(''), 2500);
+    }
+  };
+
+  const handleShareAtt = async (meta: OrderAttachmentMeta) => {
+    await shareOrderAttachmentFile(
+      order.id,
+      meta,
+      order.rg || '',
+      `OS ${order.osOrcamento || order.rg}`
+    );
+  };
+
+  const canShareFiles = canNativeShareFile();
+
   const handleCopy = async () => {
-    const text = features.whatsappQuickShare
-      ? buildWhatsAppOrderMessage(order, config.whatsappIncludeExtraDetails ?? false)
-      : [
-          `OS ORÇAMENTO: ${order.osOrcamento || '-'}`,
-          `RG: ${order.rg || '-'}`,
-          `EQUIPAMENTO: ${order.marca || ''} ${order.modelo || ''}`.trim(),
-          order.osReprocesso ? `OS REPROCESSO: ${order.osReprocesso}` : '',
-          order.statusOS ? `STATUS DA OS: ${order.statusOS}` : '',
-          `CDD: ${order.cdd || '-'}`,
-          `DATA AVALIAÇÃO: ${order.dataAvaliacao || '-'}`,
-          `DATA FINALIZAÇÃO: ${order.dataFinalizacao || '-'}`,
-          `PARECER TÉCNICO: ${order.parecerTecnico || '-'}`,
-          `SITUAÇÃO ATUAL: ${order.situacaoAtual || '-'}`,
-          `PEÇAS: ${order.resumoPecas || partsList.join(', ') || 'Sem troca de peças'}`,
-          order.observacoes ? `OBSERVAÇÕES: ${order.observacoes}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n');
+    const text = [
+      `OS ORÇAMENTO: ${order.osOrcamento || '-'}`,
+      `RG: ${order.rg || '-'}`,
+      `EQUIPAMENTO: ${order.marca || ''} ${order.modelo || ''}`.trim(),
+      order.osReprocesso ? `OS REPROCESSO: ${order.osReprocesso}` : '',
+      order.statusOS ? `STATUS DA OS: ${order.statusOS}` : '',
+      `CDD: ${order.cdd || '-'}`,
+      `DATA AVALIAÇÃO: ${order.dataAvaliacao || '-'}`,
+      `DATA FINALIZAÇÃO: ${order.dataFinalizacao || '-'}`,
+      `PARECER TÉCNICO: ${order.parecerTecnico || '-'}`,
+      `SITUAÇÃO ATUAL: ${order.situacaoAtual || '-'}`,
+      `PEÇAS: ${order.resumoPecas || partsList.join(', ') || 'Sem troca de peças'}`,
+      order.observacoes ? `OBSERVAÇÕES: ${order.observacoes}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     try {
       await navigator.clipboard.writeText(text);
@@ -183,16 +204,6 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
             </div>
           </div>
           <div className="no-print flex items-center space-x-1.5 shrink-0">
-            {features.whatsappQuickShare && onOpenWhatsApp && (
-              <button
-                onClick={() => onOpenWhatsApp(order)}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-2 rounded-lg transition flex items-center space-x-1 text-xs font-bold"
-                title="Enviar / Copiar resumo formatado para WhatsApp"
-              >
-                <MessageCircle className="w-4 h-4" />
-                <span className="hidden sm:inline">WhatsApp</span>
-              </button>
-            )}
             {features.refrigerationChecklistAndQr && onOpenQrLabel && (
               <button
                 onClick={() => onOpenQrLabel(order)}
@@ -386,6 +397,35 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
                       </span>
                     </div>
                     <div className="no-print flex items-center space-x-1 shrink-0">
+                      {isImageAttachment(att.fileName, att.mimeType) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyAttImage(att)}
+                          className={`px-2 py-1.5 rounded-lg text-xs font-bold flex items-center space-x-1 transition ${
+                            copiedAttSlot === att.slot
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-amber-50 hover:bg-amber-500 hover:text-white text-amber-800'
+                          }`}
+                          title="Copiar imagem para colar em outros sites (Ctrl+V)"
+                        >
+                          {copiedAttSlot === att.slot ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copiedAttSlot === att.slot ? 'Copiada!' : 'Copiar'}</span>
+                        </button>
+                      )}
+                      {canShareFiles && (
+                        <button
+                          type="button"
+                          onClick={() => void handleShareAtt(att)}
+                          className="p-1.5 bg-sky-50 hover:bg-sky-600 hover:text-white text-sky-700 rounded-lg transition"
+                          title="Enviar arquivo"
+                        >
+                          <Share2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onOpenAttachment(order.id, att)}

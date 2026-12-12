@@ -12,6 +12,7 @@ import {
   DEFAULT_OFICINA_COLUMNS,
   DEFAULT_TECHNICIAN_PERMISSIONS,
   OficinaColumnConfig,
+  isLegacyOrderCompleted,
 } from '../types';
 
 export const ORDERS_STORAGE_KEY = 'c_oficina_orders_v9';
@@ -81,6 +82,16 @@ export function normalizeOrderRecord(
     return Array.isArray(result) ? result as T[] : [];
   };
 
+  const situacaoAtual = text('situacaoAtual', 'EM ABERTO');
+  const statusOS = text('statusOS');
+  const rawConcluidoManual = value('concluidoManual');
+  const concluidoManual =
+    typeof rawConcluidoManual === 'boolean'
+      ? rawConcluidoManual
+      : isLegacyOrderCompleted({ situacaoAtual, statusOS });
+  const rawAvaliado = value('avaliado');
+  const avaliado = typeof rawAvaliado === 'boolean' ? rawAvaliado : undefined;
+
   return {
     id: text('id') || `migrated-${Date.now()}-${idx}`,
     dataAvaliacao: text('dataAvaliacao'),
@@ -93,13 +104,13 @@ export function normalizeOrderRecord(
     parecerTecnico: text('parecerTecnico'),
     statusChecklist: text('statusChecklist'),
     osReprocesso: text('osReprocesso'),
-    statusOS: text('statusOS'),
+    statusOS,
     pecasObservacao: text('pecasObservacao'),
     referenciaAmbev: text('referenciaAmbev'),
     pecasSelecionadas: array<string>('pecasSelecionadas'),
     resumoPecas: text('resumoPecas'),
     observacoes: text('observacoes'),
-    situacaoAtual: text('situacaoAtual', 'EM ABERTO'),
+    situacaoAtual,
     anexos: array<NonNullable<ServiceOrder['anexos']>[number]>('anexos'),
     tecnicoResponsavel: text('tecnicoResponsavel'),
     checklistTecnico: array<string>('checklistTecnico'),
@@ -130,6 +141,17 @@ export function normalizeOrderRecord(
     lastTouchedBy: text('lastTouchedBy'),
     lastTouchedAt: text('lastTouchedAt'),
     lastTouchedSummary: text('lastTouchedSummary'),
+    avaliado,
+    avaliadoPor: text('avaliadoPor'),
+    avaliadoEm: text('avaliadoEm'),
+    avaliadoPorPerfil: text('avaliadoPorPerfil'),
+    avaliadoResumo: text('avaliadoResumo'),
+    enviadoMetalfrio: Boolean(value('enviadoMetalfrio')),
+    enviadoMetalfrioEm: text('enviadoMetalfrioEm'),
+    enviadoMetalfrioPor: text('enviadoMetalfrioPor'),
+    concluidoManual,
+    concluidoEm: text('concluidoEm'),
+    concluidoPor: text('concluidoPor'),
     checklistPdfData:
       value('checklistPdfData') && typeof value('checklistPdfData') === 'object'
         ? (value('checklistPdfData') as ChecklistPdfData)
@@ -137,28 +159,175 @@ export function normalizeOrderRecord(
   };
 }
 
+function normalizeMenuToken(val: string): string {
+  return String(val || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+}
+
+const KNOWN_LEGACY_PARECERES = new Set([
+  'AGUARDANDO DIAGNOSTICO',
+  'AGUARDANDO AVALIACAO',
+  'HIGIENIZACAO',
+  'PINTURA',
+  'TROCA DE PECA',
+  'PINTURA/PECA',
+  'PINTURA / FUNILARIA',
+  'HIGIENIZACAO + PINTURA',
+  'HIGIENIZACAO + TROCA DE PECA',
+  'REOPERACAO DE GAS / REFRIGERACAO',
+  'REFRIGERACAO / GAS',
+  'REVISAO ELETRICA',
+  'MANUTENCAO PREVENTIVA',
+  'MANUTENCAO CORRETIVA',
+  'REPARO CONCLUIDO',
+  'AGUARDANDO PECAS',
+  'TESTE FINALIZADO (OK)',
+  'CONDENADO / SUCATA',
+  'SUCATA',
+]);
+
+const KNOWN_LEGACY_CHECKLISTS = new Set([
+  'PENDENTE',
+  'AG. CHECKLIST',
+  'DADOS INCOMPLETOS',
+  'CHECKLIST FEITO',
+  'FEITO',
+  'OK',
+  'NAO FAZER',
+]);
+
+const KNOWN_LEGACY_STATUS_AND_SITUACOES = new Set([
+  'ABERTA / ENTRADA',
+  'EM ANALISE TECNICA',
+  'AG. CHECKLIST',
+  'AG. RETORNO MTF',
+  'AGUARDANDO APROVACAO',
+  'ORCAMENTO APROVADO',
+  'EM EXECUCAO / REPARO',
+  'EM TESTES FINAIS',
+  'ENCERRADA',
+  'ENCERRADO',
+  'OK',
+  'CANCELADA',
+  'CANCELADO',
+  'EM ABERTO',
+  'AGUARDANDO CHECKLIST',
+  'AGUARDANDO RETORNO MTF',
+  'AGUARDANDO PECAS',
+  'AGUARDANDO PECA',
+  'EM ANDAMENTO',
+  'EM REPROCESSO',
+  'EM TESTE FINAL',
+  'CONCLUIDO',
+  'CONCLUIDA',
+  'PRONTO PARA RETIRADA',
+  'CANCELADO / SUCATA',
+  'PENDENTE',
+  'ABRIR OS ORCAMENTO',
+  'ABRIR OS REPROCESSO',
+  'NAO INTEGROU',
+]);
+
+function migrateMenuPreservingCustom(
+  existingLists: Array<string[] | undefined | null>,
+  knownLegacyTokens: Set<string>,
+  newDefaults: string[]
+): string[] {
+  const result = [...newDefaults];
+  const seen = new Set(result.map(normalizeMenuToken));
+
+  for (const list of existingLists) {
+    if (!Array.isArray(list)) continue;
+    for (const rawItem of list) {
+      const trimmed = String(rawItem || '').trim();
+      if (!trimmed) continue;
+      const token = normalizeMenuToken(trimmed);
+      if (knownLegacyTokens.has(token) || seen.has(token)) continue;
+      seen.add(token);
+      result.push(trimmed);
+    }
+  }
+  return result;
+}
+
 export function mergeWithDefaultConfig(raw: Partial<AppConfig> | null | undefined): AppConfig {
   if (!raw) return DEFAULT_CONFIG;
+  const shouldUnifyMenus = !raw.menusUnifiedV1Migrated;
+  const shouldMigratePintura = !raw.menusPinturaV2Migrated;
+
+  let pareceres = shouldUnifyMenus
+    ? migrateMenuPreservingCustom([raw.pareceres], KNOWN_LEGACY_PARECERES, DEFAULT_CONFIG.pareceres)
+    : Array.isArray(raw.pareceres) && raw.pareceres.length > 0
+      ? raw.pareceres
+      : DEFAULT_CONFIG.pareceres;
+
+  if (shouldMigratePintura) {
+    const seen = new Set<string>();
+    const nextPareceres: string[] = [];
+    for (const item of pareceres) {
+      const trimmed = String(item || '').trim();
+      if (!trimmed) continue;
+      const mapped = normalizeMenuToken(trimmed) === 'PINTURA / FUNILARIA' ? 'PINTURA' : trimmed;
+      const token = normalizeMenuToken(mapped);
+      if (seen.has(token)) continue;
+      seen.add(token);
+      nextPareceres.push(mapped);
+    }
+    pareceres = nextPareceres;
+  }
+
+  const statusChecklistList = shouldUnifyMenus
+    ? migrateMenuPreservingCustom(
+        [raw.statusChecklistList],
+        KNOWN_LEGACY_CHECKLISTS,
+        DEFAULT_CONFIG.statusChecklistList
+      )
+    : Array.isArray(raw.statusChecklistList) && raw.statusChecklistList.length > 0
+      ? raw.statusChecklistList
+      : DEFAULT_CONFIG.statusChecklistList;
+
+  const situacoes = shouldUnifyMenus
+    ? migrateMenuPreservingCustom(
+        [raw.situacoes, raw.statusList],
+        KNOWN_LEGACY_STATUS_AND_SITUACOES,
+        DEFAULT_CONFIG.situacoes
+      )
+    : Array.isArray(raw.situacoes) && raw.situacoes.length > 0
+      ? raw.situacoes
+      : DEFAULT_CONFIG.situacoes;
+
+  const statusList = shouldUnifyMenus
+    ? migrateMenuPreservingCustom(
+        [raw.statusList, raw.situacoes],
+        KNOWN_LEGACY_STATUS_AND_SITUACOES,
+        DEFAULT_CONFIG.statusList
+      )
+    : Array.isArray(raw.statusList) && raw.statusList.length > 0
+      ? raw.statusList
+      : DEFAULT_CONFIG.statusList;
+
+  const mergedColumns = mergeOficinaColumns(raw.oficinaColumns).map((col) => {
+    if (!shouldUnifyMenus) return col;
+    if (col.key === 'statusOS') {
+      return { ...col, visible: false };
+    }
+    if (col.key === 'situacaoAtual' && col.label.trim().toLowerCase() === 'situação') {
+      return { ...col, label: 'Situação / Status' };
+    }
+    return col;
+  });
+
   return {
     ...DEFAULT_CONFIG,
     ...raw,
     cdds: Array.isArray(raw.cdds) && raw.cdds.length > 0 ? raw.cdds : DEFAULT_CONFIG.cdds,
-    pareceres:
-      Array.isArray(raw.pareceres) && raw.pareceres.length > 0
-        ? raw.pareceres
-        : DEFAULT_CONFIG.pareceres,
-    statusList:
-      Array.isArray(raw.statusList) && raw.statusList.length > 0
-        ? raw.statusList
-        : DEFAULT_CONFIG.statusList,
-    statusChecklistList:
-      Array.isArray(raw.statusChecklistList) && raw.statusChecklistList.length > 0
-        ? raw.statusChecklistList
-        : DEFAULT_CONFIG.statusChecklistList,
-    situacoes:
-      Array.isArray(raw.situacoes) && raw.situacoes.length > 0
-        ? raw.situacoes
-        : DEFAULT_CONFIG.situacoes,
+    pareceres,
+    statusList,
+    statusChecklistList,
+    situacoes,
     marcas: Array.isArray(raw.marcas) && raw.marcas.length > 0 ? raw.marcas : DEFAULT_CONFIG.marcas,
     modelos:
       Array.isArray(raw.modelos) && raw.modelos.length > 0 ? raw.modelos : DEFAULT_CONFIG.modelos,
@@ -229,6 +398,8 @@ export function mergeWithDefaultConfig(raw: Partial<AppConfig> | null | undefine
         ? raw.whatsappIncludeExtraDetails
         : false,
     whatsappCleanFormatMigrated: true,
+    menusUnifiedV1Migrated: true,
+    menusPinturaV2Migrated: true,
     lastManualBackupAt: raw.lastManualBackupAt || '',
     technicianFilterMode:
       raw.technicianFilterMode === 'SELECIONADOS' ? 'SELECIONADOS' : 'TODOS',
@@ -239,7 +410,7 @@ export function mergeWithDefaultConfig(raw: Partial<AppConfig> | null | undefine
       ...DEFAULT_TECHNICIAN_PERMISSIONS,
       ...(raw.technicianPermissions || {}),
     },
-    oficinaColumns: mergeOficinaColumns(raw.oficinaColumns),
+    oficinaColumns: mergedColumns,
     checklistPdfConfig: {
       ...DEFAULT_CHECKLIST_PDF_CONFIG,
       ...(raw.checklistPdfConfig || {}),

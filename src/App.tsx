@@ -82,6 +82,7 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
 
   const [activeTab, setActiveTab] = useState<NavTab>('estoque');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
 
   const [company, setCompany] = useState<CompanySettings>(DEFAULT_COMPANY);
@@ -391,30 +392,43 @@ export default function App() {
     <div className="min-h-screen flex flex-col md:flex-row text-slate-900 dark:text-slate-100">
       {/* Desktop Sidebar */}
       <aside
-        className="no-print hidden md:flex md:w-64 md:flex-col md:fixed md:inset-y-0 border-r border-slate-200 dark:border-slate-800 z-30"
+        className={`no-print hidden md:flex ${sidebarCollapsed ? 'md:w-16' : 'md:w-64'} md:flex-col md:fixed md:inset-y-0 border-r border-slate-200 dark:border-slate-800 z-35 transition-all duration-200`}
         style={{ backgroundColor: 'var(--tec-menu-bg)' }}
       >
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3">
-          {company.logoDataUrl ? (
-            <img src={company.logoDataUrl} alt="Logo" className="w-9 h-9 rounded-lg object-contain bg-white border" />
-          ) : (
-            <div
-              className="w-9 h-9 rounded-lg flex items-center justify-center text-white font-display font-bold text-sm shrink-0"
-              style={{ backgroundColor: 'var(--tec-primary)' }}
-            >
-              TEC
-            </div>
-          )}
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {company.logoDataUrl ? (
+              <img src={company.logoDataUrl} alt="Logo" className="w-9 h-9 rounded-lg object-contain bg-white border shrink-0" />
+            ) : (
+              <div
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-white font-display font-bold text-sm shrink-0"
+                style={{ backgroundColor: 'var(--tec-primary)' }}
+              >
+                TEC
+              </div>
+            )}
 
-          <div className="min-w-0">
-            <div className="font-display font-bold text-xs leading-tight truncate" title="ESTOQUE TEC. MOVIMENTAÇÃO">
-              ESTOQUE TEC. MOVIMENTAÇÃO
-            </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{company.name}</div>
+            {!sidebarCollapsed && (
+              <div className="min-w-0">
+                <div className="font-display font-bold text-xs leading-tight truncate" title="ESTOQUE TEC. MOVIMENTAÇÃO">
+                  ESTOQUE TEC. MOVIMENTAÇÃO
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{company.name}</div>
+              </div>
+            )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setSidebarCollapsed((v) => !v)}
+            className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 hidden md:flex items-center justify-center shrink-0"
+            title={sidebarCollapsed ? 'Expandir Menu' : 'Recolher Menu'}
+          >
+            <Menu className="w-4 h-4" />
+          </button>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1 overflow-y-auto">
+        <nav className="flex-1 p-2 space-y-1 overflow-y-auto">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -423,7 +437,8 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-lg text-xs font-medium transition-colors text-left ${
+                title={sidebarCollapsed ? item.label : undefined}
+                className={`w-full flex items-center ${sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3'} py-2.5 rounded-lg text-xs font-medium transition-colors text-left ${
                   active
                     ? 'text-white'
                     : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -431,50 +446,65 @@ export default function App() {
                 style={active ? { backgroundColor: 'var(--tec-primary)' } : undefined}
               >
                 <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
               </button>
             );
           })}
         </nav>
 
         <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-          <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-100 dark:bg-slate-800/60">
+          <div className={`flex items-center ${sidebarCollapsed ? 'justify-center' : 'justify-between'} px-2 py-1 rounded bg-slate-100 dark:bg-slate-800/60`}>
             <span className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
               {isAuditor ? <ClipboardList className="w-3.5 h-3.5 text-blue-600" /> : wsConnected ? (
                 <Wifi className="w-3.5 h-3.5 text-emerald-600" />
               ) : (
                 <WifiOff className="w-3.5 h-3.5 text-amber-600" />
               )}
-              {isAuditor ? 'Dados de auditoria isolados' : wsConnected ? 'Sincronizado (Wi-Fi)' : 'Reconectando...'}
+              {!sidebarCollapsed && (isAuditor ? 'Auditoria' : wsConnected ? 'Sincronizado' : 'Reconectando')}
             </span>
-            <button
-              type="button"
-              onClick={toggleQuickDarkMode}
-              className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
-              title="Alternar Claro / Escuro"
-            >
-              {theme.mode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-            </button>
+            {!sidebarCollapsed && (
+              <button
+                type="button"
+                onClick={toggleQuickDarkMode}
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
+                title="Alternar Claro / Escuro"
+              >
+                {theme.mode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              </button>
+            )}
           </div>
-          <div className="flex items-center justify-between px-2">
-            <div className="min-w-0">
-              <div className="font-medium truncate">{user.full_name}</div>
-              <div className="text-[10px] text-slate-500 font-mono">{user.role}</div>
+          {!sidebarCollapsed ? (
+            <div className="flex items-center justify-between px-2">
+              <div className="min-w-0">
+                <div className="font-medium truncate">{user.full_name}</div>
+                <div className="text-[10px] text-slate-500 font-mono">{user.role}</div>
+              </div>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title="Sair"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-slate-100 dark:hover:bg-slate-800"
-              title="Sair"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          </div>
+          ) : (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-slate-100 dark:hover:bg-slate-800"
+                title="Sair"
+              >
+                <LogOut className="w-4 h-4" />
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
       {/* Main Content Area */}
-      <div className="print-main flex-1 md:pl-64 flex flex-col min-h-screen pb-16 md:pb-0">
+      <div className={`print-main flex-1 ${sidebarCollapsed ? 'md:pl-16' : 'md:pl-64'} flex flex-col min-h-screen pb-16 md:pb-0 transition-all duration-200`}>
         {/* Top Bar */}
         <header className="no-print sticky top-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-3">
           <div className="min-w-0">

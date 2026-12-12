@@ -13,8 +13,10 @@ import {
   type AppConfig,
   type ChecklistPdfData,
   DEFAULT_CHECKLIST_PDF_CONFIG,
+  DOOR_TYPES,
   type ServiceOrder,
   type SucataMotivo,
+  getOrderEvaluatorName,
   getTodayFormatted,
 } from '../types';
 import {
@@ -88,10 +90,12 @@ export const ChecklistPdfModal: React.FC<ChecklistPdfModalProps> = ({
       staOficina: saved.staOficina ?? (matchedMaint?.sta || cfg.staOficinaDefault || 'REFRIMAXX'),
       patrimonio: saved.patrimonio ?? (matchedMaint?.patrimonio || ''),
       voltagem: saved.voltagem ?? (matchedMaint?.voltagem || ''),
-      fabricante: saved.fabricante ?? cfg.fabricanteDefault ?? '',
-      tipoPorta: saved.tipoPorta ?? cfg.tipoPortaDefault ?? '',
+      fabricante: (saved.fabricante || '').trim() || (cfg.fabricanteDefault || '').trim(),
+      tipoPorta: (saved.tipoPorta || '').trim() || (cfg.tipoPortaDefault || '').trim(),
       tecnicoAvaliador:
-        saved.tecnicoAvaliador ?? order.tecnicoResponsavel ?? cfg.tecnicoAvaliadorDefault ?? '',
+        (saved.tecnicoAvaliador || '').trim() ||
+        getOrderEvaluatorName(order) ||
+        (cfg.tecnicoAvaliadorDefault || '').trim(),
       dataAvaliacaoPdf: saved.dataAvaliacaoPdf ?? (order.dataAvaliacao || getTodayFormatted()),
       portaOuCarenagem: saved.portaOuCarenagem ?? cfg.portaOuCarenagemPadrao ?? '',
       maoDeObra: saved.maoDeObra ?? cfg.maoDeObraPadrao ?? '',
@@ -316,9 +320,25 @@ export const ChecklistPdfModal: React.FC<ChecklistPdfModalProps> = ({
                   type="text"
                   value={pdfData.tipoPorta || ''}
                   onChange={(e) => setPdfData({ ...pdfData, tipoPorta: e.target.value })}
-                  placeholder="Vidro / Cega..."
+                  placeholder="CARENADO / VIDRO / CEGA..."
                   className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
                 />
+                <div className="flex flex-wrap gap-1 mt-1">
+                  {DOOR_TYPES.map((tp) => (
+                    <button
+                      key={tp}
+                      type="button"
+                      onClick={() => setPdfData({ ...pdfData, tipoPorta: tp })}
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                        (pdfData.tipoPorta || '').trim().toUpperCase() === tp
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {tp}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div>
                 <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">

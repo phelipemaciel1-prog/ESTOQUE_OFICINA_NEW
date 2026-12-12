@@ -8,6 +8,10 @@ import {
   DEFAULT_OFICINA_COLUMNS,
   OficinaColumnConfig,
   isOrderCompleted,
+  hasOrderBeenTouched,
+  getOrderEvaluatorName,
+  getOrderUnifiedStatus,
+  getNowTimestampPtBr,
   getRowSituationStyle,
   getEffectiveFeatures,
 } from '../types';
@@ -36,8 +40,9 @@ import {
   ZoomIn,
   ZoomOut,
   History,
-  MessageCircle,
   QrCode,
+  Send,
+  UserCheck,
 } from 'lucide-react';
 
 interface CompletedTableViewProps {
@@ -47,6 +52,11 @@ interface CompletedTableViewProps {
   onDelete: (id: string) => void;
   onViewSummary: (order: ServiceOrder) => void;
   onReopen: (order: ServiceOrder) => void;
+  onToggleMetalfrioFlag?: (order: ServiceOrder) => void;
+  onToggleColdFlag?: (
+    order: ServiceOrder,
+    field: 'encerradoColdOrcamento' | 'encerradoColdReprocesso'
+  ) => void;
   onInlineUpdate: (
     orderId: string,
     field: keyof ServiceOrder,
@@ -64,7 +74,6 @@ interface CompletedTableViewProps {
   onOpenRgHistory?: (rg: string, currentOrderId?: string) => void;
   onOpenQrLabel?: (order: ServiceOrder) => void;
   onOpenBatchQrLabels?: (orders: ServiceOrder[]) => void;
-  onOpenWhatsApp?: (order: ServiceOrder) => void;
   focusedRg?: string | null;
   canEdit?: boolean;
   canReopen?: boolean;
@@ -118,6 +127,8 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   onDelete,
   onViewSummary,
   onReopen,
+  onToggleMetalfrioFlag,
+  onToggleColdFlag,
   onInlineUpdate,
   onBulkUpdate,
   onBulkReopen,
@@ -128,7 +139,6 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   onOpenRgHistory,
   onOpenQrLabel,
   onOpenBatchQrLabels,
-  onOpenWhatsApp,
   focusedRg,
   canEdit = true,
   canReopen = true,
@@ -162,6 +172,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   const [filterStatusOS, setFilterStatusOS] = useState('');
   const [filterSituacao, setFilterSituacao] = useState('');
   const [filterTecnico, setFilterTecnico] = useState('');
+  const [metalfrioFilter, setMetalfrioFilter] = useState<'ALL' | 'SENT' | 'PENDING'>('ALL');
 
   // Sorting
   const [sortField, setSortField] = useState<keyof ServiceOrder>('dataFinalizacao');
@@ -240,7 +251,8 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
       filterChecklist ||
       filterStatusOS ||
       filterSituacao ||
-      filterTecnico
+      filterTecnico ||
+      metalfrioFilter !== 'ALL'
   );
 
   const clearAllFilters = () => {
@@ -258,6 +270,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
     setFilterStatusOS('');
     setFilterSituacao('');
     setFilterTecnico('');
+    setMetalfrioFilter('ALL');
     setCurrentPage(1);
   };
 
@@ -305,6 +318,13 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
       const matchesTec =
         !filterTecnico || (o.tecnicoResponsavel || '').toLowerCase() === filterTecnico.toLowerCase();
 
+      const matchesMetalfrio =
+        metalfrioFilter === 'ALL'
+          ? true
+          : metalfrioFilter === 'SENT'
+          ? Boolean(o.enviadoMetalfrio)
+          : !o.enviadoMetalfrio;
+
       return (
         matchesGlobal &&
         matchesDataAval &&
@@ -319,7 +339,8 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
         matchesChecklist &&
         matchesStatusOS &&
         matchesSit &&
-        matchesTec
+        matchesTec &&
+        matchesMetalfrio
       );
     });
   }, [
@@ -338,6 +359,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
     filterStatusOS,
     filterSituacao,
     filterTecnico,
+    metalfrioFilter,
   ]);
 
   const sortedOrders = useMemo(() => {
@@ -437,7 +459,12 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
 
   const handleApplyBulk = () => {
     if (selectedIds.length === 0 || !bulkValue.trim()) return;
-    onBulkUpdate(selectedIds, { [bulkField]: bulkValue });
+    onBulkUpdate(
+      selectedIds,
+      bulkField === 'situacaoAtual'
+        ? { situacaoAtual: bulkValue, statusOS: bulkValue }
+        : { [bulkField]: bulkValue }
+    );
     setBulkValue('');
   };
 
@@ -574,6 +601,18 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
           />
         </div>
         <div className="flex flex-wrap items-center gap-2 justify-end">
+          <select
+            value={metalfrioFilter}
+            onChange={e => {
+              setMetalfrioFilter(e.target.value as 'ALL' | 'SENT' | 'PENDING');
+              setCurrentPage(1);
+            }}
+            className="px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+          >
+            <option value="ALL">Metalfrio: Todas ({completedOrders.length})</option>
+            <option value="PENDING">Pendente MTF ({completedOrders.filter(o => !o.enviadoMetalfrio).length})</option>
+            <option value="SENT">Enviado MTF ({completedOrders.filter(o => o.enviadoMetalfrio).length})</option>
+          </select>
           {/* Zoom Controls */}
           <div className="inline-flex items-center bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-0.5 text-xs">
             <button
@@ -684,10 +723,10 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                   }}
                   className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold focus:outline-none"
                 >
+                  <option value="situacaoAtual">Situação / Status</option>
                   <option value="parecerTecnico">Parecer Técnico</option>
-                  <option value="statusChecklist">Status Checklist</option>
-                  <option value="statusOS">Status da OS</option>
-                  <option value="situacaoAtual">Situação Atual</option>
+                  <option value="statusChecklist">Checklist</option>
+                  <option value="statusOS">Status OS (Legado)</option>
                   {features.technicianAndTimeline && (
                     <option value="tecnicoResponsavel">Técnico Responsável</option>
                   )}
@@ -733,6 +772,22 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
               </>
             )}
 
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() =>
+                  onBulkUpdate(selectedIds, {
+                    enviadoMetalfrio: true,
+                    enviadoMetalfrioEm: getNowTimestampPtBr(),
+                  })
+                }
+                className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Enviado MTF</span>
+              </button>
+            )}
+
             {canReopen && (
               <button
                 onClick={() => onBulkReopen(selectedIds)}
@@ -766,10 +821,34 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                 const sheetCols = cols.length > 0 ? cols : DEFAULT_OFICINA_COLUMNS.filter((c) => c.visible);
                 const rows = selectedOrders.map((o) => {
                   const row: Record<string, string> = {};
+                  let hasOrcEnc = false;
+                  let hasRepEnc = false;
                   for (const c of sheetCols) {
                     const val = (o as unknown as Record<string, unknown>)[c.key];
-                    row[c.label] = val !== undefined && val !== null ? String(val) : '';
+                    row[c.label] =
+                      c.key === 'situacaoAtual'
+                        ? getOrderUnifiedStatus(o)
+                        : val !== undefined && val !== null
+                        ? String(val)
+                        : '';
+                    if (c.key === 'osOrcamento') {
+                      row['Orçamento Encerrado'] = o.encerradoColdOrcamento ? 'SIM' : 'NÃO';
+                      hasOrcEnc = true;
+                    }
+                    if (c.key === 'osReprocesso') {
+                      row['Reprocesso Encerrado'] = o.encerradoColdReprocesso ? 'SIM' : 'NÃO';
+                      hasRepEnc = true;
+                    }
                   }
+                  if (!hasOrcEnc) {
+                    row['OS Orçamento'] = o.osOrcamento || '';
+                    row['Orçamento Encerrado'] = o.encerradoColdOrcamento ? 'SIM' : 'NÃO';
+                  }
+                  if (!hasRepEnc) {
+                    row['OS Reprocesso'] = o.osReprocesso || '';
+                    row['Reprocesso Encerrado'] = o.encerradoColdReprocesso ? 'SIM' : 'NÃO';
+                  }
+                  row['Enviado Metalfrio'] = o.enviadoMetalfrio ? 'SIM' : 'NÃO';
                   return row;
                 });
                 const ws = XLSX.utils.json_to_sheet(rows);
@@ -868,18 +947,48 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                     style={style.badgeStyle}
                     className="text-[11px] font-bold px-2 py-1 rounded-lg shrink-0"
                   >
-                    {order.statusOS}
+                    {getOrderUnifiedStatus(order)}
                   </span>
                 </div>
 
                 <div className="grid grid-cols-2 gap-2 text-xs bg-white/80 p-2.5 rounded-xl border border-slate-200/70">
                   <div>
                     <span className="block text-[10px] font-bold text-slate-400 uppercase">OS Orçamento</span>
-                    <span className="font-mono font-bold text-amber-700">{order.osOrcamento || '-'}</span>
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit || !onToggleColdFlag}
+                        checked={Boolean(order.encerradoColdOrcamento)}
+                        onChange={() => onToggleColdFlag?.(order, 'encerradoColdOrcamento')}
+                        title="Marcar OS de Orçamento como encerrada"
+                        className="accent-emerald-600 w-3.5 h-3.5 cursor-pointer shrink-0"
+                      />
+                      <span className={`font-mono font-bold ${order.encerradoColdOrcamento ? 'text-emerald-700' : 'text-amber-700'}`}>
+                        {order.osOrcamento || '-'}
+                      </span>
+                      {order.encerradoColdOrcamento && (
+                        <span className="text-[9px] font-extrabold px-1 py-0.2 rounded bg-emerald-100 text-emerald-800">Enc.</span>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <span className="block text-[10px] font-bold text-slate-400 uppercase">OS Reprocesso</span>
-                    <span className="font-mono font-bold text-indigo-700">{order.osReprocesso || '-'}</span>
+                    <div className="flex items-center gap-1.5 mt-0.5">
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit || !onToggleColdFlag}
+                        checked={Boolean(order.encerradoColdReprocesso)}
+                        onChange={() => onToggleColdFlag?.(order, 'encerradoColdReprocesso')}
+                        title="Marcar OS de Reprocesso como encerrada"
+                        className="accent-emerald-600 w-3.5 h-3.5 cursor-pointer shrink-0"
+                      />
+                      <span className={`font-mono font-bold ${order.encerradoColdReprocesso ? 'text-emerald-700' : 'text-indigo-700'}`}>
+                        {order.osReprocesso || '-'}
+                      </span>
+                      {order.encerradoColdReprocesso && (
+                        <span className="text-[9px] font-extrabold px-1 py-0.2 rounded bg-emerald-100 text-emerald-800">Enc.</span>
+                      )}
+                    </div>
                   </div>
                   <div>
                     <span className="block text-[10px] font-bold text-slate-400 uppercase">RG</span>
@@ -902,21 +1011,34 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                   </div>
                 </div>
 
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {hasOrderBeenTouched(order) && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 font-bold">
+                      <UserCheck className="w-3 h-3" />
+                      AVALIADO{getOrderEvaluatorName(order) ? ` · ${getOrderEvaluatorName(order)}` : ''}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={!canEdit || !onToggleMetalfrioFlag}
+                    onClick={() => onToggleMetalfrioFlag?.(order)}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold border ${
+                      order.enviadoMetalfrio
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : 'bg-amber-100 text-amber-800 border-amber-300'
+                    }`}
+                  >
+                    <Send className="w-3 h-3" />
+                    {order.enviadoMetalfrio ? 'Enviado MTF' : 'Pendente MTF'}
+                  </button>
+                </div>
+
                 <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-slate-200/70">
                   <span className="text-[11px] font-semibold text-slate-500 flex items-center space-x-1">
                     <Paperclip className="w-3.5 h-3.5" />
                     <span>{attCount}/7 anexos</span>
                   </span>
                   <div className="flex flex-wrap items-center gap-1">
-                    {features.whatsappQuickShare && onOpenWhatsApp && (
-                      <button
-                        onClick={() => onOpenWhatsApp(order)}
-                        className="p-2 bg-emerald-50 border border-emerald-200 hover:bg-emerald-600 hover:text-white text-emerald-700 rounded-lg"
-                        title="WhatsApp"
-                      >
-                        <MessageCircle className="w-4 h-4" />
-                      </button>
-                    )}
                     {features.refrigerationChecklistAndQr && onOpenQrLabel && (
                       <button
                         onClick={() => onOpenQrLabel(order)}
@@ -1216,38 +1338,114 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
             case 'osOrcamento':
               return (
                 <td key={col.key} className="py-2 px-2 font-mono font-bold text-amber-800 whitespace-nowrap">
-                  {renderInlineInput(order, 'osOrcamento', <span>{order.osOrcamento || '-'}</span>, 'w-24')}
+                  <div className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      disabled={!canEdit || !onToggleColdFlag}
+                      checked={Boolean(order.encerradoColdOrcamento)}
+                      onChange={() => onToggleColdFlag?.(order, 'encerradoColdOrcamento')}
+                      onClick={(e) => e.stopPropagation()}
+                      title={
+                        order.encerradoColdOrcamentoEm
+                          ? `Orçamento encerrado em ${order.encerradoColdOrcamentoEm}`
+                          : 'Marcar OS de Orçamento como Encerrada'
+                      }
+                      className="accent-emerald-600 w-3.5 h-3.5 cursor-pointer shrink-0"
+                    />
+                    {renderInlineInput(
+                      order,
+                      'osOrcamento',
+                      <span className={order.encerradoColdOrcamento ? 'text-emerald-700' : ''}>
+                        {order.osOrcamento || '-'}
+                      </span>,
+                      'w-24'
+                    )}
+                    {order.encerradoColdOrcamento && (
+                      <span className="text-[9px] font-sans font-extrabold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300">
+                        Enc.
+                      </span>
+                    )}
+                  </div>
                 </td>
               );
             case 'osReprocesso':
               return (
                 <td key={col.key} className="py-2 px-2 font-mono font-bold text-indigo-700 whitespace-nowrap">
-                  {renderInlineInput(order, 'osReprocesso', <span>{order.osReprocesso || '-'}</span>, 'w-24')}
-                </td>
-              );
-            case 'rg':
-              return (
-                <td key={col.key} className="py-2 px-2 font-mono text-slate-700 whitespace-nowrap">
-                  <div className="flex items-center space-x-1">
-                    {renderInlineInput(order, 'rg', <span>{order.rg || '-'}</span>, 'w-28')}
-                    {features.rgHistory && onOpenRgHistory && order.rg && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenRgHistory(order.rg, order.id)}
-                        title={`Ver prontuário deste RG (${rgCount} registro(s))`}
-                        className={`px-1 py-0.5 rounded text-[10px] font-sans font-extrabold inline-flex items-center space-x-0.5 transition ${
-                          rgCount > 1
-                            ? 'bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-500 hover:text-white'
-                            : 'text-slate-400 hover:text-indigo-700 hover:bg-indigo-50'
-                        }`}
-                      >
-                        <History className="w-3 h-3" />
-                        {rgCount > 1 && <span>{rgCount}</span>}
-                      </button>
+                  <div className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      disabled={!canEdit || !onToggleColdFlag}
+                      checked={Boolean(order.encerradoColdReprocesso)}
+                      onChange={() => onToggleColdFlag?.(order, 'encerradoColdReprocesso')}
+                      onClick={(e) => e.stopPropagation()}
+                      title={
+                        order.encerradoColdReprocessoEm
+                          ? `Reprocesso encerrado em ${order.encerradoColdReprocessoEm}`
+                          : 'Marcar OS de Reprocesso como Encerrada'
+                      }
+                      className="accent-emerald-600 w-3.5 h-3.5 cursor-pointer shrink-0"
+                    />
+                    {renderInlineInput(
+                      order,
+                      'osReprocesso',
+                      <span className={order.encerradoColdReprocesso ? 'text-emerald-700' : ''}>
+                        {order.osReprocesso || '-'}
+                      </span>,
+                      'w-24'
+                    )}
+                    {order.encerradoColdReprocesso && (
+                      <span className="text-[9px] font-sans font-extrabold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300">
+                        Enc.
+                      </span>
                     )}
                   </div>
                 </td>
               );
+            case 'rg': {
+              const evalName = getOrderEvaluatorName(order);
+              const doorInfo = order.checklistPdfData?.tipoPorta || '';
+              const fabInfo = order.checklistPdfData?.fabricante || '';
+              return (
+                <td key={col.key} className="py-2 px-2 font-mono text-slate-700 whitespace-nowrap">
+                  <div className="flex flex-col gap-0.5">
+                    <div className="flex items-center space-x-1">
+                      {renderInlineInput(order, 'rg', <span>{order.rg || '-'}</span>, 'w-28')}
+                      {hasOrderBeenTouched(order) && (
+                        <span
+                          title={evalName ? `Avaliado por ${evalName}` : 'Avaliado'}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9px] font-sans font-extrabold bg-indigo-100 text-indigo-800 border border-indigo-200"
+                        >
+                          <UserCheck className="w-2.5 h-2.5" />
+                          <span>AVALIADO{evalName ? ` · ${evalName}` : ''}</span>
+                        </span>
+                      )}
+                      {features.rgHistory && onOpenRgHistory && order.rg && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenRgHistory(order.rg, order.id)}
+                          title={`Ver prontuário deste RG (${rgCount} registro(s))`}
+                          className={`px-1 py-0.5 rounded text-[10px] font-sans font-extrabold inline-flex items-center space-x-0.5 transition ${
+                            rgCount > 1
+                              ? 'bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-500 hover:text-white'
+                              : 'text-slate-400 hover:text-indigo-700 hover:bg-indigo-50'
+                          }`}
+                        >
+                          <History className="w-3 h-3" />
+                          {rgCount > 1 && <span>{rgCount}</span>}
+                        </button>
+                      )}
+                    </div>
+                    {(doorInfo || fabInfo) && (
+                      <div className="text-[10px] font-sans text-slate-500 font-semibold">
+                        {[doorInfo ? `Porta: ${doorInfo}` : '', fabInfo ? `Fab: ${fabInfo}` : '']
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                </td>
+              );
+            }
             case 'marca':
               return (
                 <td key={col.key} className="py-2 px-2 font-bold text-slate-900 max-w-[130px]">
@@ -1322,7 +1520,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                       style={rowStyle.badgeStyle}
                       className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold"
                     >
-                      {order.situacaoAtual || 'CONCLUIDO'}
+                      {getOrderUnifiedStatus(order)}
                     </span>
                   )}
                 </td>
@@ -1396,6 +1594,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                   />
                 </th>
                 {tableCols.map(renderHeaderCol)}
+                <th className="py-2.5 px-2 text-center whitespace-nowrap">Metalfrio</th>
                 <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Ações</th>
               </tr>
 
@@ -1403,6 +1602,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
               <tr className="bg-slate-100/80 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs">
                 <th className="p-1.5"></th>
                 {tableCols.map(renderFilterCol)}
+                <th className="p-1.5 text-center text-[10px] font-bold text-slate-500">Envio</th>
                 <th className="p-1.5"></th>
               </tr>
             </thead>
@@ -1410,7 +1610,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
               {currentOrders.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={tableCols.length + 2}
+                    colSpan={tableCols.length + 3}
                     className="text-center py-12 text-slate-400 font-medium text-sm"
                   >
                     Nenhuma ordem concluída encontrada.
@@ -1447,17 +1647,23 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                         />
                       </td>
                       {tableCols.map((col) => renderBodyCell(order, col, rowStyle, rgCount))}
+                      <td className="py-2 px-2 text-center whitespace-nowrap">
+                        <button
+                          type="button"
+                          disabled={!canEdit || !onToggleMetalfrioFlag}
+                          onClick={() => onToggleMetalfrioFlag?.(order)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-extrabold border transition ${
+                            order.enviadoMetalfrio
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300 hover:bg-emerald-200'
+                              : 'bg-amber-100 text-amber-800 border-amber-300 hover:bg-amber-200'
+                          }`}
+                        >
+                          <Send className="w-2.5 h-2.5" />
+                          <span>{order.enviadoMetalfrio ? 'MTF OK' : 'Pend. MTF'}</span>
+                        </button>
+                      </td>
                       <td className="py-2 px-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center space-x-1">
-                          {features.whatsappQuickShare && onOpenWhatsApp && (
-                            <button
-                              onClick={() => onOpenWhatsApp(order)}
-                              className="p-1.5 bg-emerald-50 border border-emerald-200 hover:bg-emerald-600 hover:text-white text-emerald-700 rounded-lg transition"
-                              title="Enviar / Copiar resumo para WhatsApp"
-                            >
-                              <MessageCircle className="w-3.5 h-3.5" />
-                            </button>
-                          )}
                           {features.refrigerationChecklistAndQr && onOpenQrLabel && (
                             <button
                               onClick={() => onOpenQrLabel(order)}

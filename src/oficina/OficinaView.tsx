@@ -14,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Send,
   Settings,
   Smartphone,
   Wrench,
@@ -25,10 +26,13 @@ import {
   type AttachmentSlotKey,
   type ChecklistPdfData,
   DEFAULT_CONFIG,
+  canRoleEvaluateOrder,
   getNowTimestampPtBr,
   getTodayFormatted,
+  hasOrderBeenTouched,
   isBudgetClosedInCold,
   isOrderCompleted,
+  isPlaceholderParecer,
   type OrderAttachmentMeta,
   type ServiceOrder,
 } from './types';
@@ -88,8 +92,9 @@ import { QrLabelModal } from './components/QrLabelModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SystemManualModal } from './components/SystemManualModal';
 import { TableView } from './components/TableView';
-import { WhatsAppShareModal } from './components/WhatsAppShareModal';
 import { MobileTechnicianView } from './components/MobileTechnicianView';
+import { MetalfrioBatchModal } from './components/MetalfrioBatchModal';
+import { ColdReconcileModal, type ColdReconcilePatch } from './components/ColdReconcileModal';
 
 interface OficinaViewProps {
   user: AuthUser;
@@ -102,7 +107,7 @@ interface OficinaViewProps {
   catalogs?: CatalogItem[];
 }
 
-type OficinaSubTab = 'open' | 'budget_closed' | 'completed' | 'catalog' | 'dashboard';
+type OficinaSubTab = 'open' | 'evaluated' | 'budget_closed' | 'completed' | 'catalog' | 'dashboard';
 
 const SYNC_TS_KEY = 'c_oficina_server_updated_at';
 
@@ -184,8 +189,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [viewerState, setViewerState] = useState<{
     isOpen: boolean;
     orderId: string;
+    rg?: string;
     meta: OrderAttachmentMeta | null;
-  }>({ isOpen: false, orderId: '', meta: null });
+  }>({ isOpen: false, orderId: '', rg: '', meta: null });
   const [printOrders, setPrintOrders] = useState<ServiceOrder[] | null>(null);
   const [rgHistoryState, setRgHistoryState] = useState<{
     isOpen: boolean;
@@ -193,8 +199,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     currentOrderId?: string;
   }>({ isOpen: false, rg: '', currentOrderId: undefined });
   const [qrLabelOrders, setQrLabelOrders] = useState<ServiceOrder[]>([]);
-  const [whatsappOrder, setWhatsappOrder] = useState<ServiceOrder | null>(null);
   const [checklistPdfOrder, setChecklistPdfOrder] = useState<ServiceOrder | null>(null);
+  const [isMetalfrioBatchOpen, setIsMetalfrioBatchOpen] = useState(false);
+  const [isColdReconcileOpen, setIsColdReconcileOpen] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string;
     message: string;
@@ -409,6 +416,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [orders]
   );
   const openOrdersCount = openOrders.length;
+  const evaluatedOrdersCount = useMemo(
+    () => orders.filter((o) => !isOrderCompleted(o) && hasOrderBeenTouched(o)).length,
+    [orders]
+  );
+  const metalfrioPendingCount = useMemo(
+    () => orders.filter((o) => !isOrderCompleted(o) && hasOrderBeenTouched(o) && !o.enviadoMetalfrio).length,
+    [orders]
+  );
   const budgetClosedOrders = useMemo(
     () => orders.filter((o) => isBudgetClosedInCold(o)),
     [orders]
@@ -690,25 +705,34 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       const virtRg = orderId.replace('stock-virtual-', '');
       const stockEq = stockMaintenance.find((e) => e.rg === virtRg);
       if (stockEq) {
+        const isTechEvalField =
+          field === 'parecerTecnico' && !isPlaceholderParecer(value) && canRoleEvaluateOrder(user.role);
+        const stampNow = getNowTimestampPtBr();
         const newOrd: ServiceOrder = {
           ...getStockOrderFields(stockEq),
           id: `os-${Date.now()}`,
           dataAvaliacao: stockEq.data_estoque || getTodayFormatted(),
           dataFinalizacao: '',
           osOrcamento: field === 'osOrcamento' ? value : '',
-          parecerTecnico: field === 'parecerTecnico' ? value : 'AGUARDANDO DIAGNÓSTICO',
+          parecerTecnico: field === 'parecerTecnico' ? value : 'AGUARDANDO AVALIAÇÃO',
           statusChecklist: 'PENDENTE',
           osReprocesso: field === 'osReprocesso' ? value : '',
-          statusOS: field === 'statusOS' ? value : 'ABERTA / ENTRADA',
+          statusOS: field === 'statusOS' || field === 'situacaoAtual' ? value : 'PENDENTE',
           pecasObservacao: '',
           pecasSelecionadas: [],
           resumoPecas: '',
-          situacaoAtual: field === 'situacaoAtual' ? value : 'EM ABERTO',
+          situacaoAtual: field === 'situacaoAtual' || field === 'statusOS' ? value : 'PENDENTE',
           anexos: [],
           tecnicoResponsavel: field === 'tecnicoResponsavel' ? value : '',
           checklistTecnico: [],
           temperaturaFinal: '',
-          historico: [{ at: getNowTimestampPtBr(), action: `Criada a partir do Estoque por ${user.full_name}` }],
+          avaliado: isTechEvalField,
+          avaliadoPor: isTechEvalField ? user.full_name : '',
+          avaliadoEm: isTechEvalField ? stampNow : '',
+          avaliadoPorPerfil: isTechEvalField ? user.role : '',
+          concluidoManual: false,
+          enviadoMetalfrio: false,
+          historico: [{ at: stampNow, action: `Criada a partir do Estoque por ${user.full_name}` }],
           estoqueBaixado: [],
         };
         handleSaveOrder(newOrd);
@@ -762,9 +786,25 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
     const stamp = getNowTimestampPtBr();
     let finalizedOrder: ServiceOrder | null = null;
+    const isEvalChange =
+      field === 'parecerTecnico' && !isPlaceholderParecer(value) && canRoleEvaluateOrder(user.role);
     const nextList = orders.map((o) => {
       if (o.id !== orderId) return o;
-      const updated = { ...o, [field]: value };
+      const updated: ServiceOrder = {
+        ...o,
+        [field]: value,
+        ...(field === 'situacaoAtual' ? { statusOS: value } : {}),
+        concluidoManual: typeof o.concluidoManual === 'boolean' ? o.concluidoManual : isOrderCompleted(o),
+        ...(isEvalChange
+          ? {
+              avaliado: true,
+              avaliadoPor: o.avaliadoPor || o.tecnicoResponsavel || user.full_name,
+              avaliadoEm: o.avaliadoEm || stamp,
+              avaliadoPorPerfil: o.avaliadoPorPerfil || user.role,
+              avaliadoResumo: `Parecer: ${value}`,
+            }
+          : {}),
+      };
       if (osRenamed && updated.anexos && updated.anexos.length > 0) {
         updated.anexos = updated.anexos.map((a) => ({
           ...a,
@@ -808,12 +848,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       o.id === order.id
         ? {
             ...o,
-            situacaoAtual: 'CONCLUIDO',
-            statusOS: 'OK',
+            concluidoManual: true,
+            concluidoEm: stamp,
+            concluidoPor: user.full_name,
+            situacaoAtual: o.situacaoAtual || 'ENCERRADO',
+            statusOS: o.statusOS || 'ENCERRADO',
             dataFinalizacao: o.dataFinalizacao || today,
             historico: [
               ...(o.historico || []),
-              { at: stamp, action: `Concluída por ${user.full_name}`, detail: `Finalizada em ${o.dataFinalizacao || today}` },
+              { at: stamp, action: `Concluída manualmente por ${user.full_name}`, detail: `Finalizada em ${o.dataFinalizacao || today}` },
             ],
           }
         : o
@@ -828,6 +871,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
   };
 
+  const handleToggleConcludeManual = (order: ServiceOrder) => {
+    const currentlyCompleted = isOrderCompleted(order);
+    if (!currentlyCompleted && !canConcludeOs) return;
+    if (currentlyCompleted && !canReopenOs && !canEditOs) return;
+
+    if (currentlyCompleted) {
+      handleReopenOrder(order);
+      setToastMsg(`OS ${order.osOrcamento || order.rg} desmarcada de Concluída.`);
+    } else {
+      handleConcludeOrder(order);
+      setToastMsg(`OS ${order.osOrcamento || order.rg} marcada como Concluída!`);
+    }
+  };
+
   const handleReopenOrder = (order: ServiceOrder) => {
     if (!canReopenOs) return;
     const stamp = getNowTimestampPtBr();
@@ -836,8 +893,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         o.id === order.id
           ? {
               ...o,
-              situacaoAtual: 'EM ABERTO',
-              statusOS: o.statusOS === 'OK' || o.statusOS === 'ENCERRADA' ? 'EM EXECUÇÃO / REPARO' : o.statusOS,
+              concluidoManual: false,
+              concluidoEm: '',
+              concluidoPor: '',
+              situacaoAtual: 'PENDENTE',
+              statusOS: 'PENDENTE',
               historico: [...(o.historico || []), { at: stamp, action: `Reaberta por ${user.full_name}` }],
             }
           : o
@@ -865,7 +925,16 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const stamp = getNowTimestampPtBr();
     const nextList = orders.map((o) => {
       if (!idSet.has(o.id)) return o;
-      const merged = { ...o, ...updates };
+      const merged = {
+        ...o,
+        ...updates,
+        concluidoManual:
+          updates.concluidoManual !== undefined
+            ? updates.concluidoManual
+            : typeof o.concluidoManual === 'boolean'
+            ? o.concluidoManual
+            : isOrderCompleted(o),
+      };
       if (isOrderCompleted(merged) && !merged.dataFinalizacao) {
         merged.dataFinalizacao = getTodayFormatted();
       }
@@ -886,8 +955,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       idSet.has(o.id)
         ? {
             ...o,
-            situacaoAtual: 'CONCLUIDO',
-            statusOS: 'OK',
+            concluidoManual: true,
+            concluidoEm: stamp,
+            concluidoPor: user.full_name,
+            situacaoAtual: o.situacaoAtual || 'ENCERRADO',
+            statusOS: o.statusOS || 'ENCERRADO',
             dataFinalizacao: o.dataFinalizacao || today,
             historico: [...(o.historico || []), { at: stamp, action: `Conclusão em massa (${user.full_name})` }],
           }
@@ -907,8 +979,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         idSet.has(o.id)
           ? {
               ...o,
-              situacaoAtual: 'EM ABERTO',
-              statusOS: o.statusOS === 'OK' || o.statusOS === 'ENCERRADA' ? 'EM EXECUÇÃO / REPARO' : o.statusOS,
+              concluidoManual: false,
+              concluidoEm: '',
+              concluidoPor: '',
+              situacaoAtual: 'PENDENTE',
+              statusOS: 'PENDENTE',
               historico: [...(o.historico || []), { at: stamp, action: `Reabertura em massa (${user.full_name})` }],
             }
           : o
@@ -964,18 +1039,21 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       id: `os-${Date.now()}`,
       dataAvaliacao: eq.data_estoque || getTodayFormatted(),
       dataFinalizacao: '',
-      parecerTecnico: 'AGUARDANDO DIAGNÓSTICO',
+      parecerTecnico: 'AGUARDANDO AVALIAÇÃO',
       statusChecklist: 'PENDENTE',
       osReprocesso: '',
-      statusOS: 'ABERTA / ENTRADA',
+      statusOS: 'PENDENTE',
       pecasObservacao: '',
       pecasSelecionadas: [],
       resumoPecas: '',
-      situacaoAtual: 'EM ABERTO',
+      situacaoAtual: 'PENDENTE',
       anexos: [],
       tecnicoResponsavel: '',
       checklistTecnico: [],
       temperaturaFinal: '',
+      avaliado: false,
+      concluidoManual: false,
+      enviadoMetalfrio: false,
       historico: [{ at: getNowTimestampPtBr(), action: 'OS criada manualmente na Oficina' }],
       estoqueBaixado: [],
     };
@@ -1006,8 +1084,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       [field]: nextVal,
       [dateField]: nextVal ? stamp : '',
       [byField]: nextVal ? user.full_name : '',
-      lastTouchedAt: stamp,
-      lastTouchedBy: user.full_name,
       historico: [
         ...(order.historico || []),
         {
@@ -1029,6 +1105,106 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     } else {
       setToastMsg(`${actionLabel}.`);
     }
+  };
+
+  const handleToggleMetalfrioFlag = (order: ServiceOrder) => {
+    if (!canEditOs) return;
+    const nextVal = !order.enviadoMetalfrio;
+    const stamp = getNowTimestampPtBr();
+    const actionLabel = nextVal
+      ? `Enviado para Metalfrio (${user.full_name})`
+      : `Envio Metalfrio desmarcado (${user.full_name})`;
+
+    const updated: ServiceOrder = {
+      ...order,
+      enviadoMetalfrio: nextVal,
+      enviadoMetalfrioEm: nextVal ? stamp : '',
+      enviadoMetalfrioPor: nextVal ? user.full_name : '',
+      historico: [
+        ...(order.historico || []),
+        {
+          at: stamp,
+          action: actionLabel,
+          detail: order.osOrcamento || order.rg || '',
+        },
+      ],
+    };
+
+    setOrders((prev) => prev.map((o) => (o.id === order.id ? updated : o)));
+    if (editingOrder?.id === order.id) {
+      setEditingOrder(updated);
+    }
+    setToastMsg(
+      nextVal
+        ? `RG ${order.rg} marcado como Enviado para Metalfrio.`
+        : `RG ${order.rg} marcado como Pendente de envio à Metalfrio.`
+    );
+  };
+
+  const handleBatchMarkMetalfrio = (orderIds: string[]) => {
+    if (!canEditOs || orderIds.length === 0) return;
+    const idSet = new Set(orderIds);
+    const stamp = getNowTimestampPtBr();
+    setOrders((prev) =>
+      prev.map((o) =>
+        idSet.has(o.id)
+          ? {
+              ...o,
+              enviadoMetalfrio: true,
+              enviadoMetalfrioEm: stamp,
+              enviadoMetalfrioPor: user.full_name,
+              historico: [
+                ...(o.historico || []),
+                {
+                  at: stamp,
+                  action: `Enviado em lote para Metalfrio (${user.full_name})`,
+                  detail: o.osOrcamento || o.rg || '',
+                },
+              ],
+            }
+          : o
+      )
+    );
+    setToastMsg(`${orderIds.length} OS marcada(s) como Enviada para Metalfrio.`);
+  };
+
+  const handleApplyColdReconciliation = (patches: ColdReconcilePatch[]) => {
+    if (!canEditOs || patches.length === 0) return;
+    const patchMap = new Map(patches.map((p) => [p.orderId, p]));
+    const stamp = getNowTimestampPtBr();
+
+    setOrders((prev) =>
+      prev.map((o) => {
+        const patch = patchMap.get(o.id);
+        if (!patch) return o;
+        const changes = patch.changes;
+        return {
+          ...o,
+          ...changes,
+          ...(changes.encerradoColdOrcamento
+            ? {
+                encerradoColdOrcamentoEm: o.encerradoColdOrcamentoEm || stamp,
+                encerradoColdOrcamentoPor: o.encerradoColdOrcamentoPor || user.full_name,
+              }
+            : {}),
+          ...(changes.encerradoColdReprocesso
+            ? {
+                encerradoColdReprocessoEm: o.encerradoColdReprocessoEm || stamp,
+                encerradoColdReprocessoPor: o.encerradoColdReprocessoPor || user.full_name,
+              }
+            : {}),
+          historico: [
+            ...(o.historico || []),
+            {
+              at: stamp,
+              action: `Conciliação Cold (${user.full_name})`,
+              detail: patch.summaryLabels.join(' · '),
+            },
+          ],
+        };
+      })
+    );
+    setToastMsg(`Conciliação Cold aplicada em ${patches.length} OS.`);
   };
 
   const handleAttachChecklistPdf = async (
@@ -1054,13 +1230,22 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       ...(order.anexos || []).filter((a) => a.slot !== 'CHECKLIST'),
       meta,
     ];
+    const evaluatorAllowed = canRoleEvaluateOrder(user.role);
     const updatedOrder: ServiceOrder = {
       ...order,
       anexos: nextAnexos,
-      statusChecklist: 'CHECKLIST FEITO',
+      statusChecklist: 'FEITO',
       checklistPdfData: pdfData,
-      lastTouchedAt: stamp,
-      lastTouchedBy: user.full_name,
+      ...(evaluatorAllowed
+        ? {
+            avaliado: true,
+            avaliadoPor: order.avaliadoPor || pdfData.tecnicoAvaliador || user.full_name,
+            avaliadoEm: order.avaliadoEm || stamp,
+            avaliadoPorPerfil: order.avaliadoPorPerfil || user.role,
+            lastTouchedAt: stamp,
+            lastTouchedBy: user.full_name,
+          }
+        : {}),
       historico: [
         ...(order.historico || []),
         {
@@ -1087,174 +1272,121 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   return (
     <div className="space-y-4 text-slate-900 dark:text-slate-100">
-      {/* KPI Strip — oculto para perfil TECNICO */}
+      {/* Cabeçalho unificado de esteira e ações — oculto para perfil TECNICO */}
       {!isTechnicianRole && (
-      <div className="no-print grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
-        <button
-          type="button"
-          onClick={() => {
-            setSubTab('open');
-            setOnlyWithoutOs(false);
-          }}
-          className={`text-left p-3 rounded-xl border transition-colors bg-white dark:bg-slate-900 ${
-            subTab === 'open' && !onlyWithoutOs
-              ? 'border-blue-600 ring-1 ring-blue-600/30'
-              : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
-          }`}
-        >
-          <div className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            OS em Aberto
-          </div>
-          <div className="mt-1 text-2xl font-display font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {openOrdersCount}
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setSubTab('open');
-            setOnlyWithoutOs((prev) => (subTab === 'open' ? !prev : true));
-          }}
-          title="Filtrar na Oficina apenas equipamentos sem OS de Orçamento e sem OS de Reprocesso"
-          className={`text-left p-3 rounded-xl border transition-colors bg-white dark:bg-slate-900 ${
-            subTab === 'open' && onlyWithoutOs
-              ? 'border-amber-500 ring-2 ring-amber-500/30 bg-amber-50/40 dark:bg-amber-950/20'
-              : 'border-slate-200 dark:border-slate-800 hover:border-amber-400'
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-400 truncate">
-            <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
-            <span className="truncate">Sem OS (Orç./Reproc.)</span>
-          </div>
-          <div className="mt-1 text-2xl font-display font-bold tabular-nums text-amber-600 dark:text-amber-400">
-            {openWithoutOsCount}
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            setShowMaintBannerList((prev) => !prev);
-            setMaintOnlyWithoutOs(true);
-          }}
-          title="Equipamentos em manutenção no Estoque ainda sem OS (Orçamento ou Reprocesso) lançada na Oficina"
-          className={`text-left p-3 rounded-xl border transition-colors bg-white dark:bg-slate-900 ${
-            showMaintBannerList && maintOnlyWithoutOs
-              ? 'border-blue-600 ring-1 ring-blue-600/30'
-              : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
-            <span className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
-            <span className="truncate">Estoque Manut. s/ OS</span>
-          </div>
-          <div className="mt-1 text-2xl font-display font-bold tabular-nums text-blue-700 dark:text-blue-400">
-            {stockMaintWithoutOs.length}
-          </div>
-        </button>
-
-        <div className="text-left p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
-            <span className="w-2 h-2 rounded-full bg-orange-500 shrink-0" />
-            <span className="truncate">Ag. Retorno / Peças</span>
-          </div>
-          <div className="mt-1 text-2xl font-display font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {awaitingReturnCount}
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={() => setSubTab('budget_closed')}
-          title="Orçamentos já encerrados no Cold (aguardando reprocesso ou conclusão)"
-          className={`text-left p-3 rounded-xl border transition-colors bg-white dark:bg-slate-900 ${
-            subTab === 'budget_closed'
-              ? 'border-cyan-600 ring-1 ring-cyan-600/30 bg-cyan-50/40 dark:bg-cyan-950/20'
-              : 'border-slate-200 dark:border-slate-800 hover:border-cyan-400'
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-cyan-700 dark:text-cyan-400 truncate">
-            <span className="w-2 h-2 rounded-full bg-cyan-500 shrink-0" />
-            <span className="truncate">Orç. Encerrados</span>
-          </div>
-          <div className="mt-1 text-2xl font-display font-bold tabular-nums text-cyan-700 dark:text-cyan-400">
-            {budgetClosedCount}
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setSubTab('completed')}
-          className={`text-left p-3 rounded-xl border transition-colors bg-white dark:bg-slate-900 ${
-            subTab === 'completed'
-              ? 'border-blue-600 ring-1 ring-blue-600/30'
-              : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-            <span className="truncate">OS Concluídas</span>
-          </div>
-          <div className="mt-1 text-2xl font-display font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
-            {completedOrdersCount}
-          </div>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setSubTab('catalog')}
-          className={`text-left p-3 rounded-xl border transition-colors bg-white dark:bg-slate-900 ${
-            subTab === 'catalog'
-              ? 'border-blue-600 ring-1 ring-blue-600/30'
-              : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 truncate">
-            <span className="w-2 h-2 rounded-full bg-indigo-500 shrink-0" />
-            <span className="truncate">Peças no Catálogo</span>
-          </div>
-          <div className="mt-1 text-2xl font-display font-bold tabular-nums text-slate-900 dark:text-slate-100">
-            {parts.length}
-          </div>
-        </button>
-      </div>
-      )}
-
-      {/* Cabeçalho de ações e sub-abas — oculto para perfil TECNICO */}
-      {!isTechnicianRole && (
-      <div className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {/* Sub-abas da Oficina */}
+      <div className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* Sub-abas da Oficina com contadores integrados */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              { id: 'open' as OficinaSubTab, label: `OS em Aberto (${openOrdersCount})`, icon: ClipboardList },
-              { id: 'budget_closed' as OficinaSubTab, label: `Orçamentos Encerrados (${budgetClosedCount})`, icon: FileCheck2 },
-              { id: 'completed' as OficinaSubTab, label: `OS Concluídas (${completedOrdersCount})`, icon: CheckCircle2 },
-              { id: 'catalog' as OficinaSubTab, label: `Peças & Estoque (${parts.length})`, icon: Package },
-              { id: 'dashboard' as OficinaSubTab, label: 'Dashboard Oficina', icon: BarChart3 },
-            ].map((tab) => {
-              const Icon = tab.icon;
-              const active = subTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setSubTab(tab.id)}
-                  style={active ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                    active
-                      ? 'text-white shadow-sm'
-                      : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-                  }`}
+            <button
+              type="button"
+              onClick={() => {
+                setSubTab('open');
+                setOnlyWithoutOs(false);
+              }}
+              style={subTab === 'open' && !onlyWithoutOs ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'open' && !onlyWithoutOs
+                  ? 'text-white shadow-sm'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <ClipboardList className="w-3.5 h-3.5" />
+              <span>Em Aberto ({openOrdersCount})</span>
+              {openWithoutOsCount > 0 && (
+                <span
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSubTab('open');
+                    setOnlyWithoutOs((prev) => (subTab === 'open' ? !prev : true));
+                  }}
+                  title="Clique para filtrar OS sem número de Orçamento/Reprocesso"
+                  className="px-1.5 py-0.5 rounded bg-amber-400/90 text-slate-950 text-[10px] font-extrabold hover:bg-amber-300"
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  {tab.label}
-                </button>
-              );
-            })}
+                  {openWithoutOsCount} s/ OS
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubTab('evaluated')}
+              style={subTab === 'evaluated' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
+              title="Equipamentos já avaliados por Técnico, Admin ou Supervisor"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'evaluated'
+                  ? 'text-white shadow-sm'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Wrench className="w-3.5 h-3.5" />
+              <span>Avaliadas ({evaluatedOrdersCount})</span>
+              {metalfrioPendingCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950/70 text-violet-800 dark:text-violet-200 text-[10px] font-bold">
+                  {metalfrioPendingCount} MTF
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubTab('budget_closed')}
+              style={subTab === 'budget_closed' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
+              title="Orçamentos encerrados no Cold (aguardando reprocesso)"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'budget_closed'
+                  ? 'text-white shadow-sm'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <FileCheck2 className="w-3.5 h-3.5" />
+              <span>Orç. Encerrados ({budgetClosedCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubTab('completed')}
+              style={subTab === 'completed' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'completed'
+                  ? 'text-white shadow-sm'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Concluídas ({completedOrdersCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubTab('catalog')}
+              style={subTab === 'catalog' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'catalog'
+                  ? 'text-white shadow-sm'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Package className="w-3.5 h-3.5" />
+              <span>Peças ({parts.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSubTab('dashboard')}
+              style={subTab === 'dashboard' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'dashboard'
+                  ? 'text-white shadow-sm'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5" />
+              <span>Resumo</span>
+            </button>
           </div>
 
+          {/* Ações Principais & Utilitários */}
           <div className="flex flex-wrap items-center gap-1.5">
             {canCreateOs && (
               <button
@@ -1264,115 +1396,133 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   setIsOrderModalOpen(true);
                 }}
                 style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-white shadow-sm hover:opacity-95"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-white shadow-sm hover:opacity-95"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Nova OS
+              </button>
+            )}
+            {canEditOs && (
+              <button
+                type="button"
+                onClick={() => setIsMetalfrioBatchOpen(true)}
+                title="Gerar planilha ou resumo dos equipamentos avaliados e marcar envio Metalfrio em lote"
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+                  metalfrioPendingCount > 0
+                    ? 'bg-violet-600 hover:bg-violet-700 text-white shadow-sm'
+                    : 'border border-violet-300 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300 hover:bg-violet-100'
+                }`}
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Lote Metalfrio</span>
+                {metalfrioPendingCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-white text-violet-700 text-[10px] font-black">
+                    {metalfrioPendingCount}
+                  </span>
+                )}
+              </button>
+            )}
+            {canEditOs && (
+              <button
+                type="button"
+                onClick={() => setIsColdReconcileOpen(true)}
+                title="Cruzar planilha do Cold para preencher OS, marcar Não Integrou ou Encerrado"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/30 hover:bg-sky-100 dark:hover:bg-sky-900/40 text-sky-800 dark:text-sky-200"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Conciliar Cold</span>
               </button>
             )}
             {canCreateOs && (
               <button
                 type="button"
                 onClick={() => setIsImportOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-                Importar XLSX
+                Importar
               </button>
             )}
+            {stockMaintenance.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMaintBannerList((prev) => !prev);
+                  setMaintOnlyWithoutOs(true);
+                }}
+                title={`Equipamentos em manutenção no Estoque (${stockMaintWithoutOs.length} sem OS | ${awaitingReturnCount} ag. retorno/peças)`}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                  showMaintBannerList
+                    ? 'bg-amber-600 text-white border-amber-600'
+                    : 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100'
+                }`}
+              >
+                <span>Estoque Manut.</span>
+                {stockMaintWithoutOs.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-600 text-white text-[10px] font-black">
+                    {stockMaintWithoutOs.length}
+                  </span>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setIsMobileTechMode((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                isMobileTechMode
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                  : 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40'
+              }`}
+              title="Abrir painel mobile para técnico"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              {isMobileTechMode ? 'Tabela' : 'Modo Técnico'}
+            </button>
             <button
               type="button"
               onClick={() =>
                 setFolderModalState({ isOpen: true, pickTargetSlot: null, onPickCallback: null })
               }
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+              title="Gerenciar Anexos"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
             >
               <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
-              Anexos
+              <span className="hidden xl:inline">Anexos</span>
             </button>
             <button
               type="button"
               onClick={() => setIsBackupOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
-              title="Compatível com backups .json do Controle de Oficina"
+              title="Backup .json da Oficina"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
             >
               <Archive className="w-3.5 h-3.5 text-sky-600" />
-              Backup .json
+              <span className="hidden xl:inline">Backup</span>
             </button>
             <button
               type="button"
               onClick={() => setIsSettingsOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+              title="Configurações da Oficina"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
             >
               <Settings className="w-3.5 h-3.5" />
-              Configurar
-            </button>
-            <button
-              type="button"
-              onClick={() => setIsMobileTechMode((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                isMobileTechMode
-                  ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                  : 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40'
-              }`}
-              title="Abrir painel enxuto mobile para técnico"
-            >
-              <Smartphone className="w-3.5 h-3.5" />
-              {isMobileTechMode ? 'Tabela Completa' : 'Painel Técnico Mobile'}
+              <span className="hidden xl:inline">Config</span>
             </button>
             <button
               type="button"
               onClick={() => setIsManualOpen(true)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+              title="Manual do Sistema"
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
             >
               <BookOpen className="w-3.5 h-3.5 text-indigo-500" />
-              Manual
             </button>
-          </div>
-        </div>
-
-        {/* Barra de Referência Estoque -> Oficina (sem importação automática de OS) */}
-        <div className="pt-2.5 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
-            <Wrench className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-            <span>
-              <strong>Consulta Estoque (Em manutenção):</strong>{' '}
-              <span className="font-semibold text-blue-700 dark:text-blue-400">
-                {stockMaintWithoutOs.length}
-              </span>{' '}
-              sem OS na Oficina ({stockMaintenance.length} total em manutenção no Estoque).{' '}
-              <span className="text-slate-400">Criação de OS é manual.</span>
-            </span>
-            <span
-              className={`px-2 py-0.5 rounded text-[11px] font-medium ${
-                syncStatus === 'connected'
-                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
-                  : 'bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
-              }`}
-            >
-              {syncStatus === 'connected' ? 'Sincronizado' : 'Local'}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            {stockMaintenance.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setShowMaintBannerList((v) => !v)}
-                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-blue-700 dark:text-blue-400 hover:bg-slate-50 dark:hover:bg-slate-700 font-medium"
-              >
-                {showMaintBannerList
-                  ? 'Ocultar consulta do Estoque'
-                  : `Consultar Estoque (${stockMaintWithoutOs.length} s/ OS)`}
-              </button>
-            )}
             <button
               type="button"
               disabled={isSyncing}
               onClick={() => syncFromServer()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50"
+              title={syncStatus === 'connected' ? 'Sincronizado com servidor — clique para atualizar' : 'Modo local — clique para sincronizar'}
+              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-50"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-              Sincronizar
+              <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : syncStatus === 'connected' ? 'text-emerald-600' : 'text-amber-600'}`} />
             </button>
           </div>
         </div>
@@ -1585,6 +1735,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setIsSummaryOpen(true);
               }}
               onConclude={handleConcludeOrder}
+              onToggleConcludeManual={handleToggleConcludeManual}
+              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
               onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
               onInlineUpdate={handleInlineUpdate}
@@ -1602,7 +1754,48 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               }
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onOpenWhatsApp={(order) => setWhatsappOrder(order)}
+            />
+          )}
+
+          {subTab === 'evaluated' && (
+            <TableView
+              orders={orders}
+              config={config}
+              tableMode="evaluated"
+              focusedRg={focusedRg}
+              stockMaintenanceEquipments={[]}
+              canEdit={canEditOs}
+              canConclude={canConcludeOs}
+              canDelete={canDeleteOs}
+              onEdit={(order) => {
+                setEditingOrder(order);
+                setIsOrderModalOpen(true);
+              }}
+              onDelete={handleDeleteOrder}
+              onViewSummary={(order) => {
+                setSummaryOrder(order);
+                setIsSummaryOpen(true);
+              }}
+              onConclude={handleConcludeOrder}
+              onToggleConcludeManual={handleToggleConcludeManual}
+              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
+              onToggleColdFlag={handleToggleColdFlag}
+              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
+              onInlineUpdate={handleInlineUpdate}
+              onBulkUpdate={handleBulkUpdate}
+              onBulkConclude={handleBulkConclude}
+              onBulkDelete={handleBulkDelete}
+              onPrintSelected={(selected) => setPrintOrders(selected)}
+              tableZoom={tableZoom}
+              onChangeZoom={(z) => {
+                setTableZoom(z);
+                setConfig((prev) => ({ ...prev, tableZoom: z }));
+              }}
+              onOpenRgHistory={(rg, currentOrderId) =>
+                setRgHistoryState({ isOpen: true, rg, currentOrderId })
+              }
+              onOpenQrLabel={(order) => setQrLabelOrders([order])}
+              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
             />
           )}
 
@@ -1626,6 +1819,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setIsSummaryOpen(true);
               }}
               onConclude={handleConcludeOrder}
+              onToggleConcludeManual={handleToggleConcludeManual}
+              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
               onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
               onInlineUpdate={handleInlineUpdate}
@@ -1643,7 +1838,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               }
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onOpenWhatsApp={(order) => setWhatsappOrder(order)}
             />
           )}
 
@@ -1665,6 +1859,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             setIsSummaryOpen(true);
           }}
           onReopen={handleReopenOrder}
+          onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
+          onToggleColdFlag={handleToggleColdFlag}
           onInlineUpdate={handleInlineUpdate}
           onBulkUpdate={handleBulkUpdate}
           onBulkReopen={handleBulkReopen}
@@ -1680,7 +1876,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           }
           onOpenQrLabel={(order) => setQrLabelOrders([order])}
           onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-          onOpenWhatsApp={(order) => setWhatsappOrder(order)}
         />
       )}
 
@@ -1730,7 +1925,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         config={config}
         canEdit={editingOrder ? canEditOs : canCreateOs}
         canConclude={canConcludeOs}
-        onOpenAttachment={(orderId, meta) => setViewerState({ isOpen: true, orderId, meta })}
+        userRole={user.role}
+        currentUserName={user.full_name}
+        onOpenAttachment={(orderId, meta) => {
+          const matched = orders.find((o) => o.id === orderId) || editingOrder;
+          setViewerState({ isOpen: true, orderId, rg: matched?.rg || '', meta });
+        }}
         onOpenFolderManager={() =>
           setFolderModalState({ isOpen: true, pickTargetSlot: null, onPickCallback: null })
         }
@@ -1741,7 +1941,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           setRgHistoryState({ isOpen: true, rg, currentOrderId })
         }
         onOpenQrLabel={(order) => setQrLabelOrders([order])}
-        onOpenWhatsApp={(order) => setWhatsappOrder(order)}
         onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
       />
 
@@ -1759,12 +1958,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         onClose={() => setIsSummaryOpen(false)}
         order={summaryOrder}
         config={config}
-        onOpenAttachment={(orderId, meta) => setViewerState({ isOpen: true, orderId, meta })}
+        onOpenAttachment={(orderId, meta) => {
+          const matched = orders.find((o) => o.id === orderId) || summaryOrder;
+          setViewerState({ isOpen: true, orderId, rg: matched?.rg || '', meta });
+        }}
         onOpenRgHistory={(rg, currentOrderId) =>
           setRgHistoryState({ isOpen: true, rg, currentOrderId })
         }
         onOpenQrLabel={(order) => setQrLabelOrders([order])}
-        onOpenWhatsApp={(order) => setWhatsappOrder(order)}
       />
 
       <SettingsModal
@@ -1814,8 +2015,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
       <AttachmentViewerModal
         isOpen={viewerState.isOpen}
-        onClose={() => setViewerState({ isOpen: false, orderId: '', meta: null })}
+        onClose={() => setViewerState({ isOpen: false, orderId: '', rg: '', meta: null })}
         orderId={viewerState.orderId}
+        rg={viewerState.rg}
         slot={viewerState.meta?.slot || null}
         fileName={viewerState.meta?.fileName || ''}
         mimeType={viewerState.meta?.mimeType || ''}
@@ -1841,7 +2043,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           setFolderModalState({ isOpen: false, pickTargetSlot: null, onPickCallback: null })
         }
         orders={orders}
-        onOpenAttachment={(orderId, meta) => setViewerState({ isOpen: true, orderId, meta })}
+        onOpenAttachment={(orderId, meta) => {
+          const matched = orders.find((o) => o.id === orderId);
+          setViewerState({ isOpen: true, orderId, rg: matched?.rg || '', meta });
+        }}
         onEditOrder={(order) => {
           setEditingOrder(order);
           setIsOrderModalOpen(true);
@@ -1879,11 +2084,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         customLogo={company?.logoDataUrl || config.customLogo}
       />
 
-      <WhatsAppShareModal
-        isOpen={!!whatsappOrder}
-        onClose={() => setWhatsappOrder(null)}
-        order={whatsappOrder}
-        defaultIncludeExtras={config.whatsappIncludeExtraDetails ?? false}
+      <MetalfrioBatchModal
+        isOpen={isMetalfrioBatchOpen}
+        onClose={() => setIsMetalfrioBatchOpen(false)}
+        orders={orders}
+        onConfirmMarkSent={handleBatchMarkMetalfrio}
+      />
+
+      <ColdReconcileModal
+        isOpen={isColdReconcileOpen}
+        onClose={() => setIsColdReconcileOpen(false)}
+        orders={orders}
+        onApplyReconciliation={handleApplyColdReconciliation}
       />
 
       {confirmDialog && (

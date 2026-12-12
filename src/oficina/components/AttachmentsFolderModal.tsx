@@ -21,6 +21,12 @@ import {
 } from '../utils/attachmentsDb';
 import type { ServerAttachmentListItem } from '../utils/networkSync';
 import {
+  canNativeShareFile,
+  copyImageBlobToClipboard,
+  isImageAttachment,
+  shareBlobWithSystem,
+} from '../utils/attachmentShare';
+import {
   X,
   FolderOpen,
   FolderPlus,
@@ -37,6 +43,8 @@ import {
   Edit2,
   Unlink,
   Check,
+  Copy,
+  Share2,
 } from 'lucide-react';
 
 interface AttachmentsFolderModalProps {
@@ -339,6 +347,44 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleCopyImageToClipboard = async (
+    blobPromise: Promise<{ blob: Blob; mimeType: string; fileName: string } | null>
+  ) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    const data = await blobPromise;
+    if (!data) {
+      setErrorMsg('Não foi possível abrir essa imagem.');
+      return;
+    }
+    const res = await copyImageBlobToClipboard(data.blob, data.mimeType);
+    if (res === 'copied') {
+      setStatusMsg(
+        `Foto "${data.fileName}" copiada! Cole com Ctrl+V em qualquer site.`
+      );
+    } else {
+      setErrorMsg('Seu navegador bloqueou copiar imagem. Use "Abrir" (para arrastar) ou "Baixar".');
+    }
+  };
+
+  const handleShareBlob = async (
+    blobPromise: Promise<{ blob: Blob; mimeType: string; fileName: string } | null>
+  ) => {
+    setErrorMsg('');
+    setStatusMsg('');
+    const data = await blobPromise;
+    if (!data) {
+      setErrorMsg('Arquivo não encontrado para compartilhar.');
+      return;
+    }
+    const res = await shareBlobWithSystem(data.blob, data.fileName, data.mimeType, data.fileName);
+    if (res === 'unsupported' || res === 'error') {
+      setErrorMsg('Compartilhamento direto indisponível aqui — use "Copiar Imagem" ou "Baixar".');
+    }
+  };
+
+  const nativeShareAvailable = canNativeShareFile();
+
   const activeGroup = selectedOrderId
     ? groupedByOrder.find(g => g.orderId === selectedOrderId) || null
     : null;
@@ -534,7 +580,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                               {new Date(rec.uploadedAt).toLocaleDateString('pt-BR')}
                             </p>
                           </div>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             {pickTargetSlot && onPickFileForSlot ? (
                               <button
                                 type="button"
@@ -551,6 +597,51 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                                 <span>Usar Este</span>
                               </button>
                             ) : null}
+                            {isImg && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopyImageToClipboard(
+                                    Promise.resolve(
+                                      rec.localRecord
+                                        ? {
+                                            blob: rec.localRecord.blob,
+                                            mimeType: rec.mimeType,
+                                            fileName: rec.fileName,
+                                          }
+                                        : getAttachmentFile(rec.orderId, rec.slot)
+                                    )
+                                  )
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-500 hover:text-white text-amber-800 dark:text-amber-300 text-xs font-bold flex items-center space-x-1 transition"
+                                title="Copiar imagem para colar em outros sites (Ctrl+V)"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                                <span>Copiar Imagem</span>
+                              </button>
+                            )}
+                            {nativeShareAvailable && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleShareBlob(
+                                    Promise.resolve(
+                                      rec.localRecord
+                                        ? {
+                                            blob: rec.localRecord.blob,
+                                            mimeType: rec.mimeType,
+                                            fileName: rec.fileName,
+                                          }
+                                        : getAttachmentFile(rec.orderId, rec.slot)
+                                    )
+                                  )
+                                }
+                                className="px-2 py-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-600 hover:text-white text-sky-700 dark:text-sky-300 text-xs font-bold transition"
+                                title="Compartilhar com outros apps"
+                              >
+                                <Share2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => onOpenAttachment(rec.orderId, meta)}
@@ -767,21 +858,60 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                                   <span>Anexar na OS</span>
                                 </button>
                               ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const url = URL.createObjectURL(item.file);
-                                    const a = document.createElement('a');
-                                    a.href = url;
-                                    a.download = item.name;
-                                    a.click();
-                                    URL.revokeObjectURL(url);
-                                  }}
-                                  className="w-full py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center justify-center space-x-1"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>Baixar Cópia</span>
-                                </button>
+                                <div className="flex items-center gap-1">
+                                  {isImageAttachment(item.name, item.type) && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleCopyImageToClipboard(
+                                          Promise.resolve({
+                                            blob: item.file,
+                                            mimeType: item.type || 'image/jpeg',
+                                            fileName: item.name,
+                                          })
+                                        )
+                                      }
+                                      className="flex-1 py-1.5 px-2 rounded-lg bg-amber-50 hover:bg-amber-500 hover:text-white text-amber-800 text-[11px] font-bold flex items-center justify-center space-x-1 transition"
+                                      title="Copiar imagem para colar em outros sites (Ctrl+V)"
+                                    >
+                                      <Copy className="w-3 h-3" />
+                                      <span>Copiar Imagem</span>
+                                    </button>
+                                  )}
+                                  {nativeShareAvailable && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleShareBlob(
+                                          Promise.resolve({
+                                            blob: item.file,
+                                            mimeType: item.type || 'image/jpeg',
+                                            fileName: item.name,
+                                          })
+                                        )
+                                      }
+                                      className="p-1.5 rounded-lg bg-sky-50 hover:bg-sky-600 hover:text-white text-sky-700 transition"
+                                      title="Enviar direto"
+                                    >
+                                      <Share2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const url = URL.createObjectURL(item.file);
+                                      const a = document.createElement('a');
+                                      a.href = url;
+                                      a.download = item.name;
+                                      a.click();
+                                      URL.revokeObjectURL(url);
+                                    }}
+                                    className="p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center justify-center"
+                                    title="Baixar Cópia"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
                               )}
                             </div>
                           </div>

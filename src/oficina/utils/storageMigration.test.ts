@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeOrderRecord } from './storageMigration';
+import { mergeWithDefaultConfig, normalizeOrderRecord } from './storageMigration';
+import {
+  canRoleEvaluateOrder,
+  DEFAULT_CONFIG,
+  getRowSituationStyle,
+  hasOrderBeenTouched,
+  isOrderCompleted,
+} from '../types';
 
 test('normalizes legacy order field casing and separators for the stock indicator', () => {
   const normalized = normalizeOrderRecord(
@@ -15,6 +22,7 @@ test('normalizes legacy order field casing and separators for the stock indicato
   assert.equal(normalized.rg, 'RG-123.45');
   assert.equal(normalized.statusOS, 'AGUARDANDO PEÇAS');
   assert.equal(normalized.situacaoAtual, 'EM EXECUÇÃO');
+  assert.equal(normalized.concluidoManual, false);
 });
 
 test('preserves canonical fields while filling missing legacy status values', () => {
@@ -27,3 +35,92 @@ test('preserves canonical fields while filling missing legacy status values', ()
   assert.equal(normalized.situacaoAtual, 'EM ABERTO');
   assert.equal(normalized.statusOS, 'ABERTA');
 });
+
+test('migrates legacy completed orders as concluidoManual=true and keeps explicit false open even with OK status', () => {
+  const legacyDone = normalizeOrderRecord(
+    { rg: 'RG-10', statusOS: 'OK', situacaoAtual: 'CONCLUIDO' },
+    0
+  );
+  assert.equal(legacyDone.concluidoManual, true);
+  assert.equal(isOrderCompleted(legacyDone), true);
+
+  const explicitOpen = normalizeOrderRecord(
+    { rg: 'RG-11', statusOS: 'OK', situacaoAtual: 'CONCLUIDO', concluidoManual: false },
+    1
+  );
+  assert.equal(explicitOpen.concluidoManual, false);
+  assert.equal(isOrderCompleted(explicitOpen), false);
+});
+
+test('avoids false AVALIADO on placeholders or Cold toggles and enforces evaluator roles', () => {
+  const untouched = normalizeOrderRecord(
+    {
+      rg: 'RG-20',
+      parecerTecnico: 'AGUARDANDO DIAGNÓSTICO',
+      lastTouchedBy: 'Operador',
+      lastTouchedAt: '12/12/2026',
+      lastTouchedSummary: 'Cold: Orçamento marcado',
+    },
+    0
+  );
+  assert.equal(hasOrderBeenTouched(untouched), false);
+
+  const evaluated = normalizeOrderRecord(
+    {
+      rg: 'RG-21',
+      avaliado: true,
+      avaliadoPor: 'João Técnico',
+      parecerTecnico: 'TROCA DE PEÇA',
+    },
+    1
+  );
+  assert.equal(hasOrderBeenTouched(evaluated), true);
+
+  assert.equal(canRoleEvaluateOrder('TECNICO'), true);
+  assert.equal(canRoleEvaluateOrder('ADMINISTRADOR'), true);
+  assert.equal(canRoleEvaluateOrder('SUPERVISOR'), true);
+  assert.equal(canRoleEvaluateOrder('OPERADOR'), false);
+});
+
+test('unifies legacy menus while preserving custom user-created items and styling unified statuses', () => {
+  const migrated = mergeWithDefaultConfig({
+    pareceres: ['AGUARDANDO DIAGNÓSTICO', 'PINTURA', 'MEU PARECER ESPECIAL'],
+    statusChecklistList: ['PENDENTE', 'CHECKLIST FEITO', 'MEU CHECKLIST'],
+    statusList: ['ABERTA / ENTRADA', 'ENCERRADA', 'AGUARDANDO CLIENTE VIP'],
+    situacoes: ['EM ABERTO', 'EM REPROCESSO', 'MINHA SITUAÇÃO PROPRIA'],
+  });
+
+  assert.equal(migrated.menusUnifiedV1Migrated, true);
+  assert.deepEqual(migrated.pareceres, [...DEFAULT_CONFIG.pareceres, 'MEU PARECER ESPECIAL']);
+  assert.deepEqual(migrated.statusChecklistList, [
+    ...DEFAULT_CONFIG.statusChecklistList,
+    'MEU CHECKLIST',
+  ]);
+  assert.ok(migrated.situacoes.includes('MINHA SITUAÇÃO PROPRIA'));
+  assert.ok(migrated.situacoes.includes('AGUARDANDO CLIENTE VIP'));
+  assert.ok(!migrated.situacoes.includes('EM ABERTO'));
+  assert.equal(migrated.oficinaColumns?.find((c) => c.key === 'statusOS')?.visible, false);
+
+  const styleNaoIntegrou = getRowSituationStyle(
+    normalizeOrderRecord({ situacaoAtual: 'NÃO INTEGROU' }, 0)
+  );
+  assert.equal(styleNaoIntegrou.key, 'naoIntegrou');
+
+  const styleAbrirOrc = getRowSituationStyle(
+    normalizeOrderRecord({ situacaoAtual: 'ABRIR OS ORÇAMENTO' }, 0)
+  );
+  assert.equal(styleAbrirOrc.key, 'analise');
+
+  const pinturaMigrated = mergeWithDefaultConfig({
+    menusUnifiedV1Migrated: true,
+    pareceres: ['AGUARDANDO AVALIAÇÃO', 'PINTURA / FUNILARIA', 'MEU PARECER CUSTOM'],
+  });
+  assert.equal(pinturaMigrated.menusPinturaV2Migrated, true);
+  assert.deepEqual(pinturaMigrated.pareceres, [
+    'AGUARDANDO AVALIAÇÃO',
+    'PINTURA',
+    'MEU PARECER CUSTOM',
+  ]);
+});
+
+

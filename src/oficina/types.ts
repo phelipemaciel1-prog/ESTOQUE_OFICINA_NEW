@@ -167,7 +167,28 @@ export interface ServiceOrder {
   lastTouchedBy?: string;
   lastTouchedAt?: string;
   lastTouchedSummary?: string;
+  avaliado?: boolean;
+  avaliadoPor?: string;
+  avaliadoEm?: string;
+  avaliadoPorPerfil?: string;
+  avaliadoResumo?: string;
+  enviadoMetalfrio?: boolean;
+  enviadoMetalfrioEm?: string;
+  enviadoMetalfrioPor?: string;
+  concluidoManual?: boolean;
+  concluidoEm?: string;
+  concluidoPor?: string;
   checklistPdfData?: ChecklistPdfData;
+}
+
+export const DOOR_TYPES = ['CARENADO', 'VIDRO', 'CEGA', 'SLIM VIDRO', 'VISOR'] as const;
+export type DoorTypeOption = (typeof DOOR_TYPES)[number];
+
+export const ALLOWED_EVALUATOR_ROLES = ['TECNICO', 'ADMINISTRADOR', 'SUPERVISOR'] as const;
+
+export function canRoleEvaluateOrder(role?: string | null): boolean {
+  const normalized = String(role || '').trim().toUpperCase();
+  return (ALLOWED_EVALUATOR_ROLES as readonly string[]).includes(normalized);
 }
 
 export interface ThemeColors {
@@ -184,10 +205,13 @@ export interface SituationColorPair {
 
 export interface SituationColorsConfig {
   aberto: SituationColorPair;
+  analise?: SituationColorPair;
   retorno: SituationColorPair;
   pecas: SituationColorPair;
+  naoIntegrou?: SituationColorPair;
   andamento: SituationColorPair;
   reprocesso: SituationColorPair;
+  teste?: SituationColorPair;
   concluido: SituationColorPair;
   sucata: SituationColorPair;
 }
@@ -220,6 +244,8 @@ export interface AppConfig {
   backupReminderDays?: number;
   whatsappIncludeExtraDetails?: boolean;
   whatsappCleanFormatMigrated?: boolean;
+  menusUnifiedV1Migrated?: boolean;
+  menusPinturaV2Migrated?: boolean;
   lastManualBackupAt?: string;
   technicianFilterMode?: 'TODOS' | 'SELECIONADOS';
   technicianVisibleRgs?: string[];
@@ -263,8 +289,8 @@ export const DEFAULT_OFICINA_COLUMNS: OficinaColumnConfig[] = [
   { key: 'modelo', label: 'Modelo', visible: true },
   { key: 'parecerTecnico', label: 'Parecer', visible: true },
   { key: 'statusChecklist', label: 'Checklist', visible: true },
-  { key: 'statusOS', label: 'Status OS', visible: true },
-  { key: 'situacaoAtual', label: 'Situação', visible: true },
+  { key: 'statusOS', label: 'Status OS', visible: false },
+  { key: 'situacaoAtual', label: 'Situação / Status', visible: true },
   { key: 'tecnicoResponsavel', label: 'Técnico', visible: true },
   { key: 'resumoPecas', label: 'Resumo Peças', visible: true },
   { key: 'observacoes', label: 'Observações', visible: false },
@@ -286,47 +312,99 @@ export const DEFAULT_THEME_COLORS: ThemeColors = {
 
 export const DEFAULT_SITUATION_COLORS: SituationColorsConfig = {
   aberto: { bg: '#ffffff', border: '#94a3b8', text: '#334155' },
-  retorno: { bg: '#fffbeb', border: '#f59e0b', text: '#92400e' },
-  pecas: { bg: '#fff7ed', border: '#f97316', text: '#9a3412' },
-  andamento: { bg: '#f0f9ff', border: '#0ea5e9', text: '#075985' },
-  reprocesso: { bg: '#eef2ff', border: '#6366f1', text: '#3730a3' },
-  concluido: { bg: '#ecfdf5', border: '#10b981', text: '#065f46' },
-  sucata: { bg: '#fff1f2', border: '#f43f5e', text: '#9f1239' },
+  analise: { bg: '#f5f3ff', border: '#8b5cf6', text: '#5b21b6' },
+  retorno: { bg: '#fef3c7', border: '#f59e0b', text: '#92400e' },
+  pecas: { bg: '#ffedd5', border: '#f97316', text: '#9a3412' },
+  naoIntegrou: { bg: '#fff7ed', border: '#ea580c', text: '#9a3412' },
+  andamento: { bg: '#e0f2fe', border: '#0284c7', text: '#075985' },
+  reprocesso: { bg: '#e0e7ff', border: '#4f46e5', text: '#3730a3' },
+  teste: { bg: '#ccfbf1', border: '#0d9488', text: '#115e59' },
+  concluido: { bg: '#d1fae5', border: '#10b981', text: '#065f46' },
+  sucata: { bg: '#ffe4e6', border: '#f43f5e', text: '#9f1239' },
 };
 
-export function isOrderCompleted(order: ServiceOrder): boolean {
+export function isLegacyOrderCompleted(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS'>): boolean {
   const sit = (order.situacaoAtual || '').trim().toUpperCase();
   const st = (order.statusOS || '').trim().toUpperCase();
   return (
     sit === 'CONCLUIDO' ||
     sit === 'CONCLUÍDO' ||
+    sit === 'CONCLUIDA' ||
+    sit === 'CONCLUÍDA' ||
     sit === 'PRONTO PARA RETIRADA' ||
     st === 'ENCERRADA' ||
     st === 'OK' ||
     st === 'CONCLUIDO' ||
-    st === 'CONCLUÍDO'
+    st === 'CONCLUÍDO' ||
+    st === 'CONCLUIDOS' ||
+    st === 'CONCLUÍDOS'
   );
+}
+
+export function isOrderCompleted(order: ServiceOrder): boolean {
+  if (typeof order.concluidoManual === 'boolean') {
+    return order.concluidoManual;
+  }
+  return isLegacyOrderCompleted(order);
 }
 
 export function isBudgetClosedInCold(order: ServiceOrder): boolean {
   return Boolean(order.encerradoColdOrcamento) && !isOrderCompleted(order);
 }
 
+export function getOrderUnifiedStatus(
+  order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS'>
+): string {
+  return (order.situacaoAtual || '').trim() || (order.statusOS || '').trim() || 'PENDENTE';
+}
+
 export function isChecklistDone(order: ServiceOrder): boolean {
   const st = (order.statusChecklist || '').trim().toUpperCase();
-  if (st === 'CHECKLIST FEITO' || st === 'OK') return true;
+  if (st === 'FEITO' || st === 'CHECKLIST FEITO' || st === 'OK') return true;
   return Boolean(order.anexos?.some((a) => a.slot === 'CHECKLIST'));
 }
 
-export function hasOrderBeenTouched(order: ServiceOrder): boolean {
-  return Boolean(
+export function isPlaceholderParecer(val?: string | null): boolean {
+  const norm = String(val || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  if (!norm) return true;
+  return (
+    norm.startsWith('AGUARDANDO') ||
+    norm === 'PENDENTE' ||
+    norm === 'EM MANUTENCAO' ||
+    norm === 'ABERTA / ENTRADA'
+  );
+}
+
+export function getOrderEvaluatorName(order: ServiceOrder): string {
+  return (
+    (order.avaliadoPor || '').trim() ||
     (order.lastTouchedBy || '').trim() ||
-      (order.lastTouchedAt || '').trim() ||
-      (order.parecerTecnico || '').trim() ||
-      (order.pecasSelecionadas && order.pecasSelecionadas.length > 0) ||
-      (order.checklistTecnico && order.checklistTecnico.length > 0) ||
-      (order.anexos && order.anexos.length > 0) ||
-      isChecklistDone(order)
+    (order.tecnicoResponsavel || '').trim()
+  );
+}
+
+export function hasOrderBeenTouched(order: ServiceOrder): boolean {
+  if (typeof order.avaliado === 'boolean') {
+    return order.avaliado;
+  }
+  const touchedSummary = (order.lastTouchedSummary || '').trim();
+  const isColdOnlyTouch = touchedSummary.startsWith('Cold:');
+  const hasExplicitTechTouch =
+    Boolean((order.lastTouchedBy || '').trim() && (order.lastTouchedAt || '').trim()) &&
+    !isColdOnlyTouch;
+  const hasRealParecer = !isPlaceholderParecer(order.parecerTecnico);
+  const hasParts = Boolean(order.pecasSelecionadas && order.pecasSelecionadas.length > 0);
+  const hasChecklist = Boolean(order.checklistTecnico && order.checklistTecnico.length > 0);
+
+  return Boolean(
+    hasExplicitTechTouch ||
+      hasParts ||
+      hasChecklist ||
+      (hasRealParecer && Boolean((order.tecnicoResponsavel || '').trim() || (order.lastTouchedBy || '').trim()))
   );
 }
 
@@ -499,66 +577,95 @@ export function getRowSituationStyle(
   const st = (order.statusOS || '').trim().toUpperCase();
   const par = (order.parecerTecnico || '').trim().toUpperCase();
 
+  const normSit = sit.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const normSt = st.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
   let key: keyof SituationColorsConfig = 'aberto';
-  let label = 'Em Aberto / Fila';
+  let label = 'Pendente / Em Aberto';
 
   if (
-    sit.includes('CANCEL') ||
-    st.includes('CANCEL') ||
-    sit.includes('SUCATA') ||
+    normSit.includes('CANCEL') ||
+    normSt.includes('CANCEL') ||
+    normSit.includes('SUCATA') ||
+    normSt.includes('SUCATA') ||
     par.includes('SUCATA')
   ) {
     key = 'sucata';
-    label = 'Sucata / Cancelado';
-  } else if (isOrderCompleted(order)) {
-    key = 'concluido';
-    label = 'Concluído / Encerrado';
+    label = 'Cancelado / Sucata';
   } else if (
-    sit.includes('PEÇA') ||
-    sit.includes('PECA') ||
-    st.includes('PEÇA') ||
-    st.includes('PECA')
+    normSit.includes('NAO INTEGROU') ||
+    normSt.includes('NAO INTEGROU') ||
+    normSit.includes('ERRO INTEGR') ||
+    normSt.includes('ERRO INTEGR')
   ) {
+    key = 'naoIntegrou';
+    label = 'Não Integrou';
+  } else if (
+    isOrderCompleted(order) ||
+    isLegacyOrderCompleted(order) ||
+    normSit.includes('ENCERRAD') ||
+    normSt.includes('ENCERRAD')
+  ) {
+    key = 'concluido';
+    label = isOrderCompleted(order) ? 'Concluído' : 'Encerrado (Ag. Concluir)';
+  } else if (normSit.includes('REPROCESSO') || normSt.includes('REPROCESSO')) {
+    key = 'reprocesso';
+    label = normSit.includes('ABRIR') ? 'Abrir OS Reprocesso' : 'Em Reprocesso';
+  } else if (
+    (normSit.includes('ABRIR') && normSit.includes('ORCAMENTO')) ||
+    (normSt.includes('ABRIR') && normSt.includes('ORCAMENTO'))
+  ) {
+    key = 'analise';
+    label = 'Abrir OS Orçamento';
+  } else if (normSit.includes('TESTE') || normSt.includes('TESTE')) {
+    key = 'teste';
+    label = 'Em Testes Finais';
+  } else if (normSit.includes('PECA') || normSt.includes('PECA')) {
     key = 'pecas';
     label = 'Aguardando Peças';
   } else if (
-    sit.includes('RETORNO') ||
-    sit.includes('APROVA') ||
-    st.includes('RETORNO') ||
-    st.includes('APROVA')
-  ) {
-    key = 'retorno';
-    label = 'Ag. Retorno / Aprovação';
-  } else if (sit.includes('REPROCESSO') || st.includes('REPROCESSO')) {
-    key = 'reprocesso';
-    label = 'Em Reprocesso';
-  } else if (
-    sit.includes('ANDAMENTO') ||
-    sit.includes('MANUTEN') ||
-    sit.includes('TESTE') ||
-    st.includes('EXECU') ||
-    st.includes('HIGIEN') ||
-    st.includes('PINTURA') ||
-    st.includes('TESTE') ||
-    st.includes('APROVADO')
+    normSt.includes('APROVADO') ||
+    normSt.includes('EXECU') ||
+    normSt.includes('REPAR') ||
+    normSt.includes('HIGIEN') ||
+    normSt.includes('PINTURA') ||
+    normSit.includes('ANDAMENTO') ||
+    normSit.includes('MANUTEN') ||
+    normSit.includes('APROVADO')
   ) {
     key = 'andamento';
-    label = 'Em Andamento / Execução';
+    label = 'Em Andamento';
+  } else if (
+    normSit.includes('RETORNO') ||
+    normSit.includes('APROVA') ||
+    normSt.includes('RETORNO') ||
+    normSt.includes('APROVA')
+  ) {
+    key = 'retorno';
+    label = 'Ag. Retorno MTF / Aprovação';
+  } else if (
+    normSt.includes('ANALISE') ||
+    normSt.includes('CHECKLIST') ||
+    normSit.includes('ANALISE') ||
+    normSit.includes('CHECKLIST')
+  ) {
+    key = 'analise';
+    label = 'Em Análise / Ag. Checklist';
   }
 
-  const pair = colors[key] || DEFAULT_SITUATION_COLORS[key];
+  const pair = colors[key] || DEFAULT_SITUATION_COLORS[key] || DEFAULT_SITUATION_COLORS.aberto;
 
   return {
     key,
     label,
     rowStyle: {
       backgroundColor: pair.bg,
-      borderLeft: `4px solid ${pair.border}`,
+      borderLeft: `5px solid ${pair.border}`,
     },
     cardStyle: {
       backgroundColor: pair.bg,
       borderColor: pair.border,
-      borderLeftWidth: '4px',
+      borderLeftWidth: '5px',
       borderLeftColor: pair.border,
     },
     badgeStyle: {
@@ -595,50 +702,35 @@ export const DEFAULT_CONFIG: AppConfig = {
   cdds: [],
   technicianPermissions: DEFAULT_TECHNICIAN_PERMISSIONS,
   pareceres: [
-    'AGUARDANDO DIAGNÓSTICO',
+    'AGUARDANDO AVALIAÇÃO',
     'HIGIENIZAÇÃO',
-    'PINTURA',
     'TROCA DE PEÇA',
-    'PINTURA/PEÇA',
-    'HIGIENIZAÇÃO + PINTURA',
-    'HIGIENIZAÇÃO + TROCA DE PEÇA',
-    'REOPERAÇÃO DE GÁS / REFRIGERAÇÃO',
-    'REVISÃO ELÉTRICA',
-    'MANUTENÇÃO PREVENTIVA',
-    'MANUTENÇÃO CORRETIVA',
+    'PINTURA',
+    'REFRIGERAÇÃO / GÁS',
     'SUCATA',
   ],
   statusList: [
-    'ABERTA / ENTRADA',
-    'EM ANÁLISE TÉCNICA',
-    'AG. CHECKLIST',
-    'AG. RETORNO MTF',
-    'AGUARDANDO APROVAÇÃO',
-    'ORÇAMENTO APROVADO',
-    'EM EXECUÇÃO / REPARO',
-    'EM TESTES FINAIS',
-    'ENCERRADA',
-    'OK',
-    'CANCELADA',
+    'PENDENTE',
+    'ABRIR OS ORÇAMENTO',
+    'ABRIR OS REPROCESSO',
+    'NÃO INTEGROU',
+    'EM ANDAMENTO',
+    'ENCERRADO',
+    'CANCELADO',
   ],
   statusChecklistList: [
     'PENDENTE',
-    'AG. CHECKLIST',
-    'DADOS INCOMPLETOS',
-    'CHECKLIST FEITO',
-    'OK',
+    'FEITO',
     'NÃO FAZER',
   ],
   situacoes: [
-    'EM ABERTO',
-    'AGUARDANDO CHECKLIST',
-    'AGUARDANDO RETORNO MTF',
-    'AGUARDANDO PEÇAS',
+    'PENDENTE',
+    'ABRIR OS ORÇAMENTO',
+    'ABRIR OS REPROCESSO',
+    'NÃO INTEGROU',
     'EM ANDAMENTO',
-    'EM REPROCESSO',
-    'EM TESTE FINAL',
-    'CONCLUIDO',
-    'CANCELADO / SUCATA',
+    'ENCERRADO',
+    'CANCELADO',
   ],
   marcas: [],
   modelos: [],
@@ -662,6 +754,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   backupReminderDays: 7,
   whatsappIncludeExtraDetails: false,
   whatsappCleanFormatMigrated: true,
+  menusUnifiedV1Migrated: true,
+  menusPinturaV2Migrated: true,
   lastManualBackupAt: '',
   oficinaColumns: DEFAULT_OFICINA_COLUMNS,
   checklistPdfConfig: DEFAULT_CHECKLIST_PDF_CONFIG,

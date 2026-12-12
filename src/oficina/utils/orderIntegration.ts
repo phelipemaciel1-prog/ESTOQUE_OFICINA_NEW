@@ -52,6 +52,9 @@ export function normalizeOrderRgForLookup(value: string | null | undefined): str
 }
 
 export function isWorkshopOrderOpen(order: ServiceOrder): boolean {
+  if (typeof order.concluidoManual === 'boolean') {
+    return !order.concluidoManual;
+  }
   const lifecycle = [order.situacaoAtual, order.statusOS]
     .join(' ')
     .normalize('NFD')
@@ -93,8 +96,8 @@ export function orderRgsConflict(
   existing: ServiceOrder,
   incoming: ServiceOrder
 ): boolean {
-  const existingRg = normalizeOrderRg(existing.rg);
-  const incomingRg = normalizeOrderRg(incoming.rg);
+  const existingRg = normalizeOrderRgForLookup(existing.rg);
+  const incomingRg = normalizeOrderRgForLookup(incoming.rg);
   return Boolean(existingRg && incomingRg && existingRg !== incomingRg);
 }
 
@@ -158,7 +161,12 @@ export function mergeDuplicateOrder(
     estoqueBaixado: uniqueValues(existing.estoqueBaixado, incoming.estoqueBaixado),
     stockOrigin: existing.stockOrigin ?? incoming.stockOrigin,
     stockCondicao: keepExistingOrFill(existing.stockCondicao, incoming.stockCondicao),
-    anexos: existing.anexos || [],
+    anexos: (() => {
+      const map = new Map<string, any>();
+      for (const a of incoming.anexos || []) map.set(a.slot, a);
+      for (const a of existing.anexos || []) map.set(a.slot, a);
+      return Array.from(map.values());
+    })(),
     historico: [
       ...(existing.historico || []),
       { at, action: `OS duplicada integrada por ${userName}`, detail: `Registro de origem ${incoming.id} preservado.` },

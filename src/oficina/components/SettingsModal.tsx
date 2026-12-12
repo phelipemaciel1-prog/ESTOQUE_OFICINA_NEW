@@ -61,9 +61,9 @@ export type ListCategoryKey =
 
 const CATEGORY_LABELS: { key: ListCategoryKey; title: string; preserveCase?: boolean }[] = [
   { key: 'pareceres', title: 'Pareceres Técnicos' },
-  { key: 'statusList', title: 'Status da OS' },
-  { key: 'situacoes', title: 'Situação Atual' },
-  { key: 'statusChecklistList', title: 'Status Checklist' },
+  { key: 'situacoes', title: 'Situação / Status (Principal)' },
+  { key: 'statusChecklistList', title: 'Checklist' },
+  { key: 'statusList', title: 'Status OS (Opcional / Legado)' },
   { key: 'cdds', title: 'CDDs Disponíveis' },
   { key: 'marcas', title: 'Logo' },
   { key: 'modelos', title: 'Modelos Padrão' },
@@ -73,13 +73,16 @@ const CATEGORY_LABELS: { key: ListCategoryKey; title: string; preserveCase?: boo
 ];
 
 const SITUATION_COLOR_LABELS: { key: keyof SituationColorsConfig; label: string }[] = [
-  { key: 'aberto', label: 'Em Aberto / Fila' },
-  { key: 'retorno', label: 'Ag. Retorno / Aprovação' },
+  { key: 'aberto', label: 'Pendente / Em Aberto' },
+  { key: 'analise', label: 'Abrir OS Orçamento / Análise' },
+  { key: 'retorno', label: 'Ag. Retorno MTF / Aprovação' },
   { key: 'pecas', label: 'Aguardando Peças' },
+  { key: 'naoIntegrou', label: 'Não Integrou' },
   { key: 'andamento', label: 'Em Andamento / Execução' },
-  { key: 'reprocesso', label: 'Em Reprocesso' },
-  { key: 'concluido', label: 'Concluído / Encerrado' },
-  { key: 'sucata', label: 'Sucata / Cancelado' },
+  { key: 'reprocesso', label: 'Abrir OS Reprocesso / Reprocesso' },
+  { key: 'teste', label: 'Em Testes Finais' },
+  { key: 'concluido', label: 'Encerrado / Concluído' },
+  { key: 'sucata', label: 'Cancelado / Sucata' },
 ];
 
 const THEME_PRESETS = [
@@ -610,7 +613,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto pr-1">
                   {SITUATION_COLOR_LABELS.map(({ key, label }) => {
-                    const pair = sitColors[key] || DEFAULT_SITUATION_COLORS[key];
+                    const pair = sitColors[key] || DEFAULT_SITUATION_COLORS[key] || DEFAULT_SITUATION_COLORS.aberto;
                     return (
                       <div
                         key={key}
@@ -767,38 +770,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* 3. WhatsApp */}
-              <div className={`p-3 rounded-xl border bg-white space-y-2 ${features.whatsappQuickShare ? 'border-emerald-200' : 'border-slate-200 opacity-70'}`}>
-                <label className="flex items-center justify-between gap-2 font-bold text-slate-800 cursor-pointer">
-                  <span>3. Resumo rápido p/ WhatsApp</span>
-                  <input
-                    type="checkbox"
-                    checked={features.whatsappQuickShare}
-                    onChange={() => toggleFeature('whatsappQuickShare')}
-                    className="accent-emerald-600 w-4 h-4"
-                  />
-                </label>
-                <label className="flex items-center space-x-2 text-[11px] text-slate-600 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    disabled={!features.whatsappQuickShare}
-                    checked={localConfig.whatsappIncludeExtraDetails ?? false}
-                    onChange={e =>
-                      setLocalConfig({
-                        ...localConfig,
-                        whatsappIncludeExtraDetails: e.target.checked,
-                      })
-                    }
-                    className="accent-emerald-600 w-3.5 h-3.5"
-                  />
-                  <span>Incluir detalhes extras abaixo de OS Orçamento / RG / Logo / Reprocesso / Status</span>
-                </label>
-              </div>
-
-              {/* 4. Técnico & Timeline */}
+              {/* 3. Técnico & Timeline */}
               <div className={`p-3 rounded-xl border bg-white space-y-1.5 ${features.technicianAndTimeline ? 'border-indigo-200' : 'border-slate-200 opacity-70'}`}>
                 <label className="flex items-center justify-between gap-2 font-bold text-slate-800 cursor-pointer">
-                  <span>4. Técnico &amp; Linha do Tempo</span>
+                  <span>3. Técnico &amp; Linha do Tempo</span>
                   <input
                     type="checkbox"
                     checked={features.technicianAndTimeline}
@@ -811,10 +786,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </p>
               </div>
 
-              {/* 5. Estoque de Peças */}
+              {/* 4. Estoque de Peças */}
               <div className={`p-3 rounded-xl border bg-white space-y-2 ${features.partsInventory ? 'border-emerald-200' : 'border-slate-200 opacity-70'}`}>
                 <label className="flex items-center justify-between gap-2 font-bold text-slate-800 cursor-pointer">
-                  <span>5. Estoque no Catálogo de Peças</span>
+                  <span>4. Estoque no Catálogo de Peças</span>
                   <input
                     type="checkbox"
                     checked={features.partsInventory}
@@ -839,10 +814,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
               </div>
 
-              {/* 6. Checklist Refrigeração & QR */}
+              {/* 5. Checklist Refrigeração & QR */}
               <div className={`p-3 rounded-xl border bg-white space-y-1.5 ${features.refrigerationChecklistAndQr ? 'border-sky-200' : 'border-slate-200 opacity-70'}`}>
                 <label className="flex items-center justify-between gap-2 font-bold text-slate-800 cursor-pointer">
-                  <span>6. Checklist Refrigeração &amp; QR Code</span>
+                  <span>5. Checklist Refrigeração &amp; QR Code</span>
                   <input
                     type="checkbox"
                     checked={features.refrigerationChecklistAndQr}
@@ -855,10 +830,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </p>
               </div>
 
-              {/* 7. Lembrete de Backup */}
+              {/* 6. Lembrete de Backup */}
               <div className={`p-3 rounded-xl border bg-white space-y-2 ${features.backupReminder ? 'border-amber-200' : 'border-slate-200 opacity-70'}`}>
                 <label className="flex items-center justify-between gap-2 font-bold text-slate-800 cursor-pointer">
-                  <span>7. Lembrete de Backup (.json)</span>
+                  <span>6. Lembrete de Backup (.json)</span>
                   <input
                     type="checkbox"
                     checked={features.backupReminder}

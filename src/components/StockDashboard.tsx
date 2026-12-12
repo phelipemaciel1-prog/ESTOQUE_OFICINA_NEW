@@ -103,6 +103,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [condicao, setCondicao] = useState('TODOS');
   const [logomarca, setLogomarca] = useState('TODOS');
   const [tagFilter, setTagFilter] = useState('TODOS');
+  const [nfRetornoFilter, setNfRetornoFilter] = useState<'TODOS' | 'EMITIDA' | 'PENDENTE'>('TODOS');
   const [sort, setSort] = useState('rg');
   const [dir, setDir] = useState<'asc' | 'desc'>('asc');
   const [page, setPage] = useState(1);
@@ -120,7 +121,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [colModalOpen, setColModalOpen] = useState(false);
   const [dragCol, setDragCol] = useState<string | null>(null);
 
-  // Batch, Mark, Delete & Create Modals
+  // Batch, Mark, Delete, NF Retorno & Create Modals
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [batchUpdates, setBatchUpdates] = useState({ status: '', condicao: '', cdd: '', rua: '', observation: '' });
   const [markModalRgs, setMarkModalRgs] = useState<string[] | null>(null);
@@ -128,6 +129,11 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [markComment, setMarkComment] = useState('');
   const [markHighlight, setMarkHighlight] = useState(true);
   const [markSaving, setMarkSaving] = useState(false);
+  const [quickNfRgs, setQuickNfRgs] = useState<string[] | null>(null);
+  const [quickNfNumber, setQuickNfNumber] = useState('');
+  const [quickNfDate, setQuickNfDate] = useState(new Date().toISOString().slice(0, 10));
+  const [quickNfMarked, setQuickNfMarked] = useState(true);
+  const [quickNfSaving, setQuickNfSaving] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingBatch, setDeletingBatch] = useState(false);
   const [batchFiscalOpen, setBatchFiscalOpen] = useState(false);
@@ -153,6 +159,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const canEdit = isAdmin || user.permissions.includes('edit_stock');
   const canBatch = isAdmin || user.permissions.includes('batch_edit');
   const canFiscal = isAdmin || user.permissions.includes('manage_fiscal');
+  const canQuickNfRetorno = canEdit || canFiscal;
   const canDelete = isAdmin || user.permissions.includes('delete_stock');
   const canExport = isAdmin || user.permissions.includes('export_reports');
   const canPrint = isAdmin || user.permissions.includes('print_reports');
@@ -189,6 +196,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
         condicao,
         logomarca,
         tagFilter,
+        nfRetornoFilter,
         sort,
         dir,
         page: String(page),
@@ -204,7 +212,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [debouncedQ, cdd, status, condicao, logomarca, tagFilter, sort, dir, page, pageSize]);
+  }, [debouncedQ, cdd, status, condicao, logomarca, tagFilter, nfRetornoFilter, sort, dir, page, pageSize]);
 
   useEffect(() => {
     loadEquipments();
@@ -501,8 +509,60 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     }
   };
 
+  const isNfRetornoDone = (eq: Equipment) =>
+    ['Emitida', 'Conferida', 'Documento anexado'].includes(String(eq.nf_retorno_status || ''));
+
+  const openQuickNfRetornoModal = (rgs: string[], existingEq?: Equipment) => {
+    setQuickNfRgs(rgs);
+    if (existingEq) {
+      const done = isNfRetornoDone(existingEq);
+      setQuickNfMarked(!done ? true : true);
+      setQuickNfNumber(existingEq.nf_retorno_num || '');
+    } else {
+      setQuickNfMarked(true);
+      setQuickNfNumber('');
+    }
+    setQuickNfDate(new Date().toISOString().slice(0, 10));
+  };
+
+  const handleQuickNfRetornoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickNfRgs || quickNfRgs.length === 0) return;
+    setQuickNfSaving(true);
+    setError('');
+    try {
+      await apiFetch('/api/equipments/quick-nf-retorno', {
+        method: 'POST',
+        body: JSON.stringify({
+          rgs: quickNfRgs,
+          marked: quickNfMarked,
+          nf_number: quickNfNumber.trim(),
+          issue_date: quickNfDate,
+        }),
+      });
+      setBatchFeedback(
+        quickNfMarked
+          ? `Nota de Retorno marcada como Emitida para ${quickNfRgs.length} equipamento(s)!`
+          : `Marcação de Nota de Retorno removida (Pendente) para ${quickNfRgs.length} equipamento(s).`
+      );
+      setQuickNfRgs(null);
+      setSelectedRgs((prev) => (quickNfRgs.length > 1 ? [] : prev));
+      await loadEquipments();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao marcar Nota de Retorno.');
+    } finally {
+      setQuickNfSaving(false);
+    }
+  };
+
   const hasActiveFilters =
-    Boolean(q) || cdd !== 'TODOS' || status !== 'TODOS' || condicao !== 'TODOS' || logomarca !== 'TODOS' || tagFilter !== 'TODOS';
+    Boolean(q) ||
+    cdd !== 'TODOS' ||
+    status !== 'TODOS' ||
+    condicao !== 'TODOS' ||
+    logomarca !== 'TODOS' ||
+    tagFilter !== 'TODOS' ||
+    nfRetornoFilter !== 'TODOS';
 
   const resetAllFilters = () => {
     setQ('');
@@ -512,6 +572,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     setCondicao('TODOS');
     setLogomarca('TODOS');
     setTagFilter('TODOS');
+    setNfRetornoFilter('TODOS');
     setPage(1);
   };
 
@@ -550,6 +611,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           condicao,
           logomarca,
           tagFilter,
+          nfRetornoFilter,
           sort,
           dir,
           all: '1',
@@ -780,7 +842,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
             <select
               value={cdd}
               onChange={(e) => {
@@ -862,6 +924,25 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                 </option>
               ))}
               <option value="SEM_MARCACAO">Sem Marcação</option>
+            </select>
+
+            <select
+              value={nfRetornoFilter}
+              onChange={(e) => {
+                setNfRetornoFilter(e.target.value as 'TODOS' | 'EMITIDA' | 'PENDENTE');
+                setPage(1);
+              }}
+              className={`px-2.5 py-2 text-xs font-semibold rounded-lg border bg-white dark:bg-slate-800 ${
+                nfRetornoFilter === 'EMITIDA'
+                  ? 'border-emerald-400 text-emerald-800 dark:text-emerald-300'
+                  : nfRetornoFilter === 'PENDENTE'
+                  ? 'border-amber-400 text-amber-800 dark:text-amber-300'
+                  : 'border-slate-300 dark:border-slate-700'
+              }`}
+            >
+              <option value="TODOS">NF Retorno: Todas</option>
+              <option value="EMITIDA">NF Retorno Emitida</option>
+              <option value="PENDENTE">NF Retorno Pendente</option>
             </select>
           </div>
         </div>
@@ -980,6 +1061,17 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                   >
                     <Edit3 className="w-3.5 h-3.5" />
                     Editar Lote ({selectedRgs.length})
+                  </button>
+                )}
+                {canQuickNfRetorno && (
+                  <button
+                    type="button"
+                    onClick={() => openQuickNfRetornoModal(selectedRgs)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-teal-600 text-white hover:bg-teal-700 whitespace-nowrap"
+                    title="Marcar ou desmarcar Nota de Retorno para todos os selecionados"
+                  >
+                    <Receipt className="w-3.5 h-3.5" />
+                    Nota de Retorno ({selectedRgs.length})
                   </button>
                 )}
                 {canFiscal && (
@@ -1165,10 +1257,11 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                       {orderedVisibleColumns.map((col) => {
                         const val = getEquipmentCellValue(eq, col.key);
                         if (col.key === 'rg') {
+                          const nfRetDone = isNfRetornoDone(eq);
                           return (
                             <td key={col.key} className="px-3 py-2.5 whitespace-nowrap">
                               <div className="flex flex-col gap-0.5">
-                                <div className="flex items-center gap-1.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
                                   <button
                                     type="button"
                                     onClick={() => onOpenEquipment(eq.rg)}
@@ -1186,6 +1279,19 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                       <Cog className="h-4 w-4" />
                                       Oficina
                                     </span>
+                                  )}
+                                  {nfRetDone && (
+                                    <button
+                                      type="button"
+                                      onClick={() => canQuickNfRetorno && openQuickNfRetornoModal([eq.rg], eq)}
+                                      title={`Nota de Retorno: ${eq.nf_retorno_status}${eq.nf_retorno_num ? ` · NF ${eq.nf_retorno_num}` : ''}`}
+                                      className="inline-flex items-center gap-1 rounded-full border border-emerald-400 bg-emerald-100 px-2 py-0.5 text-[10px] font-bold leading-none text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-200 hover:bg-emerald-200 transition"
+                                    >
+                                      <Receipt className="h-3 w-3" />
+                                      <span>
+                                        NF Retorno{eq.nf_retorno_num ? ` #${eq.nf_retorno_num}` : ' Emitida'}
+                                      </span>
+                                    </button>
                                   )}
                                   {blocked && (
                                     <span
@@ -1239,6 +1345,25 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
 
                       <td className="no-print px-3 py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
+                          {canQuickNfRetorno && (
+                            <button
+                              type="button"
+                              onClick={() => openQuickNfRetornoModal([eq.rg], eq)}
+                              title={
+                                isNfRetornoDone(eq)
+                                  ? `Nota de Retorno marcada (${eq.nf_retorno_status}${eq.nf_retorno_num ? ` · NF ${eq.nf_retorno_num}` : ''}) — clique para alterar`
+                                  : 'Marcar Nota de Retorno feita para este equipamento'
+                              }
+                              className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md border transition ${
+                                isNfRetornoDone(eq)
+                                  ? 'border-emerald-400 text-emerald-800 dark:text-emerald-200 bg-emerald-100/80 dark:bg-emerald-950/50 hover:bg-emerald-200'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-teal-50 hover:border-teal-300 hover:text-teal-800'
+                              }`}
+                            >
+                              <Receipt className="w-3.5 h-3.5" />
+                              <span className="hidden xl:inline">{isNfRetornoDone(eq) ? 'NF OK' : 'NF Ret.'}</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => {
@@ -1723,6 +1848,102 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
         company={company}
         initialViewMode={labelInitialMode}
       />
+
+      {/* Quick Nota de Retorno Modal */}
+      {quickNfRgs && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form
+            onSubmit={handleQuickNfRetornoSubmit}
+            className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-semibold text-base flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
+                <Receipt className="w-4 h-4" />
+                Nota de Retorno ({quickNfRgs.length} {quickNfRgs.length === 1 ? 'equipamento' : 'equipamentos'})
+              </h3>
+              <button type="button" onClick={() => setQuickNfRgs(null)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 font-mono text-slate-700 dark:text-slate-200 max-h-20 overflow-y-auto">
+                RG: {quickNfRgs.join(', ')}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQuickNfMarked(true)}
+                  className={`p-2.5 rounded-lg border font-bold text-center transition ${
+                    quickNfMarked
+                      ? 'bg-emerald-600 text-white border-emerald-700'
+                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  Nota de Retorno Feita (Emitida)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQuickNfMarked(false)}
+                  className={`p-2.5 rounded-lg border font-bold text-center transition ${
+                    !quickNfMarked
+                      ? 'bg-amber-600 text-white border-amber-700'
+                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                  }`}
+                >
+                  Desmarcar (Pendente)
+                </button>
+              </div>
+
+              {quickNfMarked && (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block font-medium mb-1 text-slate-600 dark:text-slate-300">
+                      Número da NF (opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={quickNfNumber}
+                      onChange={(e) => setQuickNfNumber(e.target.value)}
+                      placeholder="Ex: 001234"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium mb-1 text-slate-600 dark:text-slate-300">
+                      Data Emissão
+                    </label>
+                    <input
+                      type="date"
+                      value={quickNfDate}
+                      onChange={(e) => setQuickNfDate(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setQuickNfRgs(null)}
+                className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={quickNfSaving}
+                className="px-4 py-2 text-xs font-semibold text-white rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60"
+              >
+                {quickNfSaving ? 'Salvando...' : 'Confirmar'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <BatchFiscalModal
         open={batchFiscalOpen}

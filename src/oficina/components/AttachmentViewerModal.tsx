@@ -1,37 +1,78 @@
 import React, { useEffect, useState } from 'react';
 import { AttachmentSlotKey } from '../types';
-import { getAttachmentFile } from '../utils/attachmentsDb';
-import { X, Download, ZoomIn, ZoomOut, RotateCw, FileText, AlertCircle } from 'lucide-react';
+import { getAttachmentFile, inferMimeTypeFromFileName } from '../utils/attachmentsDb';
+import {
+  canNativeShareFile,
+  copyImageBlobToClipboard,
+  isImageAttachment,
+  shareBlobWithSystem,
+} from '../utils/attachmentShare';
+import {
+  X,
+  Download,
+  ZoomIn,
+  ZoomOut,
+  RotateCw,
+  FileText,
+  AlertCircle,
+  Copy,
+  Check,
+  Share2,
+  Move,
+} from 'lucide-react';
 
 interface AttachmentViewerModalProps {
   isOpen: boolean;
   onClose: () => void;
   orderId: string;
+  rg?: string;
   slot: AttachmentSlotKey | null;
   fileName: string;
   mimeType: string;
+}
+
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      resolve(typeof reader.result === 'string' ? reader.result : '');
+    };
+    reader.onerror = () => reject(new Error('Falha ao ler imagem.'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   isOpen,
   onClose,
   orderId,
+  rg,
   slot,
   fileName,
   mimeType,
 }) => {
   const [objectUrl, setObjectUrl] = useState<string>('');
+  const [dataUrl, setDataUrl] = useState<string>('');
+  const [dragFile, setDragFile] = useState<File | null>(null);
+  const [loadedBlob, setLoadedBlob] = useState<Blob | null>(null);
   const [resolvedMime, setResolvedMime] = useState<string>(mimeType);
   const [resolvedName, setResolvedName] = useState<string>(fileName);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [copiedImg, setCopiedImg] = useState(false);
+  const [shareNote, setShareNote] = useState('');
 
   useEffect(() => {
     let activeUrl = '';
+    let cancelled = false;
+
     if (!isOpen || !orderId || !slot) {
       setObjectUrl('');
+      setDataUrl('');
+      setDragFile(null);
+      setLoadedBlob(null);
       return;
     }
 
@@ -39,39 +80,73 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     setError('');
     setZoom(1);
     setRotation(0);
+    setCopiedImg(false);
+    setShareNote('');
+    setDataUrl('');
+    setDragFile(null);
 
-    getAttachmentFile(orderId, slot)
-      .then(record => {
+    getAttachmentFile(orderId, slot, rg || '')
+      .then(async record => {
+        if (cancelled) return;
         if (!record) {
           setError('Arquivo não encontrado no armazenamento local.');
           setLoading(false);
           return;
         }
+        const finalName = record.fileName || fileName || 'anexo';
+        const safeMime = inferMimeTypeFromFileName(
+          finalName,
+          record.mimeType || mimeType || record.blob.type || 'application/octet-stream'
+        );
+
         activeUrl = URL.createObjectURL(record.blob);
         setObjectUrl(activeUrl);
-        setResolvedMime(record.mimeType || mimeType);
-        setResolvedName(record.fileName || fileName);
-        setLoading(false);
+        setLoadedBlob(record.blob);
+        setResolvedMime(safeMime);
+        setResolvedName(finalName);
+
+        try {
+          setDragFile(new File([record.blob], finalName, { type: safeMime }));
+        } catch {
+          setDragFile(null);
+        }
+
+        if (isImageAttachment(finalName, safeMime)) {
+          try {
+            const inlineUrl = await readBlobAsDataUrl(record.blob);
+            if (!cancelled && inlineUrl) {
+              setDataUrl(inlineUrl);
+            }
+          } catch {
+            // fallback para objectUrl caso FileReader falhe
+          }
+        }
+
+        if (!cancelled) {
+          setLoading(false);
+        }
       })
       .catch(() => {
-        setError('Erro ao carregar o anexo.');
-        setLoading(false);
+        if (!cancelled) {
+          setError('Erro ao carregar o anexo.');
+          setLoading(false);
+        }
       });
 
     return () => {
+      cancelled = true;
       if (activeUrl) {
         URL.revokeObjectURL(activeUrl);
       }
     };
-  }, [isOpen, orderId, slot, fileName, mimeType]);
+  }, [isOpen, orderId, rg, slot, fileName, mimeType]);
 
   if (!isOpen || !slot) return null;
 
   const isPdf =
     resolvedMime.toLowerCase().includes('pdf') || resolvedName.toLowerCase().endsWith('.pdf');
-  const isImage =
-    resolvedMime.toLowerCase().startsWith('image/') ||
-    /\.(png|jpe?g|webp|gif|bmp|svg)$/i.test(resolvedName);
+  const isImage = isImageAttachment(resolvedName, resolvedMime);
+  const canShare = canNativeShareFile(resolvedName, resolvedMime);
 
   const handleDownload = () => {
     if (!objectUrl) return;
@@ -83,13 +158,77 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     document.body.removeChild(link);
   };
 
+  const handleCopyImage = async () => {
+    if (!loadedBlob) return;
+    setShareNote('');
+    const result = await copyImageBlobToClipboard(loadedBlob, resolvedMime);
+    if (result === 'copied') {
+      setCopiedImg(true);
+      setShareNote('Imagem copiada! Cole com Ctrl+V em qualquer site.');
+      window.setTimeout(() => setCopiedImg(false), 3000);
+    } else {
+      setShareNote('Não foi possível copiar direto neste navegador — arraste a imagem ou use Baixar.');
+    }
+  };
+
+  const handleNativeShare = async () => {
+    if (!loadedBlob) return;
+    setShareNote('');
+    const result = await shareBlobWithSystem(loadedBlob, resolvedName, resolvedMime, resolvedName);
+    if (result === 'unsupported' || result === 'error') {
+      setShareNote('Compartilhamento nativo indisponível aqui — arraste a imagem ou use Baixar.');
+    }
+  };
+
+  const handleImageDragStart = (e: React.DragEvent<HTMLImageElement>) => {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    dt.effectAllowed = 'copy';
+
+    const safeMime = inferMimeTypeFromFileName(resolvedName, resolvedMime || 'image/jpeg');
+
+    // 1. Anexa o arquivo real (File) para campos de upload / dropzones de outros sites
+    if (dragFile && dt.items) {
+      try {
+        dt.items.add(dragFile);
+      } catch {
+        // segue para fallbacks
+      }
+    }
+
+    // 2. Suporte para arrastar diretamente para pastas / Área de Trabalho no Windows
+    if (objectUrl) {
+      try {
+        dt.setData('DownloadURL', `${safeMime}:${resolvedName}:${objectUrl}`);
+      } catch {
+        // ignora
+      }
+    }
+
+    // 3. Data URI (não bloqueada por CORS entre sites) para editores e campos web
+    const uriPayload = dataUrl || objectUrl;
+    if (uriPayload) {
+      try {
+        dt.setData('text/uri-list', uriPayload);
+      } catch {
+        // ignora
+      }
+      try {
+        const escapedAlt = resolvedName.replace(/"/g, '&quot;');
+        dt.setData('text/html', `<img src="${uriPayload}" alt="${escapedAlt}" />`);
+      } catch {
+        // ignora
+      }
+    }
+  };
+
   return (
     <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[70] flex items-center justify-center p-2 sm:p-4">
       <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl h-[92vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800">
         {/* Header */}
         <div
           style={{ backgroundColor: 'var(--tec-primary)' }}
-          className="text-white px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3"
+          className="text-white px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-2"
         >
           <div className="flex items-center space-x-2.5 min-w-0">
             <FileText className="w-5 h-5 text-amber-400 shrink-0" />
@@ -101,8 +240,8 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center space-x-1.5 shrink-0">
-            {isImage && objectUrl && (
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {isImage && (dataUrl || objectUrl) && (
               <>
                 <button
                   type="button"
@@ -129,7 +268,34 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
                 >
                   <RotateCw className="w-4 h-4" />
                 </button>
+                {loadedBlob && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyImage()}
+                    className={`px-3 py-2 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition ${
+                      copiedImg
+                        ? 'bg-emerald-500 text-white'
+                        : 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                    }`}
+                    title="Copiar imagem para colar em outros sites (Ctrl+V)"
+                  >
+                    {copiedImg ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                    <span>{copiedImg ? 'Copiada!' : 'Copiar Imagem'}</span>
+                  </button>
+                )}
               </>
+            )}
+
+            {loadedBlob && canShare && (
+              <button
+                type="button"
+                onClick={() => void handleNativeShare()}
+                className="px-3 py-2 bg-sky-600 hover:bg-sky-700 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition"
+                title="Compartilhar arquivo com outros aplicativos"
+              >
+                <Share2 className="w-4 h-4" />
+                <span className="hidden sm:inline">Compartilhar</span>
+              </button>
             )}
 
             {objectUrl && (
@@ -153,6 +319,21 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
           </div>
         </div>
 
+        {isImage && !loading && !error && (dataUrl || objectUrl) && (
+          <div className="bg-slate-800 border-b border-slate-700 text-amber-100 text-xs font-semibold px-4 py-2 flex items-center justify-center gap-2 shrink-0 text-center">
+            <Move className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>
+              Arraste a foto abaixo direto para outro site, aba ou pasta do PC — ou clique em <strong>Copiar Imagem</strong> e use <strong>Ctrl+V</strong>.
+            </span>
+          </div>
+        )}
+
+        {shareNote && (
+          <div className="bg-emerald-600 text-white text-xs font-bold px-4 py-2 text-center shrink-0">
+            {shareNote}
+          </div>
+        )}
+
         {/* Viewer Body */}
         <div className="flex-1 bg-slate-900/95 overflow-auto flex items-center justify-center p-4">
           {loading ? (
@@ -168,16 +349,19 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
               title={resolvedName}
               className="w-full h-full rounded-xl bg-white border-0"
             />
-          ) : isImage && objectUrl ? (
+          ) : isImage && (dataUrl || objectUrl) ? (
             <div className="flex items-center justify-center min-h-full min-w-full">
               <img
-                src={objectUrl}
+                src={dataUrl || objectUrl}
                 alt={resolvedName}
+                draggable
+                onDragStart={handleImageDragStart}
                 style={{
                   transform: `scale(${zoom}) rotate(${rotation}deg)`,
                   transition: 'transform 0.15s ease',
                 }}
-                className="max-w-full max-h-[80vh] object-contain rounded-lg shadow-2xl"
+                className="max-w-full max-h-[76vh] object-contain rounded-lg shadow-2xl cursor-grab active:cursor-grabbing select-none"
+                title="Arraste esta imagem para outro site ou pasta"
               />
             </div>
           ) : objectUrl ? (

@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ServiceOrder } from '../types';
+import { ServiceOrder, getOrderUnifiedStatus } from '../types';
 import {
   printPrintableElement,
   downloadPrintableHtmlFile,
@@ -161,13 +161,12 @@ export const PrintOrdersModal: React.FC<PrintOrdersModalProps> = ({
                   <th className="border border-slate-300 p-1.5">Data</th>
                   <th className="border border-slate-300 p-1.5">Finaliz.</th>
                   <th className="border border-slate-300 p-1.5">CDD</th>
-                  <th className="border border-slate-300 p-1.5">OS Orç.</th>
-                  <th className="border border-slate-300 p-1.5">OS Reproc.</th>
+                  <th className="border border-slate-300 p-1.5">OS Orç. / Encerrada</th>
+                  <th className="border border-slate-300 p-1.5">OS Reproc. / Encerrada</th>
                   <th className="border border-slate-300 p-1.5">RG</th>
                   <th className="border border-slate-300 p-1.5">Logo / Modelo</th>
                   <th className="border border-slate-300 p-1.5">Parecer</th>
-                  <th className="border border-slate-300 p-1.5">Status OS</th>
-                  <th className="border border-slate-300 p-1.5">Situação</th>
+                  <th className="border border-slate-300 p-1.5">Situação / Status</th>
                   <th className="border border-slate-300 p-1.5">Peças / Obs</th>
                 </tr>
               </thead>
@@ -177,15 +176,28 @@ export const PrintOrdersModal: React.FC<PrintOrdersModalProps> = ({
                     <td className="border border-slate-300 p-1.5">{o.dataAvaliacao || '-'}</td>
                     <td className="border border-slate-300 p-1.5">{o.dataFinalizacao || '-'}</td>
                     <td className="border border-slate-300 p-1.5 font-semibold">{o.cdd || '-'}</td>
-                    <td className="border border-slate-300 p-1.5 font-mono font-bold">{o.osOrcamento || '-'}</td>
-                    <td className="border border-slate-300 p-1.5 font-mono font-bold">{o.osReprocesso || '-'}</td>
+                    <td className="border border-slate-300 p-1.5 font-mono">
+                      <div className="font-bold">{o.osOrcamento || '-'}</div>
+                      {(o.osOrcamento || o.encerradoColdOrcamento) && (
+                        <div className={`text-[9px] font-sans font-bold ${o.encerradoColdOrcamento ? 'text-emerald-700' : 'text-amber-700'}`}>
+                          {o.encerradoColdOrcamento ? '[X] Encerrada' : '[ ] Em aberto'}
+                        </div>
+                      )}
+                    </td>
+                    <td className="border border-slate-300 p-1.5 font-mono">
+                      <div className="font-bold">{o.osReprocesso || '-'}</div>
+                      {(o.osReprocesso || o.encerradoColdReprocesso) && (
+                        <div className={`text-[9px] font-sans font-bold ${o.encerradoColdReprocesso ? 'text-emerald-700' : 'text-indigo-700'}`}>
+                          {o.encerradoColdReprocesso ? '[X] Encerrada' : '[ ] Em aberto'}
+                        </div>
+                      )}
+                    </td>
                     <td className="border border-slate-300 p-1.5 font-mono">{o.rg || '-'}</td>
                     <td className="border border-slate-300 p-1.5">
                       <strong>{o.marca || '-'}</strong> {o.modelo ? `(${o.modelo})` : ''}
                     </td>
                     <td className="border border-slate-300 p-1.5">{o.parecerTecnico || '-'}</td>
-                    <td className="border border-slate-300 p-1.5">{o.statusOS || '-'}</td>
-                    <td className="border border-slate-300 p-1.5">{o.situacaoAtual || '-'}</td>
+                    <td className="border border-slate-300 p-1.5 font-semibold">{getOrderUnifiedStatus(o)}</td>
                     <td className="border border-slate-300 p-1.5">
                       {[o.resumoPecas, o.observacoes].filter(Boolean).join(' | ') || '-'}
                     </td>
@@ -200,11 +212,26 @@ export const PrintOrdersModal: React.FC<PrintOrdersModalProps> = ({
                   key={o.id}
                   className="border border-slate-300 rounded-xl p-3.5 text-xs space-y-2 break-inside-avoid"
                 >
-                  <div className="flex items-center justify-between border-b border-slate-200 pb-1.5">
-                    <span className="font-mono font-black text-sm">
-                      OS Orç: {o.osOrcamento || '-'} {o.osReprocesso ? `• Reproc: ${o.osReprocesso}` : ''}
-                    </span>
-                    <span className="font-bold px-2 py-0.5 bg-slate-100 rounded">{o.cdd}</span>
+                  <div className="flex items-center justify-between border-b border-slate-200 pb-1.5 gap-2">
+                    <div className="font-mono font-black text-sm space-y-0.5">
+                      <div>
+                        OS Orç: {o.osOrcamento || '-'}{' '}
+                        {(o.osOrcamento || o.encerradoColdOrcamento) && (
+                          <span className="text-[11px] font-sans font-bold">
+                            ({o.encerradoColdOrcamento ? 'Encerrada' : 'Em aberto'})
+                          </span>
+                        )}
+                      </div>
+                      {(o.osReprocesso || o.encerradoColdReprocesso) && (
+                        <div>
+                          OS Reproc: {o.osReprocesso || '-'}{' '}
+                          <span className="text-[11px] font-sans font-bold">
+                            ({o.encerradoColdReprocesso ? 'Encerrada' : 'Em aberto'})
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                    <span className="font-bold px-2 py-0.5 bg-slate-100 rounded shrink-0">{o.cdd}</span>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
                     <div><strong>RG:</strong> {o.rg || '-'}</div>
@@ -213,8 +240,7 @@ export const PrintOrdersModal: React.FC<PrintOrdersModalProps> = ({
                     <div><strong>Modelo:</strong> {o.modelo || '-'}</div>
                     <div><strong>Parecer:</strong> {o.parecerTecnico || '-'}</div>
                     <div><strong>Checklist:</strong> {o.statusChecklist || '-'}</div>
-                    <div><strong>Status OS:</strong> {o.statusOS || '-'}</div>
-                    <div><strong>Situação:</strong> {o.situacaoAtual || '-'}</div>
+                    <div className="col-span-2"><strong>Situação / Status:</strong> {getOrderUnifiedStatus(o)}</div>
                   </div>
                   {(o.resumoPecas || o.observacoes) && (
                     <div className="pt-1.5 border-t border-slate-100">

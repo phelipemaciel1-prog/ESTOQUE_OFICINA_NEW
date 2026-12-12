@@ -274,12 +274,18 @@ export async function generateFilledAmbevChecklistPdf({
   const patrimonioText = String(perOrder.patrimonio ?? stockEquipment?.patrimonio ?? '').trim();
   const modeloText = String(order.modelo || stockEquipment?.modelo || '').trim();
   const rgText = String(order.rg || stockEquipment?.rg || '').trim();
-  const fabricanteText = String(perOrder.fabricante ?? pdfCfg.fabricanteDefault ?? '').trim();
+  const fabricanteText = String(
+    (perOrder.fabricante || '').trim() || (pdfCfg.fabricanteDefault || '').trim()
+  ).trim();
   const logomarcaText = String(order.marca || stockEquipment?.logomarca || '').trim();
-  const tipoPortaText = String(perOrder.tipoPorta ?? pdfCfg.tipoPortaDefault ?? '').trim();
+  const tipoPortaText = String(
+    (perOrder.tipoPorta || '').trim() || (pdfCfg.tipoPortaDefault || '').trim()
+  ).trim();
   const voltagemText = String(perOrder.voltagem ?? stockEquipment?.voltagem ?? '').trim();
   const staOficinaText = String(
-    perOrder.staOficina ?? pdfCfg.staOficinaDefault ?? stockEquipment?.sta ?? ''
+    (perOrder.staOficina || '').trim() ||
+      (pdfCfg.staOficinaDefault || '').trim() ||
+      (stockEquipment?.sta || '').trim()
   ).trim();
 
   // Unidade responsável pelo equipamento
@@ -541,7 +547,11 @@ export async function generateFilledAmbevChecklistPdf({
   }
 
   const techName = String(
-    perOrder.tecnicoAvaliador ?? order.tecnicoResponsavel ?? pdfCfg.tecnicoAvaliadorDefault ?? ''
+    (perOrder.tecnicoAvaliador || '').trim() ||
+      (order.tecnicoResponsavel || '').trim() ||
+      (order.avaliadoPor || '').trim() ||
+      (order.lastTouchedBy || '').trim() ||
+      (pdfCfg.tecnicoAvaliadorDefault || '').trim()
   ).trim();
   if (techName) {
     fitAndDrawText(page, fontBold, techName, {

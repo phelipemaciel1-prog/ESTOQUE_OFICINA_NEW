@@ -388,6 +388,7 @@ def list_equipments(
     tagFilter: str = "TODOS",
     scrapOnly: str = "0",
     pendingFiscalOnly: str = "0",
+    nfRetornoFilter: str = "TODOS",
     sort: str = "rg",
     dir: str = "asc",
     all: str = "0",
@@ -436,6 +437,15 @@ def list_equipments(
     if pendingFiscalOnly in ("1", "true"):
         where.append(
             "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
+        )
+    nf_ret_norm = nfRetornoFilter.strip().upper()
+    if nf_ret_norm == "EMITIDA":
+        where.append(
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Emitida', 'Conferida', 'Documento anexado'))"
+        )
+    elif nf_ret_norm == "PENDENTE":
+        where.append(
+            "(COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica'))"
         )
 
     where_sql = " AND ".join(where)
@@ -505,6 +515,14 @@ def list_equipments(
     if pendingFiscalOnly in ("1", "true"):
         non_status_where.append(
             "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
+        )
+    if nf_ret_norm == "EMITIDA":
+        non_status_where.append(
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Emitida', 'Conferida', 'Documento anexado'))"
+        )
+    elif nf_ret_norm == "PENDENTE":
+        non_status_where.append(
+            "(COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica'))"
         )
 
     non_status_sql = " AND ".join(non_status_where)
@@ -1015,6 +1033,72 @@ async def batch_fiscal(
     conn.close()
     await ws_manager.broadcast("fiscal", "batch_create", nf_num or nf_t, user["full_name"])
     return {"ok": True, "count": len(rg_list)}
+
+
+@app.post("/api/equipments/quick-nf-retorno")
+async def quick_nf_retorno(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_fiscal"])),
+):
+    raw_rgs = payload.get("rgs")
+    rg_list = [str(r or "").strip() for r in raw_rgs if str(r or "").strip()] if isinstance(raw_rgs, list) else []
+    if not rg_list:
+        raise HTTPException(status_code=400, detail="Nenhum equipamento informado.")
+
+    marked = payload.get("marked") is not False
+    nf_number = str(payload.get("nf_number") or "").strip()
+    issue_date = str(payload.get("issue_date") or "").strip()
+    notes = str(payload.get("notes") or "").strip()
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+
+    for rg in rg_list:
+        existing = conn.execute(
+            "SELECT id, nf_number, issue_date, notes FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
+            (rg,),
+        ).fetchone()
+        if marked:
+            final_num = nf_number or str((existing["nf_number"] if existing else "") or "").strip()
+            final_date = issue_date or str((existing["issue_date"] if existing else "") or "").strip() or now[:10]
+            final_notes = notes or str((existing["notes"] if existing else "") or "").strip()
+            if existing:
+                conn.execute(
+                    "UPDATE fiscal_records SET status = ?, nf_number = ?, issue_date = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Emitida", final_num, final_date, final_notes, user["full_name"], now, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, '', ?, 'Emitida', ?, NULL, NULL, ?, ?, ?)",
+                    (rg, final_num, final_date, final_notes, user["full_name"], now, now),
+                )
+            conn.execute(
+                "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
+                (rg, f"Nota de Retorno marcada como Emitida{f' (NF {final_num})' if final_num else ''}", json.dumps({"marked": True, "nf_number": final_num, "issue_date": final_date}), user["id"], user["full_name"], now),
+            )
+        else:
+            if existing:
+                conn.execute(
+                    "UPDATE fiscal_records SET status = ?, nf_number = ?, issue_date = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Pendente", str(existing["nf_number"] or ""), str(existing["issue_date"] or ""), notes or str(existing["notes"] or ""), user["full_name"], now, existing["id"]),
+                )
+            conn.execute(
+                "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
+                (rg, "Marcação de Nota de Retorno removida (Pendente)", json.dumps({"marked": False}), user["id"], user["full_name"], now),
+            )
+
+    record_audit_log(
+        conn,
+        "ESTOQUE",
+        "NF_RETORNO_MARCADA" if marked else "NF_RETORNO_DESMARCADA",
+        f"Nota de Retorno {'marcada' if marked else 'desmarcada'} para {len(rg_list)} equipamento(s)" + (f" (NF {nf_number})" if nf_number else ""),
+        user["full_name"],
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("fiscal", "quick_retorno", rg_list[0], user["full_name"])
+    await ws_manager.broadcast("equipments", "quick_retorno", rg_list[0], user["full_name"])
+    return {"ok": True, "count": len(rg_list), "marked": marked}
 
 
 @app.put("/api/fiscal/{fid}")
@@ -3704,11 +3788,13 @@ async def technician_update_order(
                 break
     if idx < 0 and target_norm:
         for i, o in enumerate(orders):
-            if (
-                normalize_rg_for_lookup(str(o.get("rg") or "")) == target_norm
-                and "CONCLU" not in str(o.get("statusOS") or "").upper()
-                and not o.get("dataConclusao")
-            ):
+            if normalize_rg_for_lookup(str(o.get("rg") or "")) != target_norm:
+                continue
+            if isinstance(o.get("concluidoManual"), bool):
+                if not o.get("concluidoManual"):
+                    idx = i
+                    break
+            elif "CONCLU" not in str(o.get("statusOS") or "").upper() and not o.get("dataConclusao"):
                 idx = i
                 break
 
@@ -3735,11 +3821,13 @@ async def technician_update_order(
             "statusOS": "EM ANDAMENTO",
             "valor": 0,
             "tecnico": user["full_name"],
+            "tecnicoResponsavel": user["full_name"],
             "recapOrcado": "",
             "statusChecklist": "PENDENTE",
             "encerradoColdOrcamento": False,
             "encerradoColdReprocesso": False,
-            "checklistTecnico": {"evaporador": False, "condensador": False, "borrachas": False, "iluminacao": False, "degelo": False},
+            "concluidoManual": False,
+            "checklistTecnico": [],
             "parecerTecnico": "",
             "observacoes": "",
             "pecasSelecionadas": [],
@@ -3754,6 +3842,9 @@ async def technician_update_order(
         "parecerTecnico", "pecasSelecionadas", "pecasQuantidades", "pecasObservacoesMapa",
         "resumoPecas", "pecasObservacao", "observacoes", "temperaturaFinal",
         "checklistTecnico", "statusChecklist", "checklistPdfData", "anexos",
+        "tecnicoResponsavel", "avaliado", "avaliadoPor", "avaliadoEm",
+        "avaliadoPorPerfil", "avaliadoResumo",
+        "enviadoMetalfrio", "enviadoMetalfrioEm", "enviadoMetalfrioPor",
         "lastTouchedBy", "lastTouchedAt", "lastTouchedSummary",
     )
     for k in allowed_tech_fields:
@@ -3763,12 +3854,22 @@ async def technician_update_order(
             updated_order[k] = patch[k]
     if not isinstance(updated_order.get("anexos"), list):
         updated_order["anexos"] = []
-    if not updated_order.get("tecnico"):
-        updated_order["tecnico"] = user["full_name"]
-    updated_order["lastTouchedBy"] = str(patch.get("lastTouchedBy") or user["full_name"])
-    updated_order["lastTouchedAt"] = str(patch.get("lastTouchedAt") or now)
-    if summary_text:
-        updated_order["lastTouchedSummary"] = summary_text
+
+    can_evaluate = str(user.get("role") or "").strip().upper() in ("TECNICO", "ADMINISTRADOR", "SUPERVISOR")
+    if can_evaluate and patch.get("avaliado") is not False:
+        updated_order["avaliado"] = True
+        updated_order["avaliadoPor"] = str(patch.get("avaliadoPor") or user["full_name"])
+        updated_order["avaliadoEm"] = str(patch.get("avaliadoEm") or now)
+        updated_order["avaliadoPorPerfil"] = str(patch.get("avaliadoPorPerfil") or user["role"])
+        updated_order["avaliadoResumo"] = str(patch.get("avaliadoResumo") or summary_text or updated_order.get("lastTouchedSummary") or "")
+        updated_order["tecnicoResponsavel"] = str(patch.get("tecnicoResponsavel") or updated_order.get("tecnicoResponsavel") or user["full_name"])
+        updated_order["tecnico"] = str(updated_order.get("tecnico") or updated_order.get("tecnicoResponsavel") or user["full_name"])
+        updated_order["lastTouchedBy"] = str(patch.get("lastTouchedBy") or user["full_name"])
+        updated_order["lastTouchedAt"] = str(patch.get("lastTouchedAt") or now)
+        if summary_text:
+            updated_order["lastTouchedSummary"] = summary_text
+    elif not can_evaluate:
+        updated_order["avaliado"] = bool(orders[idx].get("avaliado")) if idx >= 0 else False
 
     hist_entry = payload.get("historyEntry")
     if isinstance(hist_entry, dict):

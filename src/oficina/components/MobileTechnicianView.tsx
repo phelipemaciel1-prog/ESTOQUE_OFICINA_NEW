@@ -45,11 +45,14 @@ import {
   AppConfig,
   AttachmentSlotKey,
   CHECKLIST_PARTS,
+  DOOR_TYPES,
   OrderAttachmentMeta,
   ServiceOrder,
   SucataMotivo,
+  canRoleEvaluateOrder,
   formatPartsSummaryWithQuantities,
   getNowTimestampPtBr,
+  getOrderEvaluatorName,
   getTodayFormatted,
   hasOrderBeenTouched,
   isChecklistDone,
@@ -322,11 +325,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       .map((c) => ({ name: c.name, color: c.color }));
     if (fromCat.length > 0) return fromCat;
     return (config.pareceres || [
-      'AGUARDANDO DIAGNÓSTICO',
-      'REPARO CONCLUÍDO',
-      'AGUARDANDO PEÇAS',
-      'TESTE FINALIZADO (OK)',
-      'CONDENADO / SUCATA',
+      'AGUARDANDO AVALIAÇÃO',
+      'HIGIENIZAÇÃO',
+      'TROCA DE PEÇA',
+      'PINTURA',
+      'REFRIGERAÇÃO / GÁS',
+      'SUCATA',
     ]).map((name) => ({ name, color: '#3B82F6' }));
   }, [catalogs, config.pareceres]);
 
@@ -336,11 +340,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       .map((c) => ({ name: c.name, color: c.color }));
     if (fromCat.length > 0) return fromCat;
     return (config.situacoes || [
-      'EM ABERTO',
+      'PENDENTE',
+      'ABRIR OS ORÇAMENTO',
+      'ABRIR OS REPROCESSO',
+      'NÃO INTEGROU',
       'EM ANDAMENTO',
-      'AGUARDANDO PEÇA',
-      'PRONTO PARA RETIRADA',
-      'CONCLUIDO',
+      'ENCERRADO',
+      'CANCELADO',
     ]).map((name) => ({ name, color: '#10B981' }));
   }, [catalogs, config.situacoes]);
 
@@ -473,8 +479,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         updatedAt: o.dataAvaliacao || '',
         checklistDone: isChecklistDone(o) || oficinaAnexos.some((a) => a.slot === 'CHECKLIST'),
         touched: hasOrderBeenTouched(o),
-        lastTouchedBy: o.lastTouchedBy,
-        lastTouchedAt: o.lastTouchedAt,
+        lastTouchedBy: getOrderEvaluatorName(o),
+        lastTouchedAt: o.avaliadoEm || o.lastTouchedAt,
         pecasCount: (o.pecasSelecionadas || []).length,
         resumoPecas: o.resumoPecas || '',
         sucataMotivos: Array.isArray(o.checklistPdfData?.sucataMotivos)
@@ -484,7 +490,6 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
 
     for (const eq of stockMaintWithoutOs) {
-      const hasComment = Boolean((eq.tag_comment || '').trim());
       const oficinaAnexos = resolveOficinaAttachments(undefined, eq.rg, []);
       const stockAnexos = resolveStockAttachments(eq.rg);
       list.push({
@@ -505,7 +510,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         attachmentsCount: oficinaAnexos.length + stockAnexos.length,
         updatedAt: eq.updated_at || eq.data_estoque || '',
         checklistDone: oficinaAnexos.some((a) => a.slot === 'CHECKLIST'),
-        touched: hasComment,
+        touched: false,
         pecasCount: 0,
         resumoPecas: '',
         sucataMotivos: [],
@@ -579,6 +584,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         anexos: item.oficinaAnexos.map(({ sourceOrderId: _s, slotShortLabel: _l, ...meta }) => meta),
         pecasSelecionadas: [...(item.order.pecasSelecionadas || [])],
         pecasQuantidades: { ...(item.order.pecasQuantidades || {}) },
+        checklistPdfData: { ...(item.order.checklistPdfData || {}) },
       });
       setOriginalOs(item.order.osOrcamento || '');
       setSelectedItem({ order: item.order });
@@ -592,16 +598,22 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         parecerTecnico: item.stockEq.tag_comment || '',
         statusChecklist: 'PENDENTE',
         osReprocesso: '',
-        statusOS: 'ABERTA / ENTRADA',
+        statusOS: 'PENDENTE',
         pecasObservacao: '',
         pecasSelecionadas: [],
         pecasQuantidades: {},
         resumoPecas: '',
-        situacaoAtual: 'EM ABERTO',
+        situacaoAtual: 'PENDENTE',
         anexos: item.oficinaAnexos.map(({ sourceOrderId: _s, slotShortLabel: _l, ...meta }) => meta),
         tecnicoResponsavel: user.full_name,
         checklistTecnico: [],
         temperaturaFinal: '',
+        avaliado: false,
+        concluidoManual: false,
+        checklistPdfData: {
+          fabricante: config.checklistPdfConfig?.fabricanteDefault || '',
+          tipoPorta: config.checklistPdfConfig?.tipoPortaDefault || '',
+        },
         historico: [{ at: getNowTimestampPtBr(), action: `Atendido no celular por ${user.full_name}` }],
         estoqueBaixado: [],
       };
@@ -917,9 +929,18 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       const isSucataFlag =
         normalizedParts.includes('SUCATA (NÃO ENVIA PEÇA)') || sucataMotivos.length > 0;
 
+      const evaluatorAllowed = canRoleEvaluateOrder(user.role);
+      const evaluatorName =
+        (formData.tecnicoResponsavel || '').trim() || user.full_name;
       const touchParts = [
         formData.parecerTecnico ? `Parecer: ${formData.parecerTecnico}` : '',
         normalizedParts.length > 0 ? `${normalizedParts.length} peça(s)` : '',
+        formData.checklistPdfData?.tipoPorta
+          ? `Porta: ${formData.checklistPdfData.tipoPorta}`
+          : '',
+        formData.checklistPdfData?.fabricante
+          ? `Fab: ${formData.checklistPdfData.fabricante}`
+          : '',
         isSucataFlag
           ? `Sucata${sucataMotivos.length > 0 ? ` (${sucataMotivos.join(', ')})` : ''}`
           : '',
@@ -931,19 +952,36 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       let updatedOrder: ServiceOrder = {
         ...formData,
         osOrcamento: isRestrictedTech ? originalOs : formData.osOrcamento,
-        tecnicoResponsavel: formData.tecnicoResponsavel || user.full_name,
+        tecnicoResponsavel: evaluatorName,
         pecasSelecionadas: normalizedParts,
         pecasQuantidades: normalizedQty,
         resumoPecas: formattedParts,
-        lastTouchedBy: user.full_name,
-        lastTouchedAt: nowStamp,
-        lastTouchedSummary: touchSummary,
+        checklistPdfData: {
+          ...(formData.checklistPdfData || {}),
+          tecnicoAvaliador:
+            (formData.checklistPdfData?.tecnicoAvaliador || '').trim() || evaluatorName,
+        },
+        ...(evaluatorAllowed
+          ? {
+              avaliado: true,
+              avaliadoPor: user.full_name,
+              avaliadoEm: nowStamp,
+              avaliadoPorPerfil: user.role,
+              avaliadoResumo: touchSummary,
+              lastTouchedBy: user.full_name,
+              lastTouchedAt: nowStamp,
+              lastTouchedSummary: touchSummary,
+            }
+          : {}),
       };
 
       if (forceConclude && !isRestrictedTech) {
-        updatedOrder.situacaoAtual = 'CONCLUIDO';
-        updatedOrder.statusOS = 'OK';
+        updatedOrder.situacaoAtual = 'ENCERRADO';
+        updatedOrder.statusOS = 'ENCERRADO';
         updatedOrder.dataFinalizacao = updatedOrder.dataFinalizacao || getTodayFormatted();
+        updatedOrder.concluidoManual = true;
+        updatedOrder.concluidoEm = nowStamp;
+        updatedOrder.concluidoPor = user.full_name;
       }
 
       if (!isRestrictedTech && currentOs && currentOs !== originalOs) {
@@ -968,7 +1006,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       const historyEntry = {
         at: nowStamp,
-        action: forceConclude && !isRestrictedTech ? `Concluída por ${user.full_name}` : `Atualizada por ${user.full_name}`,
+        action: forceConclude && !isRestrictedTech ? `Concluída por ${user.full_name}` : `Avaliada por ${user.full_name}`,
         detail: `${touchSummary}${!isRestrictedTech && updatedOrder.situacaoAtual ? ` | Situação: ${updatedOrder.situacaoAtual}` : ''}`,
       };
 
@@ -988,11 +1026,18 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           pecasObservacao: updatedOrder.pecasObservacao,
           resumoPecas: updatedOrder.resumoPecas,
           checklistTecnico: updatedOrder.checklistTecnico,
+          checklistPdfData: updatedOrder.checklistPdfData,
           anexos: updatedOrder.anexos,
           situacaoAtual: updatedOrder.situacaoAtual,
           statusOS: updatedOrder.statusOS,
           dataFinalizacao: updatedOrder.dataFinalizacao,
           tecnicoResponsavel: updatedOrder.tecnicoResponsavel,
+          avaliado: updatedOrder.avaliado,
+          avaliadoPor: updatedOrder.avaliadoPor,
+          avaliadoEm: updatedOrder.avaliadoEm,
+          avaliadoPorPerfil: updatedOrder.avaliadoPorPerfil,
+          avaliadoResumo: updatedOrder.avaliadoResumo,
+          concluidoManual: updatedOrder.concluidoManual,
           lastTouchedBy: updatedOrder.lastTouchedBy,
           lastTouchedAt: updatedOrder.lastTouchedAt,
           lastTouchedSummary: updatedOrder.lastTouchedSummary,
@@ -1272,6 +1317,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     AVALIADO{item.lastTouchedBy ? ` · ${item.lastTouchedBy}` : ''}
                   </span>
                 )}
+                {(item.order?.checklistPdfData?.tipoPorta || item.order?.checklistPdfData?.fabricante) && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold">
+                    {[
+                      item.order?.checklistPdfData?.tipoPorta ? `Porta: ${item.order.checklistPdfData.tipoPorta}` : '',
+                      item.order?.checklistPdfData?.fabricante ? `Fab: ${item.order.checklistPdfData.fabricante}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                )}
                 {item.pecasCount > 0 && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-bold">
                     <Package className="w-3 h-3" />
@@ -1370,10 +1425,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <ClipboardCheck className="w-3.5 h-3.5" />
                     {isChecklistDone(formData) ? 'CHECKLIST FEITO' : 'Checklist Pendente'}
                   </span>
-                  {formData.lastTouchedBy && (
+                  {hasOrderBeenTouched(formData) && getOrderEvaluatorName(formData) && (
                     <span className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
-                      Avaliado por {formData.lastTouchedBy}
-                      {formData.lastTouchedAt ? ` (${formData.lastTouchedAt})` : ''}
+                      Avaliado por {getOrderEvaluatorName(formData)}
+                      {(formData.avaliadoEm || formData.lastTouchedAt)
+                        ? ` (${formData.avaliadoEm || formData.lastTouchedAt})`
+                        : ''}
                     </span>
                   )}
                 </div>
@@ -1469,6 +1526,110 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     </div>
                   </div>
                 )}
+              </div>
+
+              {/* Tipo de Porta & Fabricante (Preenche automático no PDF do Checklist) */}
+              <div className="p-3 rounded-xl border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold uppercase text-indigo-900 dark:text-indigo-200 text-[11px]">
+                    Dados do Gabinete (Preenche no PDF do Checklist)
+                  </span>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 uppercase mb-1 text-[11px]">
+                    Tipo de Porta
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DOOR_TYPES.map((tipo) => {
+                      const active =
+                        (formData.checklistPdfData?.tipoPorta || '').trim().toUpperCase() === tipo;
+                      return (
+                        <button
+                          key={tipo}
+                          type="button"
+                          onClick={() =>
+                            setFormData((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    checklistPdfData: {
+                                      ...(prev.checklistPdfData || {}),
+                                      tipoPorta: active ? '' : tipo,
+                                    },
+                                  }
+                                : prev
+                            )
+                          }
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold border transition ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-indigo-400'
+                          }`}
+                        >
+                          {tipo}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 uppercase mb-1 text-[11px]">
+                    Fabricante (Digite ou escolha)
+                  </label>
+                  <input
+                    type="text"
+                    value={formData.checklistPdfData?.fabricante || ''}
+                    onChange={(e) =>
+                      setFormData((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              checklistPdfData: {
+                                ...(prev.checklistPdfData || {}),
+                                fabricante: e.target.value.toUpperCase(),
+                              },
+                            }
+                          : prev
+                      )
+                    }
+                    placeholder="Ex: METALFRIO, IMBERA, GELOPAR, FRICON..."
+                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold uppercase"
+                  />
+                  <div className="flex flex-wrap gap-1 mt-1.5">
+                    {['METALFRIO', 'IMBERA', 'GELOPAR', 'FRICON', 'HUSSMANN'].map((fab) => {
+                      const active =
+                        (formData.checklistPdfData?.fabricante || '').trim().toUpperCase() === fab;
+                      return (
+                        <button
+                          key={fab}
+                          type="button"
+                          onClick={() =>
+                            setFormData((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    checklistPdfData: {
+                                      ...(prev.checklistPdfData || {}),
+                                      fabricante: active ? '' : fab,
+                                    },
+                                  }
+                                : prev
+                            )
+                          }
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold border transition ${
+                            active
+                              ? 'bg-indigo-600 text-white border-indigo-700'
+                              : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          {fab}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
 
               {/* Peças da Oficina (Checklist Ambev / Estoque) com Quantidade */}

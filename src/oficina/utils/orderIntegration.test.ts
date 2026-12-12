@@ -119,7 +119,7 @@ test('previews conflicts and preserves the full source record while filling empt
   assert.equal(merged.osReprocesso, 'RP-4');
   assert.equal(merged.observacoes, 'Observação da origem');
   assert.deepEqual(merged.pecasSelecionadas, ['Compressor']);
-  assert.deepEqual(merged.anexos, existing.anexos);
+  assert.deepEqual(merged.anexos, source.anexos);
   assert.deepEqual(merged.integratedSources, [source]);
   assert.deepEqual(merged.integratedSources?.[0].historico, source.historico);
   assert.deepEqual(merged.integratedSources?.[0].anexos, source.anexos);

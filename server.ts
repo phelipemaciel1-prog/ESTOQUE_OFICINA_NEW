@@ -491,6 +491,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
   const tagFilter = String(req.query.tagFilter || '').trim();
   const scrapOnly = req.query.scrapOnly === '1' || req.query.scrapOnly === 'true';
   const pendingFiscalOnly = req.query.pendingFiscalOnly === '1' || req.query.pendingFiscalOnly === 'true';
+  const nfRetornoFilter = String(req.query.nfRetornoFilter || 'TODOS').trim().toUpperCase();
   const sortRaw = String(req.query.sort || 'rg');
   const sort = ALLOWED_SORT_COLUMNS.has(sortRaw) ? sortRaw : 'rg';
   const dir = String(req.query.dir || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
@@ -555,6 +556,17 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
         SELECT 1 FROM fiscal_records fr2
         WHERE fr2.equipment_rg = e.rg AND fr2.nf_type = 'ARMAZENAGEM' AND fr2.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Não se aplica')
       )
+    )`);
+  }
+  if (nfRetornoFilter === 'EMITIDA') {
+    whereParts.push(`(
+      (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
+      IN ('Emitida', 'Conferida', 'Documento anexado')
+    )`);
+  } else if (nfRetornoFilter === 'PENDENTE') {
+    whereParts.push(`(
+      COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente')
+      NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica')
     )`);
   }
 
@@ -664,6 +676,17 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
         SELECT 1 FROM fiscal_records fr2
         WHERE fr2.equipment_rg = e.rg AND fr2.nf_type = 'ARMAZENAGEM' AND fr2.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Não se aplica')
       )
+    )`);
+  }
+  if (nfRetornoFilter === 'EMITIDA') {
+    nonStatusWhereParts.push(`(
+      (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
+      IN ('Emitida', 'Conferida', 'Documento anexado')
+    )`);
+  } else if (nfRetornoFilter === 'PENDENTE') {
+    nonStatusWhereParts.push(`(
+      COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente')
+      NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica')
     )`);
   }
   const nonStatusSql = nonStatusWhereParts.join(' AND ');
@@ -1628,6 +1651,113 @@ app.post(
     tx();
     broadcastSync('fiscal', 'batch_create', nfNumber || nfType, req.user!.full_name);
     res.status(201).json({ ok: true, count: rgs.length });
+  }
+);
+
+app.post(
+  '/api/equipments/quick-nf-retorno',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'manage_fiscal']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      rgs?: unknown;
+      marked?: boolean;
+      nf_number?: string;
+      issue_date?: string;
+      notes?: string;
+    };
+    const rgs = Array.isArray(body.rgs)
+      ? body.rgs.map((r) => String(r || '').trim()).filter(Boolean)
+      : [];
+    if (rgs.length === 0) {
+      res.status(400).json({ error: 'Nenhum equipamento informado.' });
+      return;
+    }
+
+    const marked = body.marked !== false;
+    const nfNumber = String(body.nf_number || '').trim();
+    const issueDate = String(body.issue_date || '').trim();
+    const notes = String(body.notes || '').trim();
+    const db = getDb();
+    const now = new Date().toISOString();
+
+    const tx = db.transaction(() => {
+      const findLatest = db.prepare(
+        "SELECT id, nf_number, issue_date, notes FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
+      );
+      const updateFiscal = db.prepare(
+        'UPDATE fiscal_records SET status = ?, nf_number = ?, issue_date = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?'
+      );
+      const insertFiscal = db.prepare(`
+        INSERT INTO fiscal_records (
+          equipment_rg, nf_type, nf_number, access_key, issue_date, status, notes,
+          pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
+        ) VALUES (?, 'RETORNO', ?, '', ?, ?, ?, NULL, NULL, ?, ?, ?)
+      `);
+      const insertLog = db.prepare(`
+        INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+        VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)
+      `);
+
+      for (const rg of rgs) {
+        const existing = findLatest.get(rg) as
+          | { id: number; nf_number?: string; issue_date?: string; notes?: string }
+          | undefined;
+        if (marked) {
+          const finalNum = nfNumber || String(existing?.nf_number || '').trim();
+          const finalDate = issueDate || String(existing?.issue_date || '').trim() || now.slice(0, 10);
+          const finalNotes = notes || String(existing?.notes || '').trim();
+          if (existing) {
+            updateFiscal.run('Emitida', finalNum, finalDate, finalNotes, req.user!.full_name, now, existing.id);
+          } else {
+            insertFiscal.run(rg, finalNum, finalDate, 'Emitida', finalNotes, req.user!.full_name, now, now);
+          }
+          insertLog.run(
+            rg,
+            `Nota de Retorno marcada como Emitida${finalNum ? ` (NF ${finalNum})` : ''}`,
+            JSON.stringify({ marked: true, nf_number: finalNum, issue_date: finalDate }),
+            req.user!.id,
+            req.user!.full_name,
+            now
+          );
+        } else {
+          if (existing) {
+            updateFiscal.run(
+              'Pendente',
+              String(existing.nf_number || ''),
+              String(existing.issue_date || ''),
+              notes || String(existing.notes || ''),
+              req.user!.full_name,
+              now,
+              existing.id
+            );
+          }
+          insertLog.run(
+            rg,
+            'Marcação de Nota de Retorno removida (Pendente)',
+            JSON.stringify({ marked: false }),
+            req.user!.id,
+            req.user!.full_name,
+            now
+          );
+        }
+      }
+
+      recordAuditLog(db, {
+        module: 'ESTOQUE',
+        action: marked ? 'NF_RETORNO_MARCADA' : 'NF_RETORNO_DESMARCADA',
+        summary: marked
+          ? `Nota de Retorno marcada para ${rgs.length} equipamento(s)${nfNumber ? ` (NF ${nfNumber})` : ''}`
+          : `Nota de Retorno desmarcada para ${rgs.length} equipamento(s)`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+
+    tx();
+    broadcastSync('fiscal', 'quick_retorno', rgs[0], req.user!.full_name);
+    broadcastSync('equipments', 'quick_retorno', rgs[0], req.user!.full_name);
+    res.json({ ok: true, count: rgs.length, marked });
   }
 );
 
@@ -4359,12 +4489,11 @@ app.post(
 
     let idx = orders.findIndex((o) => cleanOrderId && String(o.id || '') === cleanOrderId);
     if (idx < 0 && targetNormRg) {
-      idx = orders.findIndex(
-        (o) =>
-          normalizeOrderRgForLookup(String(o.rg || '')) === targetNormRg &&
-          !String(o.statusOS || '').toUpperCase().includes('CONCLU') &&
-          !o.dataConclusao
-      );
+      idx = orders.findIndex((o) => {
+        if (normalizeOrderRgForLookup(String(o.rg || '')) !== targetNormRg) return false;
+        if (typeof o.concluidoManual === 'boolean') return !o.concluidoManual;
+        return !String(o.statusOS || '').toUpperCase().includes('CONCLU') && !o.dataConclusao;
+      });
     }
 
     let updatedOrder: Record<string, unknown>;
@@ -4381,6 +4510,15 @@ app.post(
       'statusChecklist',
       'checklistPdfData',
       'anexos',
+      'tecnicoResponsavel',
+      'avaliado',
+      'avaliadoPor',
+      'avaliadoEm',
+      'avaliadoPorPerfil',
+      'avaliadoResumo',
+      'enviadoMetalfrio',
+      'enviadoMetalfrioEm',
+      'enviadoMetalfrioPor',
       'lastTouchedBy',
       'lastTouchedAt',
       'lastTouchedSummary',
@@ -4411,11 +4549,13 @@ app.post(
         statusOS: 'EM ANDAMENTO',
         valor: 0,
         tecnico: req.user!.full_name,
+        tecnicoResponsavel: req.user!.full_name,
         recapOrcado: '',
         statusChecklist: 'PENDENTE',
         encerradoColdOrcamento: false,
         encerradoColdReprocesso: false,
-        checklistTecnico: { evaporador: false, condensador: false, borrachas: false, iluminacao: false, degelo: false },
+        concluidoManual: false,
+        checklistTecnico: [],
         parecerTecnico: '',
         observacoes: '',
         pecasSelecionadas: [],
@@ -4436,13 +4576,31 @@ app.post(
     if (!Array.isArray(updatedOrder.anexos)) {
       updatedOrder.anexos = [];
     }
-    if (!updatedOrder.tecnico) {
-      updatedOrder.tecnico = req.user!.full_name;
-    }
-    updatedOrder.lastTouchedBy = String(patch.lastTouchedBy || req.user!.full_name);
-    updatedOrder.lastTouchedAt = String(patch.lastTouchedAt || now);
-    if (summaryText) {
-      updatedOrder.lastTouchedSummary = summaryText;
+
+    const canEvaluate = ['TECNICO', 'ADMINISTRADOR', 'SUPERVISOR'].includes(
+      String(req.user!.role || '').trim().toUpperCase()
+    );
+    if (canEvaluate && patch.avaliado !== false) {
+      updatedOrder.avaliado = true;
+      updatedOrder.avaliadoPor = String(patch.avaliadoPor || req.user!.full_name);
+      updatedOrder.avaliadoEm = String(patch.avaliadoEm || now);
+      updatedOrder.avaliadoPorPerfil = String(patch.avaliadoPorPerfil || req.user!.role);
+      updatedOrder.avaliadoResumo = String(
+        patch.avaliadoResumo || summaryText || updatedOrder.lastTouchedSummary || ''
+      );
+      updatedOrder.tecnicoResponsavel = String(
+        patch.tecnicoResponsavel || updatedOrder.tecnicoResponsavel || req.user!.full_name
+      );
+      updatedOrder.tecnico = String(
+        updatedOrder.tecnico || updatedOrder.tecnicoResponsavel || req.user!.full_name
+      );
+      updatedOrder.lastTouchedBy = String(patch.lastTouchedBy || req.user!.full_name);
+      updatedOrder.lastTouchedAt = String(patch.lastTouchedAt || now);
+      if (summaryText) {
+        updatedOrder.lastTouchedSummary = summaryText;
+      }
+    } else if (!canEvaluate) {
+      updatedOrder.avaliado = Boolean(orders[idx]?.avaliado);
     }
 
     const histEntry = body.historyEntry;
