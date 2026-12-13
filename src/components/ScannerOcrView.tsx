@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Eye,
   Flashlight,
+  Lock,
   QrCode,
   ScanBarcode,
   Search,
@@ -20,17 +21,22 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { createWorker } from 'tesseract.js';
 import { apiFetch } from '../lib/api';
 import {
+  applyCameraAutoFocus,
   applyCameraZoomConstraint,
-  captureZoomedOcrCanvas,
-  extractRgFocusedText,
+  decodeCodeOrRgFromImageFile,
   inspectCameraZoomSupport,
   parseScannedQrPayload,
+  recognizeRgFromVideo,
   type ParsedQrPayload,
   type ZoomRange,
 } from '../lib/ocrRg';
+import {
+  fetchCameraHttpsSuggestion,
+  isLiveCameraSupported,
+  type CameraHttpsSuggestion,
+} from '../lib/cameraAccess';
 import { playScannerTone, unlockScannerAudio } from '../lib/scannerAudio';
 import type { CompanySettings, Equipment, InventorySession } from '../types';
 import { BarcodeLabelModal } from './BarcodeLabelModal';
@@ -63,10 +69,20 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const nativePhotoInputRef = useRef<HTMLInputElement | null>(null);
   const ocrStreamRef = useRef<MediaStream | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const autoFlashTimerRef = useRef<number | null>(null);
   const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
+  const liveCameraSupported = isLiveCameraSupported();
+  const [httpsSuggestion, setHttpsSuggestion] = useState<CameraHttpsSuggestion | null>(null);
+  const [ocrCandidates, setOcrCandidates] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (!liveCameraSupported) {
+      fetchCameraHttpsSuggestion().then(setHttpsSuggestion).catch(() => {});
+    }
+  }, [liveCameraSupported]);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraScanMode>(() => {
@@ -367,18 +383,24 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
     selectMode(targetMode);
     setErrorMsg('');
     setStatusMsg('');
+    setOcrCandidates([]);
     setReadMethod(targetMode);
 
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setErrorMsg('Câmera bloqueada pelo navegador. Para celular via Wi-Fi, acesse pelo endereço HTTPS seguro.');
+    if (!isLiveCameraSupported()) {
+      setStatusMsg('Abrindo câmera nativa do celular (funciona sem HTTPS e sem Chrome Flags)...');
+      nativePhotoInputRef.current?.click();
       return;
     }
 
     try {
       setCameraActive(true);
+      await new Promise((r) => setTimeout(r, 40));
+      const videoEl = videoRef.current;
+      if (!videoEl) {
+        throw new Error('Elemento de vídeo indisponível.');
+      }
 
       if (targetMode === 'OCR') {
-        // Dedicated clean video stream for OCR so barcode loop never steals frames
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
@@ -388,16 +410,16 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
           audio: false,
         });
         ocrStreamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
-        }
-        setStatusMsg('Modo OCR ativo: centralize o RG na faixa horizontal e toque em "Capturar RG (OCR)".');
+        videoEl.srcObject = stream;
+        await videoEl.play();
+        await applyCameraAutoFocus(videoEl);
+        setStatusMsg('Foco exclusivo no RG: alinhe SÓ o RG na faixa verde e toque em "Ler só RG".');
         await setupCameraZoomAndFlash();
         return;
       }
 
       const hints = new Map();
+      hints.set(DecodeHintType.TRY_HARDER, true);
       if (targetMode === 'QR_CODE') {
         hints.set(DecodeHintType.POSSIBLE_FORMATS, [BarcodeFormat.QR_CODE]);
       } else {
@@ -414,8 +436,14 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
 
       const reader = new BrowserMultiFormatReader(hints);
       const controls = await reader.decodeFromConstraints(
-        { video: { facingMode: { ideal: 'environment' } } },
-        videoRef.current!,
+        {
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+        },
+        videoEl,
         (result) => {
           if (!result) return;
           const rawText = result.getText().trim();
@@ -431,17 +459,19 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
           const detectedMethod: 'QR_CODE' | 'CODIGO_BARRAS' =
             fmt.includes('QR') || targetMode === 'QR_CODE' ? 'QR_CODE' : 'CODIGO_BARRAS';
 
+          setOcrCandidates([]);
           void lookupCode(rawText, detectedMethod);
         }
       );
       controlsRef.current = controls;
+      await applyCameraAutoFocus(videoEl);
       await setupCameraZoomAndFlash();
     } catch (err) {
       stopCamera();
       setErrorMsg(
         err instanceof Error
-          ? err.message
-          : 'Não foi possível iniciar a câmera. Verifique as permissões ou use HTTPS no celular.'
+          ? `${err.message} — Você também pode usar o botão "Foto Câmera Nativa" abaixo.`
+          : 'Não foi possível iniciar a câmera ao vivo. Use "Foto Câmera Nativa".'
       );
     }
   };
@@ -451,31 +481,59 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
     unlockScannerAudio();
     setOcrBusy(true);
     setErrorMsg('');
-    setStatusMsg('Lendo OCR focado na faixa central...');
+    setOcrCandidates([]);
+    setStatusMsg('Lendo apenas o RG na faixa central (ignorando gás/voltagem)...');
     try {
       const video = videoRef.current;
       const canvas = canvasRef.current;
       const digitalFactor = hasHardwareZoom ? 1 : zoomLevel;
-      captureZoomedOcrCanvas(video, canvas, digitalFactor);
+      const result = await recognizeRgFromVideo(video, canvas, digitalFactor);
 
-      const worker = await createWorker('eng');
-      const { data } = await worker.recognize(canvas);
-      await worker.terminate();
-
-      const extracted = extractRgFocusedText(data.text || '');
-
-      if (!extracted) {
+      if (!result.best) {
         playFeedback('not_found');
         setErrorMsg(
-          'Nenhum RG ou código numérico legível encontrado na faixa central. Centralize os números na barra guia, ajuste o zoom e tente novamente.'
+          'Nenhum RG válido encontrado na faixa verde (dados de gás/voltagem foram ignorados). Alinhe apenas o RG e tente novamente.'
         );
         setStatusMsg('');
       } else {
-        await lookupCode(extracted, 'OCR');
+        setOcrCandidates(result.candidates);
+        await lookupCode(result.best, 'OCR');
       }
     } catch (err) {
       playFeedback('not_found');
       setErrorMsg(err instanceof Error ? err.message : 'Falha no reconhecimento OCR.');
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  const handleNativePhotoCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = '';
+    if (!file) return;
+    unlockScannerAudio();
+    setOcrBusy(true);
+    setErrorMsg('');
+    setOcrCandidates([]);
+    setStatusMsg('Analisando foto (Código de Barras, QR e RG)...');
+    try {
+      const result = await decodeCodeOrRgFromImageFile(file, {
+        preferOcrOnly: cameraMode === 'OCR',
+      });
+      if (!result.code) {
+        playFeedback('not_found');
+        setErrorMsg(
+          'Nenhum código de barras, QR ou RG válido encontrado nesta foto (gás/voltagem foram filtrados). Aproxime mais do RG e tente novamente.'
+        );
+        setStatusMsg('');
+      } else {
+        setOcrCandidates(result.candidates);
+        await lookupCode(result.rawCode || result.code, result.method);
+      }
+    } catch (err) {
+      playFeedback('not_found');
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao analisar a foto.');
+      setStatusMsg('');
     } finally {
       setOcrBusy(false);
     }
@@ -568,34 +626,80 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
           })}
         </div>
 
+        <input
+          ref={nativePhotoInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          onChange={handleNativePhotoCapture}
+          className="hidden"
+        />
+
         <div className="flex flex-wrap gap-2">
           {!cameraActive ? (
-            <div className="flex flex-wrap gap-2 w-full">
-              <button
-                type="button"
-                onClick={() => startCamera('CODIGO_BARRAS')}
-                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-lg min-h-[44px]"
-                style={{ backgroundColor: 'var(--tec-button-bg)' }}
-              >
-                <ScanBarcode className="w-4 h-4" />
-                Câmera: Código de Barras
-              </button>
-              <button
-                type="button"
-                onClick={() => startCamera('QR_CODE')}
-                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-lg min-h-[44px] bg-indigo-600 hover:bg-indigo-700"
-              >
-                <QrCode className="w-4 h-4" />
-                Câmera: QR Code
-              </button>
-              <button
-                type="button"
-                onClick={() => startCamera('OCR')}
-                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-lg min-h-[44px] bg-emerald-600 hover:bg-emerald-700"
-              >
-                <Sparkles className="w-4 h-4" />
-                Câmera: OCR de RG
-              </button>
+            <div className="space-y-2 w-full">
+              <div className="flex flex-wrap gap-2 w-full">
+                {liveCameraSupported && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => startCamera('CODIGO_BARRAS')}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-lg min-h-[44px]"
+                      style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                    >
+                      <ScanBarcode className="w-4 h-4" />
+                      Câmera: Barras + RG
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startCamera('QR_CODE')}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-lg min-h-[44px] bg-indigo-600 hover:bg-indigo-700"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      Câmera: QR Code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => startCamera('OCR')}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-white rounded-lg min-h-[44px] bg-emerald-600 hover:bg-emerald-700"
+                    >
+                      <Sparkles className="w-4 h-4" />
+                      Câmera: Foco só em RG
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={ocrBusy}
+                  onClick={() => nativePhotoInputRef.current?.click()}
+                  className={`inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold rounded-lg min-h-[44px] disabled:opacity-60 ${
+                    liveCameraSupported
+                      ? 'border border-emerald-600 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  }`}
+                >
+                  <Camera className="w-4 h-4" />
+                  {ocrBusy
+                    ? 'Lendo foto...'
+                    : liveCameraSupported
+                    ? 'Foto Câmera Nativa (Macro)'
+                    : 'Tirar Foto com Câmera (Barras, QR ou RG)'}
+                </button>
+                {!liveCameraSupported && (httpsSuggestion?.tunnelUrl || httpsSuggestion?.httpsUrl) && (
+                  <a
+                    href={httpsSuggestion.tunnelUrl || httpsSuggestion.httpsUrl || '#'}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/30 min-h-[44px]"
+                  >
+                    <Lock className="w-4 h-4" />
+                    Ativar Câmera ao Vivo (HTTPS)
+                  </a>
+                )}
+              </div>
+              {!liveCameraSupported && (
+                <p className="text-xs text-slate-500">
+                  Funciona direto sem Chrome Flags: use <strong>Tirar Foto com Câmera</strong> para ler código de barras, QR Code ou RG na hora.
+                </p>
+              )}
             </div>
           ) : (
             <>
@@ -647,25 +751,23 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
             {/* Target guide overlay + centered Capture OCR button directly under horizontal guide strip */}
             <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4">
               {cameraMode === 'QR_CODE' ? (
-                <div className="w-44 h-44 border-2 border-indigo-400/85 rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.3)]" />
+                <div className="w-44 h-44 border-2 border-indigo-400/85 rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
               ) : (
                 <>
-                  <div className="w-[84%] max-w-md h-14 sm:h-16 border-2 border-emerald-400/90 rounded-xl shadow-[0_0_0_9999px_rgba(0,0,0,0.32)] flex items-center justify-center">
-                    <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-emerald-200/90 bg-black/50 px-2 py-0.5 rounded">
-                      {cameraMode === 'OCR' ? 'Alinhe apenas o RG aqui' : 'Alinhe o código de barras aqui'}
+                  <div className="w-[84%] max-w-md h-12 sm:h-14 border-2 border-emerald-400/95 rounded-xl shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] flex items-center justify-center">
+                    <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-emerald-200 bg-black/60 px-2 py-0.5 rounded">
+                      {cameraMode === 'OCR' ? 'Alinhe SÓ o RG aqui' : 'Barras ou SÓ o RG aqui'}
                     </span>
                   </div>
-                  {cameraMode === 'OCR' && (
-                    <button
-                      type="button"
-                      onClick={captureOcrFrame}
-                      disabled={ocrBusy}
-                      className="pointer-events-auto mt-3 inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs sm:text-sm font-bold rounded-full bg-emerald-600 text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-60 shadow-lg border border-emerald-300/60"
-                    >
-                      <Camera className="w-4 h-4" />
-                      {ocrBusy ? 'Lendo OCR...' : 'Capturar RG (OCR)'}
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={captureOcrFrame}
+                    disabled={ocrBusy}
+                    className="pointer-events-auto mt-3 inline-flex items-center justify-center gap-2 px-5 py-2 text-xs sm:text-sm font-bold rounded-full bg-emerald-600 text-white hover:bg-emerald-500 active:scale-95 disabled:opacity-60 shadow-lg border border-emerald-300/60"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    {ocrBusy ? 'Lendo RG...' : 'Ler só RG agora'}
+                  </button>
                 </>
               )}
             </div>
@@ -725,16 +827,20 @@ export const ScannerOcrView: React.FC<ScannerOcrViewProps> = ({
             </div>
           </div>
 
-          {cameraMode !== 'OCR' && (
-            <button
-              type="button"
-              onClick={captureOcrFrame}
-              disabled={ocrBusy}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold rounded-lg border border-emerald-600 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 disabled:opacity-60"
-            >
-              <Sparkles className="w-4 h-4" />
-              {ocrBusy ? 'Lendo OCR (Foco em RG)...' : 'Capturar Placa de RG via OCR agora'}
-            </button>
+          {ocrCandidates.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-slate-500">Outros RGs detectados:</span>
+              {ocrCandidates.map((cand) => (
+                <button
+                  key={cand}
+                  type="button"
+                  onClick={() => void lookupCode(cand, 'OCR')}
+                  className="px-2.5 py-1 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 font-mono font-semibold text-emerald-800 dark:text-emerald-200"
+                >
+                  {cand}
+                </button>
+              ))}
+            </div>
           )}
         </div>
 

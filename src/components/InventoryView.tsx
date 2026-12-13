@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser';
 import { BarcodeFormat, DecodeHintType } from '@zxing/library';
-import { createWorker } from 'tesseract.js';
 import {
   AlertTriangle,
   Camera,
@@ -9,6 +8,7 @@ import {
   ClipboardCheck,
   Flashlight,
   Link2,
+  Lock,
   PauseCircle,
   PlayCircle,
   Plus,
@@ -28,13 +28,19 @@ import {
 } from 'lucide-react';
 import { ApiError, apiFetch } from '../lib/api';
 import {
+  applyCameraAutoFocus,
   applyCameraZoomConstraint,
-  captureZoomedOcrCanvas,
-  extractRgFocusedText,
+  decodeCodeOrRgFromImageFile,
   inspectCameraZoomSupport,
   parseScannedQrPayload,
+  recognizeRgFromVideo,
   type ZoomRange,
 } from '../lib/ocrRg';
+import {
+  fetchCameraHttpsSuggestion,
+  isLiveCameraSupported,
+  type CameraHttpsSuggestion,
+} from '../lib/cameraAccess';
 import { playScannerTone, unlockScannerAudio } from '../lib/scannerAudio';
 import type {
   AuthUser,
@@ -169,6 +175,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   });
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [ocrPendingConfirm, setOcrPendingConfirm] = useState<{
+    code: string;
+    candidates: string[];
+    confidence: 'high' | 'medium' | 'low';
+  } | null>(null);
+  const [httpsSuggestion, setHttpsSuggestion] = useState<CameraHttpsSuggestion | null>(null);
   const [flashMode, setFlashMode] = useState<'OFF' | 'TORCH' | 'AUTO'>('OFF');
   const [torchActive, setTorchActive] = useState(false);
   const [zoomLevel, setZoomLevel] = useState(1);
@@ -177,10 +189,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const nativePhotoInputRef = useRef<HTMLInputElement | null>(null);
   const ocrStreamRef = useRef<MediaStream | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
   const autoFlashTimerRef = useRef<number | null>(null);
   const lastScanRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
+  const liveCameraSupported = isLiveCameraSupported();
+
+  useEffect(() => {
+    if (!liveCameraSupported) {
+      fetchCameraHttpsSuggestion().then(setHttpsSuggestion).catch(() => {});
+    }
+  }, [liveCameraSupported]);
 
   const canRun = user.role === 'ADMINISTRADOR' || user.permissions.includes('run_inventory');
   const canApprove = user.role === 'ADMINISTRADOR' || user.permissions.includes('approve_inventory');
@@ -531,20 +551,42 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   }, [flashMode, applyTorch, isCameraFrameDark]);
 
+  const getKnownInventoryRgs = useCallback((): string[] => {
+    if (!detail) return [];
+    const list: string[] = [];
+    for (const eq of detail.missingEquipments || []) {
+      if (eq.rg) list.push(eq.rg);
+    }
+    for (const eq of detail.foundEquipments || []) {
+      if (eq.rg) list.push(eq.rg);
+    }
+    return list;
+  }, [detail]);
+
   const startInventoryCamera = async (targetMode: CameraScanMode = cameraMode) => {
     unlockScannerAudio();
     stopInventoryCamera();
     selectMode(targetMode);
     setScanError('');
     setScanFeedback('');
+    setOcrPendingConfirm(null);
 
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setScanError('Câmera bloqueada pelo navegador. Para celular via Wi-Fi, acesse pelo endereço HTTPS seguro.');
+    if (!isLiveCameraSupported()) {
+      setScanFeedback(
+        'Abrindo câmera nativa do celular (funciona sem HTTPS e sem ajustes no Chrome)...'
+      );
+      nativePhotoInputRef.current?.click();
       return;
     }
 
     try {
       setCameraActive(true);
+      // Wait a micro-frame to guarantee <video> is visible before binding stream
+      await new Promise((r) => setTimeout(r, 40));
+      const videoEl = videoRef.current;
+      if (!videoEl) {
+        throw new Error('Elemento de vídeo indisponível. Tente abrir a câmera novamente.');
+      }
 
       if (targetMode === 'OCR') {
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -556,16 +598,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           audio: false,
         });
         ocrStreamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
-        }
-        setScanFeedback('Modo OCR ativo: alinhe o RG na faixa horizontal e toque em "Capturar RG (OCR)".');
+        videoEl.srcObject = stream;
+        await videoEl.play();
+        await applyCameraAutoFocus(videoEl);
+        setScanFeedback('Modo RG ativo: alinhe APENAS o RG na faixa verde e toque em "Capturar RG".');
         await setupZoomAndFlash();
         return;
       }
 
       const hints = new Map();
+      hints.set(DecodeHintType.TRY_HARDER, true);
       if (targetMode === 'QR_CODE') {
         hints.set(DecodeHintType.POSSIBLE_FORMATS, [BarcodeFormat.QR_CODE]);
       } else {
@@ -582,8 +624,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       const reader = new BrowserMultiFormatReader(hints);
       const controls = await reader.decodeFromConstraints(
-        { video: { facingMode: { ideal: 'environment' } } },
-        videoRef.current!,
+        {
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+        },
+        videoEl,
         (result) => {
           if (!result) return;
           const rawText = result.getText().trim();
@@ -599,15 +647,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           const method: 'QR_CODE' | 'CODIGO_BARRAS' =
             fmt.includes('QR') || targetMode === 'QR_CODE' ? 'QR_CODE' : 'CODIGO_BARRAS';
 
+          setOcrPendingConfirm(null);
           setScanCode(parseScannedQrPayload(rawText).rg || rawText);
           void handleQuickScan(rawText, method);
         }
       );
       controlsRef.current = controls;
+      await applyCameraAutoFocus(videoEl);
       await setupZoomAndFlash();
     } catch (err) {
       stopInventoryCamera();
-      setScanError(err instanceof Error ? err.message : 'Não foi possível iniciar a câmera.');
+      setScanError(
+        err instanceof Error
+          ? `${err.message} — Você também pode usar o botão "Foto Câmera (Celular)" abaixo.`
+          : 'Não foi possível iniciar a câmera ao vivo. Use o botão "Foto Câmera (Celular)".'
+      );
     }
   };
 
@@ -624,32 +678,85 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     unlockScannerAudio();
     setOcrBusy(true);
     setScanError('');
-    setScanFeedback('Executando OCR focado na faixa central...');
+    setOcrPendingConfirm(null);
+    setScanFeedback('Lendo apenas o RG na faixa central (ignorando gás/voltagem)...');
     try {
       const video = videoRef.current;
       const canvas = canvasRef.current;
       const digitalFactor = hasHardwareZoom ? 1 : zoomLevel;
-      captureZoomedOcrCanvas(video, canvas, digitalFactor);
+      const knownRgs = getKnownInventoryRgs();
 
-      const worker = await createWorker('eng');
-      const { data } = await worker.recognize(canvas);
-      await worker.terminate();
+      const result = await recognizeRgFromVideo(video, canvas, digitalFactor, knownRgs);
 
-      const extracted = extractRgFocusedText(data.text || '');
-
-      if (!extracted) {
+      if (!result.best) {
         playFeedback('not_found');
         setScanError(
-          'Nenhum RG ou código numérico legível encontrado na faixa central. Centralize os números na guia e tente novamente.'
+          'Nenhum RG válido encontrado na faixa verde (dados de gás/voltagem foram ignorados). Centralize só o RG e tente novamente.'
         );
         setScanFeedback('');
+      } else if (result.matchedKnown) {
+        setScanCode(result.best);
+        setScanFeedback(`RG ${result.best} reconhecido no inventário! Registrando...`);
+        await handleQuickScan(result.best, 'OCR');
       } else {
-        setScanCode(extracted);
-        await handleQuickScan(extracted, 'OCR');
+        playFeedback('valid');
+        setScanCode(result.best);
+        setOcrPendingConfirm({
+          code: result.best,
+          candidates: result.candidates,
+          confidence: result.confidence,
+        });
+        setScanFeedback(`RG detectado: ${result.best}. Confira abaixo e toque em Confirmar.`);
       }
     } catch (err) {
       playFeedback('not_found');
       setScanError(err instanceof Error ? err.message : 'Falha no reconhecimento OCR.');
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  const handleNativePhotoCapture = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = '';
+    if (!file || !selectedId) return;
+    unlockScannerAudio();
+    setOcrBusy(true);
+    setScanError('');
+    setOcrPendingConfirm(null);
+    setScanFeedback('Analisando foto (Código de Barras, QR e RG)...');
+    try {
+      const knownRgs = getKnownInventoryRgs();
+      const result = await decodeCodeOrRgFromImageFile(file, {
+        knownRgs,
+        preferOcrOnly: cameraMode === 'OCR',
+      });
+      if (!result.code) {
+        playFeedback('not_found');
+        setScanError(
+          'Não foi possível identificar código de barras, QR ou RG nesta foto (gás/voltagem foram filtrados). Aproxime mais do RG e tire outra foto.'
+        );
+        setScanFeedback('');
+      } else if (result.method !== 'OCR' || result.matchedKnown) {
+        setScanCode(result.code);
+        setScanFeedback(
+          `${result.method === 'OCR' ? 'RG' : result.method === 'QR_CODE' ? 'QR Code' : 'Código de barras'} lido: ${result.code}. Registrando...`
+        );
+        await handleQuickScan(result.rawCode || result.code, result.method);
+      } else {
+        playFeedback('valid');
+        setScanCode(result.code);
+        setOcrPendingConfirm({
+          code: result.code,
+          candidates: result.candidates,
+          confidence: result.confidence,
+        });
+        setScanFeedback(`RG lido na foto: ${result.code}. Confira e toque em Confirmar.`);
+      }
+    } catch (err) {
+      playFeedback('not_found');
+      setScanError(err instanceof Error ? err.message : 'Erro ao ler a foto capturada.');
+      setScanFeedback('');
     } finally {
       setOcrBusy(false);
     }
@@ -901,145 +1008,235 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     })}
                   </div>
 
+                  {/* Hidden native mobile camera input — works on HTTP without Chrome Flags */}
+                  <input
+                    ref={nativePhotoInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleNativePhotoCapture}
+                    className="hidden"
+                  />
+
                   {!cameraActive && (
-                    <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => startInventoryCamera(cameraMode)}
-                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white rounded-lg"
-                        style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                      >
-                        <Camera className="w-4 h-4" />
-                        Abrir Câmera ({cameraMode === 'OCR' ? 'OCR de RG' : cameraMode === 'QR_CODE' ? 'QR Code' : 'Código de Barras'})
-                      </button>
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-2">
+                        {liveCameraSupported ? (
+                          <button
+                            type="button"
+                            onClick={() => startInventoryCamera(cameraMode)}
+                            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white rounded-lg"
+                            style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                          >
+                            <Camera className="w-4 h-4" />
+                            Abrir Câmera ({cameraMode === 'OCR' ? 'Foco só em RG' : cameraMode === 'QR_CODE' ? 'QR Code' : 'Barras + RG'})
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          disabled={ocrBusy}
+                          onClick={() => nativePhotoInputRef.current?.click()}
+                          className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg disabled:opacity-60 ${
+                            liveCameraSupported
+                              ? 'border border-emerald-600 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                              : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                          }`}
+                        >
+                          <Camera className="w-4 h-4" />
+                          {ocrBusy
+                            ? 'Lendo RG / Código...'
+                            : liveCameraSupported
+                            ? 'Foto Câmera Nativa (Macro / RG)'
+                            : 'Tirar Foto com Câmera (Barras, QR ou RG)'}
+                        </button>
+                        {!liveCameraSupported && (httpsSuggestion?.tunnelUrl || httpsSuggestion?.httpsUrl) && (
+                          <a
+                            href={httpsSuggestion.tunnelUrl || httpsSuggestion.httpsUrl || '#'}
+                            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/30"
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                            Ativar Câmera ao Vivo (HTTPS)
+                          </a>
+                        )}
+                      </div>
+                      {!liveCameraSupported && (
+                        <p className="text-[11px] text-slate-500">
+                          Sem precisar mexer em Chrome Flags: toque em <strong>Tirar Foto com Câmera</strong> para ler código de barras, QR Code ou RG diretamente no celular.
+                        </p>
+                      )}
                     </div>
                   )}
 
-                  {cameraActive && (
-                    <div className="p-3 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white">
-                        <span>
-                          {cameraMode === 'OCR'
-                            ? 'Modo OCR: centralize o RG na faixa...'
-                            : cameraMode === 'QR_CODE'
-                            ? 'Modo QR Code ativo (Estoque / Oficina)...'
-                            : 'Modo Código de Barras contínuo...'}
-                          {torchActive && (
-                            <span className="ml-2 text-amber-400 font-medium">Flash ligado</span>
-                          )}
-                        </span>
-                        <div className="flex flex-wrap gap-1.5">
+                  {/* Always keep video element mounted so videoRef.current is never null on first open */}
+                  <div className={cameraActive ? 'p-3 rounded-xl bg-slate-900 border border-slate-700 space-y-2' : 'hidden'}>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white">
+                      <span>
+                        {cameraMode === 'OCR'
+                          ? 'Foco exclusivo no RG (AMB / 2014.00.10 / 0000000000-0)...'
+                          : cameraMode === 'QR_CODE'
+                          ? 'Modo QR Code ativo (Estoque / Oficina)...'
+                          : 'Barras/QR contínuo — se não ler, toque em Ler só RG abaixo'}
+                        {torchActive && (
+                          <span className="ml-2 text-amber-400 font-medium">Flash ligado</span>
+                        )}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleFlashModeChange(flashMode === 'TORCH' ? 'OFF' : 'TORCH')}
+                          className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 ${
+                            flashMode === 'TORCH'
+                              ? 'bg-amber-500 text-slate-950'
+                              : 'bg-slate-700 text-white hover:bg-slate-600'
+                          }`}
+                        >
+                          <Flashlight className="w-3.5 h-3.5" />
+                          Tocha
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleFlashModeChange(flashMode === 'AUTO' ? 'OFF' : 'AUTO')}
+                          className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 ${
+                            flashMode === 'AUTO'
+                              ? 'bg-sky-500 text-slate-950'
+                              : 'bg-slate-700 text-white hover:bg-slate-600'
+                          }`}
+                        >
+                          <Zap className="w-3.5 h-3.5" />
+                          Auto
+                        </button>
+                        <button
+                          type="button"
+                          onClick={stopInventoryCamera}
+                          className="px-3 py-1 bg-slate-700 rounded text-white hover:bg-slate-600"
+                        >
+                          <StopCircle className="w-3.5 h-3.5 inline mr-1" />
+                          Fechar
+                        </button>
+                      </div>
+                    </div>
+                    <div className="relative rounded-lg overflow-hidden bg-black">
+                      <video
+                        ref={videoRef}
+                        className="w-full max-h-72 object-cover transition-transform duration-150 origin-center"
+                        style={!hasHardwareZoom && zoomLevel > 1 ? { transform: `scale(${zoomLevel})` } : undefined}
+                        muted
+                        playsInline
+                      />
+                      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4">
+                        {cameraMode === 'QR_CODE' ? (
+                          <div className="w-40 h-40 border-2 border-indigo-400/85 rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
+                        ) : (
+                          <>
+                            <div className="w-[84%] max-w-md h-12 border-2 border-emerald-400/95 rounded-xl shadow-[0_0_0_9999px_rgba(0,0,0,0.42)] flex items-center justify-center">
+                              <span className="text-[10px] font-mono font-bold uppercase text-emerald-200 bg-black/60 px-2 py-0.5 rounded">
+                                {cameraMode === 'OCR' ? 'Alinhe SÓ o RG aqui' : 'Barras ou SÓ o RG aqui'}
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={captureInventoryOcr}
+                              disabled={ocrBusy}
+                              className="pointer-events-auto mt-3 inline-flex items-center justify-center gap-2 px-5 py-2 text-xs font-bold rounded-full bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-60 shadow-lg border border-emerald-300/60"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" />
+                              {ocrBusy ? 'Lendo RG...' : 'Ler só RG agora'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                      <canvas ref={canvasRef} className="hidden" />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-200 bg-slate-800/80 p-2 rounded-lg">
+                      <button
+                        type="button"
+                        onClick={() => handleZoomChange(zoomLevel - 0.5)}
+                        disabled={zoomLevel <= zoomRange.min}
+                        className="inline-flex items-center justify-center w-8 h-8 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40"
+                        title="Diminuir zoom"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <input
+                        type="range"
+                        min={zoomRange.min}
+                        max={zoomRange.max}
+                        step={zoomRange.step}
+                        value={zoomLevel}
+                        onChange={(e) => handleZoomChange(Number(e.target.value))}
+                        className="flex-1 min-w-[100px] accent-emerald-500 cursor-pointer"
+                        aria-label="Zoom da câmera"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleZoomChange(zoomLevel + 0.5)}
+                        disabled={zoomLevel >= zoomRange.max}
+                        className="inline-flex items-center justify-center w-8 h-8 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40"
+                        title="Aumentar zoom"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="font-mono font-semibold min-w-[70px] text-right">
+                        {zoomLevel.toFixed(1)}x {hasHardwareZoom ? 'Ópt.' : 'Dig.'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 1-tap RG confirmation when OCR reads a non-listed RG (prevents polluting inventory with wrong scans) */}
+                  {ocrPendingConfirm && (
+                    <div className="p-3 rounded-xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                            RG identificado pelo OCR (confirme com 1 toque ou ajuste):
+                          </div>
+                          <div className="font-mono text-base font-bold text-slate-900 dark:text-white">
+                            {ocrPendingConfirm.code}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => handleFlashModeChange(flashMode === 'TORCH' ? 'OFF' : 'TORCH')}
-                            className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 ${
-                              flashMode === 'TORCH'
-                                ? 'bg-amber-500 text-slate-950'
-                                : 'bg-slate-700 text-white hover:bg-slate-600'
-                            }`}
+                            onClick={() => {
+                              const codeToUse = ocrPendingConfirm.code;
+                              setOcrPendingConfirm(null);
+                              void handleQuickScan(codeToUse, 'OCR');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
                           >
-                            <Flashlight className="w-3.5 h-3.5" />
-                            Tocha
+                            <CheckCircle2 className="w-4 h-4" />
+                            Confirmar RG
                           </button>
                           <button
                             type="button"
-                            onClick={() => handleFlashModeChange(flashMode === 'AUTO' ? 'OFF' : 'AUTO')}
-                            className={`px-2.5 py-1 rounded font-medium inline-flex items-center gap-1 ${
-                              flashMode === 'AUTO'
-                                ? 'bg-sky-500 text-slate-950'
-                                : 'bg-slate-700 text-white hover:bg-slate-600'
-                            }`}
+                            onClick={() => setOcrPendingConfirm(null)}
+                            className="px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                           >
-                            <Zap className="w-3.5 h-3.5" />
-                            Auto
-                          </button>
-                          <button
-                            type="button"
-                            onClick={stopInventoryCamera}
-                            className="px-3 py-1 bg-slate-700 rounded text-white hover:bg-slate-600"
-                          >
-                            <StopCircle className="w-3.5 h-3.5 inline mr-1" />
-                            Fechar
+                            Descartar
                           </button>
                         </div>
                       </div>
-                      <div className="relative rounded-lg overflow-hidden bg-black">
-                        <video
-                          ref={videoRef}
-                          className="w-full max-h-72 object-cover transition-transform duration-150 origin-center"
-                          style={!hasHardwareZoom && zoomLevel > 1 ? { transform: `scale(${zoomLevel})` } : undefined}
-                          muted
-                          playsInline
-                        />
-                        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-4">
-                          {cameraMode === 'QR_CODE' ? (
-                            <div className="w-40 h-40 border-2 border-indigo-400/85 rounded-2xl shadow-[0_0_0_9999px_rgba(0,0,0,0.3)]" />
-                          ) : (
-                            <>
-                              <div className="w-[84%] max-w-md h-14 border-2 border-emerald-400/90 rounded-xl shadow-[0_0_0_9999px_rgba(0,0,0,0.32)] flex items-center justify-center">
-                                <span className="text-[10px] font-mono font-bold uppercase text-emerald-200 bg-black/50 px-2 py-0.5 rounded">
-                                  {cameraMode === 'OCR' ? 'Alinhe o RG aqui' : 'Alinhe o código aqui'}
-                                </span>
-                              </div>
-                              {cameraMode === 'OCR' && (
-                                <button
-                                  type="button"
-                                  onClick={captureInventoryOcr}
-                                  disabled={ocrBusy}
-                                  className="pointer-events-auto mt-3 inline-flex items-center justify-center gap-2 px-5 py-2 text-xs font-bold rounded-full bg-emerald-600 text-white hover:bg-emerald-500 disabled:opacity-60 shadow-lg border border-emerald-300/60"
-                                >
-                                  <Camera className="w-3.5 h-3.5" />
-                                  {ocrBusy ? 'Lendo OCR...' : 'Capturar RG (OCR)'}
-                                </button>
-                              )}
-                            </>
-                          )}
+                      {ocrPendingConfirm.candidates.length > 1 && (
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                          <span className="text-[11px] text-slate-500">Outras leituras:</span>
+                          {ocrPendingConfirm.candidates.map((cand) => (
+                            <button
+                              key={cand}
+                              type="button"
+                              onClick={() => {
+                                setScanCode(cand);
+                                setOcrPendingConfirm((prev) => (prev ? { ...prev, code: cand } : null));
+                              }}
+                              className={`px-2 py-0.5 rounded font-mono border text-[11px] ${
+                                cand === ocrPendingConfirm.code
+                                  ? 'border-emerald-600 bg-emerald-600 text-white font-bold'
+                                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800'
+                              }`}
+                            >
+                              {cand}
+                            </button>
+                          ))}
                         </div>
-                        <canvas ref={canvasRef} className="hidden" />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-200 bg-slate-800/80 p-2 rounded-lg">
-                        <button
-                          type="button"
-                          onClick={() => handleZoomChange(zoomLevel - 0.5)}
-                          disabled={zoomLevel <= zoomRange.min}
-                          className="inline-flex items-center justify-center w-8 h-8 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40"
-                          title="Diminuir zoom"
-                        >
-                          <ZoomOut className="w-3.5 h-3.5" />
-                        </button>
-                        <input
-                          type="range"
-                          min={zoomRange.min}
-                          max={zoomRange.max}
-                          step={zoomRange.step}
-                          value={zoomLevel}
-                          onChange={(e) => handleZoomChange(Number(e.target.value))}
-                          className="flex-1 min-w-[100px] accent-emerald-500 cursor-pointer"
-                          aria-label="Zoom da câmera"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleZoomChange(zoomLevel + 0.5)}
-                          disabled={zoomLevel >= zoomRange.max}
-                          className="inline-flex items-center justify-center w-8 h-8 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40"
-                          title="Aumentar zoom"
-                        >
-                          <ZoomIn className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="font-mono font-semibold min-w-[70px] text-right">
-                          {zoomLevel.toFixed(1)}x {hasHardwareZoom ? 'Ópt.' : 'Dig.'}
-                        </span>
-                      </div>
-                      {cameraMode !== 'OCR' && (
-                        <button
-                          type="button"
-                          onClick={captureInventoryOcr}
-                          disabled={ocrBusy}
-                          className="w-full py-2 px-4 bg-emerald-600/90 rounded-lg text-white text-xs font-semibold hover:bg-emerald-700 disabled:opacity-50 flex items-center justify-center gap-2"
-                        >
-                          <Sparkles className="w-4 h-4" />
-                          {ocrBusy ? 'Lendo OCR (Foco em RG)...' : 'Capturar Placa de RG via OCR agora'}
-                        </button>
                       )}
                     </div>
                   )}

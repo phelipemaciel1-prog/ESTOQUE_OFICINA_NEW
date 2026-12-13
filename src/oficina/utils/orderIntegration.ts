@@ -92,6 +92,54 @@ export function findOrderBudgetDuplicates(
   );
 }
 
+export function findOpenRgOsConflicts(
+  orders: ServiceOrder[],
+  candidate: ServiceOrder
+): ServiceOrder[] {
+  if (!isWorkshopOrderOpen(candidate)) return [];
+  const cleanRg = normalizeOrderRgForLookup(candidate.rg);
+  const candidateHasOs = Boolean(
+    String(candidate.osOrcamento || '').trim() ||
+      String(candidate.osReprocesso || '').trim()
+  );
+  if (!cleanRg || !candidateHasOs) return [];
+
+  return orders.filter((order) => {
+    if (order.id === candidate.id) return false;
+    if (!isWorkshopOrderOpen(order)) return false;
+    const orderHasOs = Boolean(
+      String(order.osOrcamento || '').trim() ||
+        String(order.osReprocesso || '').trim()
+    );
+    if (!orderHasOs) return false;
+    return normalizeOrderRgForLookup(order.rg) === cleanRg;
+  });
+}
+
+export function findOpenRgWithoutOsCandidates(
+  orders: ServiceOrder[],
+  candidate: ServiceOrder
+): ServiceOrder[] {
+  if (!isWorkshopOrderOpen(candidate)) return [];
+  const cleanRg = normalizeOrderRgForLookup(candidate.rg);
+  const candidateHasOs = Boolean(
+    String(candidate.osOrcamento || '').trim() ||
+      String(candidate.osReprocesso || '').trim()
+  );
+  if (!cleanRg || !candidateHasOs) return [];
+
+  return orders.filter((order) => {
+    if (order.id === candidate.id) return false;
+    if (!isWorkshopOrderOpen(order)) return false;
+    const orderHasOs = Boolean(
+      String(order.osOrcamento || '').trim() ||
+        String(order.osReprocesso || '').trim()
+    );
+    if (orderHasOs) return false;
+    return normalizeOrderRgForLookup(order.rg) === cleanRg;
+  });
+}
+
 export function orderRgsConflict(
   existing: ServiceOrder,
   incoming: ServiceOrder

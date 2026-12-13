@@ -162,6 +162,133 @@ def set_backup_directory(directory: str) -> str:
     return resolved
 
 
+def _validate_oficina_images_directory(directory: str, paths: Dict[str, str]) -> str:
+    if not os.path.isabs(directory):
+        raise ValueError("Informe um caminho absoluto para a pasta de imagens da oficina (ex.: D:\\Fotos_Oficina).")
+    resolved = os.path.realpath(os.path.abspath(directory))
+    if os.path.dirname(resolved) == resolved:
+        raise ValueError("Escolha uma pasta específica, não a raiz de uma unidade.")
+    is_default = _is_within_directory(paths["oficina_anexos"], resolved)
+    contains_data_root = _is_within_directory(resolved, paths["root"])
+    is_inside_backups = _is_within_directory(paths["backups"], resolved)
+    if contains_data_root or is_inside_backups:
+        raise ValueError("A pasta de imagens não pode conter a pasta principal de dados nem ficar dentro da pasta de backups.")
+    is_in_data_root = _is_within_directory(paths["root"], resolved)
+    if is_in_data_root and not is_default:
+        raise ValueError("Use a pasta padrão (oficina_anexos) ou uma pasta fora de C:\\TEC_Dados.")
+    return resolved
+
+
+def _count_directory_files(directory: str) -> tuple[int, int]:
+    root = Path(directory)
+    if not root.exists():
+        return 0, 0
+    count = 0
+    total_bytes = 0
+    for item in root.rglob("*"):
+        if item.is_file():
+            count += 1
+            try:
+                total_bytes += item.stat().st_size
+            except OSError:
+                pass
+    return count, total_bytes
+
+
+def get_oficina_images_directory() -> str:
+    paths = ensure_tec_directories()
+    location_file = Path(paths["root"]) / "oficina_images_location.txt"
+    if not location_file.exists():
+        Path(paths["oficina_anexos"]).mkdir(parents=True, exist_ok=True)
+        return paths["oficina_anexos"]
+    contents = location_file.read_bytes()
+    try:
+        configured = contents.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        configured = contents.decode("mbcs" if os.name == "nt" else "cp1252").strip()
+    if not configured:
+        Path(paths["oficina_anexos"]).mkdir(parents=True, exist_ok=True)
+        return paths["oficina_anexos"]
+    validated = _validate_oficina_images_directory(configured, paths)
+    Path(validated).mkdir(parents=True, exist_ok=True)
+    return validated
+
+
+def inspect_oficina_images_directory() -> Dict[str, object]:
+    paths = ensure_tec_directories()
+    directory = get_oficina_images_directory()
+    is_default = Path(directory).resolve() == Path(paths["oficina_anexos"]).resolve()
+    file_count, total_bytes = _count_directory_files(directory)
+    return {
+        "directory": directory,
+        "defaultDirectory": paths["oficina_anexos"],
+        "isDefault": is_default,
+        "fileCount": file_count,
+        "totalBytes": total_bytes,
+    }
+
+
+def set_oficina_images_directory(directory: str, mode: str = "migrate") -> Dict[str, object]:
+    import shutil
+
+    paths = ensure_tec_directories()
+    trimmed = str(directory or "").strip()
+    if not trimmed:
+        raise ValueError("Informe o caminho da nova pasta de imagens da oficina.")
+    if mode not in ("migrate", "use_existing"):
+        raise ValueError("Modo inválido. Use 'migrate' ou 'use_existing'.")
+    target_input = paths["oficina_anexos"] if trimmed.upper() == "DEFAULT" else trimmed
+    resolved = _validate_oficina_images_directory(target_input, paths)
+    previous_directory = get_oficina_images_directory()
+
+    if Path(resolved).resolve() != Path(previous_directory).resolve():
+        if _is_within_directory(previous_directory, resolved) or _is_within_directory(resolved, previous_directory):
+            raise ValueError("A nova pasta de imagens não pode ficar dentro da pasta atual nem conter a pasta atual.")
+
+    target = Path(resolved)
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".tec-oficina-write-test-", dir=target, delete=True):
+            pass
+    except OSError as exc:
+        raise ValueError("Não foi possível gravar na pasta selecionada. Verifique o caminho e as permissões.") from exc
+
+    copied_files = 0
+    skipped_files = 0
+    prev_path = Path(previous_directory)
+    if mode == "migrate" and target.resolve() != prev_path.resolve() and prev_path.exists():
+        for src in prev_path.rglob("*"):
+            if not src.is_file() or src.name.startswith(".tec-oficina-write-test-"):
+                continue
+            rel = src.relative_to(prev_path)
+            dst = target / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src_size = src.stat().st_size
+            if dst.exists() and dst.stat().st_size == src_size:
+                skipped_files += 1
+                continue
+            shutil.copy2(src, dst)
+            if dst.stat().st_size != src_size:
+                raise ValueError(f"Falha ao validar a cópia do arquivo {src.name}. Nenhum arquivo original foi apagado.")
+            copied_files += 1
+
+    location_file = Path(paths["root"]) / "oficina_images_location.txt"
+    temporary = location_file.with_suffix(".txt.tmp")
+    temporary.write_text(resolved, encoding="utf-8")
+    temporary.replace(location_file)
+
+    file_count, total_bytes = _count_directory_files(resolved)
+    return {
+        "directory": resolved,
+        "previousDirectory": previous_directory,
+        "mode": mode,
+        "copiedFiles": copied_files,
+        "skippedFiles": skipped_files,
+        "fileCount": file_count,
+        "totalBytes": total_bytes,
+    }
+
+
 def resolve_safe_subpath(base_dir: str, rel_path: str) -> Path:
     clean_rel = str(rel_path or "").lstrip("/\\")
     base = Path(base_dir).resolve()

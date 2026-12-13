@@ -25,18 +25,25 @@ import {
   parseBrDateToDate,
   isOrderCompleted,
 } from '../types';
-import { findOrderBudgetDuplicates, normalizeOrderRg, normalizeOrderRgForLookup, isWorkshopOrderOpen } from '../utils/orderIntegration';
+import {
+  findOpenRgOsConflicts,
+  findOpenRgWithoutOsCandidates,
+  findOrderBudgetDuplicates,
+  normalizeOrderRg,
+} from '../utils/orderIntegration';
 import { getStockOrderFields, type StockOrderFields } from '../utils/stockOrderFields';
 import {
   buildAttachmentFileName,
   saveAttachmentFile,
   deleteAttachmentFile,
   getAttachmentFile,
+  isHeicAttachment,
   extractDroppedFile,
   extractPastedFileFromClipboard,
   readClipboardApiImage,
   getLinkedLocalFolder,
 } from '../utils/attachmentsDb';
+import { getServerAttachmentRawUrl } from '../utils/networkSync';
 import {
   canNativeShareFile,
   copyOrderAttachmentImage,
@@ -61,6 +68,7 @@ import {
   FolderOpen,
   ClipboardPaste,
   History,
+  Image as ImageIcon,
   Minus,
   Plus,
   QrCode,
@@ -68,6 +76,7 @@ import {
   Clock,
   Copy,
   Share2,
+  Wrench,
 } from 'lucide-react';
 
 interface OrderModalProps {
@@ -104,6 +113,108 @@ function mergeOptions(list: string[], currentValue?: string): string[] {
 function normalizeStockLookupRg(value: string): string {
   return value.trim().replace(/[^a-z0-9]/gi, '').toUpperCase();
 }
+
+const SlotThumbnail: React.FC<{
+  orderId: string;
+  alternateOrderIds?: string[];
+  rg?: string;
+  meta: OrderAttachmentMeta;
+  onClick: () => void;
+}> = ({ orderId, alternateOrderIds, rg, meta, onClick }) => {
+  const [src, setSrc] = useState<string | null>(null);
+  const [broken, setBroken] = useState(false);
+
+  const isImg = isImageAttachment(meta.fileName, meta.mimeType) && !isHeicAttachment(meta.fileName, meta.mimeType);
+
+  useEffect(() => {
+    if (!isImg) {
+      setSrc(null);
+      setBroken(false);
+      return;
+    }
+    let alive = true;
+    let objectUrl: string | null = null;
+    setBroken(false);
+
+    // Prefer fast direct server image URL first, falling back to IndexedDB / multi-ID lookup on error
+    const rawUrl = getServerAttachmentRawUrl(orderId, meta.slot, false, rg);
+    if (rawUrl) {
+      setSrc(rawUrl);
+    } else {
+      void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds).then((rec) => {
+        if (!alive || !rec) return;
+        objectUrl = URL.createObjectURL(rec.blob);
+        setSrc(objectUrl);
+      });
+    }
+
+    return () => {
+      alive = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [orderId, rg, meta.slot, meta.fileName, meta.uploadedAt, isImg, alternateOrderIds]);
+
+  const handleImgError = () => {
+    // Fallback to IndexedDB / alternate IDs once if raw URL failed
+    if (src && !src.startsWith('blob:')) {
+      void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds).then((rec) => {
+        if (rec) {
+          setSrc(URL.createObjectURL(rec.blob));
+        } else {
+          setBroken(true);
+        }
+      });
+    } else {
+      setBroken(true);
+    }
+  };
+
+  if (!isImg) {
+    return (
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onClick();
+        }}
+        className="w-full h-24 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex flex-col items-center justify-center gap-1 text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 transition"
+        title="Abrir documento"
+      >
+        <FileText className="w-6 h-6 text-rose-500" />
+        <span className="text-[10px] font-semibold uppercase">
+          {isHeicAttachment(meta.fileName, meta.mimeType) ? 'HEIC (iPhone)' : 'Documento'}
+        </span>
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      className="w-full h-24 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center group relative"
+      title="Clique para ampliar imagem"
+    >
+      {src && !broken ? (
+        <img
+          src={src}
+          alt={meta.fileName}
+          referrerPolicy="no-referrer"
+          onError={handleImgError}
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+        />
+      ) : (
+        <div className="flex flex-col items-center justify-center text-slate-400 gap-1">
+          <ImageIcon className="w-5 h-5" />
+          <span className="text-[10px]">Abrir foto</span>
+        </div>
+      )}
+    </button>
+  );
+};
 
 export const OrderModal: React.FC<OrderModalProps> = ({
   isOpen,
@@ -165,6 +276,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   });
 
   const [formData, setFormData] = useState<ServiceOrder>(createEmptyOrder);
+  const [modalTab, setModalTab] = useState<'dados' | 'avaliacao' | 'anexos'>('dados');
   const [partSearch, setPartSearch] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [attachNotice, setAttachNotice] = useState('');
@@ -191,6 +303,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       stockLookupSequenceRef.current += 1;
+      setModalTab('dados');
       setStockAutoFill(null);
       setStockLookupStatus({ rg: '', state: 'idle' });
       setPartSearch('');
@@ -495,41 +608,33 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     setFormData(updated.length > 0 ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
   };
 
-  const validateDuplicates = (): string | null => {
+  const validateDuplicates = (targetOrder: ServiceOrder = formData): string | null => {
     if (!config.bloquearOsDuplicada) return null;
 
-    const cleanOrc = (formData.osOrcamento || '').trim().toUpperCase();
-    const cleanRep = (formData.osReprocesso || '').trim().toUpperCase();
-    const cleanRg = normalizeOrderRgForLookup(formData.rg);
+    const cleanOrc = (targetOrder.osOrcamento || '').trim().toUpperCase();
+    const cleanRep = (targetOrder.osReprocesso || '').trim().toUpperCase();
 
-    if (cleanRg && (cleanOrc || cleanRep)) {
-      const openConflict = existingOrders.find(o => {
-        if (o.id === formData.id) return false;
-        if (!isWorkshopOrderOpen(o)) return false; // if concluded, allowed
-        const hasOs = Boolean((o.osOrcamento || '').trim() || (o.osReprocesso || '').trim());
-        if (!hasOs) return false;
-        return normalizeOrderRgForLookup(o.rg) === cleanRg;
-      });
-      if (openConflict) {
-        return `O equipamento com RG "${formData.rg}" já possui uma OS em aberto (OS Orç: ${openConflict.osOrcamento || '-'}, OS Rep: ${openConflict.osReprocesso || '-'}). Não é permitido abrir outro registro em aberto para o mesmo RG a não ser que o anterior esteja concluído.`;
-      }
+    const openRgConflicts = findOpenRgOsConflicts(existingOrders, targetOrder);
+    if (openRgConflicts.length > 0) {
+      const openConflict = openRgConflicts[0];
+      return `O equipamento com RG "${targetOrder.rg}" já possui uma OS em aberto (OS Orç: ${openConflict.osOrcamento || '-'}, OS Rep: ${openConflict.osReprocesso || '-'}). Não é permitido abrir outro registro em aberto para o mesmo RG a não ser que o anterior esteja concluído.`;
     }
 
     if (cleanOrc) {
       const dupOrc = existingOrders.find(
-        o => o.id !== formData.id && (o.osOrcamento || '').trim().toUpperCase() === cleanOrc
+        o => o.id !== targetOrder.id && (o.osOrcamento || '').trim().toUpperCase() === cleanOrc
       );
       if (dupOrc) {
-        return `Já existe uma OS Orçamento cadastrada com o número "${formData.osOrcamento}" (RG: ${dupOrc.rg || '-'}, ${dupOrc.cdd || '-'}). Não é permitido cadastrar OS duplicada.`;
+        return `Já existe uma OS Orçamento cadastrada com o número "${targetOrder.osOrcamento}" (RG: ${dupOrc.rg || '-'}, ${dupOrc.cdd || '-'}). Não é permitido cadastrar OS duplicada.`;
       }
     }
 
     if (cleanRep) {
       const dupRep = existingOrders.find(
-        o => o.id !== formData.id && (o.osReprocesso || '').trim().toUpperCase() === cleanRep
+        o => o.id !== targetOrder.id && (o.osReprocesso || '').trim().toUpperCase() === cleanRep
       );
       if (dupRep) {
-        return `Já existe uma OS Reprocesso cadastrada com o número "${formData.osReprocesso}" (OS Orç: ${dupRep.osOrcamento || '-'}).`;
+        return `Já existe uma OS Reprocesso cadastrada com o número "${targetOrder.osReprocesso}" (OS Orç: ${dupRep.osOrcamento || '-'}).`;
       }
     }
 
@@ -615,15 +720,30 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const order = buildFinalOrder(false);
-    const budgetDuplicates = config.bloquearOsDuplicada
-      ? findOrderBudgetDuplicates(existingOrders, order)
-      : [];
-    if (budgetDuplicates.length > 0) {
-      onRequestMerge(order, budgetDuplicates);
+    if (!formData.osOrcamento.trim()) {
+      setModalTab('dados');
+      setErrorMsg('Informe o número da OS Orçamento na aba "1. Dados & Status" antes de salvar.');
       return;
     }
-    const dupErr = validateDuplicates();
+    if (!formData.rg.trim()) {
+      setModalTab('dados');
+      setErrorMsg('Informe o RG do equipamento na aba "1. Dados & Status" antes de salvar.');
+      return;
+    }
+    const order = buildFinalOrder(false);
+    const mergeCandidates = config.bloquearOsDuplicada
+      ? (() => {
+          const budgetDuplicates = findOrderBudgetDuplicates(existingOrders, order);
+          return budgetDuplicates.length > 0
+            ? budgetDuplicates
+            : findOpenRgWithoutOsCandidates(existingOrders, order);
+        })()
+      : [];
+    if (mergeCandidates.length > 0) {
+      onRequestMerge(order, mergeCandidates);
+      return;
+    }
+    const dupErr = validateDuplicates(order);
     if (dupErr) {
       setErrorMsg(dupErr);
       return;
@@ -633,15 +753,25 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleSaveAndConclude = () => {
-    const order = buildFinalOrder(true);
-    const budgetDuplicates = config.bloquearOsDuplicada
-      ? findOrderBudgetDuplicates(existingOrders, order)
-      : [];
-    if (budgetDuplicates.length > 0) {
-      onRequestMerge(order, budgetDuplicates);
+    if (!formData.osOrcamento.trim() || !formData.rg.trim()) {
+      setModalTab('dados');
+      setErrorMsg('Preencha OS Orçamento e RG na aba "1. Dados & Status" antes de concluir.');
       return;
     }
-    const dupErr = validateDuplicates();
+    const order = buildFinalOrder(true);
+    const mergeCandidates = config.bloquearOsDuplicada
+      ? (() => {
+          const budgetDuplicates = findOrderBudgetDuplicates(existingOrders, order);
+          return budgetDuplicates.length > 0
+            ? budgetDuplicates
+            : findOpenRgWithoutOsCandidates(existingOrders, order);
+        })()
+      : [];
+    if (mergeCandidates.length > 0) {
+      onRequestMerge(order, mergeCandidates);
+      return;
+    }
+    const dupErr = validateDuplicates(order);
     if (dupErr) {
       setErrorMsg(dupErr);
       return;
@@ -746,7 +876,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleDownloadAttachment = async (meta: OrderAttachmentMeta) => {
-    const rec = await getAttachmentFile(formData.id, meta.slot, formData.rg || '');
+    const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
+    const rec = await getAttachmentFile(formData.id, meta.slot, formData.rg || '', altIds);
     if (!rec) return;
     const url = URL.createObjectURL(rec.blob);
     const link = document.createElement('a');
@@ -855,6 +986,43 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           </div>
         </div>
 
+        {/* 3 Abas Internas do Modal */}
+        <div className="px-4 sm:px-6 pt-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto">
+          {(
+            [
+              { id: 'dados' as const, label: '1. Dados & Status', icon: ClipboardCheck },
+              {
+                id: 'avaliacao' as const,
+                label: `2. Avaliação & Peças${formData.pecasSelecionadas.length > 0 ? ` (${formData.pecasSelecionadas.length})` : ''}`,
+                icon: Wrench,
+              },
+              {
+                id: 'anexos' as const,
+                label: `3. Fotos & Anexos (${(formData.anexos || []).length}/7)`,
+                icon: Paperclip,
+              },
+            ]
+          ).map((t) => {
+            const Icon = t.icon;
+            const active = modalTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setModalTab(t.id)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold border-b-2 transition-colors whitespace-nowrap ${
+                  active
+                    ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-800/70 rounded-t-lg'
+                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{t.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 text-slate-700 dark:text-slate-200">
           {errorMsg && (
@@ -899,6 +1067,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
           )}
 
+          {modalTab === 'dados' && (
+          <>
           {/* Controles Principais: Concluído Manual, Metalfrio, Avaliado & Cold */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 bg-slate-50/80 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 rounded-xl p-3">
             <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/20">
@@ -1100,7 +1270,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 }}
                 className="w-full bg-amber-50/50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-amber-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Ex: 13831147"
-                required
               />
             </div>
 
@@ -1129,7 +1298,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 onBlur={handleRgBlur}
                 className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
                 placeholder="Ex: 2210207360091-4"
-                required
               />
               {stockLookupStatus.state !== 'idle' &&
                 normalizeOrderRg(stockLookupStatus.rg) === normalizeOrderRg(formData.rg) && (
@@ -1216,40 +1384,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Parecer Técnico</label>
-              <select
-                disabled={!canEdit}
-                value={formData.parecerTecnico}
-                onChange={e => {
-                  const val = e.target.value;
-                  const nextDraft = { ...formData, parecerTecnico: val };
-                  setFormData(!isPlaceholderParecer(val) ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
-                }}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione o parecer...</option>
-                {parecerOptions.map((p, idx) => (
-                  <option key={idx} value={p}>{p}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Checklist</label>
-              <select
-                disabled={!canEdit}
-                value={formData.statusChecklist}
-                onChange={e => setFormData({ ...formData, statusChecklist: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione o checklist...</option>
-                {checklistOptions.map((sc, idx) => (
-                  <option key={idx} value={sc}>{sc}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
               <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Situação / Status</label>
               <select
                 disabled={!canEdit}
@@ -1282,6 +1416,98 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 </select>
               </div>
             )}
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
+                Referência / Código Interno
+              </label>
+              <input
+                type="text"
+                disabled={!canEdit}
+                value={formData.referenciaAmbev}
+                onChange={e => setFormData({ ...formData, referenciaAmbev: e.target.value })}
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
+                placeholder="Código / referência interna..."
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Observações Gerais</label>
+            <textarea
+              rows={2}
+              disabled={!canEdit}
+              value={formData.observacoes}
+              onChange={e => setFormData({ ...formData, observacoes: e.target.value })}
+              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
+              placeholder="Observações adicionais..."
+            />
+          </div>
+
+          {/* Order Timeline */}
+          {features.technicianAndTimeline && (formData.historico || []).length > 0 && (
+            <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/60 dark:bg-slate-800/30 space-y-2">
+              <div className="flex items-center space-x-2 text-slate-700 dark:text-slate-200 font-bold text-xs uppercase">
+                <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Linha do Tempo da OS ({(formData.historico || []).length})</span>
+              </div>
+              <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                {(formData.historico || []).map((entry, idx) => (
+                  <div
+                    key={idx}
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="truncate">
+                      <span className="font-bold text-slate-800 dark:text-slate-100">{entry.action}</span>
+                      {entry.detail && (
+                        <span className="text-slate-500 dark:text-slate-400 ml-2">— {entry.detail}</span>
+                      )}
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-400 shrink-0">{entry.at}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          </>
+          )}
+
+          {modalTab === 'avaliacao' && (
+          <>
+          {/* Parecer, Checklist & Gabinete */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Parecer Técnico</label>
+              <select
+                disabled={!canEdit}
+                value={formData.parecerTecnico}
+                onChange={e => {
+                  const val = e.target.value;
+                  const nextDraft = { ...formData, parecerTecnico: val };
+                  setFormData(!isPlaceholderParecer(val) ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
+                }}
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
+              >
+                <option value="">Selecione o parecer...</option>
+                {parecerOptions.map((p, idx) => (
+                  <option key={idx} value={p}>{p}</option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Status Checklist</label>
+              <select
+                disabled={!canEdit}
+                value={formData.statusChecklist}
+                onChange={e => setFormData({ ...formData, statusChecklist: e.target.value })}
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
+              >
+                <option value="">Selecione o checklist...</option>
+                {checklistOptions.map((sc, idx) => (
+                  <option key={idx} value={sc}>{sc}</option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {/* Dados do Gabinete p/ Checklist PDF: Tipo de Porta & Fabricante */}
@@ -1342,7 +1568,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               />
             </div>
           </div>
+          </>
+          )}
 
+          {modalTab === 'anexos' && (
+          <>
           {/* 7 Optional Attachments Section */}
           <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1459,7 +1689,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         : 'bg-white/60 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'
                     }`}
                   >
-                    <div>
+                    <div className="space-y-1.5">
                       <div className="flex items-center justify-between gap-1">
                         <span className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">
                           {slotDef.label}
@@ -1471,18 +1701,29 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         )}
                       </div>
                       {existing ? (
-                        <p
-                          className="text-xs font-bold text-indigo-700 dark:text-indigo-300 truncate mt-1"
-                          title={existing.fileName}
-                        >
-                          {existing.fileName}
-                        </p>
+                        <>
+                          <SlotThumbnail
+                            orderId={formData.id}
+                            alternateOrderIds={(formData.integratedSources || []).map((s) => s.id).filter(Boolean)}
+                            rg={formData.rg}
+                            meta={existing}
+                            onClick={() => onOpenAttachment(formData.id, existing)}
+                          />
+                          <p
+                            className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 truncate"
+                            title={existing.fileName}
+                          >
+                            {existing.fileName}
+                          </p>
+                        </>
                       ) : (
-                        <p className="text-[11px] text-slate-400 mt-1">
-                          {isDraggingHere
-                            ? 'Solte o arquivo aqui!'
-                            : `${formData.osOrcamento || 'OS'}_${slotDef.suffix}`}
-                        </p>
+                        <div className="h-24 rounded-lg border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center px-2 text-center">
+                          <p className="text-[11px] text-slate-400">
+                            {isDraggingHere
+                              ? 'Solte o arquivo aqui!'
+                              : `${formData.osOrcamento || 'OS'}_${slotDef.suffix}`}
+                          </p>
+                        </div>
                       )}
                     </div>
 
@@ -1648,7 +1889,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               ))}
             </section>
           )}
+          </>
+          )}
 
+          {modalTab === 'avaliacao' && (
+          <>
           {/* Multi-Select Parts Selection */}
           <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/50 dark:bg-slate-800/30">
             <div className="flex items-center justify-between mb-3">
@@ -1772,45 +2017,17 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
-                Peças / Detalhamento (Obs.)
-              </label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.pecasObservacao}
-                onChange={e => setFormData({ ...formData, pecasObservacao: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-                placeholder="Ex: 2 dobradiças, 1 gaxeta..."
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
-                Referência / Código Interno
-              </label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.referenciaAmbev}
-                onChange={e => setFormData({ ...formData, referenciaAmbev: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-                placeholder="Código / referência interna..."
-              />
-            </div>
-          </div>
-
           <div>
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Observações</label>
-            <textarea
-              rows={2}
+            <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
+              Peças / Detalhamento (Obs.)
+            </label>
+            <input
+              type="text"
               disabled={!canEdit}
-              value={formData.observacoes}
-              onChange={e => setFormData({ ...formData, observacoes: e.target.value })}
+              value={formData.pecasObservacao}
+              onChange={e => setFormData({ ...formData, pecasObservacao: e.target.value })}
               className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              placeholder="Observações adicionais..."
+              placeholder="Ex: 2 dobradiças, 1 gaxeta..."
             />
           </div>
 
@@ -1864,31 +2081,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               </div>
             </div>
           )}
-
-          {/* Order Timeline */}
-          {features.technicianAndTimeline && (formData.historico || []).length > 0 && (
-            <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/60 dark:bg-slate-800/30 space-y-2">
-              <div className="flex items-center space-x-2 text-slate-700 dark:text-slate-200 font-bold text-xs uppercase">
-                <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                <span>Linha do Tempo da OS ({(formData.historico || []).length})</span>
-              </div>
-              <div className="max-h-32 overflow-y-auto space-y-1.5 pr-1">
-                {(formData.historico || []).map((entry, idx) => (
-                  <div
-                    key={idx}
-                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="truncate">
-                      <span className="font-bold text-slate-800 dark:text-slate-100">{entry.action}</span>
-                      {entry.detail && (
-                        <span className="text-slate-500 dark:text-slate-400 ml-2">— {entry.detail}</span>
-                      )}
-                    </div>
-                    <span className="text-[11px] font-mono text-slate-400 shrink-0">{entry.at}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
+          </>
           )}
 
           {/* Footer Buttons */}

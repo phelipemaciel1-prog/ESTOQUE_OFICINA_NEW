@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { AttachmentSlotKey } from '../types';
-import { getAttachmentFile, inferMimeTypeFromFileName } from '../utils/attachmentsDb';
+import { getAttachmentFile, inferMimeTypeFromFileName, isHeicAttachment } from '../utils/attachmentsDb';
 import {
   canNativeShareFile,
   copyImageBlobToClipboard,
@@ -26,6 +26,7 @@ interface AttachmentViewerModalProps {
   onClose: () => void;
   orderId: string;
   rg?: string;
+  alternateOrderIds?: string[];
   slot: AttachmentSlotKey | null;
   fileName: string;
   mimeType: string;
@@ -47,6 +48,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   onClose,
   orderId,
   rg,
+  alternateOrderIds,
   slot,
   fileName,
   mimeType,
@@ -59,10 +61,13 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   const [resolvedName, setResolvedName] = useState<string>(fileName);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [imgLoadFailed, setImgLoadFailed] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [copiedImg, setCopiedImg] = useState(false);
   const [shareNote, setShareNote] = useState('');
+
+  const altIdsKey = (alternateOrderIds || []).join('|');
 
   useEffect(() => {
     let activeUrl = '';
@@ -73,11 +78,13 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
       setDataUrl('');
       setDragFile(null);
       setLoadedBlob(null);
+      setImgLoadFailed(false);
       return;
     }
 
     setLoading(true);
     setError('');
+    setImgLoadFailed(false);
     setZoom(1);
     setRotation(0);
     setCopiedImg(false);
@@ -85,11 +92,13 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     setDataUrl('');
     setDragFile(null);
 
-    getAttachmentFile(orderId, slot, rg || '')
+    getAttachmentFile(orderId, slot, rg || '', alternateOrderIds || [])
       .then(async record => {
         if (cancelled) return;
         if (!record) {
-          setError('Arquivo não encontrado no armazenamento local.');
+          setError(
+            'Arquivo não encontrado no servidor nem no cache deste aparelho. Se a foto foi anexada sem conexão em outro dispositivo, abra o sistema nele para reenviar automaticamente.'
+          );
           setLoading(false);
           return;
         }
@@ -111,7 +120,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
           setDragFile(null);
         }
 
-        if (isImageAttachment(finalName, safeMime)) {
+        if (isImageAttachment(finalName, safeMime) && !isHeicAttachment(finalName, safeMime)) {
           try {
             const inlineUrl = await readBlobAsDataUrl(record.blob);
             if (!cancelled && inlineUrl) {
@@ -139,7 +148,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
         URL.revokeObjectURL(activeUrl);
       }
     };
-  }, [isOpen, orderId, rg, slot, fileName, mimeType]);
+  }, [isOpen, orderId, rg, altIdsKey, slot, fileName, mimeType]);
 
   if (!isOpen || !slot) return null;
 
@@ -349,13 +358,15 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
               title={resolvedName}
               className="w-full h-full rounded-xl bg-white border-0"
             />
-          ) : isImage && (dataUrl || objectUrl) ? (
+          ) : isImage && !isHeicAttachment(resolvedName, resolvedMime) && !imgLoadFailed && (dataUrl || objectUrl) ? (
             <div className="flex items-center justify-center min-h-full min-w-full">
               <img
                 src={dataUrl || objectUrl}
                 alt={resolvedName}
+                referrerPolicy="no-referrer"
                 draggable
                 onDragStart={handleImageDragStart}
+                onError={() => setImgLoadFailed(true)}
                 style={{
                   transform: `scale(${zoom}) rotate(${rotation}deg)`,
                   transition: 'transform 0.15s ease',
@@ -369,7 +380,11 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
               <FileText className="w-12 h-12 text-amber-500 mx-auto" />
               <p className="text-sm font-bold text-slate-800 dark:text-slate-100">{resolvedName}</p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Pré-visualização direta indisponível para este formato. Clique abaixo para baixar o arquivo.
+                {isHeicAttachment(resolvedName, resolvedMime)
+                  ? 'Esta foto foi enviada em formato HEIC (iPhone), que navegadores no Windows não exibem diretamente. Clique abaixo para baixar ou peça ao técnico para salvar em JPG.'
+                  : imgLoadFailed
+                  ? 'Não foi possível renderizar esta imagem diretamente no navegador. Clique abaixo para baixar e abrir no seu computador.'
+                  : 'Pré-visualização direta indisponível para este formato. Clique abaixo para baixar o arquivo.'}
               </p>
               <button
                 type="button"

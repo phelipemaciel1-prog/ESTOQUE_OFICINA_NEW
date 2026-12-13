@@ -20,6 +20,7 @@ import {
   getAttachmentFile,
 } from '../utils/attachmentsDb';
 import type { ServerAttachmentListItem } from '../utils/networkSync';
+import { apiFetch } from '../../lib/api';
 import {
   canNativeShareFile,
   copyImageBlobToClipboard,
@@ -82,6 +83,11 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [serverImagesFolder, setServerImagesFolder] = useState<{
+    directory: string;
+    fileCount: number;
+    isDefault?: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -115,6 +121,18 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
     fetchServerAttachmentList()
       .then(list => {
         if (!cancelled) setServerItems(list);
+      })
+      .catch(() => {});
+
+    apiFetch<{ directory: string; fileCount?: number; isDefault?: boolean }>('/api/oficina/images-folder')
+      .then(info => {
+        if (!cancelled && info?.directory) {
+          setServerImagesFolder({
+            directory: info.directory,
+            fileCount: Number(info.fileCount || 0),
+            isDefault: info.isDefault,
+          });
+        }
       })
       .catch(() => {});
 
@@ -153,15 +171,26 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
     };
   }, [isOpen, pickTargetSlot]);
 
-  const orderMap = useMemo(() => {
-    const map = new Map<string, ServiceOrder>();
-    for (const o of orders) map.set(o.id, o);
-    return map;
+  const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
+
+  const orderLookup = useMemo(() => {
+    const byId = new Map<string, ServiceOrder>();
+    const byRg = new Map<string, ServiceOrder>();
+    for (const o of orders) {
+      byId.set(o.id, o);
+      for (const src of o.integratedSources || []) {
+        if (src.id && !byId.has(src.id)) byId.set(src.id, o);
+      }
+      const normRg = String(o.rg || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+      if (normRg && !byRg.has(normRg)) byRg.set(normRg, o);
+    }
+    return { byId, byRg };
   }, [orders]);
 
   type MergedAttachmentEntry = {
     id: string;
     orderId: string;
+    rg: string;
     slot: AttachmentSlotKey;
     fileName: string;
     mimeType: string;
@@ -175,31 +204,39 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
     const itemMap = new Map<string, MergedAttachmentEntry>();
 
     for (const rec of records) {
+      const matchedOrder = orderLookup.byId.get(rec.orderId);
+      const rgVal = rec.rg || matchedOrder?.rg || '';
       itemMap.set(rec.id, {
         id: rec.id,
         orderId: rec.orderId,
+        rg: rgVal,
         slot: rec.slot,
         fileName: rec.fileName,
         mimeType: rec.mimeType,
         sizeBytes: rec.blob.size,
         uploadedAt: rec.uploadedAt,
         localRecord: rec,
-        rawUrl: getServerAttachmentRawUrl(rec.orderId, rec.slot, false),
+        rawUrl: getServerAttachmentRawUrl(rec.orderId, rec.slot, false, rgVal),
       });
     }
 
     for (const srv of serverItems) {
       const id = `${srv.order_id}::${srv.slot}`;
+      const matchedOrder =
+        orderLookup.byId.get(srv.order_id) ||
+        (srv.rg ? orderLookup.byRg.get(String(srv.rg).replace(/[^a-z0-9]/gi, '').toUpperCase()) : undefined);
+      const rgVal = srv.rg || matchedOrder?.rg || '';
       if (!itemMap.has(id)) {
         itemMap.set(id, {
           id,
           orderId: srv.order_id,
+          rg: rgVal,
           slot: srv.slot,
           fileName: srv.file_name,
           mimeType: srv.mime_type || 'application/octet-stream',
           sizeBytes: srv.size_bytes || 0,
           uploadedAt: srv.uploaded_at || new Date().toISOString(),
-          rawUrl: getServerAttachmentRawUrl(srv.order_id, srv.slot, false),
+          rawUrl: getServerAttachmentRawUrl(srv.order_id, srv.slot, false, rgVal),
         });
       }
     }
@@ -214,13 +251,17 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
     >();
 
     for (const entry of itemMap.values()) {
-      const existing = map.get(entry.orderId);
+      const resolvedOrder =
+        orderLookup.byId.get(entry.orderId) ||
+        (entry.rg ? orderLookup.byRg.get(entry.rg.replace(/[^a-z0-9]/gi, '').toUpperCase()) : undefined);
+      const groupKey = resolvedOrder?.id || entry.orderId;
+      const existing = map.get(groupKey);
       if (existing) {
         existing.items.push(entry);
       } else {
-        map.set(entry.orderId, {
-          orderId: entry.orderId,
-          order: orderMap.get(entry.orderId),
+        map.set(groupKey, {
+          orderId: groupKey,
+          order: resolvedOrder,
           items: [entry],
         });
       }
@@ -246,7 +287,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
         const bName = b.order?.osOrcamento || b.order?.rg || b.orderId;
         return aName.localeCompare(bName, 'pt-BR', { numeric: true });
       });
-  }, [records, serverItems, orderMap, search]);
+  }, [records, serverItems, orderLookup, search]);
 
   const filteredPcFiles = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -473,6 +514,21 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
           </div>
         </div>
 
+        {serverImagesFolder && (
+          <div className="px-4 sm:px-6 py-2.5 bg-blue-50/70 dark:bg-blue-950/30 border-b border-blue-200 dark:border-blue-900/60 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+            <div className="min-w-0">
+              <span className="font-semibold text-blue-900 dark:text-blue-200">Pasta ativa de imagens no servidor: </span>
+              <code className="font-mono text-blue-800 dark:text-blue-300 break-all">{serverImagesFolder.directory}</code>
+              <span className="ml-2 text-blue-700 dark:text-blue-400">
+                ({serverImagesFolder.fileCount} arquivo(s))
+              </span>
+            </div>
+            <span className="text-[11px] text-blue-700 dark:text-blue-300">
+              Para trocar ou migrar a pasta sem perder fotos: <strong>Configurações &amp; Backup → Backup &amp; Restauração</strong>
+            </span>
+          </div>
+        )}
+
         {/* Status / Error Messages */}
         {(statusMsg || errorMsg) && (
           <div className="px-4 sm:px-6 pt-3 shrink-0 space-y-2">
@@ -557,16 +613,26 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                           onClick={() => onOpenAttachment(rec.orderId, meta)}
                           className="h-44 bg-slate-200/70 dark:bg-slate-800/80 flex items-center justify-center cursor-pointer overflow-hidden relative group"
                         >
-                          {isImg && thumb ? (
+                          {isImg && thumb && !brokenThumbs[rec.id] ? (
                             <img
                               src={thumb}
                               alt={rec.fileName}
+                              referrerPolicy="no-referrer"
+                              onError={() =>
+                                setBrokenThumbs((prev) => ({ ...prev, [rec.id]: true }))
+                              }
                               className="w-full h-full object-contain group-hover:scale-105 transition"
                             />
                           ) : (
                             <div className="flex flex-col items-center text-slate-500 dark:text-slate-400 space-y-1">
-                              <FileText className="w-12 h-12 text-rose-500" />
-                              <span className="text-xs font-bold uppercase">Documento PDF</span>
+                              {isImg ? (
+                                <ImageIcon className="w-10 h-10 text-amber-500" />
+                              ) : (
+                                <FileText className="w-12 h-12 text-rose-500" />
+                              )}
+                              <span className="text-xs font-bold uppercase">
+                                {isImg ? 'Abrir Imagem' : 'Documento PDF'}
+                              </span>
                             </div>
                           )}
                         </div>
@@ -585,7 +651,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  const resolved = rec.localRecord || (await getAttachmentFile(rec.orderId, rec.slot));
+                                  const resolved = rec.localRecord || (await getAttachmentFile(rec.orderId, rec.slot, rec.rg));
                                   if (!resolved) return;
                                   const f = new File([resolved.blob], rec.fileName, { type: rec.mimeType });
                                   onPickFileForSlot(pickTargetSlot, f);
@@ -609,7 +675,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                                             mimeType: rec.mimeType,
                                             fileName: rec.fileName,
                                           }
-                                        : getAttachmentFile(rec.orderId, rec.slot)
+                                        : getAttachmentFile(rec.orderId, rec.slot, rec.rg)
                                     )
                                   )
                                 }

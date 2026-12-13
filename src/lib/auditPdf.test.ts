@@ -5,7 +5,7 @@ import { createAuditPdf, DEFAULT_AUDIT_LABELS, formatAuditPdfFieldLabel } from '
 test('creates a printable audit PDF with the auditor report and attached photos', () => {
   const pdf = createAuditPdf({
     companyName: 'Auditoria Campo',
-    pdfLogoDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/rmoAAAAASUVORK5CYII=',
+    pdfLogoDataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
     pdfAccentColor: '#1e4073',
     visitDate: '2026-12-06',
     pdvName: 'PDV Centro',
@@ -20,7 +20,7 @@ test('creates a printable audit PDF with the auditor report and attached photos'
     attachmentNames: ['ordem.pdf'],
     photos: [{
       caption: 'Foto da fachada - fachada.png',
-      dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/rmoAAAAASUVORK5CYII=',
+      dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
     }],
   });
 

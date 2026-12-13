@@ -9,6 +9,7 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(project_root / "dist"), "dist"),
+        (str(project_root / "server" / "data" / "ambev_rotas_seed.json"), "server/data"),
     ],
     hiddenimports=[
         "uvicorn.logging",
@@ -49,11 +50,13 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch="x86_64",
+    icon=str(project_root / "windows_scripts" / "refrimaxx.ico"),
+    version=str(project_root / "python_server" / "version_info.txt"),
 )

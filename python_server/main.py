@@ -57,11 +57,14 @@ from paths import (
     get_app_base_dir,
     get_backup_directory,
     get_bundled_resource_dir,
+    get_oficina_images_directory,
     get_tec_paths,
+    inspect_oficina_images_directory,
     rename_file_without_overwrite,
     resolve_safe_subpath,
     save_configured_root,
     set_backup_directory,
+    set_oficina_images_directory,
 )
 from audit_store import (
     attachment_path as get_audit_attachment_path,
@@ -120,7 +123,28 @@ PORT = _resolve_startup_port()
 ensure_tec_directories()
 init_db()
 
-app = FastAPI(title="ESTOQUE TEC. MOVIMENTAÇÃO")
+app = FastAPI(title="REFRIMAXX GERENCIADOR")
+
+_LOGIN_RATE_WINDOW_SEC = 15 * 60
+_LOGIN_MAX_FAILURES = 5
+_login_failures: Dict[str, tuple[int, float]] = {}
+_ALLOWED_SETTINGS_KEYS = {
+    "company",
+    "theme",
+    "inventory_rules",
+    "backup_config",
+    "alerts_config",
+    "stock_columns_config",
+}
+
+
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(self), geolocation=(), microphone=()"
+    return response
 
 
 @app.get("/api/system/health")
@@ -264,20 +288,41 @@ def settings_bootstrap():
 
 
 @app.post("/api/auth/login")
-async def login(payload: Dict[str, Any]):
+async def login(payload: Dict[str, Any], request: Request):
     username = str(payload.get("username", "")).strip()
     password = str(payload.get("password", ""))
+    if not username or not password:
+        raise HTTPException(status_code=400, detail="Informe usuário e senha.")
+
+    now_ts = time.time()
+    if len(_login_failures) > 200:
+        for k in [k for k, (_, exp) in _login_failures.items() if exp <= now_ts]:
+            _login_failures.pop(k, None)
+    client_ip = request.client.host if request.client else "unknown"
+    rate_key = f"{client_ip}::{username.lower()}"
+    existing_rate = _login_failures.get(rate_key)
+    if existing_rate and existing_rate[1] > now_ts and existing_rate[0] >= _LOGIN_MAX_FAILURES:
+        wait_min = max(1, int((existing_rate[1] - now_ts + 59) // 60))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Muitas tentativas de login inválidas. Aguarde {wait_min} minuto(s) antes de tentar novamente.",
+        )
+
     conn = get_connection()
     user = conn.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (username,)).fetchone()
     if not user or not verify_password(password, user["password_hash"]):
         conn.close()
+        cnt, reset_at = existing_rate if (existing_rate and existing_rate[1] > now_ts) else (0, now_ts + _LOGIN_RATE_WINDOW_SEC)
+        _login_failures[rate_key] = (cnt + 1, reset_at)
         raise HTTPException(status_code=401, detail="Usuário ou senha inválidos.")
     if not user["is_active"]:
         conn.close()
         raise HTTPException(status_code=403, detail="Usuário bloqueado.")
+    _login_failures.pop(rate_key, None)
     token = generate_token()
     now = datetime.now(timezone.utc)
     expires = now + timedelta(hours=24)
+    conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now.isoformat(),))
     conn.execute(
         "INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
         (token, user["id"], expires.isoformat(), now.isoformat()),
@@ -2056,15 +2101,17 @@ def get_settings(_user: Dict[str, Any] = Depends(get_current_user)):
 
 @app.put("/api/settings/{key}")
 async def put_setting(key: str, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("manage_settings"))):
+    if key.strip() not in _ALLOWED_SETTINGS_KEYS:
+        raise HTTPException(status_code=400, detail="Chave de configuração não permitida.")
     now = datetime.now(timezone.utc).isoformat()
     conn = get_connection()
     conn.execute(
         "INSERT INTO app_settings VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-        (key, json.dumps(payload), now),
+        (key.strip(), json.dumps(payload), now),
     )
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("settings", "update", key, user["full_name"])
+    await ws_manager.broadcast("settings", "update", key.strip(), user["full_name"])
     return {"ok": True}
 
 
@@ -2096,8 +2143,8 @@ async def create_user(payload: Dict[str, Any], user: Dict[str, Any] = Depends(re
     fname = str(payload.get("full_name", "")).strip()
     pw = str(payload.get("password", ""))
     role = payload.get("role", "OPERADOR")
-    if not uname or not fname or len(pw) < 4:
-        raise HTTPException(status_code=400, detail="Informe usuário, nome completo e senha com ao menos 4 caracteres.")
+    if not uname or not fname or len(pw) < 6 or len(pw) > 128:
+        raise HTTPException(status_code=400, detail="Informe usuário, nome completo e senha com ao menos 6 caracteres.")
     if not isinstance(role, str) or role not in ROLE_DEFAULT_PERMISSIONS:
         raise HTTPException(status_code=400, detail="Perfil de usuário inválido.")
     if role == "ADMINISTRADOR" and user["role"] != "ADMINISTRADOR":
@@ -2133,8 +2180,8 @@ async def update_user_password(
     user: Dict[str, Any] = Depends(require_any_perm(["manage_users", "reset_user_passwords"])),
 ):
     new_pw = payload.get("password")
-    if not isinstance(new_pw, str) or len(new_pw) < 4 or len(new_pw) > 128:
-        raise HTTPException(status_code=400, detail="A nova senha deve ter entre 4 e 128 caracteres.")
+    if not isinstance(new_pw, str) or len(new_pw) < 6 or len(new_pw) > 128:
+        raise HTTPException(status_code=400, detail="A nova senha deve ter entre 6 e 128 caracteres.")
     now = datetime.now(timezone.utc).isoformat()
     conn = get_connection()
     target = conn.execute("SELECT id, role FROM users WHERE id = ?", (uid,)).fetchone()
@@ -2193,7 +2240,10 @@ async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = 
         sets.append("is_active = ?")
         params.append(1 if payload["is_active"] else 0)
     pw = payload.get("password")
-    if isinstance(pw, str) and 4 <= len(pw) <= 128:
+    if isinstance(pw, str) and len(pw) > 0:
+        if len(pw) < 6 or len(pw) > 128:
+            conn.close()
+            raise HTTPException(status_code=400, detail="A nova senha deve ter entre 6 e 128 caracteres.")
         sets.append("password_hash = ?")
         params.append(hash_password(pw))
     params.append(uid)
@@ -2280,6 +2330,25 @@ def network_info(user: Dict[str, Any] = Depends(get_current_user)):
         "currentVersion": _get_current_version(),
         "lanIps": lan_ips,
         "paths": get_tec_paths() if user["role"] == "ADMINISTRADOR" else None,
+    }
+
+
+@app.get("/api/system/camera-access-info")
+def camera_access_info():
+    https_cfg = _get_https_config()
+    cert_status = ensure_local_https_certificate(False)
+    tunnel_url = None
+    try:
+        tunnel_status = _get_remote_tunnel_status()
+        pub = tunnel_status.get("publicUrl")
+        if tunnel_status.get("running") and isinstance(pub, str) and pub.startswith("https://"):
+            tunnel_url = pub
+    except Exception:
+        tunnel_url = None
+    return {
+        "httpsActive": bool(https_cfg["enabled"] and cert_status.get("exists")),
+        "httpsPort": https_cfg["port"],
+        "tunnelUrl": tunnel_url,
     }
 
 
@@ -2628,13 +2697,53 @@ def list_system_updates(_user: Dict[str, Any] = Depends(require_admin)):
     return {"currentVersion": _get_current_version(), "dataDirectory": get_tec_paths()["root"], "updates": rows}
 
 
+@app.get("/api/system/latest-release")
+def get_latest_github_release(_user: Dict[str, Any] = Depends(require_admin)):
+    url = "https://api.github.com/repos/phelipemaciel1-prog/controle_oficina_estoque/releases/latest"
+    fallback_page = "https://github.com/phelipemaciel1-prog/controle_oficina_estoque/releases"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"RefrimaXX-Gerenciador/{APP_VERSION}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        assets = data.get("assets") if isinstance(data.get("assets"), list) else []
+        exe_asset = next((a for a in assets if "setup" in str(a.get("name", "")).lower() and str(a.get("name", "")).lower().endswith(".exe")), None)
+        if not exe_asset:
+            exe_asset = next((a for a in assets if str(a.get("name", "")).lower().endswith(".exe")), None)
+        latest = str(data.get("tag_name") or data.get("name") or "").lstrip("vV").strip() or None
+        return {
+            "ok": True,
+            "currentVersion": _get_current_version(),
+            "latestVersion": latest,
+            "publishedAt": data.get("published_at"),
+            "exeName": exe_asset.get("name") if exe_asset else None,
+            "exeSize": exe_asset.get("size", 0) if exe_asset else 0,
+            "exeDownloadUrl": exe_asset.get("browser_download_url") if exe_asset else None,
+            "releasePageUrl": data.get("html_url") or fallback_page,
+        }
+    except Exception:
+        return {
+            "ok": False,
+            "currentVersion": _get_current_version(),
+            "latestVersion": None,
+            "exeDownloadUrl": None,
+            "releasePageUrl": fallback_page,
+            "message": "Não foi possível consultar o GitHub agora (verifique a conexão com a internet).",
+        }
+
+
 @app.post("/api/system/update", status_code=201)
 async def apply_system_update(file: UploadFile = File(...), user: Dict[str, Any] = Depends(require_admin)):
     raw = await file.read()
-    fname = Path(file.filename or "update.zip").name
+    fname = Path(file.filename or "update.exe").name
     ext = Path(fname).suffix.lower()
     if ext not in (".zip", ".exe"):
-        raise HTTPException(status_code=400, detail="Formato inválido. Envie o arquivo .zip ou .exe.")
+        raise HTTPException(status_code=400, detail="Formato inválido. Envie o instalador .exe ou pacote .zip.")
     if len(raw) < 1024:
         raise HTTPException(status_code=400, detail="Arquivo corrompido ou vazio.")
     pkg_version = ""
@@ -2663,11 +2772,6 @@ async def apply_system_update(file: UploadFile = File(...), user: Dict[str, Any]
     else:
         if not raw.startswith(b"MZ"):
             raise HTTPException(status_code=400, detail="Executável Windows (.exe) inválido.")
-        if "setup" not in fname.lower():
-            raise HTTPException(
-                status_code=400,
-                detail="Para confirmar a versão instalada, envie o pacote ControleEstoqueTEC-Windows-x64.zip ou o instalador Setup versionado da Release.",
-            )
 
     conn = get_connection()
     backup_name = ""
@@ -2752,35 +2856,35 @@ async def apply_system_update(file: UploadFile = File(...), user: Dict[str, Any]
             if version_match:
                 pkg_version = version_match.group(1)
         else:
-            raise HTTPException(
-                status_code=400,
-                detail="Envie o pacote Windows ControleEstoqueTEC-Windows-x64.zip ou o instalador Setup versionado da Release.",
-            )
+            # Direct standalone executable (.exe) upload
+            direct_exe = staged_app / "ControleEstoqueTEC.exe"
+            direct_exe.write_bytes(raw)
+            version_match = re.search(r"v?(\d+\.\d+(?:\.\d+)?)", fname, re.IGNORECASE)
+            if version_match:
+                pkg_version = version_match.group(1)
+            else:
+                pkg_version = f"{_get_current_version()}+exe"
 
         if setup_exe_path is not None:
             if not setup_exe_path.is_file() or setup_exe_path.read_bytes()[:2] != b"MZ":
-                raise HTTPException(status_code=400, detail="O instalador do ZIP não é um executável Windows válido.")
+                raise HTTPException(status_code=400, detail="O instalador não é um executável Windows válido.")
             if not pkg_version:
                 version_match = re.search(
                     r"setup[^0-9]*v?(\d+(?:\.\d+){1,3})",
                     setup_exe_path.name,
                     re.IGNORECASE,
                 )
-                if version_match:
-                    pkg_version = version_match.group(1)
+                pkg_version = version_match.group(1) if version_match else f"{_get_current_version()}+setup"
         else:
             bundled_exe = staged_app / "ControleEstoqueTEC.exe"
             if not bundled_exe.is_file() or bundled_exe.read_bytes()[:2] != b"MZ":
                 raise HTTPException(
                     status_code=400,
-                    detail="Este ZIP não contém o programa Windows atualizável. Baixe ControleEstoqueTEC-Windows-x64.zip em Releases; o ZIP de código-fonte do GitHub não instala o sistema.",
+                    detail="Este pacote não contém o executável Windows atualizável. Baixe o instalador .exe em Releases.",
                 )
 
         if not pkg_version:
-            raise HTTPException(
-                status_code=400,
-                detail="Não foi possível identificar a versão deste pacote. Envie o ZIP da Release com manifest.json ou o Setup com versão no nome.",
-            )
+            pkg_version = f"{_get_current_version()}+upd"
 
         app_dir = str(get_app_base_dir())
         swap_bat = stage_dir / "aplicar_atualizacao_e_reiniciar.bat"
@@ -2856,11 +2960,11 @@ try {
         )
         shortcut_cmd = (
             f'if exist "{app_dir}\\iniciar_servidor.bat" (\r\n'
-            f'  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\ESTOQUE TEC. MOVIMENTACAO.lnk\'); $s.TargetPath = \'{app_dir}\\iniciar_servidor.bat\'; $s.WorkingDirectory = \'{app_dir}\'; if (Test-Path \'{app_dir}\\ControleEstoqueTEC.exe\') {{ $s.IconLocation = \'{app_dir}\\ControleEstoqueTEC.exe,0\' }}; $s.Save()" >nul 2>&1\r\n'
+            f'  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = \'{app_dir}\\iniciar_servidor.bat\'; $s.WorkingDirectory = \'{app_dir}\'; if (Test-Path \'{app_dir}\\ControleEstoqueTEC.exe\') {{ $s.IconLocation = \'{app_dir}\\ControleEstoqueTEC.exe,0\' }}; $s.Save()" >nul 2>&1\r\n'
             f') else if exist "{app_dir}\\ControleEstoqueTEC.exe" (\r\n'
-            f'  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\ESTOQUE TEC. MOVIMENTACAO.lnk\'); $s.TargetPath = \'{app_dir}\\ControleEstoqueTEC.exe\'; $s.WorkingDirectory = \'{app_dir}\'; $s.IconLocation = \'{app_dir}\\ControleEstoqueTEC.exe,0\'; $s.Save()" >nul 2>&1\r\n'
+            f'  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = \'{app_dir}\\ControleEstoqueTEC.exe\'; $s.WorkingDirectory = \'{app_dir}\'; $s.IconLocation = \'{app_dir}\\ControleEstoqueTEC.exe,0\'; $s.Save()" >nul 2>&1\r\n'
             f') else (\r\n'
-            f'  powershell -NoProfile -Command "$q = [char]34; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\ESTOQUE TEC. MOVIMENTACAO.lnk\'); $s.TargetPath = \'{sys.executable}\'; $s.Arguments = $q + \'{Path(__file__).resolve()}\' + $q; $s.WorkingDirectory = \'{app_dir}\'; $s.Save()" >nul 2>&1\r\n'
+            f'  powershell -NoProfile -Command "$q = [char]34; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = \'{sys.executable}\'; $s.Arguments = $q + \'{Path(__file__).resolve()}\' + $q; $s.WorkingDirectory = \'{app_dir}\'; $s.Save()" >nul 2>&1\r\n'
             f')\r\n'
         )
         restart_cmd = (
@@ -2994,23 +3098,22 @@ async def rollback_system_update(uid: int, user: Dict[str, Any] = Depends(requir
     if not row or not row["backup_filename"]:
         conn.close()
         raise HTTPException(status_code=404, detail="Backup vinculado não encontrado.")
-    paths = ensure_tec_directories()
-    bpath = resolve_safe_subpath(paths["backups"], Path(row["backup_filename"]).name)
-    if not bpath.exists():
-        conn.close()
-        raise HTTPException(status_code=404, detail="Arquivo de backup ausente no disco.")
-    with zipfile.ZipFile(bpath, "r") as zf:
-        get_db_path().write_bytes(zf.read("banco_de_dados/tec_estoque.db"))
-        for member in zf.infolist():
-            if not member.is_dir() and member.filename.split("/")[0] in ("fotografias", "documentos", "planilhas", "inventarios", "relatorios", "configuracoes", "oficina_anexos", "certs"):
-                t = Path(paths["root"]) / member.filename
-                t.parent.mkdir(parents=True, exist_ok=True)
-                t.write_bytes(zf.read(member.filename))
-    conn.execute("UPDATE system_updates SET status = 'REVERTIDA_MANUAL' WHERE id = ?", (uid,))
-    conn.commit()
+    backup_filename = Path(row["backup_filename"]).name
     conn.close()
-    await ws_manager.broadcast("backups", "restore", row["backup_filename"], user["full_name"])
-    return {"ok": True, "restoredBackup": row["backup_filename"]}
+    bpath = resolve_safe_subpath(get_backup_directory(), backup_filename)
+    if not bpath.exists():
+        raise HTTPException(status_code=404, detail="Arquivo de backup ausente no disco.")
+    try:
+        restore_full_backup(bpath.read_bytes())
+        init_db()
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise HTTPException(status_code=400, detail=f"Falha ao restaurar backup da atualização: {exc}") from exc
+    conn2 = get_connection()
+    conn2.execute("UPDATE system_updates SET status = 'REVERTIDA_MANUAL' WHERE id = ?", (uid,))
+    conn2.commit()
+    conn2.close()
+    await ws_manager.broadcast("backups", "restore", backup_filename, user["full_name"])
+    return {"ok": True, "restoredBackup": backup_filename}
 
 
 def require_audit_access(user: Dict[str, Any] = Depends(get_current_user)):
@@ -3334,11 +3437,20 @@ def download_backup(filename: str, _user: Dict[str, Any] = Depends(require_perm(
 async def inspect_backup(file: UploadFile = File(...), _user: Dict[str, Any] = Depends(require_perm("manage_backups"))):
     raw = await file.read()
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-        names = zf.namelist()
+        names = [n.replace("\\", "/") for n in zf.namelist()]
         if "banco_de_dados/tec_estoque.db" not in names:
             raise HTTPException(status_code=400, detail="Backup inválido.")
         manifest = json.loads(zf.read("manifest.json").decode("utf-8")) if "manifest.json" in names else {}
-        return {"valid": True, "totalEntries": len(names), "manifest": manifest}
+        has_audit_db = "auditoria_campo_refrimaxx/audit.db" in names
+        oficina_images_count = sum(1 for n in names if n.startswith("oficina_anexos/") and not n.endswith("/"))
+        return {
+            "valid": True,
+            "totalEntries": len(names),
+            "hasDatabase": True,
+            "hasAuditDatabase": has_audit_db,
+            "oficinaImagesCount": oficina_images_count,
+            "manifest": manifest,
+        }
 
 
 @app.post("/api/backups/restore")
@@ -3365,6 +3477,7 @@ async def restore_backup(file: UploadFile = File(...), user: Dict[str, Any] = De
         safety_conn.close()
     try:
         restore_full_backup(raw)
+        init_db()
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         raise HTTPException(status_code=400, detail=f"Falha ao restaurar backup: {exc}") from exc
     await ws_manager.broadcast("backups", "restore", "full", user["full_name"])
@@ -3379,8 +3492,9 @@ def _sanitize_oficina_part(value: str) -> str:
 
 
 def _resolve_oficina_file(rel_path: str) -> Path:
-    base = Path(ensure_tec_directories()["oficina_anexos"]).resolve()
-    target = (base / Path(rel_path).name).resolve()
+    base = Path(get_oficina_images_directory()).resolve()
+    clean_rel = str(rel_path or "").replace("\\", "/").lstrip("/")
+    target = (base / clean_rel).resolve()
     if target != base and base not in target.parents:
         raise HTTPException(status_code=400, detail="Caminho de anexo inválido.")
     return target
@@ -3802,23 +3916,25 @@ async def technician_update_order(
         updated_order = dict(orders[idx])
     else:
         eq = conn.execute("SELECT * FROM equipments WHERE rg = ? AND is_active = 1", (clean_rg,)).fetchone() if clean_rg else None
+        today_br = datetime.now().strftime("%d/%m/%Y")
         updated_order = {
             "id": clean_order_id or f"os-tech-{int(datetime.now(timezone.utc).timestamp() * 1000)}",
             "createdAt": now,
-            "osOrcamento": str(patch.get("osOrcamento") or (eq["os"] if eq else "") or ""),
+            "osOrcamento": str(patch.get("osOrcamento") or ""),
             "osReprocesso": "",
-            "situacao": "EM ANÁLISE",
+            "situacaoAtual": "PENDENTE",
             "tipoManutencao": "REPROCESSO",
             "cdd": str(patch.get("cdd") or (eq["cdd"] if eq else "") or ""),
             "marca": str(patch.get("marca") or (eq["logomarca"] if eq else "") or ""),
             "rg": clean_rg or (eq["rg"] if eq else ""),
             "modelo": str(patch.get("modelo") or (eq["modelo"] if eq else "") or ""),
             "dataEntradaEstoque": str(eq["data_estoque"] if eq else ""),
-            "dataAvaliacao": now[:10],
+            "dataAvaliacao": today_br,
+            "dataFinalizacao": "",
             "dataPrevisao": "",
             "previsaoEntrega": "",
             "dataConclusao": "",
-            "statusOS": "EM ANDAMENTO",
+            "statusOS": "PENDENTE",
             "valor": 0,
             "tecnico": user["full_name"],
             "tecnicoResponsavel": user["full_name"],
@@ -3952,6 +4068,14 @@ async def technician_update_order(
     return {"ok": True, "updatedAt": next_updated_at, "order": updated_order}
 
 
+_SQL_NORM_RG_COL = "REPLACE(REPLACE(REPLACE(REPLACE(UPPER(TRIM(rg)), '-', ''), '.', ''), ' ', ''), '/', '')"
+_SQL_NORM_EQUIP_RG_COL = "REPLACE(REPLACE(REPLACE(REPLACE(UPPER(TRIM(equipment_rg)), '-', ''), '.', ''), ' ', ''), '/', '')"
+
+
+def _norm_rg_compact(val: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(val or "").strip().upper())
+
+
 @app.get("/api/oficina/attachments/list")
 def list_oficina_attachments(
     orderId: str = "",
@@ -3962,39 +4086,117 @@ def list_oficina_attachments(
     ensure_oficina_attachments_schema(conn)
     rows: list = []
     clean_oid = orderId.strip()
-    clean_rg = rg.strip()
+    rg_norm = _norm_rg_compact(rg)
     try:
-        if clean_oid and clean_rg:
-            rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? OR (TRIM(rg) != '' AND UPPER(TRIM(rg)) = UPPER(TRIM(?))) ORDER BY uploaded_at DESC", (clean_oid, clean_rg)).fetchall()]
+        if clean_oid and rg_norm:
+            rows = [dict(r) for r in conn.execute(f"SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? OR (TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ?) ORDER BY uploaded_at DESC", (clean_oid, rg_norm)).fetchall()]
         elif clean_oid:
             rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? ORDER BY uploaded_at DESC", (clean_oid,)).fetchall()]
-        elif clean_rg:
-            rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) ORDER BY uploaded_at DESC", (clean_rg,)).fetchall()]
+        elif rg_norm:
+            rows = [dict(r) for r in conn.execute(f"SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? ORDER BY uploaded_at DESC", (rg_norm,)).fetchall()]
         else:
-            rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 500").fetchall()]
+            rows = [dict(r) for r in conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 5000").fetchall()]
     except Exception:
         try:
             if clean_oid:
                 raw_rows = conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at FROM oficina_attachments WHERE order_id = ? ORDER BY uploaded_at DESC", (clean_oid,)).fetchall()
-            elif clean_rg:
+            elif rg_norm:
                 raw_rows = []
             else:
-                raw_rows = conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 500").fetchall()
+                raw_rows = conn.execute("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 5000").fetchall()
             rows = [{**dict(r), "rg": "", "uploaded_by": "Sistema"} for r in raw_rows]
         except Exception:
             rows = []
 
     stock_atts: list = []
     try:
-        if clean_rg:
-            stock_atts = [dict(r) for r in conn.execute("SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments WHERE UPPER(TRIM(equipment_rg)) = UPPER(TRIM(?)) ORDER BY created_at DESC", (clean_rg,)).fetchall()]
+        if rg_norm:
+            stock_atts = [dict(r) for r in conn.execute(f"SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments WHERE {_SQL_NORM_EQUIP_RG_COL} = ? ORDER BY created_at DESC", (rg_norm,)).fetchall()]
         else:
-            stock_atts = [dict(r) for r in conn.execute("SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments ORDER BY created_at DESC LIMIT 500").fetchall()]
+            stock_atts = [dict(r) for r in conn.execute("SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments ORDER BY created_at DESC LIMIT 5000").fetchall()]
     except Exception:
         stock_atts = []
 
     conn.close()
     return {"attachments": rows, "stockAttachments": stock_atts}
+
+
+@app.get("/api/oficina/images-folder")
+def get_oficina_images_folder_info(
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "manage_settings", "manage_backups", "manage_attachments"]))
+):
+    try:
+        return inspect_oficina_images_directory()
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.put("/api/oficina/images-folder")
+async def update_oficina_images_folder(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["manage_settings", "manage_backups", "manage_attachments"])),
+):
+    directory = str(payload.get("directory") or "").strip()
+    mode = "use_existing" if str(payload.get("mode") or "") == "use_existing" else "migrate"
+    try:
+        result = set_oficina_images_directory(directory, mode=mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    conn = get_connection()
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "PASTA_IMAGENS_OFICINA",
+        f"Pasta de imagens da oficina alterada ({mode}): {result['directory']} ({result['copiedFiles']} copiadas, {result['skippedFiles']} mantidas)",
+        user["full_name"],
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("settings", "oficina-images-folder", result["directory"], user["full_name"])
+    return {"ok": True, **result}
+
+
+@app.post("/api/oficina/images-folder/reindex")
+def reindex_oficina_images_folder(
+    user: Dict[str, Any] = Depends(require_any_perm(["manage_settings", "manage_backups", "manage_attachments", "edit_os"])),
+):
+    images_dir = Path(get_oficina_images_directory()).resolve()
+    disk_files: Dict[str, str] = {}
+    if images_dir.exists():
+        for item in images_dir.rglob("*"):
+            if item.is_file():
+                disk_files[item.name.lower()] = item.relative_to(images_dir).as_posix()
+
+    conn = get_connection()
+    rows = conn.execute("SELECT id, order_id, slot, file_name, rel_path FROM oficina_attachments").fetchall()
+    found = 0
+    recovered = 0
+    missing = 0
+    for row in rows:
+        try:
+            abs_path = _resolve_oficina_file(row["rel_path"])
+            exists = abs_path.is_file()
+        except Exception:
+            exists = False
+        if exists:
+            found += 1
+            continue
+        prefix = f"{_sanitize_oficina_part(row['order_id'])}_{_sanitize_oficina_part(row['slot'])}_".lower()
+        match_rel = disk_files.get(Path(row["rel_path"]).name.lower()) or disk_files.get(str(row["file_name"] or "").lower())
+        if not match_rel:
+            for fname_lower, rel in disk_files.items():
+                if fname_lower.startswith(prefix):
+                    match_rel = rel
+                    break
+        if match_rel:
+            conn.execute("UPDATE oficina_attachments SET rel_path = ? WHERE id = ?", (match_rel, row["id"]))
+            recovered += 1
+        else:
+            missing += 1
+    conn.commit()
+    conn.close()
+    return {"ok": True, "directory": str(images_dir), "total": len(rows), "found": found, "recovered": recovered, "missing": missing}
 
 
 @app.get("/api/oficina/attachments/{order_id}/{slot}/raw")
@@ -4003,17 +4205,18 @@ def get_oficina_attachment_raw(
     slot: str,
     download: str = "0",
     rg: str = "",
-    _user: Dict[str, Any] = Depends(get_current_user),
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock", "edit_os"])),
 ):
     conn = get_connection()
+    rg_norm = _norm_rg_compact(rg)
     row = conn.execute(
         "SELECT order_id, slot, file_name, mime_type, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
         (order_id.strip(), slot.strip()),
     ).fetchone()
-    if not row and rg.strip():
+    if not row and rg_norm:
         row = conn.execute(
-            "SELECT order_id, slot, file_name, mime_type, rel_path FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
-            (rg.strip(), slot.strip()),
+            f"SELECT order_id, slot, file_name, mime_type, rel_path FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
+            (rg_norm, slot.strip()),
         ).fetchone()
     conn.close()
     if not row:
@@ -4033,14 +4236,15 @@ def get_oficina_attachment(
     _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock", "edit_os"])),
 ):
     conn = get_connection()
+    rg_norm = _norm_rg_compact(rg)
     row = conn.execute(
         "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? AND slot = ?",
         (order_id.strip(), slot.strip()),
     ).fetchone()
-    if not row and rg.strip():
+    if not row and rg_norm:
         row = conn.execute(
-            "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
-            (rg.strip(), slot.strip()),
+            f"SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
+            (rg_norm, slot.strip()),
         ).fetchone()
     conn.close()
     if not row:
@@ -4200,14 +4404,15 @@ async def delete_oficina_attachment(
     user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "delete_os", "manage_attachments", "edit_stock"])),
 ):
     conn = get_connection()
+    rg_norm = _norm_rg_compact(rg)
     row = conn.execute(
         "SELECT order_id, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
         (order_id.strip(), slot.strip()),
     ).fetchone()
-    if not row and rg.strip():
+    if not row and rg_norm:
         row = conn.execute(
-            "SELECT order_id, rel_path FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
-            (rg.strip(), slot.strip()),
+            f"SELECT order_id, rel_path FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
+            (rg_norm, slot.strip()),
         ).fetchone()
     if row:
         try:
@@ -4222,6 +4427,947 @@ async def delete_oficina_attachment(
         await ws_manager.broadcast("oficina", "attachment-delete", row["order_id"], user["full_name"])
     else:
         conn.close()
+    return {"ok": True}
+
+
+# ============================================================
+# ROTAS & LOGÍSTICA (Programação Diária Ambev + Cadastro PDV)
+# ============================================================
+
+_ROUTE_READ_PERMS = ["view_stock", "view_oficina", "record_exit"]
+_ROUTE_WRITE_PERMS = ["edit_stock", "create_stock", "edit_os", "create_os", "record_exit"]
+
+
+def _clean_route_text(val: Any, max_len: int = 250) -> str:
+    return str(val if val is not None else "").strip()[:max_len]
+
+
+def _normalize_route_date_iso(val: Any) -> str:
+    raw = str(val if val is not None else "").strip()
+    if not raw:
+        return ""
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", raw):
+        return raw
+    m = re.match(r"^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$", raw)
+    if m:
+        d = m.group(1).zfill(2)
+        mo = m.group(2).zfill(2)
+        y = f"20{m.group(3)}" if len(m.group(3)) == 2 else m.group(3)
+        return f"{y}-{mo}-{d}"
+    return raw[:20]
+
+
+def _normalize_pdv_code(val: Any) -> str:
+    return str(val if val is not None else "").strip().upper()[:60]
+
+
+def _upsert_pdv_from_route(conn, data: Dict[str, Any], actor_name: str, overwrite_empty: bool = False) -> None:
+    cod = _normalize_pdv_code(data.get("cod_pdv"))
+    if not cod or cod in ("N/A", "-", "0"):
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    existing = conn.execute("SELECT * FROM logistics_pdvs WHERE cod_pdv = ?", (cod,)).fetchone()
+
+    def pick(key: str) -> str:
+        clean = _clean_route_text(data.get(key), 250)
+        if overwrite_empty:
+            return clean
+        return clean or (str(existing[key]) if existing and existing[key] else "")
+
+    conn.execute(
+        """
+        INSERT INTO logistics_pdvs (cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(cod_pdv) DO UPDATE SET
+          cliente = excluded.cliente,
+          cidade_bairro = excluded.cidade_bairro,
+          setor = excluded.setor,
+          canal = excluded.canal,
+          solicitante = excluded.solicitante,
+          endereco = excluded.endereco,
+          observacoes = excluded.observacoes,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (
+            cod,
+            pick("cliente"),
+            pick("cidade_bairro"),
+            pick("setor"),
+            pick("canal"),
+            pick("solicitante"),
+            pick("endereco"),
+            pick("observacoes"),
+            actor_name,
+            now,
+        ),
+    )
+
+
+@app.get("/api/routes/pdvs")
+def list_logistics_pdvs(
+    q: str = "",
+    _user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_READ_PERMS)),
+):
+    conn = get_connection()
+    clean_q = q.strip().lower()
+    if clean_q:
+        like = f"%{clean_q}%"
+        rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT * FROM logistics_pdvs
+                WHERE LOWER(cod_pdv) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(solicitante) LIKE ?
+                ORDER BY updated_at DESC, cod_pdv ASC
+                LIMIT 2000
+                """,
+                (like, like, like, like, like),
+            ).fetchall()
+        ]
+    else:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM logistics_pdvs ORDER BY updated_at DESC, cod_pdv ASC LIMIT 2000").fetchall()]
+    conn.close()
+    return {"pdvs": rows}
+
+
+@app.get("/api/routes/pdvs/{cod_pdv}")
+def get_logistics_pdv(
+    cod_pdv: str,
+    _user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_READ_PERMS)),
+):
+    cod = _normalize_pdv_code(cod_pdv)
+    if not cod:
+        raise HTTPException(status_code=400, detail="Código do PDV inválido.")
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM logistics_pdvs WHERE cod_pdv = ?", (cod,)).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="PDV não encontrado.")
+    return {"pdv": dict(row)}
+
+
+@app.put("/api/routes/pdvs/{cod_pdv}")
+async def upsert_logistics_pdv(
+    cod_pdv: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    cod = _normalize_pdv_code(cod_pdv or payload.get("cod_pdv"))
+    if not cod:
+        raise HTTPException(status_code=400, detail="Informe o código do PDV.")
+    conn = get_connection()
+    _upsert_pdv_from_route(conn, {**payload, "cod_pdv": cod}, user["full_name"], overwrite_empty=True)
+    saved = conn.execute("SELECT * FROM logistics_pdvs WHERE cod_pdv = ?", (cod,)).fetchone()
+    record_audit_log(
+        conn,
+        "ROTAS",
+        "SALVAR_PDV",
+        f"PDV {cod} ({_clean_route_text(payload.get('cliente'), 120)}) atualizado no cadastro de rotas.",
+        user["full_name"],
+        entity_id=cod,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "pdv-save", cod, user["full_name"])
+    return {"ok": True, "pdv": dict(saved) if saved else None}
+
+
+@app.delete("/api/routes/pdvs/{cod_pdv}")
+async def delete_logistics_pdv(
+    cod_pdv: str,
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    cod = _normalize_pdv_code(cod_pdv)
+    if not cod:
+        raise HTTPException(status_code=400, detail="Código do PDV inválido.")
+    conn = get_connection()
+    conn.execute("DELETE FROM logistics_pdvs WHERE cod_pdv = ?", (cod,))
+    record_audit_log(conn, "ROTAS", "EXCLUIR_PDV", f"PDV {cod} removido do cadastro de rotas.", user["full_name"], entity_id=cod, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "pdv-delete", cod, user["full_name"])
+    return {"ok": True}
+
+
+_FIXED_ROUTE_PRODUCT_DESCRIPTIONS = {
+    "128807": "CHOPEIRA F. BALCÃO",
+}
+
+
+def _learn_logistics_product(conn, raw_prod: str, raw_desc: str, actor: str, now: str) -> None:
+    prod = (raw_prod or "").strip()
+    desc_input = (raw_desc or "").strip()
+    if not prod or prod in ("*", "-"):
+        return
+    fixed_desc = _FIXED_ROUTE_PRODUCT_DESCRIPTIONS.get(prod)
+    final_desc = fixed_desc if fixed_desc is not None else desc_input
+    if not final_desc or final_desc == "*":
+        return
+    if fixed_desc is not None:
+        conn.execute(
+            "DELETE FROM logistics_products WHERE prod_code = ? AND descricao != ?",
+            (prod, fixed_desc),
+        )
+    conn.execute(
+        """
+        INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+        VALUES (?, ?, 1, ?, ?)
+        ON CONFLICT(prod_code, descricao) DO UPDATE SET
+          usage_count = logistics_products.usage_count + 1,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (prod, final_desc, actor, now),
+    )
+
+
+@app.get("/api/routes/products")
+def list_logistics_products(user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_READ_PERMS))):
+    conn = get_connection()
+    rows = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT prod_code, descricao, usage_count, updated_by, updated_at FROM logistics_products ORDER BY prod_code ASC, usage_count DESC, descricao ASC LIMIT 5000"
+        ).fetchall()
+    ]
+    conn.close()
+    return {"products": rows}
+
+
+@app.put("/api/routes/products/{prod_code}")
+async def upsert_logistics_product(
+    prod_code: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    code = _clean_route_text(prod_code, 120)
+    raw_desc = _clean_route_text(payload.get("descricao"), 250)
+    if not code or code in ("*", "-"):
+        raise HTTPException(status_code=400, detail="Código do produto inválido.")
+    desc = _FIXED_ROUTE_PRODUCT_DESCRIPTIONS.get(code, raw_desc)
+    if not desc:
+        raise HTTPException(status_code=400, detail="Descrição do produto obrigatória.")
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    if code in _FIXED_ROUTE_PRODUCT_DESCRIPTIONS:
+        conn.execute(
+            "DELETE FROM logistics_products WHERE prod_code = ? AND descricao != ?",
+            (code, desc),
+        )
+    conn.execute(
+        """
+        INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+        VALUES (?, ?, 1, ?, ?)
+        ON CONFLICT(prod_code, descricao) DO UPDATE SET
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (code, desc, user["full_name"], now),
+    )
+    saved = conn.execute(
+        "SELECT * FROM logistics_products WHERE prod_code = ? AND descricao = ?",
+        (code, desc),
+    ).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "product-save", code, user["full_name"])
+    return {"ok": True, "product": dict(saved) if saved else None}
+
+
+@app.get("/api/routes")
+def list_logistics_routes(
+    date: str = "",
+    month: str = "",
+    year: str = "",
+    status: str = "",
+    mov: str = "",
+    solicitante: str = "",
+    q: str = "",
+    _user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_READ_PERMS)),
+):
+    clauses: list = []
+    params: list = []
+    clean_date = _normalize_route_date_iso(date)
+    clean_year = year.strip()
+    clean_month = month.strip()
+
+    if clean_date:
+        clauses.append("previsao = ?")
+        params.append(clean_date)
+    elif clean_year and clean_month:
+        clauses.append("previsao LIKE ?")
+        params.append(f"{clean_year.zfill(4)}-{clean_month.zfill(2)}-%")
+    elif clean_year:
+        clauses.append("previsao LIKE ?")
+        params.append(f"{clean_year.zfill(4)}-%")
+
+    if status.strip():
+        clauses.append("UPPER(TRIM(status)) = UPPER(TRIM(?))")
+        params.append(status.strip())
+    if mov.strip():
+        clauses.append("UPPER(TRIM(mov)) = ?")
+        params.append(mov.strip().upper())
+    if solicitante.strip():
+        clauses.append("UPPER(TRIM(solicitante)) = UPPER(TRIM(?))")
+        params.append(solicitante.strip())
+    if q.strip():
+        like = f"%{q.strip().lower()}%"
+        clauses.append(
+            "(LOWER(num_chamado) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cod_pdv) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(prod) LIKE ? OR LOWER(descricao) LIKE ? OR LOWER(rg) LIKE ? OR LOWER(solicitante) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(obs_plus) LIKE ? OR LOWER(nf) LIKE ?)"
+        )
+        params.extend([like] * 11)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = get_connection()
+    rows = [
+        dict(r)
+        for r in conn.execute(f"SELECT * FROM logistics_routes {where_sql} ORDER BY sort_order ASC, id ASC LIMIT 10000", tuple(params)).fetchall()
+    ]
+    conn.close()
+    return {"routes": rows}
+
+
+@app.post("/api/routes/import")
+async def import_logistics_routes(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    items = payload.get("routes") if isinstance(payload.get("routes"), list) else []
+    mode = "replace" if payload.get("mode") == "replace" else "append"
+    if not items:
+        raise HTTPException(status_code=400, detail="Nenhum chamado encontrado para importar.")
+    if len(items) > 15000:
+        raise HTTPException(status_code=400, detail="Limite de 15.000 registros por importação excedido.")
+
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    inserted = 0
+    skipped = 0
+    existing_keys = set()
+
+    if mode == "append":
+        for r in conn.execute("SELECT previsao, num_chamado, cod_pdv, prod, rg FROM logistics_routes").fetchall():
+            existing_keys.add(f"{r['previsao']}|{str(r['num_chamado']).strip().upper()}|{str(r['cod_pdv']).strip().upper()}|{str(r['prod']).strip().upper()}|{str(r['rg']).strip().upper()}")
+    else:
+        conn.execute("DELETE FROM logistics_routes")
+
+    max_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM logistics_routes").fetchone()
+    next_sort = int(max_row["m"] if max_row else 0) + 1
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        previsao = _normalize_route_date_iso(raw.get("previsao"))
+        num_chamado = _clean_route_text(raw.get("num_chamado"), 80)
+        canal = _clean_route_text(raw.get("canal"), 60)
+        mov = _clean_route_text(raw.get("mov") or "", 20).upper()
+        cliente = _clean_route_text(raw.get("cliente"), 180)
+        cod_pdv = _normalize_pdv_code(raw.get("cod_pdv"))
+        setor = _clean_route_text(raw.get("setor"), 60)
+        prod = _clean_route_text(raw.get("prod"), 120)
+        descricao = _clean_route_text(raw.get("descricao"), 250)
+        cidade_bairro = _clean_route_text(raw.get("cidade_bairro"), 180)
+        rg = _clean_route_text(raw.get("rg"), 80)
+        obs_plus = _clean_route_text(raw.get("obs_plus"), 400)
+        nf = _clean_route_text(raw.get("nf"), 80)
+        abertura = _normalize_route_date_iso(raw.get("abertura"))
+        solicitante = _clean_route_text(raw.get("solicitante"), 120)
+        data_venc = _normalize_route_date_iso(raw.get("data_venc"))
+        status = _clean_route_text(raw.get("status") or "AGENDADO", 60).upper()
+        raw_nok = raw.get("is_nok")
+        is_nok = 1 if (raw_nok in (1, True) or str(raw_nok or "").strip().upper() == "NOK") else 0
+
+        if not cliente and not num_chamado and not cod_pdv and not previsao:
+            skipped += 1
+            continue
+        key = f"{previsao}|{num_chamado.upper()}|{cod_pdv}|{prod.upper()}|{rg.upper()}"
+        if mode == "append" and key in existing_keys:
+            skipped += 1
+            continue
+        existing_keys.add(key)
+
+        conn.execute(
+            """
+            INSERT INTO logistics_routes (
+              previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+              cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+              is_nok, sort_order, created_by, updated_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+                cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+                is_nok, next_sort, actor, actor, now, now,
+            ),
+        )
+        next_sort += 1
+        inserted += 1
+        if cod_pdv:
+            _upsert_pdv_from_route(
+                conn,
+                {"cod_pdv": cod_pdv, "cliente": cliente, "cidade_bairro": cidade_bairro, "setor": setor, "canal": canal, "solicitante": solicitante},
+                actor,
+                overwrite_empty=False,
+            )
+        if prod and descricao and prod not in ("*", "-") and descricao != "*":
+            _learn_logistics_product(conn, prod, descricao, actor, now)
+
+    record_audit_log(conn, "ROTAS", "IMPORTAR_ROTAS", f"Importação de rotas ({mode}): {inserted} inseridos, {skipped} ignorados.", actor, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "import", None, actor)
+    return {"ok": True, "inserted": inserted, "skipped": skipped}
+
+
+@app.post("/api/routes")
+async def create_logistics_route(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    previsao = _normalize_route_date_iso(payload.get("previsao"))
+    num_chamado = _clean_route_text(payload.get("num_chamado"), 80)
+    canal = _clean_route_text(payload.get("canal"), 60)
+    mov = _clean_route_text(payload.get("mov"), 20).upper()
+    cliente = _clean_route_text(payload.get("cliente"), 180)
+    cod_pdv = _normalize_pdv_code(payload.get("cod_pdv"))
+    setor = _clean_route_text(payload.get("setor"), 60)
+    prod = _clean_route_text(payload.get("prod"), 120)
+    descricao = _clean_route_text(payload.get("descricao"), 250)
+    cidade_bairro = _clean_route_text(payload.get("cidade_bairro"), 180)
+    rg = _clean_route_text(payload.get("rg"), 80)
+    obs_plus = _clean_route_text(payload.get("obs_plus"), 400)
+    nf = _clean_route_text(payload.get("nf"), 80)
+    abertura = _normalize_route_date_iso(payload.get("abertura"))
+    solicitante = _clean_route_text(payload.get("solicitante"), 120)
+    data_venc = _normalize_route_date_iso(payload.get("data_venc"))
+    status = _clean_route_text(payload.get("status") or "AGENDADO", 60).upper()
+    is_nok = 1 if payload.get("is_nok") in (True, 1, "1", "SIM", "NOK") else 0
+
+    if not previsao and not cliente and not num_chamado and not cod_pdv:
+        raise HTTPException(status_code=400, detail="Informe ao menos a previsão, cliente, cód. PDV ou nº do chamado.")
+
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    max_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM logistics_routes").fetchone()
+    next_sort = int(max_row["m"] if max_row else 0) + 1
+    cur = conn.execute(
+        """
+        INSERT INTO logistics_routes (
+          previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+          cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+          is_nok, sort_order, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+            cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+            is_nok, next_sort, actor, actor, now, now,
+        ),
+    )
+    new_id = cur.lastrowid
+    if cod_pdv and payload.get("savePdv") is not False:
+        _upsert_pdv_from_route(
+            conn,
+            {"cod_pdv": cod_pdv, "cliente": cliente, "cidade_bairro": cidade_bairro, "setor": setor, "canal": canal, "solicitante": solicitante},
+            actor,
+            overwrite_empty=False,
+        )
+    if prod and descricao and prod not in ("*", "-") and descricao != "*":
+        _learn_logistics_product(conn, prod, descricao, actor, now)
+    created = conn.execute("SELECT * FROM logistics_routes WHERE id = ?", (new_id,)).fetchone()
+    record_audit_log(
+        conn,
+        "ROTAS",
+        "CRIAR_ROTA",
+        f"Chamado {num_chamado or 'S/N'} ({cliente or cod_pdv}) agendado para {previsao or '-'}.",
+        actor,
+        entity_rg=rg,
+        entity_id=str(new_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "create", new_id, actor)
+    return {"ok": True, "route": dict(created) if created else None}
+
+
+@app.put("/api/routes/reorder")
+async def reorder_logistics_routes(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    raw_ids = payload.get("orderedIds") if isinstance(payload.get("orderedIds"), list) else []
+    if not raw_ids or len(raw_ids) > 10000:
+        raise HTTPException(status_code=400, detail="Lista de ordenação inválida.")
+    clean_ids: List[int] = []
+    seen = set()
+    for val in raw_ids:
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in seen:
+            seen.add(n)
+            clean_ids.append(n)
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="Nenhum ID válido para reordenar.")
+    conn = get_connection()
+    for idx, rid in enumerate(clean_ids):
+        conn.execute("UPDATE logistics_routes SET sort_order = ? WHERE id = ?", (idx + 1, rid))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "reorder", None, user["full_name"])
+    return {"ok": True, "count": len(clean_ids)}
+
+
+@app.put("/api/routes/bulk")
+async def bulk_update_logistics_routes(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    raw_ids = payload.get("ids") if isinstance(payload.get("ids"), list) else []
+    if not raw_ids or len(raw_ids) > 5000:
+        raise HTTPException(status_code=400, detail="Selecione ao menos um chamado válido para atualização em massa.")
+    clean_ids: List[int] = []
+    seen = set()
+    for val in raw_ids:
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            continue
+        if n > 0 and n not in seen:
+            seen.add(n)
+            clean_ids.append(n)
+    if not clean_ids:
+        raise HTTPException(status_code=400, detail="Nenhum ID válido selecionado.")
+
+    has_previsao = payload.get("previsao") is not None and str(payload.get("previsao")).strip() != ""
+    has_status = payload.get("status") is not None and str(payload.get("status")).strip() != ""
+    has_nok = "is_nok" in payload and payload.get("is_nok") is not None
+
+    if not has_previsao and not has_status and not has_nok:
+        raise HTTPException(status_code=400, detail="Informe a nova data, status ou marcação NOK para aplicar em massa.")
+
+    set_clauses: List[str] = []
+    base_params: List[Any] = []
+    summary_parts: List[str] = []
+
+    if has_previsao:
+        next_prev = _normalize_route_date_iso(payload.get("previsao"))
+        if not next_prev:
+            raise HTTPException(status_code=400, detail="Data de previsão inválida.")
+        set_clauses.append("previsao = ?")
+        base_params.append(next_prev)
+        summary_parts.append(f"Previsão → {next_prev}")
+    if has_status:
+        next_status = _clean_route_text(payload.get("status"), 60).upper()
+        set_clauses.append("status = ?")
+        base_params.append(next_status)
+        summary_parts.append(f"Status → {next_status}")
+    if has_nok:
+        next_nok = 1 if payload.get("is_nok") in (True, 1, "1", "SIM", "NOK") else 0
+        set_clauses.append("is_nok = ?")
+        base_params.append(next_nok)
+        summary_parts.append("NOK marcado" if next_nok else "NOK removido")
+
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    set_clauses.extend(["updated_by = ?", "updated_at = ?"])
+    base_params.extend([actor, now])
+
+    conn = get_connection()
+    sql = f"UPDATE logistics_routes SET {', '.join(set_clauses)} WHERE id = ?"
+    updated = 0
+    for rid in clean_ids:
+        cur = conn.execute(sql, (*base_params, rid))
+        updated += cur.rowcount
+
+    record_audit_log(
+        conn,
+        "ROTAS",
+        "ATUALIZACAO_EM_MASSA",
+        f"{updated} chamado(s) atualizado(s) em massa ({' · '.join(summary_parts)}).",
+        actor,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "bulk_update", None, actor)
+    return {"ok": True, "updated": updated}
+
+
+@app.get("/api/routes/daily-note")
+async def get_logistics_daily_note(
+    date: str = Query(""),
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    route_date = _normalize_route_date_iso(date)
+    if not route_date:
+        raise HTTPException(status_code=400, detail="Informe uma data válida (YYYY-MM-DD).")
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM logistics_daily_notes WHERE route_date = ?", (route_date,)).fetchone()
+    conn.close()
+    if row:
+        return {"note": dict(row)}
+    return {
+        "note": {
+            "route_date": route_date,
+            "motorista": "",
+            "ajudante": "",
+            "veiculo": "",
+            "hora_saida": "",
+            "observacao_geral": "",
+            "updated_by": "",
+            "updated_at": "",
+        }
+    }
+
+
+@app.put("/api/routes/daily-note")
+async def save_logistics_daily_note(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    route_date = _normalize_route_date_iso(payload.get("route_date"))
+    if not route_date:
+        raise HTTPException(status_code=400, detail="Informe uma data válida para salvar as observações do dia.")
+    motorista = _clean_route_text(payload.get("motorista"), 140)
+    ajudante = _clean_route_text(payload.get("ajudante"), 140)
+    veiculo = _clean_route_text(payload.get("veiculo"), 80)
+    hora_saida = _clean_route_text(payload.get("hora_saida"), 30)
+    observacao_geral = str(payload.get("observacao_geral") or "").strip()[:4000]
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+
+    conn = get_connection()
+    conn.execute(
+        """
+        INSERT INTO logistics_daily_notes (
+          route_date, motorista, ajudante, veiculo, hora_saida, observacao_geral, updated_by, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(route_date) DO UPDATE SET
+          motorista = excluded.motorista,
+          ajudante = excluded.ajudante,
+          veiculo = excluded.veiculo,
+          hora_saida = excluded.hora_saida,
+          observacao_geral = excluded.observacao_geral,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (route_date, motorista, ajudante, veiculo, hora_saida, observacao_geral, actor, now),
+    )
+    saved = conn.execute("SELECT * FROM logistics_daily_notes WHERE route_date = ?", (route_date,)).fetchone()
+    record_audit_log(
+        conn,
+        "ROTAS",
+        "OBSERVACAO_DIA",
+        f"Observação geral / despacho da rota do dia {route_date} atualizado.",
+        actor,
+        entity_id=route_date,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "daily_note", route_date, actor)
+    return {"ok": True, "note": dict(saved) if saved else None}
+
+
+@app.put("/api/routes/{route_id}")
+async def update_logistics_route(
+    route_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM logistics_routes WHERE id = ?", (route_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Chamado de rota não encontrado.")
+
+    previsao = _normalize_route_date_iso(payload["previsao"]) if "previsao" in payload else existing["previsao"]
+    num_chamado = _clean_route_text(payload["num_chamado"], 80) if "num_chamado" in payload else existing["num_chamado"]
+    canal = _clean_route_text(payload["canal"], 60) if "canal" in payload else existing["canal"]
+    mov = _clean_route_text(payload["mov"], 20).upper() if "mov" in payload else existing["mov"]
+    cliente = _clean_route_text(payload["cliente"], 180) if "cliente" in payload else existing["cliente"]
+    cod_pdv = _normalize_pdv_code(payload["cod_pdv"]) if "cod_pdv" in payload else existing["cod_pdv"]
+    setor = _clean_route_text(payload["setor"], 60) if "setor" in payload else existing["setor"]
+    prod = _clean_route_text(payload["prod"], 120) if "prod" in payload else existing["prod"]
+    descricao = _clean_route_text(payload["descricao"], 250) if "descricao" in payload else existing["descricao"]
+    cidade_bairro = _clean_route_text(payload["cidade_bairro"], 180) if "cidade_bairro" in payload else existing["cidade_bairro"]
+    rg = _clean_route_text(payload["rg"], 80) if "rg" in payload else existing["rg"]
+    obs_plus = _clean_route_text(payload["obs_plus"], 400) if "obs_plus" in payload else existing["obs_plus"]
+    nf = _clean_route_text(payload["nf"], 80) if "nf" in payload else existing["nf"]
+    abertura = _normalize_route_date_iso(payload["abertura"]) if "abertura" in payload else existing["abertura"]
+    solicitante = _clean_route_text(payload["solicitante"], 120) if "solicitante" in payload else existing["solicitante"]
+    data_venc = _normalize_route_date_iso(payload["data_venc"]) if "data_venc" in payload else existing["data_venc"]
+    status = _clean_route_text(payload["status"] or "AGENDADO", 60).upper() if "status" in payload else existing["status"]
+    is_nok = (
+        (1 if payload["is_nok"] in (True, 1, "1", "SIM", "NOK") else 0)
+        if "is_nok" in payload
+        else int(existing["is_nok"] or 0)
+    )
+
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    conn.execute(
+        """
+        UPDATE logistics_routes SET
+          previsao = ?, num_chamado = ?, canal = ?, mov = ?, cliente = ?, cod_pdv = ?,
+          setor = ?, prod = ?, descricao = ?, cidade_bairro = ?, rg = ?, obs_plus = ?,
+          nf = ?, abertura = ?, solicitante = ?, data_venc = ?, status = ?, is_nok = ?,
+          updated_by = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            previsao, num_chamado, canal, mov, cliente, cod_pdv,
+            setor, prod, descricao, cidade_bairro, rg, obs_plus,
+            nf, abertura, solicitante, data_venc, status, is_nok,
+            actor, now, route_id,
+        ),
+    )
+    if cod_pdv and payload.get("savePdv") is not False:
+        _upsert_pdv_from_route(
+            conn,
+            {"cod_pdv": cod_pdv, "cliente": cliente, "cidade_bairro": cidade_bairro, "setor": setor, "canal": canal, "solicitante": solicitante},
+            actor,
+            overwrite_empty=False,
+        )
+    if prod and descricao and prod not in ("*", "-") and descricao != "*":
+        _learn_logistics_product(conn, prod, descricao, actor, now)
+    updated = conn.execute("SELECT * FROM logistics_routes WHERE id = ?", (route_id,)).fetchone()
+    record_audit_log(
+        conn,
+        "ROTAS",
+        "EDITAR_ROTA",
+        f"Chamado {num_chamado or route_id} ({cliente}) atualizado — status: {status}{' [NOK]' if is_nok else ''}.",
+        actor,
+        entity_rg=rg,
+        entity_id=str(route_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "update", route_id, actor)
+    return {"ok": True, "route": dict(updated) if updated else None}
+
+
+@app.delete("/api/routes/{route_id}")
+async def delete_logistics_route(
+    route_id: int,
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT num_chamado, cliente, rg FROM logistics_routes WHERE id = ?", (route_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Chamado de rota não encontrado.")
+    conn.execute("DELETE FROM logistics_routes WHERE id = ?", (route_id,))
+    record_audit_log(
+        conn,
+        "ROTAS",
+        "EXCLUIR_ROTA",
+        f"Chamado {existing['num_chamado'] or route_id} ({existing['cliente']}) excluído da rota.",
+        user["full_name"],
+        entity_rg=existing["rg"],
+        entity_id=str(route_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("routes", "delete", route_id, user["full_name"])
+    return {"ok": True}
+
+
+_MURAL_KINDS = {"TAREFA", "MENSAGEM", "LEMBRETE"}
+_MURAL_PRIORITIES = {"NORMAL", "ATENCAO", "URGENTE"}
+
+
+def _norm_mural_kind(val: Any) -> str:
+    s = str(val or "TAREFA").strip().upper()
+    return s if s in _MURAL_KINDS else "TAREFA"
+
+
+def _norm_mural_priority(val: Any) -> str:
+    s = str(val or "NORMAL").strip().upper()
+    return s if s in _MURAL_PRIORITIES else "NORMAL"
+
+
+def _norm_mural_date(val: Any) -> str:
+    s = str(val or "").strip()
+    return s if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s) else ""
+
+
+@app.get("/api/mural")
+def list_mural_posts(_user: Dict[str, Any] = Depends(get_current_user)):
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT * FROM mural_posts
+        ORDER BY
+          is_done ASC,
+          needs_attention DESC,
+          CASE priority WHEN 'URGENTE' THEN 0 WHEN 'ATENCAO' THEN 1 ELSE 2 END ASC,
+          id DESC
+        LIMIT 200
+        """
+    ).fetchall()
+    conn.close()
+    return {"posts": [dict(r) for r in rows]}
+
+
+@app.post("/api/mural", status_code=201)
+async def create_mural_post(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    kind = _norm_mural_kind(payload.get("kind"))
+    priority = _norm_mural_priority(payload.get("priority"))
+    title = str(payload.get("title") or "").strip()[:140]
+    content = str(payload.get("content") or "").strip()[:1000]
+    emoji = (str(payload.get("emoji") or "📌").strip() or "📌")[:16]
+    due_date = _norm_mural_date(payload.get("due_date"))
+    needs_attention = 1 if payload.get("needs_attention") in (True, 1, "1") else 0
+
+    if not title and not content:
+        raise HTTPException(status_code=400, detail="Escreva um título ou uma mensagem para publicar no mural.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    conn = get_connection()
+    cur = conn.execute(
+        """
+        INSERT INTO mural_posts (
+          kind, title, content, emoji, priority, needs_attention, is_done, due_date,
+          author_id, author_name, author_role, completed_by, completed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', NULL, ?, ?)
+        """,
+        (kind, title, content, emoji, priority, needs_attention, due_date, user["id"], actor, user["role"], now, now),
+    )
+    post_id = cur.lastrowid
+    created = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
+    record_audit_log(
+        conn,
+        "MURAL",
+        "CRIAR_POST",
+        f"[{kind}] {title or content[:60]}",
+        actor,
+        entity_id=str(post_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("mural", "create", post_id, actor)
+    return {"ok": True, "post": dict(created) if created else None}
+
+
+@app.put("/api/mural/{post_id}")
+async def update_mural_post(
+    post_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Publicação não encontrada no mural.")
+
+    is_privileged = user["role"] in ("ADMINISTRADOR", "SUPERVISOR")
+    is_owner = existing["author_id"] == user["id"]
+    editing_content = any(
+        k in payload for k in ("title", "content", "kind", "emoji", "priority", "needs_attention", "due_date")
+    )
+    if editing_content and not is_owner and not is_privileged:
+        conn.close()
+        raise HTTPException(
+            status_code=403,
+            detail="Somente o autor ou um Administrador/Supervisor pode editar esta publicação.",
+        )
+
+    kind = _norm_mural_kind(payload["kind"]) if "kind" in payload else str(existing["kind"] or "TAREFA")
+    priority = _norm_mural_priority(payload["priority"]) if "priority" in payload else str(existing["priority"] or "NORMAL")
+    title = str(payload["title"] or "").strip()[:140] if "title" in payload else str(existing["title"] or "")
+    content = str(payload["content"] or "").strip()[:1000] if "content" in payload else str(existing["content"] or "")
+    emoji = (str(payload["emoji"] or "📌").strip() or "📌")[:16] if "emoji" in payload else str(existing["emoji"] or "📌")
+    due_date = _norm_mural_date(payload["due_date"]) if "due_date" in payload else str(existing["due_date"] or "")
+    needs_attention = (
+        (1 if payload["needs_attention"] in (True, 1, "1") else 0)
+        if "needs_attention" in payload
+        else int(existing["needs_attention"] or 0)
+    )
+
+    if not title and not content:
+        conn.close()
+        raise HTTPException(status_code=400, detail="A publicação precisa ter título ou conteúdo.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    is_done = int(existing["is_done"] or 0)
+    completed_by = str(existing["completed_by"] or "")
+    completed_at = existing["completed_at"]
+
+    if "is_done" in payload:
+        is_done = 1 if payload["is_done"] in (True, 1, "1") else 0
+        if is_done == 1:
+            completed_by = actor
+            completed_at = now
+        else:
+            completed_by = ""
+            completed_at = None
+
+    conn.execute(
+        """
+        UPDATE mural_posts SET
+          kind = ?, title = ?, content = ?, emoji = ?, priority = ?, needs_attention = ?,
+          is_done = ?, due_date = ?, completed_by = ?, completed_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (kind, title, content, emoji, priority, needs_attention, is_done, due_date, completed_by, completed_at, now, post_id),
+    )
+    updated = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("mural", "update", post_id, actor)
+    return {"ok": True, "post": dict(updated) if updated else None}
+
+
+@app.delete("/api/mural/{post_id}")
+async def delete_mural_post(
+    post_id: int,
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Publicação não encontrada no mural.")
+
+    is_privileged = user["role"] in ("ADMINISTRADOR", "SUPERVISOR")
+    is_owner = existing["author_id"] == user["id"]
+    if not is_owner and not is_privileged:
+        conn.close()
+        raise HTTPException(
+            status_code=403,
+            detail="Somente o autor ou um Administrador/Supervisor pode excluir esta publicação.",
+        )
+
+    conn.execute("DELETE FROM mural_posts WHERE id = ?", (post_id,))
+    record_audit_log(
+        conn,
+        "MURAL",
+        "EXCLUIR_POST",
+        f"Publicação removida do mural: {str(existing['title'] or existing['content'] or post_id)[:60]}",
+        user["full_name"],
+        entity_id=str(post_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("mural", "delete", post_id, user["full_name"])
     return {"ok": True}
 
 

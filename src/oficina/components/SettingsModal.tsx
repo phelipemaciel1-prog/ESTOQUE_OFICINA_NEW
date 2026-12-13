@@ -35,7 +35,9 @@ import {
   EyeOff,
   UserCheck,
   Database,
+  Download,
 } from 'lucide-react';
+import { apiFetch, buildAuthenticatedFileUrl } from '../../lib/api';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -114,6 +116,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { field: ListCategoryKey; from: string; to: string }[]
   >([]);
   const [feedback, setFeedback] = useState<string>('');
+  const [unifiedBackupBusy, setUnifiedBackupBusy] = useState(false);
+  const [unifiedBackupStatus, setUnifiedBackupStatus] = useState<{
+    ok: boolean;
+    message: string;
+    filename?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -967,33 +975,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* Atualizador & Backup do Programa (.exe) */}
+              {/* Backup Único Completo & Atualizador (.exe) */}
               <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-2 md:col-span-2 lg:col-span-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-2 font-bold text-emerald-900 dark:text-emerald-200">
                     <Database className="w-4 h-4 text-emerald-600" />
-                    <span>Atualizador & Backup do Programa (.exe)</span>
+                    <span>Backup Único Completo (.zip) &amp; Atualizador (.exe)</span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <button
                       type="button"
-                      onClick={() => {
-                        const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify({ config: localConfig, exportDate: new Date().toISOString() }, null, 2));
-                        const dlAnchor = document.createElement('a');
-                        dlAnchor.setAttribute("href", dataStr);
-                        dlAnchor.setAttribute("download", `backup_sistema_oficina_${new Date().toISOString().slice(0, 10)}.json`);
-                        document.body.appendChild(dlAnchor);
-                        dlAnchor.click();
-                        dlAnchor.remove();
+                      disabled={unifiedBackupBusy}
+                      onClick={async () => {
+                        setUnifiedBackupBusy(true);
+                        setUnifiedBackupStatus(null);
+                        try {
+                          const res = await apiFetch<{ filename: string }>('/api/backups/create', {
+                            method: 'POST',
+                            body: JSON.stringify({ notes: 'Backup unificado gerado pelas Configurações da Oficina' }),
+                          });
+                          setUnifiedBackupStatus({
+                            ok: true,
+                            message: `Backup único completo criado: ${res.filename}`,
+                            filename: res.filename,
+                          });
+                        } catch (err) {
+                          setUnifiedBackupStatus({
+                            ok: false,
+                            message: err instanceof Error ? err.message : 'Falha ao gerar backup único.',
+                          });
+                        } finally {
+                          setUnifiedBackupBusy(false);
+                        }
                       }}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow"
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs shadow"
                     >
-                      Baixar Backup JSON Completo
+                      {unifiedBackupBusy ? 'Gerando Backup...' : 'Gerar Backup Único Completo (.zip)'}
                     </button>
+                    {unifiedBackupStatus?.ok && unifiedBackupStatus.filename && (
+                      <a
+                        href={buildAuthenticatedFileUrl(
+                          `/api/backups/${encodeURIComponent(unifiedBackupStatus.filename)}/download`
+                        )}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-emerald-600 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 font-bold text-xs"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Baixar .zip
+                      </a>
+                    )}
                   </div>
                 </div>
+                {unifiedBackupStatus && (
+                  <p
+                    className={`text-[11px] font-semibold ${
+                      unifiedBackupStatus.ok
+                        ? 'text-emerald-800 dark:text-emerald-200'
+                        : 'text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {unifiedBackupStatus.message}
+                  </p>
+                )}
                 <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
-                  Para atualizar seu programa no PC (.exe) sem perder nenhum dado: baixe o atualizador mais recente ou substitua o executável mantendo o arquivo do banco de dados <code className="bg-emerald-100 dark:bg-emerald-900 px-1 py-0.5 rounded font-mono">tec_estoque.db</code> na mesma pasta. Seus dados e históricos estarão 100% preservados!
+                  O backup único reúne Estoque, Oficina + Fotos, Rotas &amp; Logística, Mural e Auditoria de Campo em um só pacote <code>.zip</code>. Para atualizar o programa no Windows, basta executar o instalador <code>.exe</code> mais recente — a pasta <code className="bg-emerald-100 dark:bg-emerald-900 px-1 py-0.5 rounded font-mono">C:\TEC_Dados</code> permanece 100% intacta. Para gerenciar restaurações e a pasta de fotos da Oficina, use <strong>Configurações &amp; Backup</strong>.
                 </p>
               </div>
 

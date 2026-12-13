@@ -12,9 +12,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Optional
 
 from auth import hash_password
-from paths import ensure_tec_directories, get_app_base_dir, get_backup_directory, get_bundled_resource_dir
+from paths import (
+    ensure_tec_directories,
+    get_app_base_dir,
+    get_backup_directory,
+    get_bundled_resource_dir,
+    get_oficina_images_directory,
+)
 
-APP_VERSION = "2.8.10"
+APP_VERSION = "2.9.0"
 CURRENT_SCHEMA_VERSION = 3
 
 DEFAULT_USER_COLUMNS = ["cdd", "rg", "logomarca", "modelo", "etiqueta", "status", "condicao", "data_estoque"]
@@ -25,7 +31,6 @@ BACKUP_FOLDERS = (
     "inventarios",
     "relatorios",
     "configuracoes",
-    "oficina_anexos",
     "certs",
 )
 ALL_EQUIPMENT_COLUMNS = [
@@ -131,6 +136,72 @@ def get_connection() -> sqlite3.Connection:
     return conn
 
 
+def _append_oficina_and_audit_to_zip(zf: zipfile.ZipFile) -> int:
+    oficina_dir = Path(get_oficina_images_directory())
+    if oficina_dir.exists():
+        for file in oficina_dir.rglob("*"):
+            if file.is_file():
+                zf.write(file, f"oficina_anexos/{file.relative_to(oficina_dir).as_posix()}")
+
+    audit_records = 0
+    try:
+        from audit_store import audit_directory
+
+        audit_dir = audit_directory()
+        audit_db = audit_dir / "audit.db"
+        if audit_db.is_file():
+            temp_audit_path: Optional[Path] = None
+            try:
+                src_conn = sqlite3.connect(str(audit_db), timeout=15)
+                try:
+                    row = src_conn.execute("SELECT COUNT(*) FROM audit_records").fetchone()
+                    audit_records = int(row[0] if row else 0)
+                except Exception:
+                    audit_records = 0
+                with tempfile.NamedTemporaryFile(prefix="tec-audit-bk-", suffix=".db", delete=False) as tf:
+                    temp_audit_path = Path(tf.name)
+                dst_conn = sqlite3.connect(str(temp_audit_path))
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+                    src_conn.close()
+                zf.write(temp_audit_path, "auditoria_campo_refrimaxx/audit.db")
+            finally:
+                if temp_audit_path is not None and temp_audit_path.exists():
+                    temp_audit_path.unlink(missing_ok=True)
+        attachments_dir = audit_dir / "attachments"
+        if attachments_dir.exists():
+            for file in attachments_dir.rglob("*"):
+                if file.is_file():
+                    zf.write(file, f"auditoria_campo_refrimaxx/attachments/{file.relative_to(attachments_dir).as_posix()}")
+    except Exception:
+        pass
+    return audit_records
+
+
+def _validate_sqlite_bytes(data: bytes, label: str) -> None:
+    temp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="tec-check-", suffix=".db", delete=False) as tf:
+            temp_path = Path(tf.name)
+            tf.write(data)
+        conn = sqlite3.connect(str(temp_path))
+        try:
+            res = conn.execute("PRAGMA integrity_check").fetchone()
+            if not res or res[0] != "ok":
+                raise ValueError(f"Banco de dados {label} corrompido na verificação de integridade.")
+        finally:
+            conn.close()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Banco de dados {label} inválido no arquivo de backup.") from exc
+    finally:
+        if temp_path is not None and temp_path.exists():
+            temp_path.unlink(missing_ok=True)
+
+
 def create_sync_snapshot_backup(conn: sqlite3.Connection, actor_name: str, notes: str) -> Optional[dict]:
     paths = ensure_tec_directories()
     db_path = get_db_path()
@@ -159,13 +230,16 @@ def create_sync_snapshot_backup(conn: sqlite3.Connection, actor_name: str, notes
                 if fdir.exists():
                     for file in fdir.rglob("*"):
                         if file.is_file():
-                            zf.write(file, f"{folder}/{file.relative_to(fdir)}")
+                            zf.write(file, f"{folder}/{file.relative_to(fdir).as_posix()}")
+            audit_records = _append_oficina_and_audit_to_zip(zf)
             manifest = {
-                "app": "ESTOQUE TEC. MOVIMENTAÇÃO",
+                "app": "REFRIMAXX GERENCIADOR",
                 "version": APP_VERSION,
+                "unified": True,
                 "createdAt": datetime.now(timezone.utc).isoformat(),
                 "createdBy": actor_name,
                 "notes": notes,
+                "auditRecords": audit_records,
             }
             zf.writestr("manifest.json", json.dumps(manifest, indent=2))
     except Exception:
@@ -213,14 +287,32 @@ def create_full_backup(
                 if fdir.exists():
                     for file in fdir.rglob("*"):
                         if file.is_file():
-                            zf.write(file, f"{folder}/{file.relative_to(fdir)}")
+                            zf.write(file, f"{folder}/{file.relative_to(fdir).as_posix()}")
+            audit_records = _append_oficina_and_audit_to_zip(zf)
+
+            def _safe_count(sql: str) -> int:
+                try:
+                    row = conn.execute(sql).fetchone()
+                    return int(row[0] if row else 0)
+                except Exception:
+                    return 0
+
             manifest = {
-                "app": "ESTOQUE TEC. MOVIMENTAÇÃO",
+                "app": "REFRIMAXX GERENCIADOR",
                 "version": APP_VERSION,
+                "unified": True,
                 "createdAt": datetime.now(timezone.utc).isoformat(),
                 "createdBy": actor_name,
                 "backupType": backup_type,
                 "notes": notes,
+                "activeEquipments": _safe_count("SELECT COUNT(*) FROM equipments WHERE is_active = 1"),
+                "oficinaAttachments": _safe_count("SELECT COUNT(*) FROM oficina_attachments"),
+                "logisticsRoutes": _safe_count("SELECT COUNT(*) FROM logistics_routes"),
+                "logisticsPdvs": _safe_count("SELECT COUNT(*) FROM logistics_pdvs"),
+                "logisticsProducts": _safe_count("SELECT COUNT(*) FROM logistics_products"),
+                "logisticsDailyNotes": _safe_count("SELECT COUNT(*) FROM logistics_daily_notes"),
+                "muralPosts": _safe_count("SELECT COUNT(*) FROM mural_posts"),
+                "auditRecords": audit_records,
             }
             zf.writestr("manifest.json", json.dumps(manifest, indent=2))
     except Exception:
@@ -239,12 +331,16 @@ def create_full_backup(
     conn.commit()
     if backup_type == "AUTOMATICO":
         _apply_backup_retention(conn)
-    return {"filename": fname, "sizeBytes": size, "createdAt": now, "backupType": backup_type}
+    return {"filename": fname, "sizeBytes": size, "createdAt": now, "backupType": backup_type, "manifest": manifest}
 
 
 def restore_full_backup(archive_bytes: bytes) -> dict:
+    from audit_store import audit_directory
+
     paths = ensure_tec_directories()
     data_root = Path(paths["root"]).resolve()
+    oficina_root = Path(get_oficina_images_directory()).resolve()
+    audit_root = audit_directory().resolve()
     db_path = get_db_path()
 
     try:
@@ -260,6 +356,15 @@ def restore_full_backup(archive_bytes: bytes) -> dict:
         if archive.testzip() is not None:
             raise ValueError("Backup inválido: um ou mais arquivos estão corrompidos.")
 
+        database_bytes = archive.read(db_member_name)
+        _validate_sqlite_bytes(database_bytes, "principal (tec_estoque.db)")
+
+        audit_db_member = "auditoria_campo_refrimaxx/audit.db"
+        audit_db_bytes: Optional[bytes] = None
+        if audit_db_member in names:
+            audit_db_bytes = archive.read(audit_db_member)
+            _validate_sqlite_bytes(audit_db_bytes, "Auditoria de Campo (audit.db)")
+
         files_to_restore: list[tuple[zipfile.ZipInfo, Path]] = []
         allowed_folders = set(BACKUP_FOLDERS)
         for member in archive.infolist():
@@ -269,7 +374,29 @@ def restore_full_backup(archive_bytes: bytes) -> dict:
             relative_path = PurePosixPath(member_name)
             if relative_path.is_absolute() or any(part in ("", ".", "..") for part in relative_path.parts):
                 raise ValueError("Backup inválido: caminho de arquivo inseguro.")
-            if not relative_path.parts or relative_path.parts[0] not in allowed_folders:
+            if not relative_path.parts:
+                continue
+            top = relative_path.parts[0]
+            if top == "oficina_anexos":
+                if len(relative_path.parts) < 2:
+                    continue
+                target = (oficina_root / Path(*relative_path.parts[1:])).resolve()
+                if oficina_root not in target.parents:
+                    raise ValueError("Backup inválido: caminho fora da pasta de imagens da oficina.")
+                files_to_restore.append((member, target))
+                continue
+            if top == "auditoria_campo_refrimaxx":
+                if len(relative_path.parts) < 2:
+                    continue
+                rel_sub = "/".join(relative_path.parts[1:])
+                if rel_sub in ("audit.db", "audit.db-wal", "audit.db-shm", "audit.db-journal"):
+                    continue
+                target = (audit_root / Path(*relative_path.parts[1:])).resolve()
+                if audit_root not in target.parents:
+                    raise ValueError("Backup inválido: caminho fora da pasta de auditoria.")
+                files_to_restore.append((member, target))
+                continue
+            if top not in allowed_folders:
                 continue
             if len(relative_path.parts) < 2:
                 raise ValueError("Backup inválido: caminho de arquivo incompleto.")
@@ -279,7 +406,6 @@ def restore_full_backup(archive_bytes: bytes) -> dict:
                 raise ValueError("Backup inválido: caminho fora da pasta de dados.")
             files_to_restore.append((member, target))
 
-        database_bytes = archive.read(db_member_name)
         restored_files = 0
         for member, target in files_to_restore:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +419,23 @@ def restore_full_backup(archive_bytes: bytes) -> dict:
                 if temp_path is not None and temp_path.exists():
                     temp_path.unlink()
             restored_files += 1
+
+        if audit_db_bytes is not None:
+            audit_root.mkdir(parents=True, exist_ok=True)
+            audit_db_path = audit_root / "audit.db"
+            for suffix in ("-wal", "-shm", "-journal"):
+                sidecar = Path(f"{audit_db_path}{suffix}")
+                if sidecar.exists():
+                    sidecar.unlink()
+            temp_audit_path: Optional[Path] = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=audit_root, delete=False) as temp_adb:
+                    temp_audit_path = Path(temp_adb.name)
+                    temp_adb.write(audit_db_bytes)
+                os.replace(temp_audit_path, audit_db_path)
+            finally:
+                if temp_audit_path is not None and temp_audit_path.exists():
+                    temp_audit_path.unlink()
 
         db_path.parent.mkdir(parents=True, exist_ok=True)
         for suffix in ("-wal", "-shm"):
@@ -309,7 +452,7 @@ def restore_full_backup(archive_bytes: bytes) -> dict:
             if temp_db_path is not None and temp_db_path.exists():
                 temp_db_path.unlink()
 
-    return {"databaseRestored": True, "filesRestored": restored_files}
+    return {"databaseRestored": True, "filesRestored": restored_files, "auditRestored": audit_db_bytes is not None}
 
 
 def _apply_backup_retention(conn: sqlite3.Connection) -> None:
@@ -688,6 +831,92 @@ def init_db() -> None:
 
         CREATE INDEX IF NOT EXISTS idx_tech_activity_read ON technician_activity_logs(is_read, id);
         CREATE INDEX IF NOT EXISTS idx_tech_activity_created ON technician_activity_logs(created_at);
+
+        CREATE TABLE IF NOT EXISTS logistics_pdvs (
+          cod_pdv TEXT PRIMARY KEY,
+          cliente TEXT NOT NULL DEFAULT '',
+          cidade_bairro TEXT NOT NULL DEFAULT '',
+          setor TEXT NOT NULL DEFAULT '',
+          canal TEXT NOT NULL DEFAULT '',
+          solicitante TEXT NOT NULL DEFAULT '',
+          endereco TEXT NOT NULL DEFAULT '',
+          observacoes TEXT NOT NULL DEFAULT '',
+          updated_by TEXT NOT NULL DEFAULT 'Sistema',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS logistics_routes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          previsao TEXT NOT NULL DEFAULT '',
+          num_chamado TEXT NOT NULL DEFAULT '',
+          canal TEXT NOT NULL DEFAULT '',
+          mov TEXT NOT NULL DEFAULT 'P',
+          cliente TEXT NOT NULL DEFAULT '',
+          cod_pdv TEXT NOT NULL DEFAULT '',
+          setor TEXT NOT NULL DEFAULT '',
+          prod TEXT NOT NULL DEFAULT '',
+          descricao TEXT NOT NULL DEFAULT '',
+          cidade_bairro TEXT NOT NULL DEFAULT '',
+          rg TEXT NOT NULL DEFAULT '',
+          obs_plus TEXT NOT NULL DEFAULT '',
+          nf TEXT NOT NULL DEFAULT '',
+          abertura TEXT NOT NULL DEFAULT '',
+          solicitante TEXT NOT NULL DEFAULT '',
+          data_venc TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'AGENDADO',
+          is_nok INTEGER NOT NULL DEFAULT 0,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          created_by TEXT NOT NULL DEFAULT 'Sistema',
+          updated_by TEXT NOT NULL DEFAULT 'Sistema',
+          created_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS logistics_products (
+          prod_code TEXT NOT NULL,
+          descricao TEXT NOT NULL DEFAULT '',
+          usage_count INTEGER NOT NULL DEFAULT 1,
+          updated_by TEXT NOT NULL DEFAULT 'Sistema',
+          updated_at TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY (prod_code, descricao)
+        );
+        CREATE INDEX IF NOT EXISTS idx_logistics_products_code ON logistics_products(prod_code);
+
+        CREATE TABLE IF NOT EXISTS logistics_daily_notes (
+          route_date TEXT PRIMARY KEY,
+          motorista TEXT NOT NULL DEFAULT '',
+          ajudante TEXT NOT NULL DEFAULT '',
+          veiculo TEXT NOT NULL DEFAULT '',
+          hora_saida TEXT NOT NULL DEFAULT '',
+          observacao_geral TEXT NOT NULL DEFAULT '',
+          updated_by TEXT NOT NULL DEFAULT 'Sistema',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE IF NOT EXISTS mural_posts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL DEFAULT 'TAREFA',
+          title TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          emoji TEXT NOT NULL DEFAULT '📌',
+          priority TEXT NOT NULL DEFAULT 'NORMAL',
+          needs_attention INTEGER NOT NULL DEFAULT 0,
+          is_done INTEGER NOT NULL DEFAULT 0,
+          due_date TEXT NOT NULL DEFAULT '',
+          author_id INTEGER,
+          author_name TEXT NOT NULL DEFAULT 'Sistema',
+          author_role TEXT NOT NULL DEFAULT '',
+          completed_by TEXT NOT NULL DEFAULT '',
+          completed_at TEXT,
+          created_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_logistics_routes_previsao ON logistics_routes(previsao);
+        CREATE INDEX IF NOT EXISTS idx_logistics_routes_status ON logistics_routes(status);
+        CREATE INDEX IF NOT EXISTS idx_logistics_routes_cod_pdv ON logistics_routes(cod_pdv);
+        CREATE INDEX IF NOT EXISTS idx_logistics_routes_rg ON logistics_routes(rg);
+        CREATE INDEX IF NOT EXISTS idx_mural_posts_state ON mural_posts(is_done, needs_attention, created_at);
         """
     )
 
@@ -743,6 +972,14 @@ def init_db() -> None:
     if "created_at" not in of_cols:
         conn.execute("ALTER TABLE oficina_attachments ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
 
+    route_cols = {r["name"] for r in conn.execute("PRAGMA table_info(logistics_routes)").fetchall()}
+    if "sort_order" not in route_cols:
+        conn.execute("ALTER TABLE logistics_routes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        conn.execute("UPDATE logistics_routes SET sort_order = id WHERE sort_order = 0")
+    if "is_nok" not in route_cols:
+        conn.execute("ALTER TABLE logistics_routes ADD COLUMN is_nok INTEGER NOT NULL DEFAULT 0")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_logistics_routes_sort ON logistics_routes(sort_order)")
+
     inv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(inventories)").fetchall()}
     if "brand_filter" not in inv_cols:
         conn.execute("ALTER TABLE inventories ADD COLUMN brand_filter TEXT NOT NULL DEFAULT 'TODOS'")
@@ -789,20 +1026,20 @@ def init_db() -> None:
 
     default_settings = {
         "company": {
-            "name": "ESTOQUE TEC. MOVIMENTAÇÃO",
+            "name": "REFRIMAXX GERENCIADOR",
             "cnpj": "",
             "address": "",
             "phone": "",
-            "logoDataUrl": "",
+            "logoDataUrl": "/assets/refrimaxx-logo.png",
         },
         "theme": {
             "mode": "light",
-            "primary": "#1E40AF",
-            "secondary": "#0F766E",
-            "background": "#F4F5F7",
+            "primary": "#140F5E",
+            "secondary": "#D97706",
+            "background": "#F4F6FA",
             "surface": "#FFFFFF",
             "menuBg": "#FFFFFF",
-            "buttonBg": "#1E40AF",
+            "buttonBg": "#140F5E",
         },
         "backup_config": {"autoDailyEnabled": True, "autoHour": "23:00", "retentionCount": 14, "lastAutoBackupDate": ""},
         "alerts_config": {"maintenanceAlertDays": 7, "lowPartThreshold": 2},
@@ -813,6 +1050,52 @@ def init_db() -> None:
         conn.execute(
             "INSERT OR IGNORE INTO app_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
             (k, json.dumps(v), now),
+        )
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('current_version', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        (json.dumps(APP_VERSION), now),
+    )
+
+    if not conn.execute("SELECT key FROM app_settings WHERE key = 'refrimaxx_brand_v1'").fetchone():
+        comp_row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'company'").fetchone()
+        if comp_row:
+            try:
+                parsed = json.loads(comp_row["value_json"])
+                changed = False
+                if not parsed.get("name") or str(parsed.get("name")).strip() == "ESTOQUE TEC. MOVIMENTAÇÃO":
+                    parsed["name"] = "REFRIMAXX GERENCIADOR"
+                    changed = True
+                if not parsed.get("logoDataUrl"):
+                    parsed["logoDataUrl"] = "/assets/refrimaxx-logo.png"
+                    changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'company'",
+                        (json.dumps(parsed), now),
+                    )
+            except Exception:
+                pass
+        theme_row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'theme'").fetchone()
+        if theme_row:
+            try:
+                parsed = json.loads(theme_row["value_json"])
+                if (
+                    str(parsed.get("primary") or "").upper() == "#1E40AF"
+                    and str(parsed.get("buttonBg") or "").upper() == "#1E40AF"
+                ):
+                    parsed["primary"] = "#140F5E"
+                    parsed["secondary"] = "#D97706"
+                    parsed["background"] = "#F4F6FA"
+                    parsed["buttonBg"] = "#140F5E"
+                    conn.execute(
+                        "UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'theme'",
+                        (json.dumps(parsed), now),
+                    )
+            except Exception:
+                pass
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('refrimaxx_brand_v1', 'true', ?)",
+            (now,),
         )
 
     for st, col in [
@@ -832,8 +1115,176 @@ def init_db() -> None:
         conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('CONDICAO', ?, ?)", (cd, col))
 
     sync_equipment_catalogs(conn)
+    seed_ambev_routes_data(conn)
     conn.commit()
     conn.close()
+
+
+def seed_ambev_routes_data(conn: sqlite3.Connection) -> None:
+    try:
+        bundled_seed = get_bundled_resource_dir() / "server" / "data" / "ambev_rotas_seed.json"
+        dev_seed = Path(__file__).resolve().parent.parent / "server" / "data" / "ambev_rotas_seed.json"
+        seed_path = bundled_seed if bundled_seed.exists() else dev_seed
+        if not seed_path.exists():
+            return
+        prod_cols = conn.execute("PRAGMA table_info(logistics_products)").fetchall()
+        pk_count = sum(1 for c in prod_cols if int(c["pk"] or 0) > 0)
+        has_usage = any(c["name"] == "usage_count" for c in prod_cols)
+        if pk_count < 2 or not has_usage:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS logistics_products_v2 (
+                  prod_code TEXT NOT NULL,
+                  descricao TEXT NOT NULL DEFAULT '',
+                  usage_count INTEGER NOT NULL DEFAULT 1,
+                  updated_by TEXT NOT NULL DEFAULT 'Sistema',
+                  updated_at TEXT NOT NULL DEFAULT '',
+                  PRIMARY KEY (prod_code, descricao)
+                );
+                INSERT OR IGNORE INTO logistics_products_v2 (prod_code, descricao, usage_count, updated_by, updated_at)
+                SELECT
+                  TRIM(prod_code),
+                  CASE WHEN TRIM(prod_code) = '128807' THEN 'CHOPEIRA F. BALCÃO' ELSE TRIM(descricao) END,
+                  1,
+                  updated_by,
+                  updated_at
+                FROM logistics_products
+                WHERE TRIM(prod_code) != '' AND TRIM(prod_code) NOT IN ('*', '-')
+                  AND TRIM(descricao) != '' AND TRIM(descricao) != '*';
+                DROP TABLE logistics_products;
+                ALTER TABLE logistics_products_v2 RENAME TO logistics_products;
+                CREATE INDEX IF NOT EXISTS idx_logistics_products_code ON logistics_products(prod_code);
+                """
+            )
+
+        raw = json.loads(seed_path.read_text(encoding="utf-8"))
+        now = datetime.now(timezone.utc).isoformat()
+        fixed_prod_desc = {"128807": "CHOPEIRA F. BALCÃO"}
+        for p in raw.get("products", []):
+            code = str(p.get("prod_code") or "").strip()
+            raw_desc = str(p.get("descricao") or "").strip()
+            if not code or code in ("*", "-"):
+                continue
+            desc = fixed_prod_desc.get(code, raw_desc)
+            if not desc or desc == "*":
+                continue
+            cnt = max(1, int(p.get("usage_count") or 1))
+            conn.execute(
+                """
+                INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+                VALUES (?, ?, ?, 'Planilha Base', ?)
+                ON CONFLICT(prod_code, descricao) DO UPDATE SET
+                  usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
+                """,
+                (code, desc, cnt, now),
+            )
+        conn.execute(
+            "DELETE FROM logistics_products WHERE prod_code = '128807' AND descricao != 'CHOPEIRA F. BALCÃO'"
+        )
+        conn.execute(
+            """
+            INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+            VALUES ('128807', 'CHOPEIRA F. BALCÃO', 172, 'Planilha Base', ?)
+            ON CONFLICT(prod_code, descricao) DO UPDATE SET
+              usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
+            """,
+            (now,),
+        )
+        multi_synced = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = 'ambev_products_multi_v2'"
+        ).fetchone()
+        if not multi_synced:
+            route_pairs = conn.execute(
+                """
+                SELECT TRIM(prod) AS prod_code, TRIM(descricao) AS descricao, COUNT(*) AS cnt
+                FROM logistics_routes
+                WHERE TRIM(prod) != '' AND TRIM(prod) NOT IN ('*', '-')
+                  AND TRIM(descricao) != '' AND TRIM(descricao) != '*'
+                GROUP BY TRIM(prod), TRIM(descricao)
+                """
+            ).fetchall()
+            for rp in route_pairs:
+                code = str(rp["prod_code"] or "").strip()
+                desc = str(rp["descricao"] or "").strip()
+                if not code or not desc or code in fixed_prod_desc:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+                    VALUES (?, ?, ?, 'Planilha Base', ?)
+                    ON CONFLICT(prod_code, descricao) DO UPDATE SET
+                      usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
+                    """,
+                    (code, desc, max(1, int(rp["cnt"] or 1)), now),
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('ambev_products_multi_v2', 'true', ?)",
+                (now,),
+            )
+        already = conn.execute("SELECT value_json FROM app_settings WHERE key = 'ambev_rotas_seeded_v1'").fetchone()
+        cnt = conn.execute("SELECT COUNT(*) FROM logistics_routes").fetchone()[0]
+        if not already and cnt <= 5:
+            for p in raw.get("pdvs", []):
+                cod = str(p.get("cod_pdv") or "").strip().upper()
+                if not cod:
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO logistics_pdvs
+                      (cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, '', '', 'Planilha Base', ?)
+                    """,
+                    (
+                        cod,
+                        str(p.get("cliente") or "").strip(),
+                        str(p.get("cidade_bairro") or "").strip(),
+                        str(p.get("setor") or "").strip(),
+                        str(p.get("canal") or "").strip(),
+                        str(p.get("solicitante") or "").strip(),
+                        now,
+                    ),
+                )
+            order_idx = cnt + 1
+            for r in raw.get("routes", []):
+                conn.execute(
+                    """
+                    INSERT INTO logistics_routes (
+                      previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+                      cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+                      is_nok, sort_order, created_by, updated_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Planilha Base', 'Planilha Base', ?, ?)
+                    """,
+                    (
+                        str(r.get("previsao") or ""),
+                        str(r.get("num_chamado") or ""),
+                        str(r.get("canal") or ""),
+                        str(r.get("mov") or ""),
+                        str(r.get("cliente") or ""),
+                        str(r.get("cod_pdv") or ""),
+                        str(r.get("setor") or ""),
+                        str(r.get("prod") or ""),
+                        str(r.get("descricao") or ""),
+                        str(r.get("cidade_bairro") or ""),
+                        str(r.get("rg") or ""),
+                        str(r.get("obs_plus") or ""),
+                        str(r.get("nf") or ""),
+                        str(r.get("abertura") or ""),
+                        str(r.get("solicitante") or ""),
+                        str(r.get("data_venc") or ""),
+                        str(r.get("status") or "AGENDADO"),
+                        1 if r.get("is_nok") else 0,
+                        int(r.get("sort_order") or order_idx),
+                        now,
+                        now,
+                    ),
+                )
+                order_idx += 1
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('ambev_rotas_seeded_v1', 'true', ?)",
+                (now,),
+            )
+    except Exception:
+        pass
 
 
 def sync_equipment_catalogs(conn: sqlite3.Connection) -> None:

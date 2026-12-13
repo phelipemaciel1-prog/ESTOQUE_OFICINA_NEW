@@ -76,6 +76,38 @@ test('avoids false AVALIADO on placeholders or Cold toggles and enforces evaluat
   );
   assert.equal(hasOrderBeenTouched(evaluated), true);
 
+  const importedWithPartsNoTech = normalizeOrderRecord(
+    {
+      rg: 'RG-22',
+      parecerTecnico: 'TROCA DE PEÇA',
+      pecasSelecionadas: ['COMPRESSOR - VN'],
+      checklistTecnico: ['Motor ok'],
+    },
+    2
+  );
+  assert.equal(hasOrderBeenTouched(importedWithPartsNoTech), false);
+
+  const legacyTechEval = normalizeOrderRecord(
+    {
+      rg: 'RG-23',
+      tecnicoResponsavel: 'Carlos Técnico',
+      pecasSelecionadas: ['COMPRESSOR - VN'],
+    },
+    3
+  );
+  assert.equal(hasOrderBeenTouched(legacyTechEval), true);
+
+  const legacyTouchedToday = normalizeOrderRecord(
+    {
+      rg: 'RG-24',
+      lastTouchedBy: 'Carlos Técnico',
+      lastTouchedAt: '12/12/2026 10:30',
+      lastTouchedSummary: 'Parecer: TROCA DE PEÇA',
+    },
+    4
+  );
+  assert.equal(hasOrderBeenTouched(legacyTouchedToday), true);
+
   assert.equal(canRoleEvaluateOrder('TECNICO'), true);
   assert.equal(canRoleEvaluateOrder('ADMINISTRADOR'), true);
   assert.equal(canRoleEvaluateOrder('SUPERVISOR'), true);

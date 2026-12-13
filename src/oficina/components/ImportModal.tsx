@@ -3,8 +3,12 @@ import * as XLSX from 'xlsx';
 import { ServiceOrder, AppConfig, getTodayFormatted, formatDateDDMMYYYY, isOrderCompleted } from '../types';
 import { X, Upload, Download, FileSpreadsheet, Check, AlertCircle } from 'lucide-react';
 import {
+  findOpenRgOsConflicts,
+  findOpenRgWithoutOsCandidates,
   findOrderBudgetDuplicates,
   getOrderMergeConflicts,
+  isWorkshopOrderOpen,
+  normalizeOrderRgForLookup,
   orderRgsConflict,
 } from '../utils/orderIntegration';
 
@@ -212,6 +216,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     const colObs = findCol(['observacoes', 'observacao', 'obs']);
 
     const seenOrcs = new Set<string>();
+    const seenReps = new Set<string>();
+    const seenOpenRgWithOs = new Set<string>();
     const results: ServiceOrder[] = [];
     const duplicates: ImportDuplicate[] = [];
     let dups = 0;
@@ -232,6 +238,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       if (!osOrcamento && !osReprocesso && !rg && !cdd) continue;
 
       const orcKey = osOrcamento.trim().toUpperCase();
+      const repKey = osReprocesso.trim().toUpperCase();
+      const openRgKey = normalizeOrderRgForLookup(rg);
+      const hasOsNumber = Boolean(orcKey || repKey);
 
       const resumoPecas = getVal(colResumo);
       const pecasObs = getVal(colPecasObs);
@@ -263,6 +272,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         observacoes: getVal(colObs),
         situacaoAtual,
         anexos: [],
+        avaliado: false,
       };
 
       if (isOrderCompleted(order)) {
@@ -270,20 +280,51 @@ export const ImportModal: React.FC<ImportModalProps> = ({
           order.dataFinalizacao = getTodayFormatted();
         }
         order.situacaoAtual = 'CONCLUIDO';
+        order.concluidoManual = true;
+      } else {
+        order.concluidoManual = false;
       }
 
-      if (config.bloquearOsDuplicada && orcKey) {
+      if (config.bloquearOsDuplicada) {
         if (mode === 'append') {
-          const candidates = findOrderBudgetDuplicates([...existingOrders, ...results], order);
-          if (candidates.length > 0) {
-            duplicates.push({ incomingOrder: order, candidates });
+          const pool = [...existingOrders, ...results];
+          const budgetCandidates = orcKey ? findOrderBudgetDuplicates(pool, order) : [];
+          if (budgetCandidates.length > 0) {
+            duplicates.push({ incomingOrder: order, candidates: budgetCandidates });
             continue;
           }
-        } else if (seenOrcs.has(orcKey)) {
-          dups++;
-          continue;
+          const rgWithoutOsCandidates = findOpenRgWithoutOsCandidates(pool, order);
+          if (rgWithoutOsCandidates.length > 0) {
+            duplicates.push({ incomingOrder: order, candidates: rgWithoutOsCandidates });
+            continue;
+          }
+          const openRgConflicts = findOpenRgOsConflicts(pool, order);
+          if (openRgConflicts.length > 0) {
+            dups++;
+            continue;
+          }
+          if (
+            repKey &&
+            pool.some((existing) => (existing.osReprocesso || '').trim().toUpperCase() === repKey)
+          ) {
+            dups++;
+            continue;
+          }
+        } else {
+          if (
+            (orcKey && seenOrcs.has(orcKey)) ||
+            (repKey && seenReps.has(repKey)) ||
+            (openRgKey && hasOsNumber && isWorkshopOrderOpen(order) && seenOpenRgWithOs.has(openRgKey))
+          ) {
+            dups++;
+            continue;
+          }
         }
-        seenOrcs.add(orcKey);
+        if (orcKey) seenOrcs.add(orcKey);
+        if (repKey) seenReps.add(repKey);
+        if (openRgKey && hasOsNumber && isWorkshopOrderOpen(order)) {
+          seenOpenRgWithOs.add(openRgKey);
+        }
       }
 
       results.push(order);

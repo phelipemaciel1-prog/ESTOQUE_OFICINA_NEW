@@ -449,3 +449,86 @@ export interface SyncMessage {
   details?: Record<string, unknown>;
   timestamp: string;
 }
+
+export interface LogisticsPdv {
+  cod_pdv: string;
+  cliente: string;
+  cidade_bairro: string;
+  setor: string;
+  canal: string;
+  solicitante: string;
+  endereco: string;
+  observacoes: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface LogisticsRoute {
+  id: number;
+  previsao: string;
+  num_chamado: string;
+  canal: string;
+  mov: string;
+  cliente: string;
+  cod_pdv: string;
+  setor: string;
+  prod: string;
+  descricao: string;
+  cidade_bairro: string;
+  rg: string;
+  obs_plus: string;
+  nf: string;
+  abertura: string;
+  solicitante: string;
+  data_venc: string;
+  status: string;
+  is_nok?: number;
+  sort_order?: number;
+  created_by: string;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LogisticsProduct {
+  prod_code: string;
+  descricao: string;
+  usage_count?: number;
+  updated_by: string;
+  updated_at: string;
+}
+
+export interface LogisticsDailyNote {
+  route_date: string;
+  motorista: string;
+  ajudante: string;
+  veiculo: string;
+  hora_saida: string;
+  observacao_geral: string;
+  updated_by: string;
+  updated_at: string;
+}
+
+export type MuralPostKind = 'TAREFA' | 'MENSAGEM' | 'LEMBRETE';
+export type MuralPriority = 'NORMAL' | 'ATENCAO' | 'URGENTE';
+
+export interface MuralPost {
+  id: number;
+  kind: MuralPostKind;
+  title: string;
+  content: string;
+  emoji: string;
+  priority: MuralPriority;
+  needs_attention: number;
+  is_done: number;
+  due_date: string;
+  author_id: number | null;
+  author_name: string;
+  author_role: string;
+  completed_by: string;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+

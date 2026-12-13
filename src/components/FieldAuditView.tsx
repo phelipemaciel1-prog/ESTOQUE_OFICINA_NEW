@@ -141,6 +141,7 @@ function safeFilename(value: string): string {
 export const FieldAuditView: React.FC<{ user: AuthUser }> = ({ user }) => {
   const canConfigure = user.role === 'ADMINISTRADOR';
   const manager = canConfigure || user.role === 'SUPERVISOR';
+  const canUnifiedBackup = canConfigure || user.permissions.includes('manage_backups');
   const [config, setConfig] = useState<AuditConfig>(DEFAULT_CONFIG);
   const [directoryDraft, setDirectoryDraft] = useState('');
   const [records, setRecords] = useState<AuditRecord[]>([]);
@@ -438,8 +439,18 @@ export const FieldAuditView: React.FC<{ user: AuthUser }> = ({ user }) => {
   };
   const createBackup = async () => {
     try {
-      const result = await apiFetch<{ filename: string }>('/api/audit/backup', { method: 'POST' });
-      setMessage(`Backup da auditoria criado: ${result.filename}`);
+      if (canUnifiedBackup) {
+        const result = await apiFetch<{ filename: string }>('/api/backups/create', {
+          method: 'POST',
+          body: JSON.stringify({ notes: 'Backup único completo solicitado pela Auditoria de Campo' }),
+        });
+        setMessage(
+          `Backup único completo criado (Estoque, Oficina + Fotos, Rotas, Mural e Auditoria de Campo): ${result.filename}`
+        );
+      } else {
+        const result = await apiFetch<{ filename: string }>('/api/audit/backup', { method: 'POST' });
+        setMessage(`Backup da auditoria criado: ${result.filename}`);
+      }
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Falha ao criar backup.'); }
   };
 
@@ -574,7 +585,9 @@ export const FieldAuditView: React.FC<{ user: AuthUser }> = ({ user }) => {
             onChange={(e) => setConfig((v) => ({ ...v, questions: { ...v.questions, [key]: e.target.checked } }))} />{config.labels[key]}</label>)}</div>
         <button onClick={() => void saveConfig()} className="rounded-lg border px-3 py-2 text-xs">Salvar configuração</button>
             </>}
-        <button onClick={() => void createBackup()} className="ml-2 rounded-lg border px-3 py-2 text-xs">Criar backup independente</button>
+        <button onClick={() => void createBackup()} className="ml-2 rounded-lg border px-3 py-2 text-xs">
+          {canUnifiedBackup ? 'Criar backup único completo (.zip)' : 'Criar backup da auditoria'}
+        </button>
         <div className="border-t pt-3">
           <div className="mb-1 text-xs font-medium">Pasta independente de dados e anexos</div>
           <div className="flex flex-col gap-2 sm:flex-row"><input value={directoryDraft} onChange={(e) => setDirectoryDraft(e.target.value)}

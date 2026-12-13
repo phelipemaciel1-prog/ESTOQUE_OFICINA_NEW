@@ -52,11 +52,14 @@ import {
   ensureTecDirectories,
   copyTecDataDirectory,
   getBackupDirectory,
+  getOficinaImagesDirectory,
   getTecPaths,
+  inspectOficinaImagesDirectory,
   renameFileWithoutOverwrite,
   resolveBackupHistoryPath,
   resolveSafeSubpath,
   setBackupDirectory,
+  setOficinaImagesDirectory,
   writeSystemLog,
 } from './server/paths.ts';
 import {
@@ -102,8 +105,41 @@ function getConfiguredServerPort(): number {
 const PORT = Number(process.env.PORT || getConfiguredServerPort() || 3000);
 
 const app = express();
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(), microphone=()');
+  next();
+});
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+
+// Brute-force login rate limiter: max 5 failed attempts per IP+username in 15 min
+const LOGIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILURES = 5;
+const loginFailuresMap = new Map<string, { count: number; resetAt: number }>();
+
+function getLoginRateKey(req: express.Request, username: string): string {
+  const ip = String(req.socket?.remoteAddress || req.ip || 'unknown');
+  return `${ip}::${username.trim().toLowerCase()}`;
+}
+
+function pruneLoginRateMap(now: number): void {
+  if (loginFailuresMap.size < 200) return;
+  for (const [key, entry] of loginFailuresMap.entries()) {
+    if (entry.resetAt <= now) loginFailuresMap.delete(key);
+  }
+}
+
+const ALLOWED_SETTINGS_KEYS = new Set([
+  'company',
+  'theme',
+  'inventory_rules',
+  'backup_config',
+  'alerts_config',
+  'stock_columns_config',
+]);
 
 const uploadMemory = multer({
   storage: multer.memoryStorage(),
@@ -321,6 +357,18 @@ app.post('/api/auth/login', (req, res) => {
     return;
   }
 
+  const nowMs = Date.now();
+  pruneLoginRateMap(nowMs);
+  const rateKey = getLoginRateKey(req, username);
+  const rateEntry = loginFailuresMap.get(rateKey);
+  if (rateEntry && rateEntry.resetAt > nowMs && rateEntry.count >= LOGIN_MAX_FAILURES) {
+    const waitMinutes = Math.max(1, Math.ceil((rateEntry.resetAt - nowMs) / 60_000));
+    res.status(429).json({
+      error: `Muitas tentativas de login inválidas. Aguarde ${waitMinutes} minuto(s) antes de tentar novamente.`,
+    });
+    return;
+  }
+
   const db = getDb();
   const user = db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?)').get(username.trim()) as
     | {
@@ -335,6 +383,9 @@ app.post('/api/auth/login', (req, res) => {
     | undefined;
 
   if (!user || !verifyPassword(password, user.password_hash)) {
+    const current = rateEntry && rateEntry.resetAt > nowMs ? rateEntry : { count: 0, resetAt: nowMs + LOGIN_RATE_WINDOW_MS };
+    current.count += 1;
+    loginFailuresMap.set(rateKey, current);
     res.status(401).json({ error: 'Usuário ou senha inválidos.' });
     return;
   }
@@ -344,9 +395,12 @@ app.post('/api/auth/login', (req, res) => {
     return;
   }
 
+  loginFailuresMap.delete(rateKey);
   const token = generateSessionToken();
   const now = new Date();
   const expires = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  // Purge expired sessions periodically on login
+  db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now.toISOString());
   db.prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').run(
     token,
     user.id,
@@ -2754,7 +2808,11 @@ app.get('/api/settings', authenticateMiddleware, (_req, res) => {
 });
 
 app.put('/api/settings/:key', authenticateMiddleware, requirePermission('manage_settings'), (req: AuthenticatedRequest, res) => {
-  const key = String(req.params.key);
+  const key = String(req.params.key || '').trim();
+  if (!ALLOWED_SETTINGS_KEYS.has(key)) {
+    res.status(400).json({ error: 'Chave de configuração não permitida.' });
+    return;
+  }
   const now = new Date().toISOString();
   getDb()
     .prepare(`
@@ -2802,8 +2860,8 @@ app.post('/api/users', authenticateMiddleware, requirePermission('manage_users')
     role?: UserRole;
     permissions?: string[];
   };
-  if (!username?.trim() || !full_name?.trim() || !password || password.length < 4) {
-    res.status(400).json({ error: 'Informe usuário, nome completo e senha com ao menos 4 caracteres.' });
+  if (!username?.trim() || !full_name?.trim() || !password || password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'Informe usuário, nome completo e senha com ao menos 6 caracteres.' });
     return;
   }
   const requestedRole = String(role || 'OPERADOR');
@@ -2859,8 +2917,8 @@ app.put('/api/users/:id/password', authenticateMiddleware, requireAnyPermission(
     return;
   }
   const { password } = req.body as { password?: unknown };
-  if (typeof password !== 'string' || password.length < 4 || password.length > 128) {
-    res.status(400).json({ error: 'A nova senha deve ter entre 4 e 128 caracteres.' });
+  if (typeof password !== 'string' || password.length < 6 || password.length > 128) {
+    res.status(400).json({ error: 'A nova senha deve ter entre 6 e 128 caracteres.' });
     return;
   }
 
@@ -2957,7 +3015,11 @@ app.put('/api/users/:id', authenticateMiddleware, requirePermission('manage_user
     sets.push('is_active = ?');
     params.push(is_active ? 1 : 0);
   }
-  if (typeof password === 'string' && password.length >= 4 && password.length <= 128) {
+  if (typeof password === 'string' && password.length > 0) {
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'A nova senha deve ter entre 6 e 128 caracteres.' });
+      return;
+    }
     sets.push('password_hash = ?');
     params.push(hashPassword(password));
   }
@@ -3050,6 +3112,29 @@ app.get('/api/system/network-info', authenticateMiddleware, async (req: Authenti
     currentVersion: getCurrentSystemVersion(),
     lanIps,
     paths: req.user?.role === 'ADMINISTRADOR' ? getTecPaths() : undefined,
+  });
+});
+
+// Public read-only endpoint so mobile devices on LAN HTTP can detect active HTTPS / Cloudflare Tunnel for 1-tap live camera
+app.get('/api/system/camera-access-info', async (_req, res) => {
+  const httpsCfg = getHttpsConfig();
+  let tunnelUrl: string | null = null;
+  try {
+    const tunnelStatus = await getRemoteTunnelStatus();
+    if (
+      tunnelStatus?.running &&
+      typeof tunnelStatus.publicUrl === 'string' &&
+      tunnelStatus.publicUrl.startsWith('https://')
+    ) {
+      tunnelUrl = tunnelStatus.publicUrl;
+    }
+  } catch {
+    // ignore tunnel lookup error
+  }
+  res.json({
+    httpsActive: Boolean(httpsServer?.listening),
+    httpsPort: httpsCfg.port,
+    tunnelUrl,
   });
 });
 
@@ -3242,6 +3327,64 @@ app.get('/api/system/updates', authenticateMiddleware, requireAdmin, (_req, res)
   });
 });
 
+app.get('/api/system/latest-release', authenticateMiddleware, requireAdmin, async (_req, res) => {
+  const GITHUB_LATEST_URL = 'https://api.github.com/repos/phelipemaciel1-prog/controle_oficina_estoque/releases/latest';
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    const resp = await fetch(GITHUB_LATEST_URL, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `RefrimaXX-Gerenciador/${APP_VERSION}`,
+      },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) {
+      res.json({
+        ok: false,
+        currentVersion: getCurrentSystemVersion(),
+        latestVersion: null,
+        exeDownloadUrl: null,
+        releasePageUrl: 'https://github.com/phelipemaciel1-prog/controle_oficina_estoque/releases',
+        message: 'Nenhuma release publicada encontrada no GitHub ainda.',
+      });
+      return;
+    }
+    const data = (await resp.json()) as {
+      tag_name?: string;
+      name?: string;
+      html_url?: string;
+      published_at?: string;
+      assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+    };
+    const assets = Array.isArray(data.assets) ? data.assets : [];
+    const exeAsset =
+      assets.find((a) => /setup.*\.exe$/i.test(String(a.name || ''))) ||
+      assets.find((a) => /\.exe$/i.test(String(a.name || '')));
+    const latestVersion = String(data.tag_name || data.name || '').replace(/^v/i, '').trim() || null;
+    res.json({
+      ok: true,
+      currentVersion: getCurrentSystemVersion(),
+      latestVersion,
+      publishedAt: data.published_at || null,
+      exeName: exeAsset?.name || null,
+      exeSize: exeAsset?.size || 0,
+      exeDownloadUrl: exeAsset?.browser_download_url || null,
+      releasePageUrl: data.html_url || 'https://github.com/phelipemaciel1-prog/controle_oficina_estoque/releases',
+    });
+  } catch {
+    res.json({
+      ok: false,
+      currentVersion: getCurrentSystemVersion(),
+      latestVersion: null,
+      exeDownloadUrl: null,
+      releasePageUrl: 'https://github.com/phelipemaciel1-prog/controle_oficina_estoque/releases',
+      message: 'Não foi possível consultar o GitHub agora (verifique a conexão com a internet).',
+    });
+  }
+});
+
 app.post(
   '/api/system/update',
   authenticateMiddleware,
@@ -3414,16 +3557,16 @@ app.post(
       // Generate Windows atomic swap + auto-restart script
       const appDir = process.cwd();
       const swapBat = path.join(stageDir, 'aplicar_atualizacao_e_reiniciar.bat');
-      const rollbackHint = path.join(paths.backups, backupResult.filename);
+      const rollbackHint = path.join(getBackupDirectory(), backupResult.filename);
       const isWin = process.platform === 'win32';
       const shortcutCommandWin = `if exist "${appDir}\\iniciar_servidor.bat" (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\ESTOQUE TEC. MOVIMENTACAO.lnk'); $s.TargetPath = '${appDir}\\iniciar_servidor.bat'; $s.WorkingDirectory = '${appDir}'; if (Test-Path '${appDir}\\ControleEstoqueTEC.exe') { $s.IconLocation = '${appDir}\\ControleEstoqueTEC.exe,0' }; $s.Save()" >nul 2>&1
+  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = '${appDir}\\iniciar_servidor.bat'; $s.WorkingDirectory = '${appDir}'; if (Test-Path '${appDir}\\ControleEstoqueTEC.exe') { $s.IconLocation = '${appDir}\\ControleEstoqueTEC.exe,0' }; $s.Save()" >nul 2>&1
 ) else if exist "${appDir}\\ControleEstoqueTEC.exe" (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\ESTOQUE TEC. MOVIMENTACAO.lnk'); $s.TargetPath = '${appDir}\\ControleEstoqueTEC.exe'; $s.WorkingDirectory = '${appDir}'; $s.IconLocation = '${appDir}\\ControleEstoqueTEC.exe,0'; $s.Save()" >nul 2>&1
+  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = '${appDir}\\ControleEstoqueTEC.exe'; $s.WorkingDirectory = '${appDir}'; $s.IconLocation = '${appDir}\\ControleEstoqueTEC.exe,0'; $s.Save()" >nul 2>&1
 ) else if exist "${appDir}\\windows_scripts\\iniciar_servidor.bat" (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\ESTOQUE TEC. MOVIMENTACAO.lnk'); $s.TargetPath = '${appDir}\\windows_scripts\\iniciar_servidor.bat'; $s.WorkingDirectory = '${appDir}'; $s.Save()" >nul 2>&1
+  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = '${appDir}\\windows_scripts\\iniciar_servidor.bat'; $s.WorkingDirectory = '${appDir}'; $s.Save()" >nul 2>&1
 ) else (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\ESTOQUE TEC. MOVIMENTACAO.lnk'); $s.TargetPath = 'cmd.exe'; $s.Arguments = '/c npm run start'; $s.WorkingDirectory = '${appDir}'; $s.Save()" >nul 2>&1
+  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = 'cmd.exe'; $s.Arguments = '/c npm run start'; $s.WorkingDirectory = '${appDir}'; $s.Save()" >nul 2>&1
 )`;
       const restartCommandWin = `if exist "${appDir}\\iniciar_servidor.bat" (
   start "" "${appDir}\\iniciar_servidor.bat"
@@ -3433,8 +3576,8 @@ app.post(
   start "" /D "${appDir}" cmd /c "npm run start"
 )`;
       const scriptContent = setupExeTarget
-        ? `@echo off\r\ntitle ESTOQUE TEC - Atualizando Sistema\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /F /PID ${process.pid} >nul 2>&1\r\ntaskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\nstart /wait "" "${setupExeTarget}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART\r\n${shortcutCommandWin}\r\n${restartCommandWin}\r\n`
-        : `@echo off\r\ntitle ESTOQUE TEC - Aplicando Atualizacao Segura\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /F /PID ${process.pid} >nul 2>&1\r\ntaskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\necho TEST > "${appDir}\\.__write_test.tmp" 2>nul\r\nif exist "${appDir}\\.__write_test.tmp" (\r\n  del "${appDir}\\.__write_test.tmp" >nul 2>&1\r\n  xcopy /E /I /Y "${stagedAppDir}\\*" "${appDir}\\" >nul 2>&1\r\n) else (\r\n  powershell -NoProfile -Command "Start-Process cmd -Verb RunAs -Wait -ArgumentList '/c xcopy /E /I /Y \\"${stagedAppDir}\\*\\" \\"${appDir}\\\\\\"'" >nul 2>&1\r\n)\r\nif errorlevel 1 (\r\n  echo Falha ao copiar novos arquivos. Dados preservados em "${paths.root}". Backup: "${rollbackHint}".\r\n  exit /b 1\r\n)\r\n${shortcutCommandWin}\r\n${restartCommandWin}\r\n`;
+        ? `@echo off\r\ntitle REFRIMAXX GERENCIADOR - Atualizando Sistema\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /F /PID ${process.pid} >nul 2>&1\r\ntaskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\nstart /wait "" "${setupExeTarget}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART\r\n${shortcutCommandWin}\r\n${restartCommandWin}\r\n`
+        : `@echo off\r\ntitle REFRIMAXX GERENCIADOR - Aplicando Atualizacao Segura\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /F /PID ${process.pid} >nul 2>&1\r\ntaskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\necho TEST > "${appDir}\\.__write_test.tmp" 2>nul\r\nif exist "${appDir}\\.__write_test.tmp" (\r\n  del "${appDir}\\.__write_test.tmp" >nul 2>&1\r\n  xcopy /E /I /Y "${stagedAppDir}\\*" "${appDir}\\" >nul 2>&1\r\n) else (\r\n  powershell -NoProfile -Command "Start-Process cmd -Verb RunAs -Wait -ArgumentList '/c xcopy /E /I /Y \\"${stagedAppDir}\\*\\" \\"${appDir}\\\\\\"'" >nul 2>&1\r\n)\r\nif errorlevel 1 (\r\n  echo Falha ao copiar novos arquivos. Dados preservados em "${paths.root}". Backup: "${rollbackHint}".\r\n  exit /b 1\r\n)\r\n${shortcutCommandWin}\r\n${restartCommandWin}\r\n`;
       fs.writeFileSync(swapBat, scriptContent, 'utf8');
 
       // On non-Windows hosts, apply non-data staged files immediately
@@ -3531,7 +3674,7 @@ app.post(
     } catch (err) {
       // Automatic rollback in case staging failed
       try {
-        const backupPath = path.join(paths.backups, backupResult.filename);
+        const backupPath = path.join(getBackupDirectory(), backupResult.filename);
         if (fs.existsSync(backupPath)) {
           await restoreFromBackupBuffer(fs.readFileSync(backupPath), 'Rollback Automático de Atualização');
         }
@@ -3569,8 +3712,8 @@ app.post('/api/system/updates/:id/rollback', authenticateMiddleware, requireAdmi
     res.status(404).json({ error: 'Registro de atualização ou backup vinculado não encontrado.' });
     return;
   }
-  const paths = ensureTecDirectories();
-  const backupPath = resolveSafeSubpath(paths.backups, path.basename(row.backup_filename));
+  const backupDir = getBackupDirectory();
+  const backupPath = resolveSafeSubpath(backupDir, path.basename(row.backup_filename));
   if (!fs.existsSync(backupPath)) {
     res.status(404).json({ error: `Arquivo de backup ${row.backup_filename} não encontrado no disco.` });
     return;
@@ -4283,8 +4426,9 @@ app.post(
         const newFileName = `${safeOs}_${att.slot}${ext}`;
         const newRelPath = `${sanitizeOficinaPart(cleanOrderId)}_${sanitizeOficinaPart(att.slot)}_${newFileName}`;
 
-        oldAbs = resolveSafeSubpath(paths.oficina_anexos, att.rel_path);
-        newAbs = resolveSafeSubpath(paths.oficina_anexos, newRelPath);
+        const oficinaImagesDir = getOficinaImagesDirectory();
+        oldAbs = resolveSafeSubpath(oficinaImagesDir, att.rel_path);
+        newAbs = resolveSafeSubpath(oficinaImagesDir, newRelPath);
 
         movedFile = renameFileWithoutOverwrite(oldAbs, newAbs);
 
@@ -4530,23 +4674,29 @@ app.post(
       const eq = cleanRg
         ? (db.prepare('SELECT * FROM equipments WHERE rg = ? AND is_active = 1').get(cleanRg) as Record<string, unknown> | undefined)
         : undefined;
+      const todayBr = new Date().toLocaleDateString('pt-BR', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+      });
       updatedOrder = {
         id: cleanOrderId || `os-tech-${Date.now()}`,
         createdAt: now,
-        osOrcamento: String(patch.osOrcamento || eq?.os || ''),
+        osOrcamento: String(patch.osOrcamento || ''),
         osReprocesso: '',
-        situacao: 'EM ANÁLISE',
+        situacaoAtual: 'PENDENTE',
         tipoManutencao: 'REPROCESSO',
         cdd: String(patch.cdd || eq?.cdd || ''),
         marca: String(patch.marca || eq?.logomarca || ''),
         rg: cleanRg || String(eq?.rg || ''),
         modelo: String(patch.modelo || eq?.modelo || ''),
         dataEntradaEstoque: String(eq?.data_estoque || ''),
-        dataAvaliacao: now.slice(0, 10),
+        dataAvaliacao: todayBr,
+        dataFinalizacao: '',
         dataPrevisao: '',
         previsaoEntrega: '',
         dataConclusao: '',
-        statusOS: 'EM ANDAMENTO',
+        statusOS: 'PENDENTE',
         valor: 0,
         tecnico: req.user!.full_name,
         tecnicoResponsavel: req.user!.full_name,
@@ -4707,94 +4857,214 @@ app.post(
   }
 );
 
+const normalizeRgCompact = (val: unknown): string =>
+  String(val || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+const SQL_NORM_RG_COL = "REPLACE(REPLACE(REPLACE(REPLACE(UPPER(TRIM(rg)), '-', ''), '.', ''), ' ', ''), '/', '')";
+const SQL_NORM_EQUIP_RG_COL = "REPLACE(REPLACE(REPLACE(REPLACE(UPPER(TRIM(equipment_rg)), '-', ''), '.', ''), ' ', ''), '/', '')";
+
 app.get('/api/oficina/attachments/list', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock', 'edit_os']), (req, res) => {
   const orderId = String(req.query.orderId || '').trim();
   const rg = String(req.query.rg || '').trim();
+  const rgNorm = normalizeRgCompact(rg);
   const db = getDb();
   let rows: Array<Record<string, unknown>> = [];
-  if (orderId && rg) {
+  if (orderId && rgNorm) {
     rows = db
-      .prepare("SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? OR (TRIM(rg) != '' AND UPPER(TRIM(rg)) = UPPER(TRIM(?))) ORDER BY uploaded_at DESC")
-      .all(orderId, rg) as Array<Record<string, unknown>>;
+      .prepare(`SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? OR (TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ?) ORDER BY uploaded_at DESC`)
+      .all(orderId, rgNorm) as Array<Record<string, unknown>>;
   } else if (orderId) {
     rows = db
       .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? ORDER BY uploaded_at DESC')
       .all(orderId) as Array<Record<string, unknown>>;
-  } else if (rg) {
+  } else if (rgNorm) {
     rows = db
-      .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) ORDER BY uploaded_at DESC')
-      .all(rg) as Array<Record<string, unknown>>;
+      .prepare(`SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ? ORDER BY uploaded_at DESC`)
+      .all(rgNorm) as Array<Record<string, unknown>>;
   } else {
     rows = db
-      .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 500')
+      .prepare('SELECT order_id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments ORDER BY uploaded_at DESC LIMIT 5000')
       .all() as Array<Record<string, unknown>>;
   }
 
   let stockAttachments: Array<Record<string, unknown>> = [];
-  if (rg) {
+  if (rgNorm) {
     stockAttachments = db
-      .prepare('SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments WHERE UPPER(TRIM(equipment_rg)) = UPPER(TRIM(?)) ORDER BY created_at DESC')
-      .all(rg) as Array<Record<string, unknown>>;
+      .prepare(`SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments WHERE ${SQL_NORM_EQUIP_RG_COL} = ? ORDER BY created_at DESC`)
+      .all(rgNorm) as Array<Record<string, unknown>>;
   } else {
     stockAttachments = db
-      .prepare('SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments ORDER BY created_at DESC LIMIT 500')
+      .prepare('SELECT id, equipment_rg, category, original_name, mime_type, size_bytes, uploaded_by, created_at FROM attachments ORDER BY created_at DESC LIMIT 5000')
       .all() as Array<Record<string, unknown>>;
   }
 
   res.json({ attachments: rows, stockAttachments });
 });
 
-app.get('/api/oficina/attachments/:orderId/:slot/raw', authenticateMiddleware, (req, res) => {
-  const orderId = String(req.params.orderId || '').trim();
-  const slot = String(req.params.slot || '').trim();
-  const rg = String(req.query.rg || '').trim();
-  const db = getDb();
-  let row = db
-    .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?')
-    .get(orderId, slot) as
-    | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string }
-    | undefined;
-  if (!row && rg) {
-    row = db
-      .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1')
-      .get(rg, slot) as
+// Configurable Oficina Images Folder (safe migration / use existing + reindex)
+app.get(
+  '/api/oficina/images-folder',
+  authenticateMiddleware,
+  requireAnyPermission(['view_oficina', 'manage_settings', 'manage_backups', 'manage_attachments']),
+  (_req, res) => {
+    try {
+      res.json(inspectOficinaImagesDirectory());
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Falha ao consultar pasta de imagens da oficina.' });
+    }
+  }
+);
+
+app.put(
+  '/api/oficina/images-folder',
+  authenticateMiddleware,
+  requireAnyPermission(['manage_settings', 'manage_backups', 'manage_attachments']),
+  (req: AuthenticatedRequest, res) => {
+    const { directory, mode } = req.body as { directory?: string; mode?: 'migrate' | 'use_existing' };
+    const safeMode: 'migrate' | 'use_existing' = mode === 'use_existing' ? 'use_existing' : 'migrate';
+    try {
+      const result = setOficinaImagesDirectory(String(directory || ''), safeMode);
+      recordAuditLog(getDb(), {
+        module: 'OFICINA',
+        action: 'PASTA_IMAGENS_OFICINA',
+        summary: `Pasta de imagens da oficina alterada (${safeMode}): ${result.directory} (${result.copiedFiles} copiadas, ${result.skippedFiles} mantidas)`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+      broadcastSync('settings', 'oficina-images-folder', result.directory, req.user!.full_name);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Não foi possível alterar a pasta de imagens da oficina.' });
+    }
+  }
+);
+
+app.post(
+  '/api/oficina/images-folder/reindex',
+  authenticateMiddleware,
+  requireAnyPermission(['manage_settings', 'manage_backups', 'manage_attachments', 'edit_os']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const imagesDir = getOficinaImagesDirectory();
+    const rows = db
+      .prepare('SELECT id, order_id, slot, file_name, rel_path FROM oficina_attachments')
+      .all() as Array<{ id: number; order_id: string; slot: string; file_name: string; rel_path: string }>;
+
+    const diskFiles = new Map<string, string>();
+    const walk = (dir: string) => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.isFile()) {
+          const rel = path.relative(imagesDir, full).replace(/\\/g, '/');
+          diskFiles.set(entry.name.toLowerCase(), rel);
+        }
+      }
+    };
+    walk(imagesDir);
+
+    let found = 0;
+    let recovered = 0;
+    let missing = 0;
+    for (const row of rows) {
+      let exists = false;
+      try {
+        const abs = resolveSafeSubpath(imagesDir, row.rel_path);
+        exists = fs.existsSync(abs);
+      } catch {
+        exists = false;
+      }
+      if (exists) {
+        found += 1;
+        continue;
+      }
+      const prefix = `${sanitizeOficinaPart(row.order_id)}_${sanitizeOficinaPart(row.slot)}_`.toLowerCase();
+      let matchRel = diskFiles.get(path.basename(row.rel_path).toLowerCase()) || diskFiles.get(row.file_name.toLowerCase());
+      if (!matchRel) {
+        for (const [fnameLower, rel] of diskFiles.entries()) {
+          if (fnameLower.startsWith(prefix)) {
+            matchRel = rel;
+            break;
+          }
+        }
+      }
+      if (matchRel) {
+        db.prepare('UPDATE oficina_attachments SET rel_path = ? WHERE id = ?').run(matchRel, row.id);
+        recovered += 1;
+      } else {
+        missing += 1;
+      }
+    }
+
+    writeSystemLog('INFO', `Reindexação da pasta de imagens da oficina por ${req.user!.full_name}`, {
+      total: rows.length,
+      found,
+      recovered,
+      missing,
+    });
+    res.json({ ok: true, directory: imagesDir, total: rows.length, found, recovered, missing });
+  }
+);
+
+app.get(
+  '/api/oficina/attachments/:orderId/:slot/raw',
+  authenticateMiddleware,
+  requireAnyPermission(['view_oficina', 'view_stock', 'edit_os']),
+  (req, res) => {
+    const orderId = String(req.params.orderId || '').trim();
+    const slot = String(req.params.slot || '').trim();
+    const rg = String(req.query.rg || '').trim();
+    const rgNorm = normalizeRgCompact(rg);
+    const db = getDb();
+    let row = db
+      .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?')
+      .get(orderId, slot) as
       | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string }
       | undefined;
+    if (!row && rgNorm) {
+      row = db
+        .prepare(`SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1`)
+        .get(rgNorm, slot) as
+        | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string }
+        | undefined;
+    }
+    if (!row) {
+      res.status(404).json({ error: 'Anexo da oficina não encontrado.' });
+      return;
+    }
+    const oficinaImagesDir = getOficinaImagesDirectory();
+    const abs = resolveSafeSubpath(oficinaImagesDir, row.rel_path);
+    if (!fs.existsSync(abs)) {
+      res.status(404).json({ error: 'Arquivo físico do anexo não encontrado.' });
+      return;
+    }
+    const download = req.query.download === '1';
+    res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.file_name)}"`
+    );
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    fs.createReadStream(abs).pipe(res);
   }
-  if (!row) {
-    res.status(404).json({ error: 'Anexo da oficina não encontrado.' });
-    return;
-  }
-  const paths = ensureTecDirectories();
-  const abs = resolveSafeSubpath(paths.oficina_anexos, row.rel_path);
-  if (!fs.existsSync(abs)) {
-    res.status(404).json({ error: 'Arquivo físico do anexo não encontrado.' });
-    return;
-  }
-  const download = req.query.download === '1';
-  res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
-  res.setHeader(
-    'Content-Disposition',
-    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.file_name)}"`
-  );
-  res.setHeader('Cache-Control', 'private, max-age=300');
-  fs.createReadStream(abs).pipe(res);
-});
+);
 
 app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock', 'edit_os']), (req, res) => {
   const orderId = String(req.params.orderId || '').trim();
   const slot = String(req.params.slot || '').trim();
   const rg = String(req.query.rg || '').trim();
+  const rgNorm = normalizeRgCompact(rg);
   const db = getDb();
   let row = db
     .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? AND slot = ?')
     .get(orderId, slot) as
     | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string; rg?: string; uploaded_by?: string }
     | undefined;
-  if (!row && rg) {
+  if (!row && rgNorm) {
     row = db
-      .prepare('SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1')
-      .get(rg, slot) as
+      .prepare(`SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1`)
+      .get(rgNorm, slot) as
       | { order_id: string; slot: string; file_name: string; mime_type: string; rel_path: string; uploaded_at: string; rg?: string; uploaded_by?: string }
       | undefined;
   }
@@ -4802,8 +5072,8 @@ app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requi
     res.status(404).json({ error: 'Anexo da oficina não encontrado.' });
     return;
   }
-  const paths = ensureTecDirectories();
-  const abs = resolveSafeSubpath(paths.oficina_anexos, row.rel_path);
+  const oficinaImagesDir = getOficinaImagesDirectory();
+  const abs = resolveSafeSubpath(oficinaImagesDir, row.rel_path);
   if (!fs.existsSync(abs)) {
     res.status(404).json({ error: 'Arquivo físico do anexo não encontrado.' });
     return;
@@ -4838,8 +5108,8 @@ function saveOficinaAttachmentToDisk(
   }
   const safeFileName = sanitizeOficinaPart(fileName || `${orderId}_${slot}.bin`) || `${Date.now()}.bin`;
   const storedRel = `${sanitizeOficinaPart(orderId)}_${sanitizeOficinaPart(slot)}_${safeFileName}`;
-  const paths = ensureTecDirectories();
-  const abs = resolveSafeSubpath(paths.oficina_anexos, storedRel);
+  const oficinaImagesDir = getOficinaImagesDirectory();
+  const abs = resolveSafeSubpath(oficinaImagesDir, storedRel);
   fs.writeFileSync(abs, buf);
 
   const now = new Date().toISOString();
@@ -4961,10 +5231,10 @@ app.delete(
     const orderId = String(req.params.orderId || '').trim();
     const db = getDb();
     const rows = db.prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ?').all(orderId) as Array<{ rel_path: string }>;
-    const paths = ensureTecDirectories();
+    const oficinaImagesDir = getOficinaImagesDirectory();
     for (const r of rows) {
       try {
-        const abs = resolveSafeSubpath(paths.oficina_anexos, r.rel_path);
+        const abs = resolveSafeSubpath(oficinaImagesDir, r.rel_path);
         if (fs.existsSync(abs)) fs.unlinkSync(abs);
       } catch {
         // ignore missing file
@@ -4983,19 +5253,19 @@ app.delete(
   (req: AuthenticatedRequest, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const slot = String(req.params.slot || '').trim();
-    const rg = String(req.query.rg || '').trim();
+    const rgNorm = normalizeRgCompact(req.query.rg);
     const db = getDb();
     let row = db.prepare('SELECT order_id, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?').get(orderId, slot) as
       | { order_id: string; rel_path: string }
       | undefined;
-    if (!row && rg) {
-      row = db.prepare('SELECT order_id, rel_path FROM oficina_attachments WHERE UPPER(TRIM(rg)) = UPPER(TRIM(?)) AND slot = ? ORDER BY uploaded_at DESC LIMIT 1').get(rg, slot) as
+    if (!row && rgNorm) {
+      row = db.prepare(`SELECT order_id, rel_path FROM oficina_attachments WHERE TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1`).get(rgNorm, slot) as
         | { order_id: string; rel_path: string }
         | undefined;
     }
     if (row) {
       try {
-        const abs = resolveSafeSubpath(ensureTecDirectories().oficina_anexos, row.rel_path);
+        const abs = resolveSafeSubpath(getOficinaImagesDirectory(), row.rel_path);
         if (fs.existsSync(abs)) fs.unlinkSync(abs);
       } catch {
         // ignore missing file
@@ -5006,6 +5276,1084 @@ app.delete(
     res.json({ ok: true });
   }
 );
+
+// ============================================================
+// ROTAS & LOGÍSTICA (Programação Diária Ambev + Cadastro PDV)
+// ============================================================
+
+const ROUTE_READ_PERMS = ['view_stock', 'view_oficina', 'record_exit'] as const;
+const ROUTE_WRITE_PERMS = ['edit_stock', 'create_stock', 'edit_os', 'create_os', 'record_exit'] as const;
+
+const cleanRouteText = (val: unknown, maxLen = 250): string =>
+  String(val ?? '').trim().slice(0, maxLen);
+
+const normalizeRouteDateIso = (val: unknown): string => {
+  const raw = String(val ?? '').trim();
+  if (!raw) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  const br = raw.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/);
+  if (br) {
+    const d = br[1].padStart(2, '0');
+    const m = br[2].padStart(2, '0');
+    const y = br[3].length === 2 ? `20${br[3]}` : br[3];
+    return `${y}-${m}-${d}`;
+  }
+  return raw.slice(0, 20);
+};
+
+const normalizePdvCode = (val: unknown): string =>
+  String(val ?? '').trim().toUpperCase().slice(0, 60);
+
+const upsertPdvFromRoute = (
+  db: ReturnType<typeof getDb>,
+  data: {
+    cod_pdv: string;
+    cliente?: string;
+    cidade_bairro?: string;
+    setor?: string;
+    canal?: string;
+    solicitante?: string;
+    endereco?: string;
+    observacoes?: string;
+  },
+  actorName: string,
+  overwriteEmpty = false
+) => {
+  const cod = normalizePdvCode(data.cod_pdv);
+  if (!cod || cod === 'N/A' || cod === '-' || cod === '0') return;
+  const now = new Date().toISOString();
+  const existing = db.prepare('SELECT * FROM logistics_pdvs WHERE cod_pdv = ?').get(cod) as
+    | Record<string, string>
+    | undefined;
+  const pick = (nextVal: string | undefined, prevVal: string | undefined) => {
+    const clean = cleanRouteText(nextVal ?? '', 250);
+    if (overwriteEmpty) return clean;
+    return clean || String(prevVal || '');
+  };
+  db.prepare(`
+    INSERT INTO logistics_pdvs (cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes, updated_by, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(cod_pdv) DO UPDATE SET
+      cliente = excluded.cliente,
+      cidade_bairro = excluded.cidade_bairro,
+      setor = excluded.setor,
+      canal = excluded.canal,
+      solicitante = excluded.solicitante,
+      endereco = excluded.endereco,
+      observacoes = excluded.observacoes,
+      updated_by = excluded.updated_by,
+      updated_at = excluded.updated_at
+  `).run(
+    cod,
+    pick(data.cliente, existing?.cliente),
+    pick(data.cidade_bairro, existing?.cidade_bairro),
+    pick(data.setor, existing?.setor),
+    pick(data.canal, existing?.canal),
+    pick(data.solicitante, existing?.solicitante),
+    pick(data.endereco, existing?.endereco),
+    pick(data.observacoes, existing?.observacoes),
+    actorName,
+    now
+  );
+};
+
+app.get(
+  '/api/routes/pdvs',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_READ_PERMS]),
+  (req, res) => {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    const db = getDb();
+    let rows: Array<Record<string, unknown>>;
+    if (q) {
+      const like = `%${q}%`;
+      rows = db
+        .prepare(`
+          SELECT * FROM logistics_pdvs
+          WHERE LOWER(cod_pdv) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(solicitante) LIKE ?
+          ORDER BY updated_at DESC, cod_pdv ASC
+          LIMIT 2000
+        `)
+        .all(like, like, like, like, like) as Array<Record<string, unknown>>;
+    } else {
+      rows = db
+        .prepare('SELECT * FROM logistics_pdvs ORDER BY updated_at DESC, cod_pdv ASC LIMIT 2000')
+        .all() as Array<Record<string, unknown>>;
+    }
+    res.json({ pdvs: rows });
+  }
+);
+
+app.get(
+  '/api/routes/pdvs/:codPdv',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_READ_PERMS]),
+  (req, res) => {
+    const cod = normalizePdvCode(req.params.codPdv);
+    if (!cod) {
+      res.status(400).json({ error: 'Código do PDV inválido.' });
+      return;
+    }
+    const db = getDb();
+    const row = db.prepare('SELECT * FROM logistics_pdvs WHERE cod_pdv = ?').get(cod);
+    if (!row) {
+      res.status(404).json({ error: 'PDV não encontrado.' });
+      return;
+    }
+    res.json({ pdv: row });
+  }
+);
+
+app.put(
+  '/api/routes/pdvs/:codPdv',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const cod = normalizePdvCode(req.params.codPdv || req.body?.cod_pdv);
+    if (!cod) {
+      res.status(400).json({ error: 'Informe o código do PDV.' });
+      return;
+    }
+    const db = getDb();
+    const body = req.body || {};
+    upsertPdvFromRoute(
+      db,
+      {
+        cod_pdv: cod,
+        cliente: body.cliente,
+        cidade_bairro: body.cidade_bairro,
+        setor: body.setor,
+        canal: body.canal,
+        solicitante: body.solicitante,
+        endereco: body.endereco,
+        observacoes: body.observacoes,
+      },
+      req.user!.full_name,
+      true
+    );
+    const saved = db.prepare('SELECT * FROM logistics_pdvs WHERE cod_pdv = ?').get(cod);
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'SALVAR_PDV',
+      entityId: cod,
+      summary: `PDV ${cod} (${cleanRouteText(body.cliente, 120)}) atualizado no cadastro de rotas.`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+    broadcastSync('routes', 'pdv-save', cod, req.user!.full_name);
+    res.json({ ok: true, pdv: saved });
+  }
+);
+
+app.delete(
+  '/api/routes/pdvs/:codPdv',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const cod = normalizePdvCode(req.params.codPdv);
+    if (!cod) {
+      res.status(400).json({ error: 'Código do PDV inválido.' });
+      return;
+    }
+    const db = getDb();
+    db.prepare('DELETE FROM logistics_pdvs WHERE cod_pdv = ?').run(cod);
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'EXCLUIR_PDV',
+      entityId: cod,
+      summary: `PDV ${cod} removido do cadastro de rotas.`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+    broadcastSync('routes', 'pdv-delete', cod, req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
+
+const FIXED_ROUTE_PRODUCT_DESCRIPTIONS: Record<string, string> = {
+  '128807': 'CHOPEIRA F. BALCÃO',
+};
+
+function learnLogisticsProduct(
+  db: ReturnType<typeof getDb>,
+  rawProd: string,
+  rawDesc: string,
+  actor: string,
+  now: string
+) {
+  const prod = rawProd.trim();
+  const descInput = rawDesc.trim();
+  if (!prod || prod === '*' || prod === '-') return;
+  const fixedDesc = FIXED_ROUTE_PRODUCT_DESCRIPTIONS[prod];
+  const finalDesc = fixedDesc ?? descInput;
+  if (!finalDesc || finalDesc === '*') return;
+  if (fixedDesc) {
+    db.prepare('DELETE FROM logistics_products WHERE prod_code = ? AND descricao != ?').run(prod, fixedDesc);
+  }
+  db.prepare(`
+    INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+    VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT(prod_code, descricao) DO UPDATE SET
+      usage_count = logistics_products.usage_count + 1,
+      updated_by = excluded.updated_by,
+      updated_at = excluded.updated_at
+  `).run(prod, finalDesc, actor, now);
+}
+
+app.get(
+  '/api/routes/products',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_READ_PERMS]),
+  (_req, res) => {
+    const db = getDb();
+    const rows = db
+      .prepare(
+        'SELECT prod_code, descricao, usage_count, updated_by, updated_at FROM logistics_products ORDER BY prod_code ASC, usage_count DESC, descricao ASC LIMIT 5000'
+      )
+      .all();
+    res.json({ products: rows });
+  }
+);
+
+app.put(
+  '/api/routes/products/:prodCode',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const prodCode = cleanRouteText(req.params.prodCode, 120);
+    const rawDesc = cleanRouteText(req.body?.descricao, 250);
+    if (!prodCode || prodCode === '*' || prodCode === '-') {
+      res.status(400).json({ error: 'Código do produto inválido.' });
+      return;
+    }
+    const descricao = FIXED_ROUTE_PRODUCT_DESCRIPTIONS[prodCode] ?? rawDesc;
+    if (!descricao) {
+      res.status(400).json({ error: 'Descrição do produto obrigatória.' });
+      return;
+    }
+    const db = getDb();
+    const now = new Date().toISOString();
+    if (FIXED_ROUTE_PRODUCT_DESCRIPTIONS[prodCode]) {
+      db.prepare('DELETE FROM logistics_products WHERE prod_code = ? AND descricao != ?').run(prodCode, descricao);
+    }
+    db.prepare(`
+      INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+      VALUES (?, ?, 1, ?, ?)
+      ON CONFLICT(prod_code, descricao) DO UPDATE SET
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at
+    `).run(prodCode, descricao, req.user!.full_name, now);
+    const saved = db
+      .prepare('SELECT * FROM logistics_products WHERE prod_code = ? AND descricao = ?')
+      .get(prodCode, descricao);
+    broadcastSync('routes', 'product-save', prodCode, req.user!.full_name);
+    res.json({ ok: true, product: saved });
+  }
+);
+
+app.get(
+  '/api/routes',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_READ_PERMS]),
+  (req, res) => {
+    const date = normalizeRouteDateIso(req.query.date);
+    const month = String(req.query.month || '').trim();
+    const year = String(req.query.year || '').trim();
+    const status = String(req.query.status || '').trim();
+    const mov = String(req.query.mov || '').trim().toUpperCase();
+    const solicitante = String(req.query.solicitante || '').trim();
+    const q = String(req.query.q || '').trim().toLowerCase();
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (date) {
+      clauses.push('previsao = ?');
+      params.push(date);
+    } else if (year && month) {
+      const ym = `${year.padStart(4, '0')}-${month.padStart(2, '0')}`;
+      clauses.push('previsao LIKE ?');
+      params.push(`${ym}-%`);
+    } else if (year) {
+      clauses.push('previsao LIKE ?');
+      params.push(`${year.padStart(4, '0')}-%`);
+    }
+
+    if (status) {
+      clauses.push('UPPER(TRIM(status)) = UPPER(TRIM(?))');
+      params.push(status);
+    }
+    if (mov) {
+      clauses.push('UPPER(TRIM(mov)) = ?');
+      params.push(mov);
+    }
+    if (solicitante) {
+      clauses.push('UPPER(TRIM(solicitante)) = UPPER(TRIM(?))');
+      params.push(solicitante);
+    }
+    if (q) {
+      const like = `%${q}%`;
+      clauses.push(
+        '(LOWER(num_chamado) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cod_pdv) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(prod) LIKE ? OR LOWER(descricao) LIKE ? OR LOWER(rg) LIKE ? OR LOWER(solicitante) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(obs_plus) LIKE ? OR LOWER(nf) LIKE ?)'
+      );
+      params.push(like, like, like, like, like, like, like, like, like, like, like);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const db = getDb();
+    const rows = db
+      .prepare(`SELECT * FROM logistics_routes ${whereSql} ORDER BY sort_order ASC, id ASC LIMIT 10000`)
+      .all(...params) as Array<Record<string, unknown>>;
+    res.json({ routes: rows });
+  }
+);
+
+app.post(
+  '/api/routes/import',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const items = Array.isArray(req.body?.routes) ? req.body.routes : [];
+    const mode = req.body?.mode === 'replace' ? 'replace' : 'append';
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Nenhum chamado encontrado para importar.' });
+      return;
+    }
+    if (items.length > 15000) {
+      res.status(400).json({ error: 'Limite de 15.000 registros por importação excedido.' });
+      return;
+    }
+    const db = getDb();
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+    let inserted = 0;
+    let skipped = 0;
+
+    const existingKeys = new Set<string>();
+    if (mode === 'append') {
+      const existingRows = db
+        .prepare('SELECT previsao, num_chamado, cod_pdv, prod, rg FROM logistics_routes')
+        .all() as Array<{ previsao: string; num_chamado: string; cod_pdv: string; prod: string; rg: string }>;
+      for (const r of existingRows) {
+        existingKeys.add(`${r.previsao}|${r.num_chamado.trim().toUpperCase()}|${r.cod_pdv.trim().toUpperCase()}|${r.prod.trim().toUpperCase()}|${r.rg.trim().toUpperCase()}`);
+      }
+    }
+
+    const insertStmt = db.prepare(`
+      INSERT INTO logistics_routes (
+        previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+        cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+        is_nok, sort_order, created_by, updated_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const tx = db.transaction(() => {
+      if (mode === 'replace') {
+        db.prepare('DELETE FROM logistics_routes').run();
+      }
+      let nextSort =
+        Number(
+          (db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM logistics_routes').get() as { m: number })?.m || 0
+        ) + 1;
+      for (const raw of items) {
+        if (!raw || typeof raw !== 'object') continue;
+        const r = raw as Record<string, unknown>;
+        const previsao = normalizeRouteDateIso(r.previsao);
+        const num_chamado = cleanRouteText(r.num_chamado, 80);
+        const canal = cleanRouteText(r.canal, 60);
+        const mov = cleanRouteText(r.mov || '', 20).toUpperCase();
+        const cliente = cleanRouteText(r.cliente, 180);
+        const cod_pdv = normalizePdvCode(r.cod_pdv);
+        const setor = cleanRouteText(r.setor, 60);
+        const prod = cleanRouteText(r.prod, 120);
+        const descricao = cleanRouteText(r.descricao, 250);
+        const cidade_bairro = cleanRouteText(r.cidade_bairro, 180);
+        const rg = cleanRouteText(r.rg, 80);
+        const obs_plus = cleanRouteText(r.obs_plus, 400);
+        const nf = cleanRouteText(r.nf, 80);
+        const abertura = normalizeRouteDateIso(r.abertura);
+        const solicitante = cleanRouteText(r.solicitante, 120);
+        const data_venc = normalizeRouteDateIso(r.data_venc);
+        const status = cleanRouteText(r.status || 'AGENDADO', 60).toUpperCase();
+        const is_nok = r.is_nok === 1 || r.is_nok === true || String(r.is_nok || '').trim().toUpperCase() === 'NOK' ? 1 : 0;
+
+        if (!cliente && !num_chamado && !cod_pdv && !previsao) {
+          skipped++;
+          continue;
+        }
+        const key = `${previsao}|${num_chamado.toUpperCase()}|${cod_pdv}|${prod.toUpperCase()}|${rg.toUpperCase()}`;
+        if (mode === 'append' && existingKeys.has(key)) {
+          skipped++;
+          continue;
+        }
+        existingKeys.add(key);
+
+        insertStmt.run(
+          previsao,
+          num_chamado,
+          canal,
+          mov,
+          cliente,
+          cod_pdv,
+          setor,
+          prod,
+          descricao,
+          cidade_bairro,
+          rg,
+          obs_plus,
+          nf,
+          abertura,
+          solicitante,
+          data_venc,
+          status,
+          is_nok,
+          nextSort++,
+          actor,
+          actor,
+          now,
+          now
+        );
+        inserted++;
+
+        if (cod_pdv) {
+          upsertPdvFromRoute(
+            db,
+            { cod_pdv, cliente, cidade_bairro, setor, canal, solicitante },
+            actor,
+            false
+          );
+        }
+        if (prod && descricao && prod !== '*' && prod !== '-' && descricao !== '*') {
+          learnLogisticsProduct(db, prod, descricao, actor, now);
+        }
+      }
+    });
+
+    tx();
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'IMPORTAR_ROTAS',
+      summary: `Importação de rotas (${mode}): ${inserted} inseridos, ${skipped} ignorados.`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+    broadcastSync('routes', 'import', undefined, actor);
+    res.json({ ok: true, inserted, skipped });
+  }
+);
+
+app.post(
+  '/api/routes',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const b = req.body || {};
+    const previsao = normalizeRouteDateIso(b.previsao);
+    const num_chamado = cleanRouteText(b.num_chamado, 80);
+    const canal = cleanRouteText(b.canal, 60);
+    const mov = cleanRouteText(b.mov || '', 20).toUpperCase();
+    const cliente = cleanRouteText(b.cliente, 180);
+    const cod_pdv = normalizePdvCode(b.cod_pdv);
+    const setor = cleanRouteText(b.setor, 60);
+    const prod = cleanRouteText(b.prod, 120);
+    const descricao = cleanRouteText(b.descricao, 250);
+    const cidade_bairro = cleanRouteText(b.cidade_bairro, 180);
+    const rg = cleanRouteText(b.rg, 80);
+    const obs_plus = cleanRouteText(b.obs_plus, 400);
+    const nf = cleanRouteText(b.nf, 80);
+    const abertura = normalizeRouteDateIso(b.abertura);
+    const solicitante = cleanRouteText(b.solicitante, 120);
+    const data_venc = normalizeRouteDateIso(b.data_venc);
+    const status = cleanRouteText(b.status || 'AGENDADO', 60).toUpperCase();
+    const is_nok = b.is_nok ? 1 : 0;
+
+    if (!previsao && !cliente && !num_chamado && !cod_pdv) {
+      res.status(400).json({ error: 'Informe ao menos a previsão, cliente, cód. PDV ou nº do chamado.' });
+      return;
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+    const nextSort =
+      Number(
+        (db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM logistics_routes').get() as { m: number })?.m || 0
+      ) + 1;
+    const info = db
+      .prepare(`
+        INSERT INTO logistics_routes (
+          previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+          cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+          is_nok, sort_order, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        previsao,
+        num_chamado,
+        canal,
+        mov,
+        cliente,
+        cod_pdv,
+        setor,
+        prod,
+        descricao,
+        cidade_bairro,
+        rg,
+        obs_plus,
+        nf,
+        abertura,
+        solicitante,
+        data_venc,
+        status,
+        is_nok,
+        nextSort,
+        actor,
+        actor,
+        now,
+        now
+      );
+
+    if (cod_pdv && b.savePdv !== false) {
+      upsertPdvFromRoute(db, { cod_pdv, cliente, cidade_bairro, setor, canal, solicitante }, actor, false);
+    }
+    if (prod && descricao && prod !== '*' && prod !== '-' && descricao !== '*') {
+      learnLogisticsProduct(db, prod, descricao, actor, now);
+    }
+
+    const created = db.prepare('SELECT * FROM logistics_routes WHERE id = ?').get(info.lastInsertRowid);
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'CRIAR_ROTA',
+      entityRg: rg,
+      entityId: String(info.lastInsertRowid),
+      summary: `Chamado ${num_chamado || 'S/N'} (${cliente || cod_pdv}) agendado para ${previsao || '-'}.`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+    broadcastSync('routes', 'create', Number(info.lastInsertRowid), actor);
+    res.status(201).json({ ok: true, route: created });
+  }
+);
+
+app.put(
+  '/api/routes/reorder',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const rawIds = Array.isArray(req.body?.orderedIds) ? req.body.orderedIds : [];
+    if (rawIds.length === 0 || rawIds.length > 10000) {
+      res.status(400).json({ error: 'Lista de ordenação inválida.' });
+      return;
+    }
+    const cleanIds: number[] = [];
+    const seen = new Set<number>();
+    for (const v of rawIds) {
+      const n = Number(v);
+      if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+        seen.add(n);
+        cleanIds.push(n);
+      }
+    }
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Nenhum ID válido para reordenar.' });
+      return;
+    }
+    const db = getDb();
+    const updStmt = db.prepare('UPDATE logistics_routes SET sort_order = ? WHERE id = ?');
+    const tx = db.transaction(() => {
+      cleanIds.forEach((id, idx) => {
+        updStmt.run(idx + 1, id);
+      });
+    });
+    tx();
+    broadcastSync('routes', 'reorder', undefined, req.user!.full_name);
+    res.json({ ok: true, count: cleanIds.length });
+  }
+);
+
+app.put(
+  '/api/routes/bulk',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    if (rawIds.length === 0 || rawIds.length > 5000) {
+      res.status(400).json({ error: 'Selecione ao menos um chamado válido para atualização em massa.' });
+      return;
+    }
+    const cleanIds: number[] = [];
+    const seen = new Set<number>();
+    for (const v of rawIds) {
+      const n = Number(v);
+      if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+        seen.add(n);
+        cleanIds.push(n);
+      }
+    }
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Nenhum ID válido selecionado.' });
+      return;
+    }
+
+    const hasPrevisao = req.body?.previsao !== undefined && req.body?.previsao !== null && String(req.body.previsao).trim() !== '';
+    const hasStatus = req.body?.status !== undefined && req.body?.status !== null && String(req.body.status).trim() !== '';
+    const hasNok = req.body?.is_nok !== undefined && req.body?.is_nok !== null;
+
+    if (!hasPrevisao && !hasStatus && !hasNok) {
+      res.status(400).json({ error: 'Informe a nova data, status ou marcação NOK para aplicar em massa.' });
+      return;
+    }
+
+    const nextPrevisao = hasPrevisao ? normalizeRouteDateIso(req.body.previsao) : '';
+    if (hasPrevisao && !nextPrevisao) {
+      res.status(400).json({ error: 'Data de previsão inválida.' });
+      return;
+    }
+    const nextStatus = hasStatus ? cleanRouteText(req.body.status, 60).toUpperCase() : '';
+    const nextNok = hasNok
+      ? req.body.is_nok === true || req.body.is_nok === 1 || req.body.is_nok === '1'
+        ? 1
+        : 0
+      : null;
+
+    const setClauses: string[] = [];
+    const baseParams: Array<string | number> = [];
+    const summaryParts: string[] = [];
+
+    if (hasPrevisao) {
+      setClauses.push('previsao = ?');
+      baseParams.push(nextPrevisao);
+      summaryParts.push(`Previsão → ${nextPrevisao}`);
+    }
+    if (hasStatus) {
+      setClauses.push('status = ?');
+      baseParams.push(nextStatus);
+      summaryParts.push(`Status → ${nextStatus}`);
+    }
+    if (hasNok && nextNok !== null) {
+      setClauses.push('is_nok = ?');
+      baseParams.push(nextNok);
+      summaryParts.push(nextNok ? 'NOK marcado' : 'NOK removido');
+    }
+
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+    setClauses.push('updated_by = ?', 'updated_at = ?');
+    baseParams.push(actor, now);
+
+    const db = getDb();
+    const stmt = db.prepare(`UPDATE logistics_routes SET ${setClauses.join(', ')} WHERE id = ?`);
+    let updatedCount = 0;
+    const tx = db.transaction(() => {
+      for (const id of cleanIds) {
+        const info = stmt.run(...baseParams, id);
+        updatedCount += info.changes;
+      }
+    });
+    tx();
+
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'ATUALIZACAO_EM_MASSA',
+      summary: `${updatedCount} chamado(s) atualizado(s) em massa (${summaryParts.join(' · ')}).`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+
+    broadcastSync('routes', 'bulk_update', undefined, actor);
+    res.json({ ok: true, updated: updatedCount });
+  }
+);
+
+app.get(
+  '/api/routes/daily-note',
+  authenticateMiddleware,
+  (req: AuthenticatedRequest, res) => {
+    const routeDate = normalizeRouteDateIso(req.query.date);
+    if (!routeDate) {
+      res.status(400).json({ error: 'Informe uma data válida (YYYY-MM-DD).' });
+      return;
+    }
+    const db = getDb();
+    const row = db
+      .prepare('SELECT * FROM logistics_daily_notes WHERE route_date = ?')
+      .get(routeDate) as Record<string, string> | undefined;
+
+    res.json({
+      note: row || {
+        route_date: routeDate,
+        motorista: '',
+        ajudante: '',
+        veiculo: '',
+        hora_saida: '',
+        observacao_geral: '',
+        updated_by: '',
+        updated_at: '',
+      },
+    });
+  }
+);
+
+app.put(
+  '/api/routes/daily-note',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const routeDate = normalizeRouteDateIso(req.body?.route_date);
+    if (!routeDate) {
+      res.status(400).json({ error: 'Informe uma data válida para salvar as observações do dia.' });
+      return;
+    }
+    const motorista = cleanRouteText(req.body?.motorista, 140);
+    const ajudante = cleanRouteText(req.body?.ajudante, 140);
+    const veiculo = cleanRouteText(req.body?.veiculo, 80);
+    const horaSaida = cleanRouteText(req.body?.hora_saida, 30);
+    const observacaoGeral = String(req.body?.observacao_geral ?? '').trim().slice(0, 4000);
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+
+    const db = getDb();
+    db.prepare(`
+      INSERT INTO logistics_daily_notes (
+        route_date, motorista, ajudante, veiculo, hora_saida, observacao_geral, updated_by, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(route_date) DO UPDATE SET
+        motorista = excluded.motorista,
+        ajudante = excluded.ajudante,
+        veiculo = excluded.veiculo,
+        hora_saida = excluded.hora_saida,
+        observacao_geral = excluded.observacao_geral,
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at
+    `).run(routeDate, motorista, ajudante, veiculo, horaSaida, observacaoGeral, actor, now);
+
+    const saved = db.prepare('SELECT * FROM logistics_daily_notes WHERE route_date = ?').get(routeDate);
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'OBSERVACAO_DIA',
+      entityId: routeDate,
+      summary: `Observação geral / despacho da rota do dia ${routeDate} atualizado.`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+    broadcastSync('routes', 'daily_note', routeDate, actor);
+    res.json({ ok: true, note: saved });
+  }
+);
+
+app.put(
+  '/api/routes/:id',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID de rota inválido.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT * FROM logistics_routes WHERE id = ?').get(id) as
+      | Record<string, string | number>
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Chamado de rota não encontrado.' });
+      return;
+    }
+
+    const b = req.body || {};
+    const previsao = b.previsao !== undefined ? normalizeRouteDateIso(b.previsao) : String(existing.previsao || '');
+    const num_chamado = b.num_chamado !== undefined ? cleanRouteText(b.num_chamado, 80) : String(existing.num_chamado || '');
+    const canal = b.canal !== undefined ? cleanRouteText(b.canal, 60) : String(existing.canal || '');
+    const mov = b.mov !== undefined ? cleanRouteText(b.mov || '', 20).toUpperCase() : String(existing.mov || '');
+    const cliente = b.cliente !== undefined ? cleanRouteText(b.cliente, 180) : String(existing.cliente || '');
+    const cod_pdv = b.cod_pdv !== undefined ? normalizePdvCode(b.cod_pdv) : String(existing.cod_pdv || '');
+    const setor = b.setor !== undefined ? cleanRouteText(b.setor, 60) : String(existing.setor || '');
+    const prod = b.prod !== undefined ? cleanRouteText(b.prod, 120) : String(existing.prod || '');
+    const descricao = b.descricao !== undefined ? cleanRouteText(b.descricao, 250) : String(existing.descricao || '');
+    const cidade_bairro = b.cidade_bairro !== undefined ? cleanRouteText(b.cidade_bairro, 180) : String(existing.cidade_bairro || '');
+    const rg = b.rg !== undefined ? cleanRouteText(b.rg, 80) : String(existing.rg || '');
+    const obs_plus = b.obs_plus !== undefined ? cleanRouteText(b.obs_plus, 400) : String(existing.obs_plus || '');
+    const nf = b.nf !== undefined ? cleanRouteText(b.nf, 80) : String(existing.nf || '');
+    const abertura = b.abertura !== undefined ? normalizeRouteDateIso(b.abertura) : String(existing.abertura || '');
+    const solicitante = b.solicitante !== undefined ? cleanRouteText(b.solicitante, 120) : String(existing.solicitante || '');
+    const data_venc = b.data_venc !== undefined ? normalizeRouteDateIso(b.data_venc) : String(existing.data_venc || '');
+    const status = b.status !== undefined ? cleanRouteText(b.status || 'AGENDADO', 60).toUpperCase() : String(existing.status || 'AGENDADO');
+    const is_nok = b.is_nok !== undefined ? (b.is_nok ? 1 : 0) : Number(existing.is_nok || 0);
+
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+    db.prepare(`
+      UPDATE logistics_routes SET
+        previsao = ?, num_chamado = ?, canal = ?, mov = ?, cliente = ?, cod_pdv = ?,
+        setor = ?, prod = ?, descricao = ?, cidade_bairro = ?, rg = ?, obs_plus = ?,
+        nf = ?, abertura = ?, solicitante = ?, data_venc = ?, status = ?, is_nok = ?,
+        updated_by = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      previsao,
+      num_chamado,
+      canal,
+      mov,
+      cliente,
+      cod_pdv,
+      setor,
+      prod,
+      descricao,
+      cidade_bairro,
+      rg,
+      obs_plus,
+      nf,
+      abertura,
+      solicitante,
+      data_venc,
+      status,
+      is_nok,
+      actor,
+      now,
+      id
+    );
+
+    if (cod_pdv && b.savePdv !== false) {
+      upsertPdvFromRoute(db, { cod_pdv, cliente, cidade_bairro, setor, canal, solicitante }, actor, false);
+    }
+    if (prod && descricao && prod !== '*' && prod !== '-' && descricao !== '*') {
+      learnLogisticsProduct(db, prod, descricao, actor, now);
+    }
+
+    const updated = db.prepare('SELECT * FROM logistics_routes WHERE id = ?').get(id);
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'EDITAR_ROTA',
+      entityRg: rg,
+      entityId: String(id),
+      summary: `Chamado ${num_chamado || id} (${cliente}) atualizado — status: ${status}${is_nok ? ' [NOK]' : ''}.`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+    broadcastSync('routes', 'update', id, actor);
+    res.json({ ok: true, route: updated });
+  }
+);
+
+app.delete(
+  '/api/routes/:id',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID de rota inválido.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT num_chamado, cliente, rg FROM logistics_routes WHERE id = ?').get(id) as
+      | { num_chamado: string; cliente: string; rg: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Chamado de rota não encontrado.' });
+      return;
+    }
+    db.prepare('DELETE FROM logistics_routes WHERE id = ?').run(id);
+    recordAuditLog(db, {
+      module: 'ROTAS',
+      action: 'EXCLUIR_ROTA',
+      entityRg: existing.rg,
+      entityId: String(id),
+      summary: `Chamado ${existing.num_chamado || id} (${existing.cliente}) excluído da rota.`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+    broadcastSync('routes', 'delete', id, req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
+
+// =========================
+// MURAL DA EQUIPE (TAREFAS, MENSAGENS & LEMBRETES)
+// =========================
+const MURAL_KINDS = new Set(['TAREFA', 'MENSAGEM', 'LEMBRETE']);
+const MURAL_PRIORITIES = new Set(['NORMAL', 'ATENCAO', 'URGENTE']);
+
+function normalizeMuralKind(val: unknown): 'TAREFA' | 'MENSAGEM' | 'LEMBRETE' {
+  const s = String(val ?? 'TAREFA').trim().toUpperCase();
+  return (MURAL_KINDS.has(s) ? s : 'TAREFA') as 'TAREFA' | 'MENSAGEM' | 'LEMBRETE';
+}
+
+function normalizeMuralPriority(val: unknown): 'NORMAL' | 'ATENCAO' | 'URGENTE' {
+  const s = String(val ?? 'NORMAL').trim().toUpperCase();
+  return (MURAL_PRIORITIES.has(s) ? s : 'NORMAL') as 'NORMAL' | 'ATENCAO' | 'URGENTE';
+}
+
+function normalizeMuralDate(val: unknown): string {
+  const s = String(val ?? '').trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '';
+}
+
+app.get('/api/mural', authenticateMiddleware, (_req: AuthenticatedRequest, res) => {
+  const db = getDb();
+  const posts = db
+    .prepare(`
+      SELECT * FROM mural_posts
+      ORDER BY
+        is_done ASC,
+        needs_attention DESC,
+        CASE priority WHEN 'URGENTE' THEN 0 WHEN 'ATENCAO' THEN 1 ELSE 2 END ASC,
+        id DESC
+      LIMIT 200
+    `)
+    .all();
+  res.json({ posts });
+});
+
+app.post('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const kind = normalizeMuralKind(b.kind);
+  const priority = normalizeMuralPriority(b.priority);
+  const title = String(b.title ?? '').trim().slice(0, 140);
+  const content = String(b.content ?? '').trim().slice(0, 1000);
+  const emoji = (String(b.emoji ?? '📌').trim() || '📌').slice(0, 16);
+  const dueDate = normalizeMuralDate(b.due_date);
+  const needsAttention = b.needs_attention === true || b.needs_attention === 1 ? 1 : 0;
+
+  if (!title && !content) {
+    res.status(400).json({ error: 'Escreva um título ou uma mensagem para publicar no mural.' });
+    return;
+  }
+
+  const db = getDb();
+  const now = new Date().toISOString();
+  const actor = req.user!.full_name;
+  const info = db
+    .prepare(`
+      INSERT INTO mural_posts (
+        kind, title, content, emoji, priority, needs_attention, is_done, due_date,
+        author_id, author_name, author_role, completed_by, completed_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', NULL, ?, ?)
+    `)
+    .run(kind, title, content, emoji, priority, needsAttention, dueDate, req.user!.id, actor, req.user!.role, now, now);
+
+  const created = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(info.lastInsertRowid);
+  recordAuditLog(db, {
+    module: 'MURAL',
+    action: 'CRIAR_POST',
+    entityId: String(info.lastInsertRowid),
+    summary: `[${kind}] ${title || content.slice(0, 60)}`,
+    userId: req.user!.id,
+    userName: actor,
+  });
+  broadcastSync('mural', 'create', Number(info.lastInsertRowid), actor);
+  res.status(201).json({ ok: true, post: created });
+});
+
+app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Publicação não encontrada no mural.' });
+    return;
+  }
+
+  const b = (req.body || {}) as Record<string, unknown>;
+  const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.role === 'SUPERVISOR';
+  const isOwner = Number(existing.author_id) === req.user!.id;
+  const editingContentFields =
+    b.title !== undefined ||
+    b.content !== undefined ||
+    b.kind !== undefined ||
+    b.emoji !== undefined ||
+    b.priority !== undefined ||
+    b.needs_attention !== undefined ||
+    b.due_date !== undefined;
+
+  if (editingContentFields && !isOwner && !isPrivileged) {
+    res.status(403).json({ error: 'Somente o autor ou um Administrador/Supervisor pode editar esta publicação.' });
+    return;
+  }
+
+  const kind = b.kind !== undefined ? normalizeMuralKind(b.kind) : String(existing.kind || 'TAREFA');
+  const priority = b.priority !== undefined ? normalizeMuralPriority(b.priority) : String(existing.priority || 'NORMAL');
+  const title = b.title !== undefined ? String(b.title ?? '').trim().slice(0, 140) : String(existing.title || '');
+  const content = b.content !== undefined ? String(b.content ?? '').trim().slice(0, 1000) : String(existing.content || '');
+  const emoji = b.emoji !== undefined ? (String(b.emoji ?? '📌').trim() || '📌').slice(0, 16) : String(existing.emoji || '📌');
+  const dueDate = b.due_date !== undefined ? normalizeMuralDate(b.due_date) : String(existing.due_date || '');
+  const needsAttention =
+    b.needs_attention !== undefined
+      ? b.needs_attention === true || b.needs_attention === 1
+        ? 1
+        : 0
+      : Number(existing.needs_attention || 0);
+
+  if (!title && !content) {
+    res.status(400).json({ error: 'A publicação precisa ter título ou conteúdo.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const actor = req.user!.full_name;
+  let isDone = Number(existing.is_done || 0);
+  let completedBy = String(existing.completed_by || '');
+  let completedAt = (existing.completed_at as string | null) ?? null;
+
+  if (b.is_done !== undefined) {
+    const nextDone = b.is_done === true || b.is_done === 1 ? 1 : 0;
+    isDone = nextDone;
+    if (nextDone === 1) {
+      completedBy = actor;
+      completedAt = now;
+    } else {
+      completedBy = '';
+      completedAt = null;
+    }
+  }
+
+  db.prepare(`
+    UPDATE mural_posts SET
+      kind = ?, title = ?, content = ?, emoji = ?, priority = ?, needs_attention = ?,
+      is_done = ?, due_date = ?, completed_by = ?, completed_at = ?, updated_at = ?
+    WHERE id = ?
+  `).run(kind, title, content, emoji, priority, needsAttention, isDone, dueDate, completedBy, completedAt, now, id);
+
+  const updated = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(id);
+  broadcastSync('mural', 'update', id, actor);
+  res.json({ ok: true, post: updated });
+});
+
+app.delete('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Publicação não encontrada no mural.' });
+    return;
+  }
+  const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.role === 'SUPERVISOR';
+  const isOwner = Number(existing.author_id) === req.user!.id;
+  if (!isOwner && !isPrivileged) {
+    res.status(403).json({ error: 'Somente o autor ou um Administrador/Supervisor pode excluir esta publicação.' });
+    return;
+  }
+
+  db.prepare('DELETE FROM mural_posts WHERE id = ?').run(id);
+  recordAuditLog(db, {
+    module: 'MURAL',
+    action: 'EXCLUIR_POST',
+    entityId: String(id),
+    summary: `Publicação removida do mural: ${String(existing.title || existing.content || id).slice(0, 60)}`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+  broadcastSync('mural', 'delete', id, req.user!.full_name);
+  res.json({ ok: true });
+});
 
 // Start daily automatic backup scheduler
 startBackupScheduler();

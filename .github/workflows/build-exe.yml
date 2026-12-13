@@ -1,10 +1,15 @@
-name: Build ESTOQUE TEC. MOVIMENTAÇÃO (Windows x64 EXE + Setup.exe)
+name: Build REFRIMAXX GERENCIADOR (Instalador Windows .EXE)
 
 on:
   push:
     branches: ["main", "master"]
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag para publicar o instalador .exe direto em GitHub Releases (ex: v2.9.0)"
+        required: false
+        default: "v2.9.0"
 
 permissions:
   contents: write
@@ -50,23 +55,29 @@ jobs:
         run: python -m unittest test_workshop_markers
         working-directory: python_server
 
-      - name: Gerar ControleEstoqueTEC.exe com PyInstaller
+      - name: Gerar ControleEstoqueTEC.exe com PyInstaller (sem UPX + ícone + metadados)
         run: |
           pyinstaller --clean --noconfirm python_server/TEC.spec
 
-      - name: Montar pacote portátil Windows 10/11 64-bit (.zip)
+      - name: Assinar executável principal (Authenticode opcional se certificado estiver configurado)
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          CERT_PWD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path release_bundle | Out-Null
-          Copy-Item dist/ControleEstoqueTEC.exe release_bundle/ControleEstoqueTEC.exe
-          Copy-Item windows_scripts/*.bat release_bundle/
-          Copy-Item windows_scripts/*.vbs release_bundle/
-          Copy-Item -Recurse docs release_bundle/docs
-          $version = node -p "require('./package.json').version"
-          @{ version = $version; builtAt = (Get-Date).ToString("o") } | ConvertTo-Json | Set-Content release_bundle/manifest.json -Encoding UTF8
-          Compress-Archive -Path release_bundle/* -DestinationPath ControleEstoqueTEC-Windows-x64.zip -Force
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64)) {
+            Write-Host "Certificado WINDOWS_CERT_BASE64 não configurado; pulando assinatura Authenticode."
+            exit 0
+          }
+          $certPath = "$env:RUNNER_TEMP\refrimaxx_codesign.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($signtool) {
+            & $signtool.FullName sign /f $certPath /p $env:CERT_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 "dist\ControleEstoqueTEC.exe"
+          }
+          Remove-Item $certPath -Force -ErrorAction SilentlyContinue
 
-      - name: Compilar Instalador de Um Clique (Setup.exe via Inno Setup)
+      - name: Compilar Instalador Direto de 1 Clique (Setup.exe via Inno Setup)
         shell: pwsh
         run: |
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -75,21 +86,42 @@ jobs:
           }
           & $iscc "windows_scripts\tec_setup.iss"
 
-      - name: Publicar Artefatos para Download
+      - name: Assinar Instalador Setup.exe (Authenticode opcional se certificado estiver configurado)
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          CERT_PWD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64)) {
+            Write-Host "Certificado WINDOWS_CERT_BASE64 não configurado; pulando assinatura Authenticode do Setup."
+            exit 0
+          }
+          $certPath = "$env:RUNNER_TEMP\refrimaxx_codesign.pfx"
+          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($signtool) {
+            Get-ChildItem "dist_installer\*Setup*.exe" | ForEach-Object {
+              & $signtool.FullName sign /f $certPath /p $env:CERT_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $_.FullName
+            }
+          }
+          Remove-Item $certPath -Force -ErrorAction SilentlyContinue
+
+      - name: Publicar Instalador Direto (.exe) nos Artefatos
         uses: actions/upload-artifact@v4
         with:
-          name: ControleEstoqueTEC-Windows-x64
+          name: RefrimaXX-Gerenciador-Setup-Windows-x64
           path: |
-            dist/ControleEstoqueTEC.exe
-            ControleEstoqueTEC-Windows-x64.zip
             dist_installer/*Setup*.exe
+            dist/ControleEstoqueTEC.exe
           retention-days: 90
 
-      - name: Criar GitHub Release (quando houver tag v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publicar Instalador Direto (.exe) no GitHub Releases (download direto sem ZIP)
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'v2.9.0') || github.ref_name }}
+          name: "REFRIMAXX GERENCIADOR ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'v2.9.0') || github.ref_name }} (Instalador Direto .EXE)"
+          make_latest: "true"
           files: |
-            dist/ControleEstoqueTEC.exe
-            ControleEstoqueTEC-Windows-x64.zip
             dist_installer/*Setup*.exe
+            dist/ControleEstoqueTEC.exe

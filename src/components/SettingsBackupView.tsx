@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FolderCog,
   Globe,
+  Image as ImageIcon,
   KeyRound,
   Lock,
   Palette,
@@ -242,6 +243,19 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   const [backupDirectory, setBackupDirectory] = useState('');
   const [backupLocationSaving, setBackupLocationSaving] = useState(false);
   const [backupLocationError, setBackupLocationError] = useState('');
+  const [oficinaImgInfo, setOficinaImgInfo] = useState<{
+    directory: string;
+    defaultDirectory: string;
+    isDefault: boolean;
+    fileCount: number;
+    totalBytes: number;
+  } | null>(null);
+  const [oficinaImgDraft, setOficinaImgDraft] = useState('');
+  const [oficinaImgMode, setOficinaImgMode] = useState<'migrate' | 'use_existing'>('migrate');
+  const [oficinaImgSaving, setOficinaImgSaving] = useState(false);
+  const [oficinaImgReindexing, setOficinaImgReindexing] = useState(false);
+  const [oficinaImgMsg, setOficinaImgMsg] = useState('');
+  const [oficinaImgError, setOficinaImgError] = useState('');
   const [inspectResult, setInspectResult] = useState<{
     file: File;
     manifest: Record<string, unknown>;
@@ -266,9 +280,21 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   const [tunnelFixedUrlInput, setTunnelFixedUrlInput] = useState('');
 
   // System Updates (Admin only)
-  const [currentVersion, setCurrentVersion] = useState('2.8.10');
+  const [currentVersion, setCurrentVersion] = useState('2.9.0');
   const [dataDirectory, setDataDirectory] = useState('C:\\TEC_Dados');
   const [updatesHistory, setUpdatesHistory] = useState<SystemUpdateEntry[]>([]);
+  const [releaseLoading, setReleaseLoading] = useState(false);
+  const [releaseInfo, setReleaseInfo] = useState<{
+    ok: boolean;
+    currentVersion: string;
+    latestVersion: string | null;
+    publishedAt?: string | null;
+    exeName?: string | null;
+    exeSize?: number;
+    exeDownloadUrl: string | null;
+    releasePageUrl: string;
+    message?: string;
+  } | null>(null);
   const [updateFile, setUpdateFile] = useState<File | null>(null);
   const [updatingSystem, setUpdatingSystem] = useState(false);
   const [updateResultInfo, setUpdateResultInfo] = useState<{
@@ -319,6 +345,22 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
           setBackupLocationError(err instanceof Error ? err.message : 'Não foi possível carregar a pasta de backup.');
         }
       }
+      if (canBackups || canSettings) {
+        try {
+          const imgInfo = await apiFetch<{
+            directory: string;
+            defaultDirectory: string;
+            isDefault: boolean;
+            fileCount: number;
+            totalBytes: number;
+          }>('/api/oficina/images-folder');
+          setOficinaImgInfo(imgInfo);
+          setOficinaImgDraft(imgInfo.directory);
+          setOficinaImgError('');
+        } catch {
+          // ignore if unavailable
+        }
+      }
       if (sRes.settings.alerts_config) {
         setAlertsConfig({
           maintenanceAlertDays: Number(sRes.settings.alerts_config.maintenanceAlertDays) || 7,
@@ -363,7 +405,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
           dataDirectory: string;
           updates: SystemUpdateEntry[];
         }>('/api/system/updates');
-        setCurrentVersion(updRes.currentVersion || '2.8.10');
+        setCurrentVersion(updRes.currentVersion || '2.9.0');
         setDataDirectory(updRes.dataDirectory || 'C:\\TEC_Dados');
         setUpdatesHistory(updRes.updates || []);
       } catch {
@@ -596,8 +638,8 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
     e.preventDefault();
     if (!passwordTarget) return;
     setPwError('');
-    if (newPassword.length < 4) {
-      setPwError('A nova senha deve ter pelo menos 4 caracteres.');
+    if (newPassword.length < 6) {
+      setPwError('A nova senha deve ter pelo menos 6 caracteres.');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -626,12 +668,100 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
     try {
       await apiFetch('/api/backups/create', {
         method: 'POST',
-        body: JSON.stringify({ notes: 'Backup manual pelo painel' }),
+        body: JSON.stringify({ notes: 'Backup único completo manual pelo painel' }),
       });
-      setSaveFeedback('Backup completo gerado com sucesso na pasta de dados/backups.');
+      setSaveFeedback('Backup único completo gerado com sucesso (Estoque, Oficina + Fotos, Rotas, Mural e Auditoria).');
       await loadAuxData();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar backup.');
+    }
+  };
+
+  const handleSaveOficinaImagesFolder = async () => {
+    if (!oficinaImgDraft.trim()) return;
+    setOficinaImgSaving(true);
+    setOficinaImgError('');
+    setOficinaImgMsg('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        directory: string;
+        previousDirectory: string;
+        mode: 'migrate' | 'use_existing';
+        copiedFiles: number;
+        skippedFiles: number;
+        fileCount: number;
+        totalBytes: number;
+      }>('/api/oficina/images-folder', {
+        method: 'PUT',
+        body: JSON.stringify({ directory: oficinaImgDraft.trim(), mode: oficinaImgMode }),
+      });
+      setOficinaImgDraft(res.directory);
+      setOficinaImgInfo((prev) => ({
+        directory: res.directory,
+        defaultDirectory: prev?.defaultDirectory || res.directory,
+        isDefault: prev ? res.directory === prev.defaultDirectory : false,
+        fileCount: res.fileCount,
+        totalBytes: res.totalBytes,
+      }));
+      const summary =
+        res.mode === 'migrate'
+          ? `Pasta atualizada para ${res.directory}. ${res.copiedFiles} arquivo(s) copiado(s) com verificação (${res.skippedFiles} já existentes mantidos). A pasta antiga foi preservada intacta.`
+          : `Pasta apontada para ${res.directory} (${res.fileCount} arquivo(s) detectados). Clique em "Verificar / Reindexar Fotos" se precisar revincular fotos antigas.`;
+      setOficinaImgMsg(summary);
+      setSaveFeedback('Pasta de imagens da Oficina atualizada com segurança.');
+      await loadAuxData();
+    } catch (err) {
+      setOficinaImgError(err instanceof Error ? err.message : 'Não foi possível alterar a pasta de imagens.');
+    } finally {
+      setOficinaImgSaving(false);
+    }
+  };
+
+  const handleReindexOficinaImages = async () => {
+    setOficinaImgReindexing(true);
+    setOficinaImgError('');
+    setOficinaImgMsg('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        directory: string;
+        total: number;
+        found: number;
+        recovered: number;
+        missing: number;
+      }>('/api/oficina/images-folder/reindex', { method: 'POST' });
+      setOficinaImgMsg(
+        `Verificação concluída em ${res.directory}: ${res.total} registro(s) analisado(s) — ${res.found} ok, ${res.recovered} vínculo(s) recuperado(s), ${res.missing} ausente(s).`
+      );
+      await loadAuxData();
+    } catch (err) {
+      setOficinaImgError(err instanceof Error ? err.message : 'Erro ao verificar/reindexar imagens.');
+    } finally {
+      setOficinaImgReindexing(false);
+    }
+  };
+
+  const handleCheckLatestRelease = async () => {
+    setReleaseLoading(true);
+    setErrorMsg('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        currentVersion: string;
+        latestVersion: string | null;
+        publishedAt?: string | null;
+        exeName?: string | null;
+        exeSize?: number;
+        exeDownloadUrl: string | null;
+        releasePageUrl: string;
+        message?: string;
+      }>('/api/system/latest-release');
+      setReleaseInfo(res);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível consultar a última versão.');
+    } finally {
+      setReleaseLoading(false);
     }
   };
 
@@ -853,7 +983,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   const handleApplySystemUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!updateFile) {
-      setErrorMsg('Selecione o arquivo .zip do artefato ou o arquivo ControleEstoqueTEC.exe.');
+      setErrorMsg('Selecione o instalador .exe (ex.: RefrimaXX_Gerenciador_Setup_v2.9.0.exe) ou pacote .zip.');
       return;
     }
     setErrorMsg('');
@@ -1133,12 +1263,40 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium mb-1">Logotipo da Empresa</label>
-                <div className="flex items-center gap-3">
+                <label className="block text-xs font-medium mb-1">Logotipo do Programa / Empresa</label>
+                <div className="flex flex-wrap items-center gap-3">
                   {companyForm.logoDataUrl && (
-                    <img src={companyForm.logoDataUrl} alt="Logo" className="w-12 h-12 object-contain border rounded" />
+                    <img
+                      src={companyForm.logoDataUrl}
+                      alt="Logo"
+                      className="h-12 w-auto max-w-[180px] object-contain border border-slate-200 dark:border-slate-700 rounded-lg bg-[#140F5E] px-2.5 py-1.5"
+                    />
                   )}
-                  <input type="file" accept="image/*" disabled={!canSettings} onChange={handleLogoFile} className="text-xs" />
+                  <div className="flex flex-col gap-1.5">
+                    <input type="file" accept="image/*" disabled={!canSettings} onChange={handleLogoFile} className="text-xs" />
+                    {canSettings && (
+                      <div className="flex items-center gap-2">
+                        {companyForm.logoDataUrl !== '/assets/refrimaxx-logo.png' && (
+                          <button
+                            type="button"
+                            onClick={() => setCompanyForm((p) => ({ ...p, logoDataUrl: '/assets/refrimaxx-logo.png' }))}
+                            className="text-[11px] font-medium text-[#140F5E] dark:text-[#F5D400] hover:underline"
+                          >
+                            Usar logo RefrimaXX padrão
+                          </button>
+                        )}
+                        {companyForm.logoDataUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setCompanyForm((p) => ({ ...p, logoDataUrl: '' }))}
+                            className="text-[11px] font-medium text-slate-500 hover:text-red-600"
+                          >
+                            Remover logo
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
               {canSettings && (
@@ -1456,10 +1614,11 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                     />
                     <input
                       required
+                      minLength={6}
                       type="password"
                       value={newUser.password}
                       onChange={(e) => setNewUser((p) => ({ ...p, password: e.target.value }))}
-                      placeholder="Senha (mín. 4)"
+                      placeholder="Senha (mín. 6)"
                       className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                     />
                     <select
@@ -1640,9 +1799,9 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="font-display font-semibold text-base">Backup Completo e Restauração (.zip)</h3>
+              <h3 className="font-display font-semibold text-base">Backup Único Completo e Restauração (.zip)</h3>
               <p className="text-xs text-slate-500">
-                Inclui o banco SQLite, ordens e anexos da Oficina sincronizados no servidor, fotografias, PDFs, XMLs, planilhas, certificados e configurações. Anexos que existam apenas neste navegador devem ser exportados pelo backup .json da Oficina.
+                Centralizado em um só pacote <code>.zip</code>: banco SQLite completo, <strong>Estoque</strong>, <strong>Oficina + todas as fotos e anexos</strong> (inclusive de pasta personalizada), <strong>Rotas &amp; Logística</strong>, <strong>Mural</strong> e <strong>Auditoria de Campo</strong>. Antes de restaurar, o sistema valida a integridade do banco e cria um snapshot de segurança automático.
               </p>
             </div>
             {canBackups && (
@@ -1712,6 +1871,141 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
             </div>
           )}
 
+          {(canBackups || canSettings) && (
+            <div className="p-4 rounded-xl bg-blue-50/50 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                    <ImageIcon className="w-4 h-4 text-blue-600" />
+                    Pasta de Imagens da Oficina (Troca Segura sem Perder Fotos)
+                  </h4>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                    Escolha onde ficam salvas as fotos das Ordens de Serviço da Oficina. O backup único inclui automaticamente a pasta configurada aqui.
+                  </p>
+                </div>
+                {oficinaImgInfo && (
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <span className="px-2 py-0.5 rounded bg-white dark:bg-slate-800 border border-blue-200 dark:border-blue-800 font-semibold text-blue-800 dark:text-blue-200">
+                      {oficinaImgInfo.isDefault ? 'Pasta Padrão' : 'Pasta Personalizada'}
+                    </span>
+                    <span className="text-slate-600 dark:text-slate-300 font-mono">
+                      {oficinaImgInfo.fileCount} arquivo(s) · {(oficinaImgInfo.totalBytes / 1024 / 1024).toFixed(2)} MB
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <input
+                  id="oficina-images-directory"
+                  type="text"
+                  value={oficinaImgDraft}
+                  onChange={(e) => setOficinaImgDraft(e.target.value)}
+                  placeholder="Ex.: D:\Fotos_Oficina_RefrimaXX"
+                  className="min-w-[18rem] flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono"
+                  disabled={oficinaImgSaving}
+                />
+                {oficinaImgInfo && !oficinaImgInfo.isDefault && (
+                  <button
+                    type="button"
+                    disabled={oficinaImgSaving}
+                    onClick={() => setOficinaImgDraft(oficinaImgInfo.defaultDirectory)}
+                    className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-700"
+                  >
+                    Voltar p/ Padrão
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+                <label
+                  className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer ${
+                    oficinaImgMode === 'migrate'
+                      ? 'border-blue-500 bg-white dark:bg-slate-900'
+                      : 'border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-900/50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="oficina-img-mode"
+                    checked={oficinaImgMode === 'migrate'}
+                    onChange={() => setOficinaImgMode('migrate')}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <span>
+                    <span className="block font-semibold text-slate-800 dark:text-slate-100">
+                      Migrar fotos atuais para a nova pasta
+                    </span>
+                    <span className="block text-[11px] text-slate-500">
+                      Copia todas as fotos com verificação de integridade. A pasta antiga nunca é apagada.
+                    </span>
+                  </span>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer ${
+                    oficinaImgMode === 'use_existing'
+                      ? 'border-blue-500 bg-white dark:bg-slate-900'
+                      : 'border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-900/50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="oficina-img-mode"
+                    checked={oficinaImgMode === 'use_existing'}
+                    onChange={() => setOficinaImgMode('use_existing')}
+                    className="mt-0.5 accent-blue-600"
+                  />
+                  <span>
+                    <span className="block font-semibold text-slate-800 dark:text-slate-100">
+                      Usar pasta já existente
+                    </span>
+                    <span className="block text-[11px] text-slate-500">
+                      Apenas aponta o sistema para uma pasta no PC onde suas fotos da Oficina já estão salvas.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={oficinaImgSaving || !oficinaImgDraft.trim()}
+                  onClick={handleSaveOficinaImagesFolder}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-white text-xs font-medium disabled:opacity-50"
+                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                >
+                  <FolderCog className="w-4 h-4" />
+                  {oficinaImgSaving
+                    ? oficinaImgMode === 'migrate'
+                      ? 'Copiando e verificando fotos...'
+                      : 'Aplicando pasta...'
+                    : 'Aplicar Pasta de Imagens'}
+                </button>
+                <button
+                  type="button"
+                  disabled={oficinaImgReindexing}
+                  onClick={handleReindexOficinaImages}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-xs font-medium disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${oficinaImgReindexing ? 'animate-spin' : ''}`} />
+                  {oficinaImgReindexing ? 'Verificando fotos...' : 'Verificar / Reindexar Fotos'}
+                </button>
+              </div>
+
+              {oficinaImgMsg && (
+                <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200">
+                  {oficinaImgMsg}
+                </div>
+              )}
+              {oficinaImgError && (
+                <div className="p-2.5 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                  {oficinaImgError}
+                </div>
+              )}
+            </div>
+          )}
+
           {canSettings && (
             <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-4 text-xs">
               <label className="inline-flex items-center gap-2 font-medium">
@@ -1761,8 +2055,23 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                 Pacote validado: {inspectResult.file.name} ({inspectResult.totalEntries} arquivos)
               </div>
               <div>
-                Equipamentos ativos no backup: {String(inspectResult.manifest.activeEquipments ?? 'N/D')} · Criado em:{' '}
-                {String(inspectResult.manifest.createdAt ?? '')}
+                Equipamentos ativos: {String(inspectResult.manifest.activeEquipments ?? 'N/D')}
+                {inspectResult.manifest.oficinaAttachments !== undefined && (
+                  <> · Anexos Oficina: {String(inspectResult.manifest.oficinaAttachments)}</>
+                )}
+                {inspectResult.manifest.logisticsRoutes !== undefined && (
+                  <>
+                    {' '}· Rotas: {String(inspectResult.manifest.logisticsRoutes)}
+                    {' '}· PDVs: {String(inspectResult.manifest.logisticsPdvs ?? 0)}
+                    {inspectResult.manifest.logisticsDailyNotes !== undefined && (
+                      <> · Notas do Dia: {String(inspectResult.manifest.logisticsDailyNotes)}</>
+                    )}
+                  </>
+                )}
+                {inspectResult.manifest.auditRecords !== undefined && (
+                  <> · Auditorias Campo: {String(inspectResult.manifest.auditRecords)}</>
+                )}
+                {' '}· Criado em: {String(inspectResult.manifest.createdAt ?? '')}
               </div>
               <div className="flex gap-2 pt-1">
                 <button
@@ -2272,7 +2581,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                   Atualização Segura do Sistema (Sem Perda de Dados)
                 </h3>
                 <p className="text-slate-500 mt-0.5">
-                  Envie o pacote Windows <code>ControleEstoqueTEC-Windows-x64.zip</code> da aba Releases ou o instalador <code>Setup.exe</code>. O ZIP de código-fonte do GitHub não contém o programa.
+                  Baixe e execute o instalador direto <code>.exe</code> (sem ZIP ou RAR) ou envie o <code>.exe</code> abaixo. Todos os seus dados em <code>C:\TEC_Dados</code> são preservados integralmente.
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
@@ -2291,19 +2600,93 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                 Pasta de dados isolada: <code className="font-mono font-semibold">{dataDirectory}</code>
               </div>
               <div className="text-[11px]">
-                Antes de atualizar, o sistema valida o pacote e cria um backup completo (banco, fotos, anexos e Oficina). A atualização substitui apenas arquivos do programa; os dados ficam na pasta isolada e o backup permanece disponível se houver falha.
+                O instalador <code>.exe</code> atualiza sobre a versão atual preservando automaticamente a pasta <code>C:\TEC_Dados</code> (banco de dados, fotos da Oficina, rotas, mural e auditorias). Antes de aplicar atualizações por este painel, um backup único completo é gerado automaticamente.
               </div>
             </div>
 
+            {/* Download Direto do Instalador .EXE */}
+            <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/20 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-sm text-slate-800 dark:text-slate-100">
+                    Baixar Instalador Direto (.exe) — Sem ZIP ou RAR
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                    Consulte a versão mais recente publicada e baixe o instalador <code>.exe</code> pronto para executar no Windows.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={releaseLoading}
+                  onClick={handleCheckLatestRelease}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-white font-medium disabled:opacity-50"
+                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                >
+                  <RefreshCw className={`w-4 h-4 ${releaseLoading ? 'animate-spin' : ''}`} />
+                  {releaseLoading ? 'Consultando...' : 'Verificar Última Versão (.exe)'}
+                </button>
+              </div>
+
+              {releaseInfo && (
+                <div className="p-3 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-slate-800 dark:text-slate-100">
+                        {releaseInfo.latestVersion
+                          ? `Última versão disponível: v${releaseInfo.latestVersion}`
+                          : 'Consulta de versões'}
+                        {releaseInfo.latestVersion && releaseInfo.latestVersion === currentVersion && (
+                          <span className="ml-2 px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[10px]">
+                            Você já está atualizado
+                          </span>
+                        )}
+                      </div>
+                      {releaseInfo.exeName && (
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          Arquivo: {releaseInfo.exeName}
+                          {releaseInfo.exeSize ? ` (${(releaseInfo.exeSize / 1024 / 1024).toFixed(1)} MB)` : ''}
+                        </div>
+                      )}
+                      {releaseInfo.message && (
+                        <div className="text-[11px] text-amber-700 dark:text-amber-300">{releaseInfo.message}</div>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {releaseInfo.exeDownloadUrl && (
+                        <a
+                          href={releaseInfo.exeDownloadUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold"
+                        >
+                          <Download className="w-4 h-4" />
+                          Baixar Instalador .exe
+                        </a>
+                      )}
+                      <a
+                        href={releaseInfo.releasePageUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        Abrir Releases
+                      </a>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <form onSubmit={handleApplySystemUpdate} className="space-y-3 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30">
-              <div className="font-semibold text-sm">Selecionar pacote de atualização (.zip ou .exe)</div>
+              <div className="font-semibold text-sm">Ou enviar instalador local (.exe) por este painel</div>
               <p className="text-[11px] text-slate-500">
-                Use o arquivo da Release chamado <code>ControleEstoqueTEC-Windows-x64.zip</code> ou o Setup da versão atual; não use “Source code (zip)”.
+                Envie o instalador <code>RefrimaXX_Gerenciador_Setup_v2.9.0.exe</code> (ou <code>ControleEstoqueTEC.exe</code> / pacote <code>.zip</code>). Não envie “Source code (zip)”.
               </p>
               <div className="flex flex-wrap items-center gap-3">
                 <input
                   type="file"
-                  accept=".zip,.exe"
+                  accept=".exe,.zip"
                   onChange={(e) => setUpdateFile(e.target.files?.[0] || null)}
                   className="text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border file:border-slate-300 dark:file:border-slate-700 file:bg-white dark:file:bg-slate-800 file:text-xs file:font-medium"
                 />
@@ -2468,11 +2851,11 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
 
             <div className="space-y-3 text-xs">
               <div>
-                <label className="block font-medium mb-1">Nova Senha (mín. 4 caracteres)</label>
+                <label className="block font-medium mb-1">Nova Senha (mín. 6 caracteres)</label>
                 <input
                   type="password"
                   required
-                  minLength={4}
+                  minLength={6}
                   maxLength={128}
                   autoFocus
                   value={newPassword}
@@ -2486,7 +2869,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                 <input
                   type="password"
                   required
-                  minLength={4}
+                  minLength={6}
                   maxLength={128}
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}

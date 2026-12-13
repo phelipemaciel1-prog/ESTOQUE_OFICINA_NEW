@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ServiceOrder } from '../types';
 import {
+  findOpenRgOsConflicts,
+  findOpenRgWithoutOsCandidates,
   findOrderBudgetDuplicates,
   getWorkshopOrderRgs,
   getOrderMergeConflicts,
@@ -158,4 +160,39 @@ test('copies stock equipment details without importing its budget OS number', ()
   assert.equal(fields.referenciaAmbev, 'Etiqueta-1');
   assert.equal(fields.observacoes, '[Estoque] Em manutenção');
   assert.equal(fields.stockOrigin, true);
+});
+
+test('blocks duplicate open RG with budget or reprocess OS unless previous OS is concluded', () => {
+  const openWithOrc = order({ id: 'open-orc', rg: 'RG-555', osOrcamento: 'ORC-1', osReprocesso: '' });
+  const openWithRep = order({ id: 'open-rep', rg: 'RG-666', osOrcamento: '', osReprocesso: 'REP-2' });
+  const concluded = order({
+    id: 'done-orc',
+    rg: 'RG-777',
+    osOrcamento: 'ORC-3',
+    concluidoManual: true,
+    situacaoAtual: 'CONCLUIDO',
+  });
+  const openWithoutOs = order({ id: 'open-empty', rg: 'RG-888', osOrcamento: '', osReprocesso: '' });
+  const pool = [openWithOrc, openWithRep, concluded, openWithoutOs];
+
+  assert.deepEqual(
+    findOpenRgOsConflicts(pool, order({ id: 'new-1', rg: 'RG 555', osOrcamento: 'ORC-99' })),
+    [openWithOrc]
+  );
+  assert.deepEqual(
+    findOpenRgOsConflicts(pool, order({ id: 'new-2', rg: 'rg.666', osOrcamento: '', osReprocesso: 'REP-99' })),
+    [openWithRep]
+  );
+  assert.deepEqual(
+    findOpenRgOsConflicts(pool, order({ id: 'new-3', rg: 'RG-777', osOrcamento: 'ORC-100' })),
+    []
+  );
+  assert.deepEqual(
+    findOpenRgOsConflicts(pool, order({ id: 'new-4', rg: 'RG-888', osOrcamento: 'ORC-101' })),
+    []
+  );
+  assert.deepEqual(
+    findOpenRgWithoutOsCandidates(pool, order({ id: 'new-4', rg: 'RG 888', osOrcamento: 'ORC-101' })),
+    [openWithoutOs]
+  );
 });

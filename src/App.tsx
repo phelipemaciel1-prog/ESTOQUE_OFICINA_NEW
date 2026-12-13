@@ -7,6 +7,7 @@ import {
   FileSpreadsheet,
   FileText,
   History,
+  Home,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -16,6 +17,7 @@ import {
   Search,
   Settings,
   Sun,
+  Truck,
   Wifi,
   WifiOff,
   Wrench,
@@ -27,11 +29,13 @@ import { EquipmentDetailModal } from './components/EquipmentDetailModal';
 import { FieldAuditView } from './components/FieldAuditView';
 import { ExitsView } from './components/ExitsView';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { HomeHubView, type HubNavItem } from './components/HomeHubView';
 import { ImportView } from './components/ImportView';
 import { InventoryView } from './components/InventoryView';
 import { LoginView } from './components/LoginView';
 import { OficinaView } from './oficina/OficinaView';
 import { ReportsView } from './components/ReportsView';
+import { RotasView } from './components/RotasView';
 import { ScannerOcrView } from './components/ScannerOcrView';
 import { ScrapFiscalView } from './components/ScrapFiscalView';
 import { SettingsBackupView } from './components/SettingsBackupView';
@@ -50,6 +54,7 @@ import type {
 type NavTab =
   | 'estoque'
   | 'oficina'
+  | 'rotas'
   | 'auditoria'
   | 'importar'
   | 'scanner'
@@ -60,21 +65,21 @@ type NavTab =
   | 'configuracoes';
 
 const DEFAULT_COMPANY: CompanySettings = {
-  name: 'ESTOQUE TEC. MOVIMENTAÇÃO',
+  name: 'REFRIMAXX GERENCIADOR',
   cnpj: '',
   address: '',
   phone: '',
-  logoDataUrl: '',
+  logoDataUrl: '/assets/refrimaxx-logo.png',
 };
 
 const DEFAULT_THEME: ThemeSettings = {
   mode: 'light',
-  primary: '#1E40AF',
-  secondary: '#0F766E',
-  background: '#F4F5F7',
+  primary: '#140F5E',
+  secondary: '#D97706',
+  background: '#F4F6FA',
   surface: '#FFFFFF',
   menuBg: '#FFFFFF',
-  buttonBg: '#1E40AF',
+  buttonBg: '#140F5E',
 };
 
 export default function App() {
@@ -82,7 +87,9 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
 
   const [activeTab, setActiveTab] = useState<NavTab>('estoque');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [showHomeHub, setShowHomeHub] = useState(true);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
+  const [hoveredSidebarTooltip, setHoveredSidebarTooltip] = useState<{ label: string; top: number } | null>(null);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
 
   const [company, setCompany] = useState<CompanySettings>(DEFAULT_COMPANY);
@@ -117,17 +124,17 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
-    root.style.setProperty('--tec-primary', theme.primary || '#1E40AF');
-    root.style.setProperty('--tec-secondary', theme.secondary || '#0F766E');
-    root.style.setProperty('--tec-button-bg', theme.buttonBg || theme.primary || '#1E40AF');
+    root.style.setProperty('--tec-primary', theme.primary || '#140F5E');
+    root.style.setProperty('--tec-secondary', theme.secondary || '#D97706');
+    root.style.setProperty('--tec-button-bg', theme.buttonBg || theme.primary || '#140F5E');
     if (theme.mode === 'light') {
-      root.style.setProperty('--tec-bg', theme.background || '#F4F5F7');
+      root.style.setProperty('--tec-bg', theme.background || '#F4F6FA');
       root.style.setProperty('--tec-surface', theme.surface || '#FFFFFF');
       root.style.setProperty('--tec-menu-bg', theme.menuBg || '#FFFFFF');
     } else {
-      root.style.setProperty('--tec-bg', '#0F172A');
-      root.style.setProperty('--tec-surface', '#1E293B');
-      root.style.setProperty('--tec-menu-bg', '#111827');
+      root.style.setProperty('--tec-bg', '#0B1020');
+      root.style.setProperty('--tec-surface', '#111827');
+      root.style.setProperty('--tec-menu-bg', '#0F172A');
     }
   }, [theme]);
 
@@ -208,12 +215,16 @@ export default function App() {
     apiFetch<{ user: AuthUser }>('/api/auth/me')
       .then((res) => {
         setUser(res.user);
-        if (res.user.role === 'TECNICO') {
-          setActiveTab('oficina');
-        } else if (res.user.role === 'AUDITOR') {
+        if (res.user.role === 'AUDITOR') {
           setActiveTab('auditoria');
+          setShowHomeHub(false);
           return;
         }
+        if (res.user.role === 'TECNICO') {
+          setActiveTab('oficina');
+        }
+        setShowHomeHub(true);
+        setSidebarCollapsed(true);
         return loadAuthenticatedContext(res.user.id, res.user.role);
       })
       .catch(() => {
@@ -288,6 +299,9 @@ export default function App() {
     }
     setAuthToken(null);
     setUser(null);
+    setShowHomeHub(true);
+    setSidebarCollapsed(true);
+    setHoveredSidebarTooltip(null);
     loadBootstrap();
   };
 
@@ -322,7 +336,7 @@ export default function App() {
   if (!authChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center text-sm text-slate-500">
-        Conectando ao servidor ESTOQUE TEC. MOVIMENTAÇÃO...
+        Conectando ao servidor {company.name || 'REFRIMAXX GERENCIADOR'}...
       </div>
     );
   }
@@ -333,10 +347,15 @@ export default function App() {
         company={company}
         onSuccess={(u) => {
           setUser(u);
-          if (u.role === 'TECNICO') {
-            setActiveTab('oficina');
-          } else if (u.role === 'AUDITOR') {
+          setSidebarCollapsed(true);
+          if (u.role === 'AUDITOR') {
             setActiveTab('auditoria');
+            setShowHomeHub(false);
+          } else {
+            if (u.role === 'TECNICO') {
+              setActiveTab('oficina');
+            }
+            setShowHomeHub(true);
           }
           if (u.role !== 'AUDITOR') loadAuthenticatedContext(u.id, u.role);
         }}
@@ -354,107 +373,283 @@ export default function App() {
   const allNavItems: Array<{
     id: NavTab;
     label: string;
+    shortDesc: string;
+    group: 'Operação' | 'Movimentação & Controle' | 'Relatórios & Sistema';
     icon: React.ComponentType<{ className?: string }>;
+    accentClass: string;
     visible: boolean;
   }> = [
-    { id: 'estoque', label: 'Painel de Estoque', icon: LayoutDashboard, visible: !isTecnico && !isAuditor && hasPerm('view_stock') },
-    { id: 'auditoria', label: 'Auditoria Campo', icon: ClipboardList, visible: isAuditor || hasPerm('view_audit') },
-    { id: 'oficina', label: 'Oficina (OS)', icon: Wrench, visible: !isAuditor && hasPerm('view_oficina') },
+    {
+      id: 'estoque',
+      label: 'Painel de Estoque',
+      shortDesc: 'Equipamentos, consulta e status',
+      group: 'Operação',
+      icon: LayoutDashboard,
+      accentClass: 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-400',
+      visible: !isTecnico && !isAuditor && hasPerm('view_stock'),
+    },
+    {
+      id: 'oficina',
+      label: 'Oficina (OS)',
+      shortDesc: 'Ordens de serviço e avaliação',
+      group: 'Operação',
+      icon: Wrench,
+      accentClass: 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400',
+      visible: !isAuditor && hasPerm('view_oficina'),
+    },
+    {
+      id: 'rotas',
+      label: 'Rotas & Logística',
+      shortDesc: 'Rota do dia, programação e PDVs',
+      group: 'Operação',
+      icon: Truck,
+      accentClass: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400',
+      visible: !isTecnico && !isAuditor && (hasPerm('view_stock') || hasPerm('view_oficina') || hasPerm('record_exit')),
+    },
+    {
+      id: 'auditoria',
+      label: 'Auditoria Campo',
+      shortDesc: 'Conferência de campo e registros',
+      group: 'Operação',
+      icon: ClipboardList,
+      accentClass: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-400',
+      visible: isAuditor || hasPerm('view_audit'),
+    },
     {
       id: 'importar',
       label: 'Importar Log Smart',
+      shortDesc: 'Planilhas e conciliação',
+      group: 'Movimentação & Controle',
       icon: FileSpreadsheet,
+      accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
       visible: !isAuditor && !isTecnico && (hasPerm('import_logsmart') || hasPerm('approve_import')),
     },
-    { id: 'scanner', label: 'Scanner / OCR', icon: ScanBarcode, visible: !isTecnico && !isAuditor && hasPerm('run_inventory') },
-    { id: 'inventario', label: 'Inventário', icon: ClipboardCheck, visible: !isTecnico && !isAuditor && hasPerm('run_inventory') },
-    { id: 'sucatas', label: 'Sucatas & Fiscal', icon: Recycle, visible: !isTecnico && !isAuditor && (hasPerm('manage_scrap') || hasPerm('manage_fiscal')) },
-    { id: 'saidas', label: 'Histórico de Saídas', icon: History, visible: !isTecnico && !isAuditor && hasPerm('record_exit') },
+    {
+      id: 'scanner',
+      label: 'Scanner / OCR',
+      shortDesc: 'Leitura de etiquetas e RG',
+      group: 'Movimentação & Controle',
+      icon: ScanBarcode,
+      accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+      visible: !isTecnico && !isAuditor && hasPerm('run_inventory'),
+    },
+    {
+      id: 'inventario',
+      label: 'Inventário',
+      shortDesc: 'Contagem física e divergências',
+      group: 'Movimentação & Controle',
+      icon: ClipboardCheck,
+      accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+      visible: !isTecnico && !isAuditor && hasPerm('run_inventory'),
+    },
+    {
+      id: 'sucatas',
+      label: 'Sucatas & Fiscal',
+      shortDesc: 'Baixas e controle fiscal',
+      group: 'Movimentação & Controle',
+      icon: Recycle,
+      accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+      visible: !isTecnico && !isAuditor && (hasPerm('manage_scrap') || hasPerm('manage_fiscal')),
+    },
+    {
+      id: 'saidas',
+      label: 'Histórico de Saídas',
+      shortDesc: 'Movimentações registradas',
+      group: 'Movimentação & Controle',
+      icon: History,
+      accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
+      visible: !isTecnico && !isAuditor && hasPerm('record_exit'),
+    },
     {
       id: 'relatorios',
       label: 'Relatórios & PDF',
+      shortDesc: 'Exportação e impressão',
+      group: 'Relatórios & Sistema',
       icon: FileText,
+      accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
       visible: !isTecnico && !isAuditor && (hasPerm('export_reports') || hasPerm('print_reports')),
     },
     {
       id: 'configuracoes',
       label: isTecnico ? 'Cores do Painel' : 'Configurações & Backup',
+      shortDesc: isTecnico ? 'Preferências visuais' : 'Usuários, aparência e backup',
+      group: 'Relatórios & Sistema',
       icon: Settings,
+      accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
       visible: !isAuditor,
     },
   ];
 
   const navItems = allNavItems.filter((n) => n.visible);
+  const navGroups: Array<'Operação' | 'Movimentação & Controle' | 'Relatórios & Sistema'> = [
+    'Operação',
+    'Movimentação & Controle',
+    'Relatórios & Sistema',
+  ];
   const safeActiveTab = navItems.some((n) => n.id === activeTab) ? activeTab : navItems[0]?.id || 'oficina';
   const activeNavObj = navItems.find((n) => n.id === safeActiveTab) || navItems[0];
 
+  const showSidebarTooltip = (label: string, target: HTMLElement) => {
+    if (!sidebarCollapsed) return;
+    const rect = target.getBoundingClientRect();
+    setHoveredSidebarTooltip({ label, top: rect.top + rect.height / 2 });
+  };
+  const hideSidebarTooltip = () => setHoveredSidebarTooltip(null);
+
+  if (showHomeHub && navItems.length > 1) {
+    const hubItems: HubNavItem[] = navItems.map((n) => ({
+      id: n.id,
+      label: n.label,
+      shortDesc: n.shortDesc,
+      group: n.group,
+      icon: n.icon,
+      accentClass: n.accentClass,
+    }));
+    return (
+      <HomeHubView
+        user={user}
+        company={company}
+        theme={theme}
+        items={hubItems}
+        syncTrigger={syncTrigger}
+        onSelectModule={(id) => {
+          setActiveTab(id as NavTab);
+          setShowHomeHub(false);
+          setSidebarCollapsed(true);
+        }}
+        onToggleTheme={() => void toggleQuickDarkMode()}
+        onLogout={() => void handleLogout()}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen flex flex-col md:flex-row text-slate-900 dark:text-slate-100">
-      {/* Desktop Sidebar */}
+      {/* Desktop Sidebar — hidden/collapsed to icon rail by default with instant hover labels */}
       <aside
-        className={`no-print hidden md:flex ${sidebarCollapsed ? 'md:w-16' : 'md:w-64'} md:flex-col md:fixed md:inset-y-0 border-r border-slate-200 dark:border-slate-800 z-35 transition-all duration-200`}
+        onMouseLeave={hideSidebarTooltip}
+        className={`no-print hidden md:flex ${sidebarCollapsed ? 'md:w-16' : 'md:w-64'} md:flex-col md:fixed md:inset-y-0 border-r border-slate-200 dark:border-slate-800 z-30 transition-all duration-200`}
         style={{ backgroundColor: 'var(--tec-menu-bg)' }}
       >
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+        <div className={`${sidebarCollapsed ? 'p-2.5 flex-col gap-2' : 'p-4 justify-between gap-2'} border-b border-slate-200 dark:border-slate-800 flex items-center`}>
           <div className="flex items-center gap-2.5 min-w-0">
             {company.logoDataUrl ? (
-              <img src={company.logoDataUrl} alt="Logo" className="w-9 h-9 rounded-lg object-contain bg-white border shrink-0" />
+              <img
+                src={company.logoDataUrl}
+                alt={company.name || 'REFRIMAXX GERENCIADOR'}
+                className={
+                  sidebarCollapsed
+                    ? 'w-10 h-9 rounded-lg object-contain bg-[#140F5E] p-1 shrink-0'
+                    : 'h-9 w-auto max-w-[168px] rounded-lg object-contain bg-[#140F5E] px-2 py-1 shrink-0'
+                }
+              />
             ) : (
               <div
-                className="w-9 h-9 rounded-lg flex items-center justify-center text-white font-display font-bold text-sm shrink-0"
+                className="w-9 h-9 rounded-lg flex items-center justify-center text-white font-display font-bold text-xs shrink-0"
                 style={{ backgroundColor: 'var(--tec-primary)' }}
               >
-                TEC
+                RFX
               </div>
             )}
 
-            {!sidebarCollapsed && (
+            {!sidebarCollapsed && !company.logoDataUrl && (
               <div className="min-w-0">
-                <div className="font-display font-bold text-xs leading-tight truncate" title="ESTOQUE TEC. MOVIMENTAÇÃO">
-                  ESTOQUE TEC. MOVIMENTAÇÃO
+                <div
+                  className="font-display font-bold text-xs leading-tight truncate"
+                  title={company.name || 'REFRIMAXX GERENCIADOR'}
+                >
+                  {company.name || 'REFRIMAXX GERENCIADOR'}
                 </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{company.name}</div>
               </div>
             )}
           </div>
 
           <button
             type="button"
-            onClick={() => setSidebarCollapsed((v) => !v)}
+            onClick={() => {
+              hideSidebarTooltip();
+              setSidebarCollapsed((v) => !v);
+            }}
+            onMouseEnter={(e) => showSidebarTooltip(sidebarCollapsed ? 'Expandir Menu' : 'Recolher Menu', e.currentTarget)}
+            onMouseLeave={hideSidebarTooltip}
             className="p-1.5 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 hidden md:flex items-center justify-center shrink-0"
-            title={sidebarCollapsed ? 'Expandir Menu' : 'Recolher Menu'}
+            aria-label={sidebarCollapsed ? 'Expandir Menu' : 'Recolher Menu'}
           >
             <Menu className="w-4 h-4" />
           </button>
         </div>
 
-        <nav className="flex-1 p-2 space-y-1 overflow-y-auto">
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
+        <nav className="flex-1 p-2 space-y-2 overflow-y-auto">
+          {navItems.length > 1 && (
+            <div className="pb-1.5 mb-1 border-b border-slate-200/80 dark:border-slate-800">
               <button
-                key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
-                title={sidebarCollapsed ? item.label : undefined}
-                className={`w-full flex items-center ${sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3'} py-2.5 rounded-lg text-xs font-medium transition-colors text-left ${
-                  active
-                    ? 'text-white'
-                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
-                style={active ? { backgroundColor: 'var(--tec-primary)' } : undefined}
+                onClick={() => {
+                  hideSidebarTooltip();
+                  setShowHomeHub(true);
+                }}
+                onMouseEnter={(e) => showSidebarTooltip('Tela Inicial (Módulos)', e.currentTarget)}
+                onMouseLeave={hideSidebarTooltip}
+                className={`w-full flex items-center ${sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3'} py-2 rounded-lg text-xs font-medium transition-colors text-left text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                <Home className="w-4 h-4 shrink-0" />
+                {!sidebarCollapsed && <span className="truncate">Início (Módulos)</span>}
               </button>
+            </div>
+          )}
+
+          {navGroups.map((groupName, gIdx) => {
+            const groupItems = navItems.filter((n) => n.group === groupName);
+            if (groupItems.length === 0) return null;
+            return (
+              <div key={groupName} className="space-y-0.5">
+                {!sidebarCollapsed ? (
+                  <div className="px-3 pt-1 pb-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                    {groupName}
+                  </div>
+                ) : (
+                  gIdx > 0 && <div className="mx-2 my-1.5 border-t border-slate-200 dark:border-slate-800" />
+                )}
+                {groupItems.map((item) => {
+                  const Icon = item.icon;
+                  const active = safeActiveTab === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        hideSidebarTooltip();
+                        setActiveTab(item.id);
+                      }}
+                      onMouseEnter={(e) => showSidebarTooltip(item.label, e.currentTarget)}
+                      onMouseLeave={hideSidebarTooltip}
+                      aria-label={item.label}
+                      className={`w-full flex items-center ${sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3'} py-2 rounded-lg text-xs font-medium transition-colors text-left ${
+                        active
+                          ? 'text-white'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                      style={active ? { backgroundColor: 'var(--tec-primary)' } : undefined}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                    </button>
+                  );
+                })}
+              </div>
             );
           })}
         </nav>
 
-        <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
-          <div className={`flex items-center ${sidebarCollapsed ? 'justify-center' : 'justify-between'} px-2 py-1 rounded bg-slate-100 dark:bg-slate-800/60`}>
-            <span className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+        <div className="p-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+          <div className={`flex items-center ${sidebarCollapsed ? 'flex-col gap-1.5 py-1.5' : 'justify-between px-2 py-1'} rounded bg-slate-100 dark:bg-slate-800/60`}>
+            <span
+              className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300"
+              onMouseEnter={(e) =>
+                showSidebarTooltip(isAuditor ? 'Auditoria' : wsConnected ? 'Sincronizado' : 'Reconectando', e.currentTarget)
+              }
+              onMouseLeave={hideSidebarTooltip}
+            >
               {isAuditor ? <ClipboardList className="w-3.5 h-3.5 text-blue-600" /> : wsConnected ? (
                 <Wifi className="w-3.5 h-3.5 text-emerald-600" />
               ) : (
@@ -462,16 +657,16 @@ export default function App() {
               )}
               {!sidebarCollapsed && (isAuditor ? 'Auditoria' : wsConnected ? 'Sincronizado' : 'Reconectando')}
             </span>
-            {!sidebarCollapsed && (
-              <button
-                type="button"
-                onClick={toggleQuickDarkMode}
-                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
-                title="Alternar Claro / Escuro"
-              >
-                {theme.mode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={toggleQuickDarkMode}
+              onMouseEnter={(e) => showSidebarTooltip(theme.mode === 'dark' ? 'Tema Claro' : 'Tema Escuro', e.currentTarget)}
+              onMouseLeave={hideSidebarTooltip}
+              className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
+              aria-label="Alternar Claro / Escuro"
+            >
+              {theme.mode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+            </button>
           </div>
           {!sidebarCollapsed ? (
             <div className="flex items-center justify-between px-2">
@@ -493,8 +688,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleLogout}
+                onMouseEnter={(e) => showSidebarTooltip(`Sair (${user.full_name})`, e.currentTarget)}
+                onMouseLeave={hideSidebarTooltip}
                 className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 hover:bg-slate-100 dark:hover:bg-slate-800"
-                title="Sair"
+                aria-label="Sair"
               >
                 <LogOut className="w-4 h-4" />
               </button>
@@ -503,13 +700,26 @@ export default function App() {
         </div>
       </aside>
 
+      {/* Instant floating hover label for collapsed sidebar icons (never clipped by scroll) */}
+      {sidebarCollapsed && hoveredSidebarTooltip && (
+        <div
+          className="no-print hidden md:flex items-center fixed left-[72px] z-[70] pointer-events-none -translate-y-1/2"
+          style={{ top: `${hoveredSidebarTooltip.top}px` }}
+        >
+          <div className="w-2 h-2 bg-slate-900 dark:bg-slate-100 rotate-45 -mr-1" />
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-semibold whitespace-nowrap shadow-lg">
+            {hoveredSidebarTooltip.label}
+          </div>
+        </div>
+      )}
+
       {/* Main Content Area */}
       <div className={`print-main flex-1 ${sidebarCollapsed ? 'md:pl-16' : 'md:pl-64'} flex flex-col min-h-screen pb-16 md:pb-0 transition-all duration-200`}>
         {/* Top Bar */}
         <header className="no-print sticky top-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <div className="md:hidden text-[10px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400 truncate">
-              ESTOQUE TEC. MOVIMENTAÇÃO
+            <div className="md:hidden text-[10px] font-bold uppercase tracking-wider text-[#140F5E] dark:text-[#F5D400] truncate">
+              {company.name || 'REFRIMAXX GERENCIADOR'}
             </div>
             <h1 className="font-display font-bold text-base sm:text-lg truncate">
               {activeNavObj?.label}
@@ -608,6 +818,10 @@ export default function App() {
               }}
               onStockUpdated={() => setSyncTrigger((n) => n + 1)}
             />
+          )}
+
+          {activeTab === 'rotas' && !isTecnico && !isAuditor && (hasPerm('view_stock') || hasPerm('view_oficina') || hasPerm('record_exit')) && (
+            <RotasView user={user} company={company} syncTrigger={syncTrigger} />
           )}
 
           {activeTab === 'importar' && !isAuditor && (hasPerm('import_logsmart') || hasPerm('approve_import')) && <ImportView user={user} syncTrigger={syncTrigger} />}
@@ -753,7 +967,24 @@ export default function App() {
                 <X className="w-5 h-5" />
               </button>
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowHomeHub(true);
+                setMobileMoreOpen(false);
+              }}
+              className="w-full flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Home className="w-4 h-4 text-blue-600" />
+              Tela Inicial (Módulos)
+            </button>
             {[
+              {
+                id: 'rotas' as NavTab,
+                label: 'Rotas & Logística (Ambev)',
+                icon: Truck,
+                visible: hasPerm('view_stock') || hasPerm('view_oficina') || hasPerm('record_exit'),
+              },
               {
                 id: 'auditoria' as NavTab,
                 label: 'Auditoria Campo',

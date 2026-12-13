@@ -246,6 +246,179 @@ export function resolveBackupHistoryPath(filename: string, relPath: string): str
   return resolved;
 }
 
+function validateOficinaImagesDirectory(directory: string, paths: TecPaths): string {
+  if (!path.isAbsolute(directory)) {
+    throw new Error('Informe um caminho absoluto para a pasta de imagens da oficina (ex.: D:\\Fotos_Oficina).');
+  }
+  const canonical = resolveCanonicalPath(directory);
+  if (path.dirname(canonical) === canonical) {
+    throw new Error('Escolha uma pasta específica, não a raiz de uma unidade.');
+  }
+  const isDefaultOficina = isWithinDirectory(paths.oficina_anexos, canonical);
+  const containsDataRoot = isWithinDirectory(canonical, paths.root);
+  const isInsideBackups = isWithinDirectory(paths.backups, canonical);
+  if (containsDataRoot || isInsideBackups) {
+    throw new Error('A pasta de imagens não pode conter a pasta principal de dados nem ficar dentro da pasta de backups.');
+  }
+  const isInDataRoot = isWithinDirectory(paths.root, canonical);
+  if (isInDataRoot && !isDefaultOficina) {
+    throw new Error('Use a pasta padrão (oficina_anexos) ou uma pasta fora de C:\\TEC_Dados.');
+  }
+  return canonical;
+}
+
+function countDirectoryFiles(dir: string): { fileCount: number; totalBytes: number } {
+  let fileCount = 0;
+  let totalBytes = 0;
+  if (!fs.existsSync(dir)) return { fileCount, totalBytes };
+  const walk = (current: string) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        fileCount += 1;
+        try {
+          totalBytes += fs.statSync(full).size;
+        } catch {
+          // ignore stat race
+        }
+      }
+    }
+  };
+  walk(dir);
+  return { fileCount, totalBytes };
+}
+
+export function getOficinaImagesDirectory(): string {
+  const paths = ensureTecDirectories();
+  const locationFile = path.join(paths.root, 'oficina_images_location.txt');
+  if (!fs.existsSync(locationFile)) {
+    fs.mkdirSync(paths.oficina_anexos, { recursive: true });
+    return paths.oficina_anexos;
+  }
+  const contents = fs.readFileSync(locationFile);
+  let configured: string;
+  try {
+    configured = new TextDecoder('utf-8', { fatal: true }).decode(contents).trim();
+  } catch {
+    configured = new TextDecoder('windows-1252').decode(contents).trim();
+  }
+  if (!configured) {
+    fs.mkdirSync(paths.oficina_anexos, { recursive: true });
+    return paths.oficina_anexos;
+  }
+  const validated = validateOficinaImagesDirectory(configured, paths);
+  fs.mkdirSync(validated, { recursive: true });
+  return validated;
+}
+
+export function inspectOficinaImagesDirectory() {
+  const paths = ensureTecDirectories();
+  const directory = getOficinaImagesDirectory();
+  const isDefault = path.resolve(directory) === path.resolve(paths.oficina_anexos);
+  const { fileCount, totalBytes } = countDirectoryFiles(directory);
+  return {
+    directory,
+    defaultDirectory: paths.oficina_anexos,
+    isDefault,
+    fileCount,
+    totalBytes,
+  };
+}
+
+export function setOficinaImagesDirectory(
+  directory: string,
+  mode: 'migrate' | 'use_existing' = 'migrate'
+): {
+  directory: string;
+  previousDirectory: string;
+  mode: 'migrate' | 'use_existing';
+  copiedFiles: number;
+  skippedFiles: number;
+  fileCount: number;
+  totalBytes: number;
+} {
+  const paths = ensureTecDirectories();
+  const trimmed = String(directory || '').trim();
+  if (!trimmed) {
+    throw new Error('Informe o caminho da nova pasta de imagens da oficina.');
+  }
+  const targetInput = trimmed.toUpperCase() === 'DEFAULT' ? paths.oficina_anexos : trimmed;
+  const resolved = validateOficinaImagesDirectory(targetInput, paths);
+  const previousDirectory = getOficinaImagesDirectory();
+
+  if (path.resolve(resolved) !== path.resolve(previousDirectory)) {
+    if (isWithinDirectory(previousDirectory, resolved) || isWithinDirectory(resolved, previousDirectory)) {
+      throw new Error('A nova pasta de imagens não pode ficar dentro da pasta atual nem conter a pasta atual.');
+    }
+  }
+
+  fs.mkdirSync(resolved, { recursive: true });
+  const probe = path.join(resolved, `.tec-oficina-write-test-${process.pid}-${Date.now()}`);
+  try {
+    fs.writeFileSync(probe, 'ok', { flag: 'wx' });
+  } catch {
+    throw new Error('Não foi possível gravar na pasta selecionada. Verifique o caminho e as permissões.');
+  } finally {
+    if (fs.existsSync(probe)) fs.unlinkSync(probe);
+  }
+
+  let copiedFiles = 0;
+  let skippedFiles = 0;
+
+  if (mode === 'migrate' && path.resolve(resolved) !== path.resolve(previousDirectory) && fs.existsSync(previousDirectory)) {
+    const copyRecursive = (srcDir: string, dstDir: string) => {
+      for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        if (entry.name.startsWith('.tec-oficina-write-test-')) continue;
+        const src = path.join(srcDir, entry.name);
+        const dst = path.join(dstDir, entry.name);
+        if (entry.isDirectory()) {
+          fs.mkdirSync(dst, { recursive: true });
+          copyRecursive(src, dst);
+        } else if (entry.isFile()) {
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          const srcSize = fs.statSync(src).size;
+          if (fs.existsSync(dst) && fs.statSync(dst).size === srcSize) {
+            skippedFiles += 1;
+            continue;
+          }
+          fs.copyFileSync(src, dst);
+          const dstSize = fs.statSync(dst).size;
+          if (dstSize !== srcSize) {
+            throw new Error(`Falha ao validar a cópia do arquivo ${entry.name}. Nenhum arquivo original foi apagado.`);
+          }
+          copiedFiles += 1;
+        }
+      }
+    };
+    copyRecursive(previousDirectory, resolved);
+  }
+
+  const locationFile = path.join(paths.root, 'oficina_images_location.txt');
+  const temporary = `${locationFile}.tmp`;
+  fs.writeFileSync(temporary, resolved, 'utf8');
+  fs.renameSync(temporary, locationFile);
+
+  const stats = countDirectoryFiles(resolved);
+  writeSystemLog('INFO', `Pasta de imagens da oficina alterada (${mode})`, {
+    previousDirectory,
+    directory: resolved,
+    copiedFiles,
+    skippedFiles,
+  });
+
+  return {
+    directory: resolved,
+    previousDirectory,
+    mode,
+    copiedFiles,
+    skippedFiles,
+    fileCount: stats.fileCount,
+    totalBytes: stats.totalBytes,
+  };
+}
+
 export function resolveSafeSubpath(baseDir: string, relativePath: string): string {
   const cleanRel = relativePath.replace(/^([/\\])+/, '');
   const resolved = path.resolve(baseDir, cleanRel);

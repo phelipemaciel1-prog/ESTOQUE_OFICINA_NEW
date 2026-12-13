@@ -396,16 +396,20 @@ export function hasOrderBeenTouched(order: ServiceOrder): boolean {
   const hasExplicitTechTouch =
     Boolean((order.lastTouchedBy || '').trim() && (order.lastTouchedAt || '').trim()) &&
     !isColdOnlyTouch;
+  if (hasExplicitTechTouch) return true;
+
+  const hasTechActor = Boolean(
+    (order.avaliadoPor || '').trim() ||
+      (order.lastTouchedBy || '').trim() ||
+      (order.tecnicoResponsavel || '').trim()
+  );
+  if (!hasTechActor) return false;
+
   const hasRealParecer = !isPlaceholderParecer(order.parecerTecnico);
   const hasParts = Boolean(order.pecasSelecionadas && order.pecasSelecionadas.length > 0);
   const hasChecklist = Boolean(order.checklistTecnico && order.checklistTecnico.length > 0);
 
-  return Boolean(
-    hasExplicitTechTouch ||
-      hasParts ||
-      hasChecklist ||
-      (hasRealParecer && Boolean((order.tecnicoResponsavel || '').trim() || (order.lastTouchedBy || '').trim()))
-  );
+  return Boolean(hasParts || hasChecklist || hasRealParecer);
 }
 
 export function formatPartsSummaryWithQuantities(

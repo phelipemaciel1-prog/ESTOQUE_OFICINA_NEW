@@ -1,12 +1,13 @@
 ; ============================================================
-; ESTOQUE TEC. MOVIMENTAÇÃO - Script Inno Setup para Setup.exe
+; REFRIMAXX GERENCIADOR - Script Inno Setup para Setup.exe
 ; Instalador Único de 1 Clique (Windows 10/11 64-bit)
 ; REGRA ABSOLUTA: Dados ficam isolados em C:\TEC_Dados
+; AppId e DefaultDirName MANTIDOS para atualizar sem perder nada
 ; ============================================================
 
-#define MyAppName "ESTOQUE TEC. MOVIMENTACAO"
-#define MyAppVersion "2.8.10"
-#define MyAppPublisher "ESTOQUE TEC. MOVIMENTACAO"
+#define MyAppName "REFRIMAXX GERENCIADOR"
+#define MyAppVersion "2.9.0"
+#define MyAppPublisher "RefrimaXX Peças e Serviços"
 #define MyAppURL "https://github.com/phelipemaciel1-prog/controle_oficina_estoque"
 #define MyAppExeName "ControleEstoqueTEC.exe"
 
@@ -26,7 +27,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=force
 RestartApplications=no
 OutputDir=..\dist_installer
-OutputBaseFilename=EstoqueTec_Setup_v2.8.10
+OutputBaseFilename=RefrimaXX_Gerenciador_Setup_v2.9.0
+SetupIconFile=refrimaxx.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -47,19 +50,20 @@ Name: "C:\TEC_Dados"; Permissions: users-modify; Flags: uninsneveruninstall
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\windows_scripts\*.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\windows_scripts\iniciar_servidor_silencioso.vbs"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\windows_scripts\refrimaxx.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\iniciar_servidor.bat"; WorkingDir: "{app}"
-Name: "{autoprograms}\Parar Servidor TEC"; Filename: "{app}\parar_servidor.bat"; WorkingDir: "{app}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\iniciar_servidor.bat"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\iniciar_servidor.bat"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"
+Name: "{autoprograms}\Parar Servidor RefrimaXX"; Filename: "{app}\parar_servidor.bat"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\iniciar_servidor.bat"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"; Tasks: desktopicon
 Name: "{userstartup}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\iniciar_servidor_silencioso.vbs"""; WorkingDir: "{app}"; Tasks: startup
 
 [Run]
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""TEC Servidor Local (Portas HTTP e HTTPS)"""; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""TEC Servidor Local (Portas HTTP e HTTPS)"" dir=in action=allow protocol=TCP localport=3000,3443,5000,8000,8080,8888"; Flags: runhidden
-Filename: "{app}\iniciar_servidor.bat"; Description: "Iniciar o sistema ESTOQUE TEC. MOVIMENTAÇÃO agora"; Flags: postinstall shellexec skipifsilent
+Filename: "{app}\iniciar_servidor.bat"; Description: "Iniciar o REFRIMAXX GERENCIADOR agora"; Flags: postinstall shellexec skipifsilent
 
 [UninstallRun]
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillTecBeforeUninstall"

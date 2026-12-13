@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BrowserMultiFormatReader, type IScannerControls } from '@zxing/browser';
 import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import QRCode from 'qrcode';
-import { createWorker } from 'tesseract.js';
 import {
   AlertTriangle,
   Camera,
@@ -14,6 +13,7 @@ import {
   FileText,
   Filter,
   Image as ImageIcon,
+  Lock,
   LogOut,
   Minus,
   Package,
@@ -34,10 +34,16 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
-  captureZoomedOcrCanvas,
-  extractRgFocusedText,
+  applyCameraAutoFocus,
+  decodeCodeOrRgFromImageFile,
   parseScannedQrPayload,
+  recognizeRgFromVideo,
 } from '../../lib/ocrRg';
+import {
+  fetchCameraHttpsSuggestion,
+  isLiveCameraSupported,
+  type CameraHttpsSuggestion,
+} from '../../lib/cameraAccess';
 import { playScannerTone, unlockScannerAudio } from '../../lib/scannerAudio';
 import type { AuthUser, CatalogItem } from '../../types';
 import {
@@ -278,9 +284,18 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraErr, setCameraErr] = useState('');
   const [ocrBusy, setOcrBusy] = useState(false);
+  const [httpsSuggestion, setHttpsSuggestion] = useState<Awaited<ReturnType<typeof fetchCameraHttpsSuggestion>> | null>(null);
   const scanVideoRef = useRef<HTMLVideoElement | null>(null);
   const scanCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scanControlsRef = useRef<IScannerControls | null>(null);
+  const scanNativePhotoRef = useRef<HTMLInputElement | null>(null);
+  const liveCameraSupported = isLiveCameraSupported();
+
+  useEffect(() => {
+    if (!liveCameraSupported) {
+      fetchCameraHttpsSuggestion().then(setHttpsSuggestion).catch(() => {});
+    }
+  }, [liveCameraSupported]);
 
   const [qrModalItem, setQrModalItem] = useState<UnifiedTechItem | null>(null);
   const [qrCodeUrl, setQrCodeUrl] = useState('');
@@ -740,24 +755,38 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     unlockScannerAudio();
     stopScanCamera();
     setCameraErr('');
-    if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraErr('Câmera bloqueada. No celular via Wi-Fi, acesse pelo endereço HTTPS seguro.');
+    if (!isLiveCameraSupported()) {
+      scanNativePhotoRef.current?.click();
       return;
     }
     try {
       setCameraActive(true);
+      // Wait a short tick so <video> is visible before binding the media stream
+      await new Promise((r) => setTimeout(r, 40));
+      const videoEl = scanVideoRef.current;
+      if (!videoEl) {
+        throw new Error('Elemento de vídeo não encontrado. Tente novamente.');
+      }
       const hints = new Map();
+      hints.set(DecodeHintType.TRY_HARDER, true);
       hints.set(DecodeHintType.POSSIBLE_FORMATS, [
         BarcodeFormat.CODE_128,
         BarcodeFormat.CODE_39,
         BarcodeFormat.EAN_13,
+        BarcodeFormat.EAN_8,
         BarcodeFormat.ITF,
         BarcodeFormat.QR_CODE,
       ]);
       const reader = new BrowserMultiFormatReader(hints);
       const controls = await reader.decodeFromConstraints(
-        { video: { facingMode: { ideal: 'environment' } } },
-        scanVideoRef.current!,
+        {
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
+        },
+        videoEl,
         (result) => {
           if (!result) return;
           const txt = result.getText().trim();
@@ -765,9 +794,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         }
       );
       scanControlsRef.current = controls;
+      await applyCameraAutoFocus(videoEl);
     } catch (err) {
       stopScanCamera();
-      setCameraErr(err instanceof Error ? err.message : 'Não foi possível abrir a câmera.');
+      setCameraErr(
+        err instanceof Error
+          ? `${err.message} — Você também pode usar "Tirar Foto (Câmera do Celular)" abaixo.`
+          : 'Não foi possível abrir a câmera ao vivo. Use "Tirar Foto (Câmera do Celular)".'
+      );
     }
   };
 
@@ -777,20 +811,41 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     setOcrBusy(true);
     setCameraErr('');
     try {
-      captureZoomedOcrCanvas(scanVideoRef.current, scanCanvasRef.current, 1.4);
-      const worker = await createWorker('eng');
-      const { data } = await worker.recognize(scanCanvasRef.current);
-      await worker.terminate();
-      const extracted = extractRgFocusedText(data.text || '');
-      if (!extracted) {
+      const knownRgs = baseItems.map((i) => i.rg).filter(Boolean);
+      const res = await recognizeRgFromVideo(scanVideoRef.current, scanCanvasRef.current, 1.3, knownRgs);
+      if (!res.best) {
         playScannerTone('not_found');
-        setCameraErr('Não foi possível ler o RG na faixa. Aproxime e tente novamente.');
+        setCameraErr('Nenhum RG válido na faixa verde (gás/voltagem ignorados). Aproxime só do RG e tente de novo.');
       } else {
-        applyScannedCode(extracted);
+        applyScannedCode(res.best);
       }
     } catch (err) {
       playScannerTone('not_found');
       setCameraErr(err instanceof Error ? err.message : 'Falha na leitura OCR.');
+    } finally {
+      setOcrBusy(false);
+    }
+  };
+
+  const handleScanNativePhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = '';
+    if (!file) return;
+    unlockScannerAudio();
+    setOcrBusy(true);
+    setCameraErr('');
+    try {
+      const knownRgs = baseItems.map((i) => i.rg).filter(Boolean);
+      const res = await decodeCodeOrRgFromImageFile(file, { knownRgs });
+      if (!res.code) {
+        playScannerTone('not_found');
+        setCameraErr('Não foi possível ler barras, QR ou RG na foto. Aproxime mais da etiqueta do RG.');
+      } else {
+        applyScannedCode(res.rawCode || res.code);
+      }
+    } catch (err) {
+      playScannerTone('not_found');
+      setCameraErr(err instanceof Error ? err.message : 'Falha ao ler a foto.');
     } finally {
       setOcrBusy(false);
     }
@@ -2231,45 +2286,91 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               </button>
             </div>
 
-            {!cameraActive ? (
-              <button
-                type="button"
-                onClick={startScanCamera}
-                className="w-full py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow"
-              >
-                <Camera className="w-4 h-4" />
-                <span>Abrir Câmera (QR, Barras ou Placa RG)</span>
-              </button>
-            ) : (
+            <input
+              ref={scanNativePhotoRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              onChange={handleScanNativePhoto}
+              className="hidden"
+            />
+
+            {!cameraActive && (
               <div className="space-y-2">
-                <div className="relative rounded-xl overflow-hidden bg-black">
-                  <video ref={scanVideoRef} className="w-full max-h-56 object-cover" muted playsInline />
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                    <div className="w-4/5 h-14 border-2 border-emerald-400 rounded-lg shadow-[0_0_0_9999px_rgba(0,0,0,0.3)]" />
-                  </div>
-                  <canvas ref={scanCanvasRef} className="hidden" />
-                </div>
-                <div className="flex gap-2">
+                {liveCameraSupported && (
                   <button
                     type="button"
-                    disabled={ocrBusy}
-                    onClick={handleOcrCapture}
-                    className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 text-white font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    onClick={startScanCamera}
+                    className="w-full py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow"
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>{ocrBusy ? 'Lendo RG...' : 'Ler Placa (OCR)'}</span>
+                    <Camera className="w-4 h-4" />
+                    <span>Abrir Câmera ao Vivo (QR, Barras ou RG)</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={stopScanCamera}
-                    className="px-3 py-2 rounded-xl bg-slate-700 text-white font-bold text-xs flex items-center gap-1"
+                )}
+                <button
+                  type="button"
+                  disabled={ocrBusy}
+                  onClick={() => scanNativePhotoRef.current?.click()}
+                  className={`w-full py-2.5 px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-2 shadow disabled:opacity-60 ${
+                    liveCameraSupported
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  }`}
+                >
+                  <Camera className="w-4 h-4" />
+                  <span>
+                    {ocrBusy
+                      ? 'Lendo RG / Código...'
+                      : liveCameraSupported
+                      ? 'Tirar Foto com Câmera Nativa (Macro)'
+                      : 'Tirar Foto com Câmera (QR, Barras ou RG)'}
+                  </span>
+                </button>
+                {!liveCameraSupported && (httpsSuggestion?.tunnelUrl || httpsSuggestion?.httpsUrl) && (
+                  <a
+                    href={httpsSuggestion.tunnelUrl || httpsSuggestion.httpsUrl || '#'}
+                    className="w-full py-2 px-3 rounded-xl border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 font-semibold text-[11px] flex items-center justify-center gap-1.5"
                   >
-                    <StopCircle className="w-3.5 h-3.5" />
-                    <span>Parar</span>
-                  </button>
-                </div>
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Ativar Câmera ao Vivo (HTTPS)</span>
+                  </a>
+                )}
               </div>
             )}
+
+            {/* Always mounted so scanVideoRef.current is NEVER null on first open */}
+            <div className={cameraActive ? 'space-y-2' : 'hidden'}>
+              <div className="relative rounded-xl overflow-hidden bg-black">
+                <video ref={scanVideoRef} className="w-full max-h-56 object-cover" muted playsInline />
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="w-4/5 h-12 border-2 border-emerald-400 rounded-lg shadow-[0_0_0_9999px_rgba(0,0,0,0.4)] flex items-center justify-center">
+                    <span className="text-[10px] font-mono font-bold uppercase text-emerald-200 bg-black/60 px-2 py-0.5 rounded">
+                      Alinhe SÓ o RG ou código
+                    </span>
+                  </div>
+                </div>
+                <canvas ref={scanCanvasRef} className="hidden" />
+              </div>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={ocrBusy}
+                  onClick={handleOcrCapture}
+                  className="flex-1 py-2 px-3 rounded-xl bg-emerald-600 text-white font-bold text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{ocrBusy ? 'Lendo RG...' : 'Ler só RG (OCR)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={stopScanCamera}
+                  className="px-3 py-2 rounded-xl bg-slate-700 text-white font-bold text-xs flex items-center gap-1"
+                >
+                  <StopCircle className="w-3.5 h-3.5" />
+                  <span>Parar</span>
+                </button>
+              </div>
+            </div>
 
             {cameraErr && (
               <div className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px]">

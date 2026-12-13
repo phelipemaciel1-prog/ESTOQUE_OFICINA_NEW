@@ -25,6 +25,8 @@ export interface StoredAttachmentRecord {
   mimeType: string;
   blob: Blob;
   uploadedAt: string;
+  rg?: string;
+  pendingSync?: boolean;
 }
 
 export interface SaveAttachmentResult {
@@ -353,19 +355,20 @@ export async function saveAttachmentFile(
   const prepared = await compressImageForUpload(blob, fileName);
 
   const db = await openDB();
+  const baseRecord: StoredAttachmentRecord = {
+    id: makeAttachmentId(orderId, slot),
+    orderId,
+    slot,
+    fileName: prepared.fileName,
+    mimeType: prepared.mimeType,
+    blob: prepared.blob,
+    uploadedAt: new Date().toISOString(),
+    rg: rg.trim(),
+    pendingSync: true,
+  };
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction(STORE_ATTACHMENTS, 'readwrite');
-    const store = tx.objectStore(STORE_ATTACHMENTS);
-    const record: StoredAttachmentRecord = {
-      id: makeAttachmentId(orderId, slot),
-      orderId,
-      slot,
-      fileName: prepared.fileName,
-      mimeType: prepared.mimeType,
-      blob: prepared.blob,
-      uploadedAt: new Date().toISOString(),
-    };
-    store.put(record);
+    tx.objectStore(STORE_ATTACHMENTS).put(baseRecord);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
@@ -383,6 +386,17 @@ export async function saveAttachmentFile(
   try {
     await uploadServerAttachmentFile(orderId, slot, prepared.fileName, prepared.blob, rg);
     serverSynced = true;
+    try {
+      const writeDb = await openDB();
+      await new Promise<void>(resolve => {
+        const tx = writeDb.transaction(STORE_ATTACHMENTS, 'readwrite');
+        tx.objectStore(STORE_ATTACHMENTS).put({ ...baseRecord, pendingSync: false });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch {
+      // ignore local flag update error
+    }
   } catch (err) {
     serverSynced = false;
     serverError = err instanceof Error ? err.message : 'Falha ao enviar anexo ao servidor.';
@@ -395,6 +409,51 @@ export async function saveAttachmentFile(
     serverSynced,
     serverError,
   };
+}
+
+export async function retryPendingAttachmentUploads(): Promise<number> {
+  try {
+    const records = await getAllAttachmentRecords();
+    const pending = records.filter((r) => r.pendingSync && r.blob && r.blob.size > 0);
+    if (pending.length === 0) return 0;
+
+    let syncedCount = 0;
+    for (const rec of pending) {
+      try {
+        await uploadServerAttachmentFile(
+          rec.orderId,
+          rec.slot,
+          rec.fileName,
+          rec.blob,
+          rec.rg || ''
+        );
+        const writeDb = await openDB();
+        await new Promise<void>(resolve => {
+          const tx = writeDb.transaction(STORE_ATTACHMENTS, 'readwrite');
+          tx.objectStore(STORE_ATTACHMENTS).put({ ...rec, pendingSync: false });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+        syncedCount += 1;
+      } catch {
+        // will retry on next sync
+      }
+    }
+    return syncedCount;
+  } catch {
+    return 0;
+  }
+}
+
+export function isHeicAttachment(fileName: string, mimeType = ''): boolean {
+  const mime = (mimeType || '').toLowerCase();
+  const name = (fileName || '').toLowerCase();
+  return (
+    mime.includes('heic') ||
+    mime.includes('heif') ||
+    name.endsWith('.heic') ||
+    name.endsWith('.heif')
+  );
 }
 
 export function inferMimeTypeFromFileName(fileName: string, currentMime = ''): string {
@@ -419,55 +478,106 @@ function normalizeBlobMime(blob: Blob, mimeType: string): Blob {
   return new Blob([blob], { type: mimeType });
 }
 
+function normalizeRgCompact(value: string): string {
+  return String(value || '').trim().replace(/[^a-z0-9]/gi, '').toUpperCase();
+}
+
 export async function getAttachmentFile(
   orderId: string,
   slot: AttachmentSlotKey,
-  rgFallback = ''
+  rgFallback = '',
+  alternateOrderIds: string[] = []
 ): Promise<StoredAttachmentRecord | null> {
+  const candidateOrderIds = Array.from(
+    new Set([orderId, ...alternateOrderIds].map((id) => String(id || '').trim()).filter(Boolean))
+  );
+
   const db = await openDB();
-  const localRecord = await new Promise<StoredAttachmentRecord | null>((resolve, reject) => {
-    const tx = db.transaction(STORE_ATTACHMENTS, 'readonly');
-    const store = tx.objectStore(STORE_ATTACHMENTS);
-    const req = store.get(makeAttachmentId(orderId, slot));
-    req.onsuccess = () => resolve((req.result as StoredAttachmentRecord) || null);
-    req.onerror = () => reject(req.error);
-  });
-  if (localRecord && localRecord.blob && localRecord.blob.size > 0) {
-    const resolvedMime = inferMimeTypeFromFileName(localRecord.fileName, localRecord.mimeType);
-    return {
-      ...localRecord,
-      mimeType: resolvedMime,
-      blob: normalizeBlobMime(localRecord.blob, resolvedMime),
-    };
+  for (const cid of candidateOrderIds) {
+    const localRecord = await new Promise<StoredAttachmentRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_ATTACHMENTS, 'readonly');
+      const store = tx.objectStore(STORE_ATTACHMENTS);
+      const req = store.get(makeAttachmentId(cid, slot));
+      req.onsuccess = () => resolve((req.result as StoredAttachmentRecord) || null);
+      req.onerror = () => reject(req.error);
+    });
+    if (localRecord && localRecord.blob && localRecord.blob.size > 0) {
+      const resolvedMime = inferMimeTypeFromFileName(localRecord.fileName, localRecord.mimeType);
+      return {
+        ...localRecord,
+        mimeType: resolvedMime,
+        blob: normalizeBlobMime(localRecord.blob, resolvedMime),
+      };
+    }
   }
 
   const token = getAuthToken();
 
-  // Fallback 1: direct raw binary fetch (fast, avoids large base64 JSON inflation)
-  try {
-    const rawUrl = getServerAttachmentRawUrl(orderId, slot, false, rgFallback);
-    const res = await fetch(rawUrl, {
-      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
-    });
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    if (res.ok && !contentType.includes('application/json') && !contentType.includes('text/html')) {
-      const rawBlob = await res.blob();
-      if (rawBlob.size > 0) {
-        const disp = res.headers.get('content-disposition') || '';
-        const nameMatch = disp.match(/filename="?([^";]+)"?/i);
-        const fileName = nameMatch ? decodeURIComponent(nameMatch[1]) : `${orderId}_${slot}`;
-        const mimeType = inferMimeTypeFromFileName(fileName, contentType || rawBlob.type);
-        const blob = normalizeBlobMime(rawBlob, mimeType);
-        const record: StoredAttachmentRecord = {
-          id: makeAttachmentId(orderId, slot),
-          orderId,
-          slot,
-          fileName,
-          mimeType,
-          blob,
-          uploadedAt: new Date().toISOString(),
-        };
-        try {
+  // Fallback 1: direct raw binary fetch (checks primary orderId + integrated source IDs + RG fallback)
+  for (const cid of candidateOrderIds) {
+    try {
+      const rawUrl = getServerAttachmentRawUrl(cid, slot, false, rgFallback);
+      const res = await fetch(rawUrl, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (res.ok && !contentType.includes('application/json') && !contentType.includes('text/html')) {
+        const rawBlob = await res.blob();
+        if (rawBlob.size > 0) {
+          const disp = res.headers.get('content-disposition') || '';
+          const nameMatch = disp.match(/filename="?([^";]+)"?/i);
+          const fileName = nameMatch ? decodeURIComponent(nameMatch[1]) : `${cid}_${slot}`;
+          const mimeType = inferMimeTypeFromFileName(fileName, contentType || rawBlob.type);
+          const blob = normalizeBlobMime(rawBlob, mimeType);
+          const record: StoredAttachmentRecord = {
+            id: makeAttachmentId(orderId, slot),
+            orderId,
+            slot,
+            fileName,
+            mimeType,
+            blob,
+            uploadedAt: new Date().toISOString(),
+            rg: rgFallback.trim(),
+            pendingSync: false,
+          };
+          try {
+            const writeDb = await openDB();
+            await new Promise<void>(resolve => {
+              const tx = writeDb.transaction(STORE_ATTACHMENTS, 'readwrite');
+              tx.objectStore(STORE_ATTACHMENTS).put(record);
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => resolve();
+            });
+          } catch {
+            // ignore cache error
+          }
+          return record;
+        }
+      }
+    } catch {
+      // try next candidate / JSON fallback below
+    }
+  }
+
+  // Fallback 2: JSON payload (passes rgFallback too)
+  for (const cid of candidateOrderIds) {
+    const remote = await fetchServerAttachment(cid, slot, rgFallback);
+    if (remote) {
+      try {
+        const resolvedMime = inferMimeTypeFromFileName(remote.fileName, remote.mimeType);
+        const blob = normalizeBlobMime(await base64ToBlob(remote.dataUrl, resolvedMime), resolvedMime);
+        if (blob.size > 0) {
+          const record: StoredAttachmentRecord = {
+            id: makeAttachmentId(orderId, slot),
+            orderId,
+            slot,
+            fileName: remote.fileName,
+            mimeType: resolvedMime,
+            blob,
+            uploadedAt: remote.uploadedAt || new Date().toISOString(),
+            rg: rgFallback.trim(),
+            pendingSync: false,
+          };
           const writeDb = await openDB();
           await new Promise<void>(resolve => {
             const tx = writeDb.transaction(STORE_ATTACHMENTS, 'readwrite');
@@ -475,53 +585,26 @@ export async function getAttachmentFile(
             tx.oncomplete = () => resolve();
             tx.onerror = () => resolve();
           });
-        } catch {
-          // ignore cache error
+          return record;
         }
-        return record;
+      } catch {
+        // ignore
       }
-    }
-  } catch {
-    // try JSON fallback below
-  }
-
-  // Fallback 2: JSON payload (passes rgFallback too)
-  const remote = await fetchServerAttachment(orderId, slot, rgFallback);
-  if (remote) {
-    try {
-      const resolvedMime = inferMimeTypeFromFileName(remote.fileName, remote.mimeType);
-      const blob = normalizeBlobMime(await base64ToBlob(remote.dataUrl, resolvedMime), resolvedMime);
-      if (blob.size > 0) {
-        const record: StoredAttachmentRecord = {
-          id: makeAttachmentId(orderId, slot),
-          orderId,
-          slot,
-          fileName: remote.fileName,
-          mimeType: resolvedMime,
-          blob,
-          uploadedAt: remote.uploadedAt || new Date().toISOString(),
-        };
-        const writeDb = await openDB();
-        await new Promise<void>(resolve => {
-          const tx = writeDb.transaction(STORE_ATTACHMENTS, 'readwrite');
-          tx.objectStore(STORE_ATTACHMENTS).put(record);
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-        });
-        return record;
-      }
-    } catch {
-      // ignore
     }
   }
 
-  // Fallback 3: search server attachment list by RG and try matched order_id
-  if (rgFallback.trim()) {
+  // Fallback 3: search server attachment list by normalized RG and try matched order_id
+  const targetNormRg = normalizeRgCompact(rgFallback);
+  if (targetNormRg) {
     try {
       const list = await fetchServerAttachmentList({ rg: rgFallback.trim() });
-      const matched = list.find((item) => item.slot === slot);
-      if (matched && matched.order_id && matched.order_id !== orderId) {
-        const altRemote = await fetchServerAttachment(matched.order_id, slot);
+      const matched = list.find(
+        (item) =>
+          item.slot === slot &&
+          (!item.rg || normalizeRgCompact(item.rg) === targetNormRg)
+      );
+      if (matched && matched.order_id && !candidateOrderIds.includes(matched.order_id)) {
+        const altRemote = await fetchServerAttachment(matched.order_id, slot, rgFallback);
         if (altRemote) {
           const resolvedMime = inferMimeTypeFromFileName(altRemote.fileName, altRemote.mimeType);
           const blob = normalizeBlobMime(await base64ToBlob(altRemote.dataUrl, resolvedMime), resolvedMime);
@@ -534,6 +617,8 @@ export async function getAttachmentFile(
               mimeType: resolvedMime,
               blob,
               uploadedAt: altRemote.uploadedAt || new Date().toISOString(),
+              rg: rgFallback.trim(),
+              pendingSync: false,
             };
           }
         }
@@ -619,6 +704,67 @@ export async function deleteAllOrderAttachments(orderId: string): Promise<void> 
     tx.onerror = () => reject(tx.error);
   });
   await deleteAllServerOrderAttachments(orderId);
+}
+
+export async function copyOrderAttachmentsLocally(
+  sourceOrderId: string,
+  targetOrderId: string,
+  targetOrder: Pick<ServiceOrder, 'osOrcamento' | 'osReprocesso' | 'rg'>
+): Promise<void> {
+  if (!sourceOrderId || !targetOrderId || sourceOrderId === targetOrderId) return;
+  try {
+    const db = await openDB();
+    const sourceRecords = await new Promise<StoredAttachmentRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_ATTACHMENTS, 'readonly');
+      const index = tx.objectStore(STORE_ATTACHMENTS).index('orderId');
+      const req = index.getAll(IDBKeyRange.only(sourceOrderId));
+      req.onsuccess = () => resolve((req.result as StoredAttachmentRecord[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    if (sourceRecords.length === 0) return;
+
+    const existingTargetRecords = await new Promise<StoredAttachmentRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_ATTACHMENTS, 'readonly');
+      const index = tx.objectStore(STORE_ATTACHMENTS).index('orderId');
+      const req = index.getAll(IDBKeyRange.only(targetOrderId));
+      req.onsuccess = () => resolve((req.result as StoredAttachmentRecord[]) || []);
+      req.onerror = () => reject(req.error);
+    });
+    const existingSlots = new Set(existingTargetRecords.map((r) => r.slot));
+
+    const toInsert: StoredAttachmentRecord[] = [];
+    for (const rec of sourceRecords) {
+      if (existingSlots.has(rec.slot)) continue;
+      const renamed = buildAttachmentFileName(targetOrder, rec.slot, rec.fileName);
+      toInsert.push({
+        ...rec,
+        id: makeAttachmentId(targetOrderId, rec.slot),
+        orderId: targetOrderId,
+        fileName: renamed,
+      });
+    }
+    if (toInsert.length === 0) return;
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_ATTACHMENTS, 'readwrite');
+      const store = tx.objectStore(STORE_ATTACHMENTS);
+      for (const rec of toInsert) {
+        store.put(rec);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+
+    for (const rec of toInsert) {
+      try {
+        await uploadServerAttachmentFile(targetOrderId, rec.slot, rec.fileName, rec.blob, targetOrder.rg || '');
+      } catch {
+        // best-effort sync to server
+      }
+    }
+  } catch (err) {
+    console.warn('Could not copy attachments during order merge:', err);
+  }
 }
 
 function blobToBase64(blob: Blob): Promise<string> {

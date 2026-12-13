@@ -1,12 +1,16 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { getDb, getDbPath, reopenDb } from './db.ts';
+import { auditDirectory } from './audit.ts';
 import {
   ensureTecDirectories,
   getBackupDirectory,
+  getOficinaImagesDirectory,
   resolveBackupHistoryPath,
+  resolveSafeSubpath,
   writeSystemLog,
 } from './paths.ts';
 
@@ -17,9 +21,69 @@ const BACKUP_FOLDERS = [
   'inventarios',
   'relatorios',
   'configuracoes',
-  'oficina_anexos',
   'certs',
 ] as const;
+
+function appendAuditToZip(zip: AdmZip): number {
+  let auditRecords = 0;
+  try {
+    const dir = auditDirectory();
+    const auditDbPath = path.join(dir, 'audit.db');
+    if (fs.existsSync(auditDbPath)) {
+      const adb = new Database(auditDbPath);
+      try {
+        adb.pragma('wal_checkpoint(TRUNCATE)');
+        const row = adb.prepare('SELECT COUNT(*) as c FROM audit_records').get() as { c: number } | undefined;
+        auditRecords = Number(row?.c || 0);
+      } catch {
+        // table may not exist yet
+      } finally {
+        adb.close();
+      }
+      zip.addLocalFile(auditDbPath, 'auditoria_campo_refrimaxx', 'audit.db');
+    }
+    const attachmentsDir = path.join(dir, 'attachments');
+    if (fs.existsSync(attachmentsDir)) {
+      zip.addLocalFolder(attachmentsDir, 'auditoria_campo_refrimaxx/attachments');
+    }
+  } catch (err) {
+    writeSystemLog('WARN', 'Aviso ao incluir Auditoria de Campo no backup unificado', { error: String(err) });
+  }
+  return auditRecords;
+}
+
+function appendOficinaImagesToZip(zip: AdmZip): void {
+  try {
+    const oficinaDir = getOficinaImagesDirectory();
+    if (fs.existsSync(oficinaDir)) {
+      zip.addLocalFolder(oficinaDir, 'oficina_anexos');
+    }
+  } catch (err) {
+    writeSystemLog('WARN', 'Aviso ao incluir pasta de imagens da oficina no backup', { error: String(err) });
+  }
+}
+
+function validateSqliteBuffer(data: Buffer, label: string): void {
+  const tmpFile = path.join(os.tmpdir(), `tec-restore-check-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.db`);
+  try {
+    fs.writeFileSync(tmpFile, data);
+    const checkDb = new Database(tmpFile, { readonly: true });
+    try {
+      const result = checkDb.pragma('integrity_check', { simple: true });
+      if (result !== 'ok') {
+        throw new Error(`Banco de dados ${label} corrompido na verificação de integridade.`);
+      }
+    } finally {
+      checkDb.close();
+    }
+  } catch (err: any) {
+    throw new Error(err?.message || `Banco de dados ${label} inválido no arquivo de backup.`);
+  } finally {
+    if (fs.existsSync(tmpFile)) {
+      try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+    }
+  }
+}
 
 export function createSyncSnapshotBackup(
   db: Database.Database,
@@ -50,14 +114,32 @@ export function createSyncSnapshotBackup(
       zip.addLocalFolder(absFolder, folder);
     }
   }
+  appendOficinaImagesToZip(zip);
+  const auditRecords = appendAuditToZip(zip);
 
+  const safeCount = (sql: string) => {
+    try {
+      return Number((db.prepare(sql).get() as { c: number } | undefined)?.c || 0);
+    } catch {
+      return 0;
+    }
+  };
   const manifest = {
-    app: 'ESTOQUE TEC. MOVIMENTAÇÃO',
-    version: '2.8.10',
+    app: 'REFRIMAXX GERENCIADOR',
+    version: '2.9.0',
+    unified: true,
     createdAt: new Date().toISOString(),
     createdBy: actorName,
     backupType: 'AUTOMATICO',
     notes,
+    activeEquipments: safeCount('SELECT COUNT(*) as c FROM equipments WHERE is_active = 1'),
+    oficinaAttachments: safeCount('SELECT COUNT(*) as c FROM oficina_attachments'),
+    logisticsRoutes: safeCount('SELECT COUNT(*) as c FROM logistics_routes'),
+    logisticsPdvs: safeCount('SELECT COUNT(*) as c FROM logistics_pdvs'),
+    logisticsProducts: safeCount('SELECT COUNT(*) as c FROM logistics_products'),
+    logisticsDailyNotes: safeCount('SELECT COUNT(*) as c FROM logistics_daily_notes'),
+    muralPosts: safeCount('SELECT COUNT(*) as c FROM mural_posts'),
+    auditRecords,
   };
   zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
   zip.writeZip(zipPath);
@@ -73,7 +155,7 @@ export function createSyncSnapshotBackup(
   } catch {
     // Table might not exist yet during very first migration; file backup is still safely on disk
   }
-  writeSystemLog('INFO', `Backup automático criado: ${filename}`, { notes, sizeBytes: stats.size });
+  writeSystemLog('INFO', `Backup automático unificado criado: ${filename}`, { notes, sizeBytes: stats.size });
   return { filename, sizeBytes: stats.size, createdAt: now };
 }
 
@@ -91,14 +173,29 @@ export async function createFullBackup(
   const zipPath = path.join(backupDirectory, filename);
   const tempDbCopy = path.join(backupDirectory, `tmp_${stamp}_${suffix}.db`);
   fs.mkdirSync(backupDirectory, { recursive: true });
-  const equipCount = (db.prepare('SELECT COUNT(*) as c FROM equipments WHERE is_active = 1').get() as { c: number }).c;
-  const manifest = {
-    app: 'ESTOQUE TEC. MOVIMENTAÇÃO',
-    version: '2.8.10',
+  const safeCount = (sql: string) => {
+    try {
+      return Number((db.prepare(sql).get() as { c: number } | undefined)?.c || 0);
+    } catch {
+      return 0;
+    }
+  };
+  const equipCount = safeCount('SELECT COUNT(*) as c FROM equipments WHERE is_active = 1');
+  const manifest: Record<string, unknown> = {
+    app: 'REFRIMAXX GERENCIADOR',
+    version: '2.9.0',
+    unified: true,
     createdAt: new Date().toISOString(),
     createdBy: actorName,
     backupType,
     activeEquipments: equipCount,
+    oficinaAttachments: safeCount('SELECT COUNT(*) as c FROM oficina_attachments'),
+    logisticsRoutes: safeCount('SELECT COUNT(*) as c FROM logistics_routes'),
+    logisticsPdvs: safeCount('SELECT COUNT(*) as c FROM logistics_pdvs'),
+    logisticsProducts: safeCount('SELECT COUNT(*) as c FROM logistics_products'),
+    logisticsDailyNotes: safeCount('SELECT COUNT(*) as c FROM logistics_daily_notes'),
+    muralPosts: safeCount('SELECT COUNT(*) as c FROM mural_posts'),
+    auditRecords: 0,
   };
   try {
     await db.backup(tempDbCopy);
@@ -111,6 +208,8 @@ export async function createFullBackup(
         zip.addLocalFolder(absFolder, folder);
       }
     }
+    appendOficinaImagesToZip(zip);
+    manifest.auditRecords = appendAuditToZip(zip);
 
     zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
     zip.writeZip(zipPath);
@@ -130,7 +229,7 @@ export async function createFullBackup(
   `).run(filename, zipPath, stats.size, backupType, actorName, now, notes);
 
   applyBackupRetention(db);
-  writeSystemLog('INFO', `Backup ${backupType} criado: ${filename}`, { sizeBytes: stats.size });
+  writeSystemLog('INFO', `Backup ${backupType} unificado criado: ${filename}`, { sizeBytes: stats.size });
 
   return {
     filename,
@@ -189,8 +288,10 @@ export function applyBackupRetention(db: Database.Database): void {
 export function inspectBackupZip(buffer: Buffer) {
   const zip = new AdmZip(buffer);
   const entries = zip.getEntries();
-  const entryNames = entries.map((e) => e.entryName);
+  const entryNames = entries.map((e) => e.entryName.replace(/\\/g, '/'));
   const hasDb = entryNames.some((n) => n === 'banco_de_dados/tec_estoque.db');
+  const hasAuditDb = entryNames.some((n) => n === 'auditoria_campo_refrimaxx/audit.db');
+  const oficinaImagesCount = entries.filter((e) => !e.isDirectory && e.entryName.replace(/\\/g, '/').startsWith('oficina_anexos/')).length;
   const manifestEntry = zip.getEntry('manifest.json');
   if (!hasDb) {
     throw new Error('Arquivo inválido: banco_de_dados/tec_estoque.db não encontrado no pacote ZIP.');
@@ -203,21 +304,35 @@ export function inspectBackupZip(buffer: Buffer) {
     valid: true,
     totalEntries: entries.length,
     hasDatabase: hasDb,
+    hasAuditDatabase: hasAuditDb,
+    oficinaImagesCount,
     manifest,
   };
 }
 
 export async function restoreFromBackupBuffer(buffer: Buffer, actorName: string) {
   const check = inspectBackupZip(buffer);
-  const currentDb = getDb();
-  await createFullBackup(currentDb, 'MANUAL', actorName, 'Snapshot automático pré-restauração');
-
-  const paths = ensureTecDirectories();
   const zip = new AdmZip(buffer);
   const dbEntry = zip.getEntry('banco_de_dados/tec_estoque.db');
   if (!dbEntry) {
     throw new Error('Banco SQLite ausente no arquivo de backup.');
   }
+  const dbBytes = dbEntry.getData();
+  // Validate SQLite integrity BEFORE touching live data
+  validateSqliteBuffer(dbBytes, 'principal (tec_estoque.db)');
+
+  const auditDbEntry = zip.getEntry('auditoria_campo_refrimaxx/audit.db');
+  const auditDbBytes = auditDbEntry ? auditDbEntry.getData() : null;
+  if (auditDbBytes) {
+    validateSqliteBuffer(auditDbBytes, 'Auditoria de Campo (audit.db)');
+  }
+
+  const currentDb = getDb();
+  await createFullBackup(currentDb, 'MANUAL', actorName, 'Snapshot automático pré-restauração');
+
+  const paths = ensureTecDirectories();
+  const oficinaDir = getOficinaImagesDirectory();
+  const auditDir = auditDirectory();
 
   // Close current SQLite connection before replacing file
   currentDb.close();
@@ -228,12 +343,33 @@ export async function restoreFromBackupBuffer(buffer: Buffer, actorName: string)
       fs.unlinkSync(p);
     }
   }
-  fs.writeFileSync(dbPath, dbEntry.getData());
+  fs.writeFileSync(dbPath, dbBytes);
 
   for (const entry of zip.getEntries()) {
     if (entry.isDirectory) continue;
     const normalized = entry.entryName.replace(/\\/g, '/');
-    const folder = normalized.split('/')[0];
+    const parts = normalized.split('/');
+    const folder = parts[0];
+
+    if (folder === 'oficina_anexos' && parts.length >= 2) {
+      const rel = parts.slice(1).join('/');
+      const targetPath = resolveSafeSubpath(oficinaDir, rel);
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, entry.getData());
+      continue;
+    }
+
+    if (folder === 'auditoria_campo_refrimaxx' && parts.length >= 2) {
+      const rel = parts.slice(1).join('/');
+      if (['audit.db', 'audit.db-wal', 'audit.db-shm', 'audit.db-journal'].includes(rel)) {
+        continue;
+      }
+      const targetPath = resolveSafeSubpath(auditDir, rel);
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, entry.getData());
+      continue;
+    }
+
     if (!BACKUP_FOLDERS.includes(folder as (typeof BACKUP_FOLDERS)[number])) continue;
     const targetPath = path.resolve(paths.root, normalized);
     if (!targetPath.startsWith(path.resolve(paths.root) + path.sep)) continue;
@@ -241,8 +377,18 @@ export async function restoreFromBackupBuffer(buffer: Buffer, actorName: string)
     fs.writeFileSync(targetPath, entry.getData());
   }
 
+  if (auditDbBytes) {
+    fs.mkdirSync(auditDir, { recursive: true });
+    const targetAuditDb = path.join(auditDir, 'audit.db');
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const p = `${targetAuditDb}${suffix}`;
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    }
+    fs.writeFileSync(targetAuditDb, auditDbBytes);
+  }
+
   reopenDb();
-  writeSystemLog('INFO', `Backup restaurado por ${actorName}`, check.manifest);
+  writeSystemLog('INFO', `Backup unificado restaurado por ${actorName}`, check.manifest);
   return check;
 }
 

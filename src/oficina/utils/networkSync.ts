@@ -187,14 +187,15 @@ export async function uploadServerAttachment(
   slot: AttachmentSlotKey,
   fileName: string,
   mimeType: string,
-  dataUrl: string
+  dataUrl: string,
+  rg = ''
 ): Promise<boolean> {
   try {
     await apiFetch(
       `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}`,
       {
         method: 'PUT',
-        body: JSON.stringify({ fileName, mimeType, dataUrl }),
+        body: JSON.stringify({ fileName, mimeType, dataUrl, rg }),
       }
     );
     return true;

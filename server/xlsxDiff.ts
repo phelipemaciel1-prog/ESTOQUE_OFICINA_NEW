@@ -175,14 +175,21 @@ function detectHeaderRowIndex(matrix: unknown[][]): number {
   return fallbackRgRow >= 0 ? fallbackRgRow : 0;
 }
 
+const MAX_SPREADSHEET_BYTES = 25 * 1024 * 1024;
+const MAX_SPREADSHEET_ROWS = 100_000;
+const FORBIDDEN_RAW_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function parseLogSmartBuffer(buffer: Buffer, filename = ''): ParsedLogSmartRow[] {
+  if (buffer.length > MAX_SPREADSHEET_BYTES) {
+    throw new Error('Planilha excede o limite de segurança de 25 MB.');
+  }
   let wb: XLSX.WorkBook;
   const ext = path.extname(filename).toLowerCase();
   if (ext === '.csv') {
     const text = buffer.toString('utf8').replace(/^\uFEFF/, '');
-    wb = XLSX.read(text, { type: 'string', cellDates: true });
+    wb = XLSX.read(text, { type: 'string', cellDates: true, sheetRows: MAX_SPREADSHEET_ROWS });
   } else {
-    wb = XLSX.read(buffer, { type: 'buffer', cellDates: true });
+    wb = XLSX.read(buffer, { type: 'buffer', cellDates: true, sheetRows: MAX_SPREADSHEET_ROWS });
   }
   const sheetName = wb.SheetNames[0];
   if (!sheetName) {
@@ -197,7 +204,8 @@ export function parseLogSmartBuffer(buffer: Buffer, filename = ''): ParsedLogSma
   const headerIdx = detectHeaderRowIndex(matrix);
   const headerCells = (matrix[headerIdx] || []).map((c, idx) => {
     const label = cleanCell(c);
-    return label || `col_${idx}`;
+    if (!label || FORBIDDEN_RAW_KEYS.has(label)) return `col_${idx}`;
+    return label;
   });
 
   const parsedMap = new Map<string, ParsedLogSmartRow>();
@@ -232,11 +240,12 @@ export function parseLogSmartBuffer(buffer: Buffer, filename = ''): ParsedLogSma
       cliente_nacional: '',
       canal: '',
       conectividade: '',
-      raw: {},
+      raw: Object.create(null) as Record<string, string | number>,
     };
 
     for (let cIdx = 0; cIdx < headerCells.length; cIdx++) {
       const k = headerCells[cIdx];
+      if (FORBIDDEN_RAW_KEYS.has(k)) continue;
       const v = cIdx < rowArr.length ? rowArr[cIdx] : '';
       const cleanVal = cleanCell(v);
       item.raw[k] = cleanVal;

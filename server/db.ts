@@ -5,7 +5,7 @@ import { hashPassword } from './auth.ts';
 import { createSyncSnapshotBackup } from './backup.ts';
 import { ensureTecDirectories, writeSystemLog } from './paths.ts';
 
-export const APP_VERSION = '2.8.10';
+export const APP_VERSION = '2.9.0';
 export const CURRENT_SCHEMA_VERSION = 3;
 
 export interface LogSmartSeedRecord {
@@ -112,7 +112,7 @@ export function reopenDb(): Database.Database {
 export function recordAuditLog(
   db: Database.Database,
   opts: {
-    module: 'ESTOQUE' | 'OFICINA' | 'INVENTARIO' | 'IMPORTACAO' | 'FISCAL' | 'SISTEMA' | 'USUARIOS';
+    module: 'ESTOQUE' | 'OFICINA' | 'INVENTARIO' | 'IMPORTACAO' | 'FISCAL' | 'ROTAS' | 'MURAL' | 'SISTEMA' | 'USUARIOS';
     action: string;
     entityRg?: string;
     entityId?: string | number;
@@ -501,6 +501,92 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
 
     CREATE INDEX IF NOT EXISTS idx_tech_activity_read ON technician_activity_logs(is_read, id);
     CREATE INDEX IF NOT EXISTS idx_tech_activity_created ON technician_activity_logs(created_at);
+
+    CREATE TABLE IF NOT EXISTS logistics_pdvs (
+      cod_pdv TEXT PRIMARY KEY,
+      cliente TEXT NOT NULL DEFAULT '',
+      cidade_bairro TEXT NOT NULL DEFAULT '',
+      setor TEXT NOT NULL DEFAULT '',
+      canal TEXT NOT NULL DEFAULT '',
+      solicitante TEXT NOT NULL DEFAULT '',
+      endereco TEXT NOT NULL DEFAULT '',
+      observacoes TEXT NOT NULL DEFAULT '',
+      updated_by TEXT NOT NULL DEFAULT 'Sistema',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS logistics_routes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      previsao TEXT NOT NULL DEFAULT '',
+      num_chamado TEXT NOT NULL DEFAULT '',
+      canal TEXT NOT NULL DEFAULT '',
+      mov TEXT NOT NULL DEFAULT 'P',
+      cliente TEXT NOT NULL DEFAULT '',
+      cod_pdv TEXT NOT NULL DEFAULT '',
+      setor TEXT NOT NULL DEFAULT '',
+      prod TEXT NOT NULL DEFAULT '',
+      descricao TEXT NOT NULL DEFAULT '',
+      cidade_bairro TEXT NOT NULL DEFAULT '',
+      rg TEXT NOT NULL DEFAULT '',
+      obs_plus TEXT NOT NULL DEFAULT '',
+      nf TEXT NOT NULL DEFAULT '',
+      abertura TEXT NOT NULL DEFAULT '',
+      solicitante TEXT NOT NULL DEFAULT '',
+      data_venc TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'AGENDADO',
+      is_nok INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL DEFAULT 'Sistema',
+      updated_by TEXT NOT NULL DEFAULT 'Sistema',
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS logistics_products (
+      prod_code TEXT NOT NULL,
+      descricao TEXT NOT NULL DEFAULT '',
+      usage_count INTEGER NOT NULL DEFAULT 1,
+      updated_by TEXT NOT NULL DEFAULT 'Sistema',
+      updated_at TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (prod_code, descricao)
+    );
+    CREATE INDEX IF NOT EXISTS idx_logistics_products_code ON logistics_products(prod_code);
+
+    CREATE TABLE IF NOT EXISTS logistics_daily_notes (
+      route_date TEXT PRIMARY KEY,
+      motorista TEXT NOT NULL DEFAULT '',
+      ajudante TEXT NOT NULL DEFAULT '',
+      veiculo TEXT NOT NULL DEFAULT '',
+      hora_saida TEXT NOT NULL DEFAULT '',
+      observacao_geral TEXT NOT NULL DEFAULT '',
+      updated_by TEXT NOT NULL DEFAULT 'Sistema',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS mural_posts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL DEFAULT 'TAREFA',
+      title TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL DEFAULT '',
+      emoji TEXT NOT NULL DEFAULT '📌',
+      priority TEXT NOT NULL DEFAULT 'NORMAL',
+      needs_attention INTEGER NOT NULL DEFAULT 0,
+      is_done INTEGER NOT NULL DEFAULT 0,
+      due_date TEXT NOT NULL DEFAULT '',
+      author_id INTEGER,
+      author_name TEXT NOT NULL DEFAULT 'Sistema',
+      author_role TEXT NOT NULL DEFAULT '',
+      completed_by TEXT NOT NULL DEFAULT '',
+      completed_at TEXT,
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_logistics_routes_previsao ON logistics_routes(previsao);
+    CREATE INDEX IF NOT EXISTS idx_logistics_routes_status ON logistics_routes(status);
+    CREATE INDEX IF NOT EXISTS idx_logistics_routes_cod_pdv ON logistics_routes(cod_pdv);
+    CREATE INDEX IF NOT EXISTS idx_logistics_routes_rg ON logistics_routes(rg);
+    CREATE INDEX IF NOT EXISTS idx_mural_posts_state ON mural_posts(is_done, needs_attention, created_at);
   `);
 
   // Additive migrations on equipments
@@ -587,6 +673,19 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     db.exec(`ALTER TABLE inventories ADD COLUMN condition_filter TEXT NOT NULL DEFAULT 'TODOS'`);
   }
 
+  // Additive migrations on logistics_routes (sort_order, is_nok)
+  const routeCols = new Set(
+    (db.prepare('PRAGMA table_info(logistics_routes)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!routeCols.has('sort_order')) {
+    db.exec(`ALTER TABLE logistics_routes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0`);
+    db.exec(`UPDATE logistics_routes SET sort_order = id WHERE sort_order = 0`);
+  }
+  if (!routeCols.has('is_nok')) {
+    db.exec(`ALTER TABLE logistics_routes ADD COLUMN is_nok INTEGER NOT NULL DEFAULT 0`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_logistics_routes_sort ON logistics_routes(sort_order)');
+
   const prefRows = db
     .prepare("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'")
     .all() as Array<{ user_id: number; value_json: string }>;
@@ -635,11 +734,11 @@ export function seedInitialDatabase(db: Database.Database): void {
   upsertSettingIfAbsent.run(
     'company',
     JSON.stringify({
-      name: 'ESTOQUE TEC. MOVIMENTAÇÃO',
+      name: 'REFRIMAXX GERENCIADOR',
       cnpj: '',
       address: '',
       phone: '',
-      logoDataUrl: '',
+      logoDataUrl: '/assets/refrimaxx-logo.png',
     }),
     now
   );
@@ -647,12 +746,12 @@ export function seedInitialDatabase(db: Database.Database): void {
     'theme',
     JSON.stringify({
       mode: 'light',
-      primary: '#1E40AF',
-      secondary: '#0F766E',
-      background: '#F4F5F7',
+      primary: '#140F5E',
+      secondary: '#D97706',
+      background: '#F4F6FA',
       surface: '#FFFFFF',
       menuBg: '#FFFFFF',
-      buttonBg: '#1E40AF',
+      buttonBg: '#140F5E',
     }),
     now
   );
@@ -693,24 +792,72 @@ export function seedInitialDatabase(db: Database.Database): void {
     }),
     now
   );
-  upsertSettingIfAbsent.run('current_version', JSON.stringify(APP_VERSION), now);
+  db.prepare(
+    `INSERT INTO app_settings (key, value_json, updated_at) VALUES ('current_version', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+  ).run(JSON.stringify(APP_VERSION), now);
 
-  const companyRow = db.prepare("SELECT value_json FROM app_settings WHERE key = 'company'").get() as
-    | { value_json: string }
-    | undefined;
-  if (companyRow) {
-    try {
-      const parsed = JSON.parse(companyRow.value_json);
-      if (parsed && typeof parsed.address === 'string' && parsed.address.trim() === 'Brasília / Gama - DF') {
-        parsed.address = '';
-        db.prepare("UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'company'").run(
-          JSON.stringify(parsed),
-          now
-        );
+  // One-time brand upgrade for untouched legacy defaults (preserves any custom company name/logo/theme)
+  const brandMigrated = db.prepare("SELECT key FROM app_settings WHERE key = 'refrimaxx_brand_v1'").get();
+  if (!brandMigrated) {
+    const companyRow = db.prepare("SELECT value_json FROM app_settings WHERE key = 'company'").get() as
+      | { value_json: string }
+      | undefined;
+    if (companyRow) {
+      try {
+        const parsed = JSON.parse(companyRow.value_json);
+        let changed = false;
+        if (!parsed.name || parsed.name.trim() === 'ESTOQUE TEC. MOVIMENTAÇÃO') {
+          parsed.name = 'REFRIMAXX GERENCIADOR';
+          changed = true;
+        }
+        if (!parsed.logoDataUrl) {
+          parsed.logoDataUrl = '/assets/refrimaxx-logo.png';
+          changed = true;
+        }
+        if (typeof parsed.address === 'string' && parsed.address.trim() === 'Brasília / Gama - DF') {
+          parsed.address = '';
+          changed = true;
+        }
+        if (changed) {
+          db.prepare("UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'company'").run(
+            JSON.stringify(parsed),
+            now
+          );
+        }
+      } catch {
+        // ignore invalid json
       }
-    } catch {
-      // ignore invalid json
     }
+
+    const themeRow = db.prepare("SELECT value_json FROM app_settings WHERE key = 'theme'").get() as
+      | { value_json: string }
+      | undefined;
+    if (themeRow) {
+      try {
+        const parsed = JSON.parse(themeRow.value_json);
+        if (
+          parsed &&
+          String(parsed.primary || '').toUpperCase() === '#1E40AF' &&
+          String(parsed.buttonBg || '').toUpperCase() === '#1E40AF'
+        ) {
+          parsed.primary = '#140F5E';
+          parsed.secondary = '#D97706';
+          parsed.background = '#F4F6FA';
+          parsed.buttonBg = '#140F5E';
+          db.prepare("UPDATE app_settings SET value_json = ?, updated_at = ? WHERE key = 'theme'").run(
+            JSON.stringify(parsed),
+            now
+          );
+        }
+      } catch {
+        // ignore invalid json
+      }
+    }
+
+    db.prepare(
+      "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('refrimaxx_brand_v1', 'true', ?)"
+    ).run(now);
   }
 
   // Base generic status & condition catalogs (no pre-loaded equipment data in fresh installs)
@@ -751,6 +898,206 @@ export function seedInitialDatabase(db: Database.Database): void {
   });
 
   syncEquipmentCatalogs(db);
+  seedAmbevRoutesData(db);
+}
+
+function seedAmbevRoutesData(db: Database.Database): void {
+  try {
+    const candidates = [
+      path.resolve(process.cwd(), 'server', 'data', 'ambev_rotas_seed.json'),
+      path.resolve(path.dirname(new URL(import.meta.url).pathname), 'data', 'ambev_rotas_seed.json'),
+    ];
+    const seedPath = candidates.find((p) => fs.existsSync(p));
+    if (!seedPath) return;
+
+    // Migrate legacy single-PK logistics_products table to composite PK (prod_code, descricao) + usage_count
+    const prodCols = db.prepare('PRAGMA table_info(logistics_products)').all() as Array<{
+      name: string;
+      pk: number;
+    }>;
+    const pkCount = prodCols.filter((c) => Number(c.pk) > 0).length;
+    const hasUsageCount = prodCols.some((c) => c.name === 'usage_count');
+    if (pkCount < 2 || !hasUsageCount) {
+      const migrateTx = db.transaction(() => {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS logistics_products_v2 (
+            prod_code TEXT NOT NULL,
+            descricao TEXT NOT NULL DEFAULT '',
+            usage_count INTEGER NOT NULL DEFAULT 1,
+            updated_by TEXT NOT NULL DEFAULT 'Sistema',
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (prod_code, descricao)
+          );
+          INSERT OR IGNORE INTO logistics_products_v2 (prod_code, descricao, usage_count, updated_by, updated_at)
+          SELECT
+            TRIM(prod_code),
+            CASE WHEN TRIM(prod_code) = '128807' THEN 'CHOPEIRA F. BALCÃO' ELSE TRIM(descricao) END,
+            1,
+            updated_by,
+            updated_at
+          FROM logistics_products
+          WHERE TRIM(prod_code) != '' AND TRIM(prod_code) != '*' AND TRIM(prod_code) != '-'
+            AND TRIM(descricao) != '' AND TRIM(descricao) != '*';
+          DROP TABLE logistics_products;
+          ALTER TABLE logistics_products_v2 RENAME TO logistics_products;
+          CREATE INDEX IF NOT EXISTS idx_logistics_products_code ON logistics_products(prod_code);
+        `);
+      });
+      migrateTx();
+    }
+
+    const raw = JSON.parse(fs.readFileSync(seedPath, 'utf-8')) as {
+      products?: Array<{ prod_code: string; descricao: string; usage_count?: number }>;
+      pdvs?: Array<{
+        cod_pdv: string;
+        cliente: string;
+        cidade_bairro: string;
+        setor: string;
+        canal: string;
+        solicitante: string;
+      }>;
+      routes?: Array<Record<string, unknown>>;
+    };
+    const now = new Date().toISOString();
+
+    const FIXED_PROD_DESC: Record<string, string> = {
+      '128807': 'CHOPEIRA F. BALCÃO',
+    };
+
+    if (Array.isArray(raw.products) && raw.products.length > 0) {
+      const insProd = db.prepare(`
+        INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+        VALUES (?, ?, ?, 'Planilha Base', ?)
+        ON CONFLICT(prod_code, descricao) DO UPDATE SET
+          usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
+      `);
+      const txProd = db.transaction(() => {
+        for (const p of raw.products!) {
+          const code = String(p.prod_code || '').trim();
+          const rawDesc = String(p.descricao || '').trim();
+          if (!code || code === '*' || code === '-') continue;
+          const desc = FIXED_PROD_DESC[code] ?? rawDesc;
+          if (!desc || desc === '*') continue;
+          const cnt = Math.max(1, Number(p.usage_count || 1));
+          insProd.run(code, desc, cnt, now);
+        }
+        // Enforce standardized single description for Chopeira (128807)
+        db.prepare(
+          "DELETE FROM logistics_products WHERE prod_code = '128807' AND descricao != 'CHOPEIRA F. BALCÃO'"
+        ).run();
+        insProd.run('128807', 'CHOPEIRA F. BALCÃO', 172, now);
+      });
+      txProd();
+    }
+
+    const multiSynced = db
+      .prepare("SELECT value_json FROM app_settings WHERE key = 'ambev_products_multi_v2'")
+      .get() as { value_json: string } | undefined;
+    if (!multiSynced) {
+      const syncTx = db.transaction(() => {
+        const routePairs = db
+          .prepare(`
+            SELECT TRIM(prod) AS prod_code, TRIM(descricao) AS descricao, COUNT(*) AS cnt
+            FROM logistics_routes
+            WHERE TRIM(prod) != '' AND TRIM(prod) NOT IN ('*', '-')
+              AND TRIM(descricao) != '' AND TRIM(descricao) != '*'
+            GROUP BY TRIM(prod), TRIM(descricao)
+          `)
+          .all() as Array<{ prod_code: string; descricao: string; cnt: number }>;
+        const insProd = db.prepare(`
+          INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
+          VALUES (?, ?, ?, 'Planilha Base', ?)
+          ON CONFLICT(prod_code, descricao) DO UPDATE SET
+            usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
+        `);
+        for (const rp of routePairs) {
+          if (FIXED_PROD_DESC[rp.prod_code]) continue;
+          insProd.run(rp.prod_code, rp.descricao, Math.max(1, Number(rp.cnt || 1)), now);
+        }
+        db.prepare(
+          "DELETE FROM logistics_products WHERE prod_code = '128807' AND descricao != 'CHOPEIRA F. BALCÃO'"
+        ).run();
+        insProd.run('128807', 'CHOPEIRA F. BALCÃO', 172, now);
+        db.prepare(`
+          INSERT OR REPLACE INTO app_settings (key, value_json, updated_at)
+          VALUES ('ambev_products_multi_v2', 'true', ?)
+        `).run(now);
+      });
+      syncTx();
+    }
+
+    const alreadySeeded = db
+      .prepare("SELECT value_json FROM app_settings WHERE key = 'ambev_rotas_seeded_v1'")
+      .get() as { value_json: string } | undefined;
+    const currentRouteCount = (db.prepare('SELECT COUNT(*) as c FROM logistics_routes').get() as { c: number }).c;
+
+    if (!alreadySeeded && currentRouteCount <= 5) {
+      const insPdv = db.prepare(`
+        INSERT OR IGNORE INTO logistics_pdvs
+          (cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, '', '', 'Planilha Base', ?)
+      `);
+      const insRoute = db.prepare(`
+        INSERT INTO logistics_routes (
+          previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
+          cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
+          is_nok, sort_order, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Planilha Base', 'Planilha Base', ?, ?)
+      `);
+
+      const txSeed = db.transaction(() => {
+        if (Array.isArray(raw.pdvs)) {
+          for (const p of raw.pdvs) {
+            if (!p.cod_pdv) continue;
+            insPdv.run(
+              String(p.cod_pdv).trim().toUpperCase(),
+              String(p.cliente || '').trim(),
+              String(p.cidade_bairro || '').trim(),
+              String(p.setor || '').trim(),
+              String(p.canal || '').trim(),
+              String(p.solicitante || '').trim(),
+              now
+            );
+          }
+        }
+        if (Array.isArray(raw.routes)) {
+          let orderIdx = currentRouteCount + 1;
+          for (const r of raw.routes) {
+            insRoute.run(
+              String(r.previsao || ''),
+              String(r.num_chamado || ''),
+              String(r.canal || ''),
+              String(r.mov || ''),
+              String(r.cliente || ''),
+              String(r.cod_pdv || ''),
+              String(r.setor || ''),
+              String(r.prod || ''),
+              String(r.descricao || ''),
+              String(r.cidade_bairro || ''),
+              String(r.rg || ''),
+              String(r.obs_plus || ''),
+              String(r.nf || ''),
+              String(r.abertura || ''),
+              String(r.solicitante || ''),
+              String(r.data_venc || ''),
+              String(r.status || 'AGENDADO'),
+              Number(r.is_nok || 0) ? 1 : 0,
+              Number(r.sort_order || orderIdx++),
+              now,
+              now
+            );
+          }
+        }
+        db.prepare(`
+          INSERT OR REPLACE INTO app_settings (key, value_json, updated_at)
+          VALUES ('ambev_rotas_seeded_v1', 'true', ?)
+        `).run(now);
+      });
+      txSeed();
+    }
+  } catch (err) {
+    writeSystemLog('WARN', `Falha ao carregar base inicial de rotas Ambev: ${String(err)}`);
+  }
 }
 
 export function syncEquipmentCatalogs(db: Database.Database): void {

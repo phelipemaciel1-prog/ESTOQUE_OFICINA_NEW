@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ServiceOrder, AppConfig } from '../types';
-import { apiFetch } from '../../lib/api';
+import { apiFetch, buildAuthenticatedFileUrl } from '../../lib/api';
 import {
   exportAllAttachmentsBase64,
   importAllAttachmentsBase64,
@@ -9,7 +9,7 @@ import {
   AutoBackupSnapshot,
 } from '../utils/attachmentsDb';
 import { scanAllLegacyOrdersInStorage, LegacySnapshotFound } from '../utils/storageMigration';
-import { X, HardDriveDownload, Upload, CheckCircle2, AlertCircle, Database, RefreshCw, History, Archive } from 'lucide-react';
+import { X, HardDriveDownload, Upload, CheckCircle2, AlertCircle, Database, RefreshCw, History, Archive, Download } from 'lucide-react';
 
 interface BackupModalProps {
   isOpen: boolean;
@@ -51,6 +51,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [lastUnifiedFilename, setLastUnifiedFilename] = useState('');
   const [autoSnapshot, setAutoSnapshot] = useState<AutoBackupSnapshot | null>(null);
   const [legacyFound, setLegacyFound] = useState<LegacySnapshotFound[]>([]);
 
@@ -58,6 +59,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     if (isOpen) {
       setStatusMsg('');
       setErrorMsg('');
+      setLastUnifiedFilename('');
       getAutoBackupSnapshot().then(snap => setAutoSnapshot(snap));
       setLegacyFound(scanAllLegacyOrdersInStorage());
     }
@@ -108,14 +110,19 @@ export const BackupModal: React.FC<BackupModalProps> = ({
     setBusy(true);
     setErrorMsg('');
     setStatusMsg('');
+    setLastUnifiedFilename('');
     try {
       const result = await apiFetch<{ filename: string }>('/api/backups/create', {
         method: 'POST',
-        body: JSON.stringify({ notes: 'Backup completo solicitado pela Oficina' }),
+        body: JSON.stringify({ notes: 'Backup único completo solicitado pela Oficina' }),
       });
-      setStatusMsg(`Backup completo de Estoque + Oficina salvo no servidor: ${result.filename}.`);
+      setLastUnifiedFilename(result.filename);
+      onBackupExported?.(new Date().toISOString());
+      setStatusMsg(
+        `Backup único completo criado com sucesso (Estoque, Oficina + Fotos, Rotas, Mural e Auditoria): ${result.filename}.`
+      );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível gerar o backup completo.');
+      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível gerar o backup único completo.');
     } finally {
       setBusy(false);
     }
@@ -212,9 +219,9 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               <Database className="w-5 h-5 text-white" />
             </div>
             <div>
-              <h3 className="text-lg font-bold">Backup &amp; Restauração de Dados</h3>
+              <h3 className="text-lg font-bold">Backup Único do Sistema</h3>
               <p className="text-xs text-sky-200">
-                Exportação local das OS, peças, configurações e anexos da Oficina
+                Tudo salvo em um só pacote .zip: Estoque, Oficina + Fotos, Rotas, Mural e Auditoria
               </p>
             </div>
           </div>
@@ -242,45 +249,60 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             </div>
           )}
 
-          <div className="border border-emerald-200 dark:border-emerald-800 rounded-xl p-4 space-y-3 bg-emerald-50/40 dark:bg-emerald-950/20">
-            <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">Backup completo do sistema (.zip)</h4>
+          <div className="border-2 border-emerald-300 dark:border-emerald-800 rounded-xl p-4 space-y-3 bg-emerald-50/50 dark:bg-emerald-950/20">
+            <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+              Backup Único Completo do Sistema (.zip) — Recomendado
+            </h4>
             <p className="text-xs text-slate-600 dark:text-slate-300">
-              Reúne banco de dados do Estoque e da Oficina, fotos, documentos e anexos sincronizados no servidor. Os anexos que ainda existem apenas neste navegador também devem ser exportados no arquivo local abaixo.
+              Salva em um único arquivo <code>.zip</code> o banco completo de <strong>Estoque</strong>, <strong>Oficina + todas as fotos e anexos</strong> (mesmo em pasta personalizada), <strong>Rotas &amp; Logística</strong>, <strong>Mural</strong> e <strong>Auditoria de Campo</strong>. Para restaurar ou configurar a pasta de fotos/backups, use <strong>Configurações &amp; Backup → Backup &amp; Restauração</strong>.
             </p>
             {canManageBackups ? (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleCreateFullSystemBackup}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-white text-xs font-bold disabled:opacity-50"
-                style={{ backgroundColor: 'var(--tec-primary)' }}
-              >
-                <Archive className="w-4 h-4" />
-                {busy ? 'Criando backup...' : 'Criar backup completo Estoque + Oficina'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleCreateFullSystemBackup}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-white text-xs font-bold disabled:opacity-50 shadow"
+                  style={{ backgroundColor: 'var(--tec-primary)' }}
+                >
+                  <Archive className="w-4 h-4" />
+                  {busy ? 'Gerando backup único...' : 'Gerar Backup Único Completo (.zip)'}
+                </button>
+                {lastUnifiedFilename && (
+                  <a
+                    href={buildAuthenticatedFileUrl(`/api/backups/${encodeURIComponent(lastUnifiedFilename)}/download`)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl border border-emerald-600 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 text-xs font-bold"
+                  >
+                    <Download className="w-4 h-4" />
+                    Baixar {lastUnifiedFilename}
+                  </a>
+                )}
+              </div>
             ) : (
-              <p className="text-xs text-slate-500">A criação do backup completo requer permissão de gerenciamento de backups.</p>
+              <p className="text-xs text-slate-500">
+                A criação do backup único completo requer permissão de gerenciamento de backups.
+              </p>
             )}
           </div>
 
           {/* Auto-Save Status */}
           <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <p className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase">Salvamento Automático no PC</p>
+              <p className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase">Status da Oficina</p>
               <p className="text-sm font-bold text-slate-800 dark:text-slate-100 mt-0.5">
                 {orders.length} OS • {parts.length} Peças • Última gravação: {lastSavedAt || 'Agora'}
               </p>
               {autoSnapshot && (
                 <p className="text-xs text-emerald-700 dark:text-emerald-400 font-semibold mt-0.5">
-                  Cópia de segurança IndexedDB ativa ({new Date(autoSnapshot.updatedAt).toLocaleString('pt-BR')})
+                  Cópia de segurança local ativa ({new Date(autoSnapshot.updatedAt).toLocaleString('pt-BR')})
                 </p>
               )}
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                Último arquivo .json baixado:{' '}
+                Último backup manual registrado:{' '}
                 <strong className="text-slate-700 dark:text-slate-200">
                   {config.lastManualBackupAt
                     ? new Date(config.lastManualBackupAt).toLocaleString('pt-BR')
-                    : 'Ainda não baixado'}
+                    : 'Ainda não registrado'}
                 </strong>
               </p>
             </div>
@@ -296,54 +318,64 @@ export const BackupModal: React.FC<BackupModalProps> = ({
             )}
           </div>
 
-          {/* Export Backup */}
-          <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 space-y-3">
-            <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">Exportar dados locais da Oficina (.json)</h4>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Gera um arquivo com OS, catálogo de peças, configurações e anexos locais da Oficina. Este arquivo não substitui o backup completo do Estoque em .zip.
-            </p>
-            <label className="flex items-center space-x-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={includeAttachments}
-                onChange={e => setIncludeAttachments(e.target.checked)}
-                className="accent-amber-500 w-4 h-4"
-              />
-              <span>Incluir arquivos anexados (PDFs e fotos) no arquivo de backup</span>
-            </label>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleExportBackup}
-              style={{ backgroundColor: 'var(--tec-primary)' }}
-              className="w-full sm:w-auto px-5 py-2.5 hover:opacity-90 disabled:opacity-50 text-white rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-2 shadow"
-            >
-              <HardDriveDownload className="w-4 h-4 text-amber-400" />
-              <span>{busy ? 'Gerando Backup...' : 'Baixar Arquivo de Backup (.json)'}</span>
-            </button>
-          </div>
+          {/* Legacy JSON Import / Export (collapsible for migration/compatibility only) */}
+          <details className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 bg-slate-50/40 dark:bg-slate-900/40">
+            <summary className="cursor-pointer text-xs font-bold text-slate-600 dark:text-slate-300 select-none">
+              Opções avançadas / Migração legada da Oficina (.json)
+            </summary>
+            <div className="mt-4 space-y-4">
+              <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 space-y-3 bg-white dark:bg-slate-900">
+                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                  Exportar somente dados locais da Oficina (.json)
+                </h4>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Use apenas se precisar transferir dados de um navegador antigo. Para backup completo do sistema, use o botão <strong>Backup Único Completo (.zip)</strong> acima.
+                </p>
+                <label className="flex items-center space-x-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeAttachments}
+                    onChange={e => setIncludeAttachments(e.target.checked)}
+                    className="accent-amber-500 w-4 h-4"
+                  />
+                  <span>Incluir arquivos anexados (PDFs e fotos) no arquivo .json</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleExportBackup}
+                  style={{ backgroundColor: 'var(--tec-primary)' }}
+                  className="w-full sm:w-auto px-5 py-2.5 hover:opacity-90 disabled:opacity-50 text-white rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center space-x-2 shadow"
+                >
+                  <HardDriveDownload className="w-4 h-4 text-amber-400" />
+                  <span>{busy ? 'Gerando...' : 'Exportar Oficina (.json)'}</span>
+                </button>
+              </div>
 
-          {/* Restore Backup */}
-          <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 space-y-3 bg-amber-50/30 dark:bg-amber-950/20">
-            <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">2. Restaurar Backup (.json)</h4>
-            <p className="text-xs text-slate-600 dark:text-slate-300">
-              Selecione um arquivo <code>.json</code> gerado anteriormente para restaurar seus dados em qualquer PC ou após atualizar o programa.
-            </p>
-            <label
-              style={{ backgroundColor: 'var(--tec-button-bg)' }}
-              className="inline-flex items-center space-x-2 px-4 py-2.5 hover:opacity-90 text-white rounded-xl text-xs sm:text-sm font-bold cursor-pointer shadow"
-            >
-              <Upload className="w-4 h-4" />
-              <span>Selecionar Backup (.json)</span>
-              <input
-                type="file"
-                accept=".json,application/json"
-                onChange={handleRestoreFile}
-                className="hidden"
-                disabled={busy}
-              />
-            </label>
-          </div>
+              <div className="border border-slate-200 dark:border-slate-700 rounded-xl p-4 space-y-3 bg-amber-50/30 dark:bg-amber-950/20">
+                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+                  Importar arquivo legado da Oficina (.json)
+                </h4>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  Importa um arquivo <code>.json</code> gerado por versões antigas da Oficina.
+                </p>
+                <label
+                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                  className="inline-flex items-center space-x-2 px-4 py-2.5 hover:opacity-90 text-white rounded-xl text-xs sm:text-sm font-bold cursor-pointer shadow"
+                >
+                  <Upload className="w-4 h-4" />
+                  <span>Selecionar Backup (.json)</span>
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleRestoreFile}
+                    className="hidden"
+                    disabled={busy}
+                  />
+                </label>
+              </div>
+            </div>
+          </details>
 
           {/* Legacy version recovery if present */}
           {legacyFound.length > 0 && (
