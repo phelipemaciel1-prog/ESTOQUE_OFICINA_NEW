@@ -81,6 +81,16 @@ export interface Equipment {
   attachment_count?: number;
   nf_retorno_status?: string | null;
   nf_retorno_num?: string | null;
+  nf_retorno_date?: string | null;
+  nf_retorno_collected_date?: string | null;
+  nf_retorno_collected_by?: string | null;
+  nf_retorno_collected_notes?: string | null;
+  nf_retorno_notes?: string | null;
+  nf_retorno_access_key?: string | null;
+  nf_retorno_has_pdf?: number;
+  nf_retorno_has_xml?: number;
+  nf_retorno_pdf_id?: number | null;
+  nf_retorno_xml_id?: number | null;
   nf_armazenagem_status?: string | null;
   nf_armazenagem_num?: string | null;
   tag_type?: string;
@@ -172,7 +182,18 @@ export interface FiscalRecord {
   nf_number: string;
   access_key: string;
   issue_date: string;
-  status: 'Pendente' | 'Emitida' | 'Documento anexado' | 'Conferida' | 'Não se aplica';
+  sent_date?: string;
+  collected_date?: string;
+  collected_by?: string;
+  collected_notes?: string;
+  status:
+    | 'Pendente'
+    | 'Emitida'
+    | 'Enviada MTF'
+    | 'Recolhido'
+    | 'Documento anexado'
+    | 'Conferida'
+    | 'Não se aplica';
   notes: string;
   pdf_attachment_id: number | null;
   xml_attachment_id: number | null;
@@ -325,6 +346,7 @@ export interface CompanySettings {
   address: string;
   phone: string;
   logoDataUrl: string;
+  loginBgColor?: string;
 }
 
 export interface ThemeSettings {
@@ -511,6 +533,13 @@ export interface LogisticsDailyNote {
 
 export type MuralPostKind = 'TAREFA' | 'MENSAGEM' | 'LEMBRETE';
 export type MuralPriority = 'NORMAL' | 'ATENCAO' | 'URGENTE';
+export type MuralRecipientScope = 'ALL' | 'USER';
+
+export interface MuralRecipientUser {
+  id: number;
+  full_name: string;
+  role: UserRole;
+}
 
 export interface MuralPost {
   id: number;
@@ -522,6 +551,9 @@ export interface MuralPost {
   needs_attention: number;
   is_done: number;
   due_date: string;
+  recipient_scope: MuralRecipientScope;
+  recipient_ids: number[];
+  recipient_names: string[];
   author_id: number | null;
   author_name: string;
   author_role: string;
@@ -530,5 +562,166 @@ export interface MuralPost {
   created_at: string;
   updated_at: string;
 }
+
+export interface MuralRouteStopSummary {
+  id: number;
+  cod_pdv: string;
+  cliente: string;
+  cidade_bairro: string;
+  mov: string;
+  rg: string;
+  status: string;
+  is_nok: number;
+  canal: string;
+  solicitante: string;
+  num_chamado: string;
+}
+
+export interface MuralRouteSummaryResponse {
+  date: string;
+  dailyNote: LogisticsDailyNote | null;
+  stats: {
+    total: number;
+    pdvCount: number;
+    concluidos: number;
+    emRota: number;
+    agendados: number;
+    ocorrencias: number;
+    posicoes: number;
+    retiradas: number;
+  };
+  stops: MuralRouteStopSummary[];
+  nextScheduled: { date: string; count: number } | null;
+  prevScheduled: { date: string; count: number } | null;
+}
+
+export const SEGREGATED_INVESTIGATION_STATUSES = [
+  'Em análise',
+  'Aguardando retorno',
+  'Regularizado',
+  'Descarte / Baixa',
+] as const;
+
+export type SegregatedInvestigationStatus = (typeof SEGREGATED_INVESTIGATION_STATUSES)[number] | string;
+
+export interface SegregatedEquipment {
+  id: number;
+  rg: string;
+  cdd: string;
+  logomarca: string;
+  modelo: string;
+  etiqueta: string;
+  status: string;
+  condicao: string;
+  sta: string;
+  data_estoque: string;
+  hu: string;
+  contrato: string;
+  nf: string;
+  os: string;
+  descricao: string;
+  endereco: string;
+  rua: string;
+  data_fabricacao: string;
+  patrimonio: string;
+  voltagem: string;
+  legenda: string;
+  cliente_nacional: string;
+  canal: string;
+  conectividade: string;
+  segregation_reason: string;
+  investigation_status: SegregatedInvestigationStatus;
+  tag_type?: EquipmentTagType | string;
+  tag_comment?: string;
+  tag_highlight?: number;
+  promoted_to_stock?: number;
+  promoted_at?: string;
+  attachments_count?: number;
+  observations_count?: number;
+  created_at: string;
+  updated_at: string;
+  created_by: string;
+  updated_by: string;
+}
+
+export interface SegregatedObservation {
+  id: number;
+  segregated_id: number;
+  content: string;
+  author_id: number | null;
+  author_name: string;
+  created_at: string;
+}
+
+export interface SegregatedAttachment {
+  id: number;
+  segregated_id: number;
+  category: string;
+  original_name: string;
+  stored_name: string;
+  rel_path: string;
+  mime_type: string;
+  size_bytes: number;
+  uploaded_by: string;
+  created_at: string;
+}
+
+export interface SegregatedStockMatch {
+  exists: boolean;
+  is_active?: number;
+  cdd?: string;
+  status?: string;
+  condicao?: string;
+  updated_at?: string;
+  last_exit_date?: string | null;
+  last_exit_reason?: string | null;
+}
+
+export interface SegregatedDetailResponse {
+  item: SegregatedEquipment;
+  observations: SegregatedObservation[];
+  attachments: SegregatedAttachment[];
+  stockMatch: SegregatedStockMatch;
+}
+
+export type AdminDiariaEntryType = 'DIARIA' | 'CARGA_DESCARGA' | 'ADIANTAMENTO';
+
+export interface AdminDiariaConfig {
+  defaultDailyRate: number;
+  defaultCargoRate: number;
+}
+
+export interface AdminDiariaEntry {
+  id: number;
+  person_name: string;
+  entry_date: string;
+  entry_type: AdminDiariaEntryType;
+  amount: number;
+  notes: string;
+  is_settled: number;
+  settled_at: string | null;
+  created_by: string;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminDiariaNote {
+  id: number;
+  title: string;
+  content: string;
+  is_pinned: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AdminDiariasPayload {
+  config: AdminDiariaConfig;
+  entries: AdminDiariaEntry[];
+  notes: AdminDiariaNote[];
+  suggestedNames: string[];
+}
+
 
 

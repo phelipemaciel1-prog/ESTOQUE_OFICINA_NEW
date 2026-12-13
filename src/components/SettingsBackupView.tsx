@@ -1269,7 +1269,9 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                     <img
                       src={companyForm.logoDataUrl}
                       alt="Logo"
-                      className="h-12 w-auto max-w-[180px] object-contain border border-slate-200 dark:border-slate-700 rounded-lg bg-[#140F5E] px-2.5 py-1.5"
+                      referrerPolicy="no-referrer"
+                      style={{ backgroundColor: companyForm.loginBgColor || '#140F5E' }}
+                      className="h-12 w-auto max-w-[180px] object-contain border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1.5"
                     />
                   )}
                   <div className="flex flex-col gap-1.5">
@@ -1297,6 +1299,77 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                       </div>
                     )}
                   </div>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <label className="block text-xs font-medium">Cor de Fundo da Tela de Login</label>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    type="color"
+                    disabled={!canSettings}
+                    value={companyForm.loginBgColor || '#140F5E'}
+                    onChange={(e) => setCompanyForm((p) => ({ ...p, loginBgColor: e.target.value }))}
+                    className="h-9 w-12 rounded-lg border border-slate-300 dark:border-slate-700 cursor-pointer bg-transparent p-0.5"
+                    aria-label="Selecionar cor de fundo da tela de login"
+                  />
+                  <input
+                    type="text"
+                    disabled={!canSettings}
+                    value={companyForm.loginBgColor || '#140F5E'}
+                    onChange={(e) => setCompanyForm((p) => ({ ...p, loginBgColor: e.target.value }))}
+                    className="w-28 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    placeholder="#140F5E"
+                  />
+                  <div className="flex items-center gap-1.5">
+                    {[
+                      { label: 'Azul RefrimaXX', hex: '#140F5E' },
+                      { label: 'Azul Noite', hex: '#0F172A' },
+                      { label: 'Azul Royal', hex: '#1E3A8A' },
+                      { label: 'Verde Escuro', hex: '#064E3B' },
+                      { label: 'Grafite', hex: '#18181B' },
+                      { label: 'Claro', hex: '#F1F5F9' },
+                    ].map((preset) => (
+                      <button
+                        key={preset.hex}
+                        type="button"
+                        disabled={!canSettings}
+                        title={preset.label}
+                        onClick={() => setCompanyForm((p) => ({ ...p, loginBgColor: preset.hex }))}
+                        style={{ backgroundColor: preset.hex }}
+                        className={`w-6 h-6 rounded-md border transition-transform hover:scale-110 cursor-pointer ${
+                          (companyForm.loginBgColor || '#140F5E').toUpperCase() === preset.hex
+                            ? 'ring-2 ring-offset-1 ring-amber-400 border-white'
+                            : 'border-slate-300 dark:border-slate-600'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                  {canSettings && (companyForm.loginBgColor || '#140F5E').toUpperCase() !== '#140F5E' && (
+                    <button
+                      type="button"
+                      onClick={() => setCompanyForm((p) => ({ ...p, loginBgColor: '#140F5E' }))}
+                      className="text-[11px] font-medium text-[#140F5E] dark:text-[#F5D400] hover:underline"
+                    >
+                      Restaurar azul padrão
+                    </button>
+                  )}
+                </div>
+                <div
+                  className="rounded-xl p-4 flex items-center justify-center border border-slate-200 dark:border-slate-700 transition-colors"
+                  style={{ backgroundColor: companyForm.loginBgColor || '#140F5E' }}
+                >
+                  {companyForm.logoDataUrl ? (
+                    <img
+                      src={companyForm.logoDataUrl}
+                      alt="Prévia do login"
+                      referrerPolicy="no-referrer"
+                      className="h-12 w-auto max-w-[200px] object-contain"
+                    />
+                  ) : (
+                    <span className="font-display font-bold text-sm text-white">
+                      {companyForm.name || 'REFRIMAXX GERENCIADOR'}
+                    </span>
+                  )}
                 </div>
               </div>
               {canSettings && (

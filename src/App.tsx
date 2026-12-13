@@ -18,11 +18,13 @@ import {
   Settings,
   Sun,
   Truck,
+  Wallet,
   Wifi,
   WifiOff,
   Wrench,
   X,
 } from 'lucide-react';
+import { AdminDiariasView } from './components/AdminDiariasView';
 import { AlertsDrawer } from './components/AlertsDrawer';
 import { AuditLogModal } from './components/AuditLogModal';
 import { EquipmentDetailModal } from './components/EquipmentDetailModal';
@@ -62,6 +64,7 @@ type NavTab =
   | 'sucatas'
   | 'saidas'
   | 'relatorios'
+  | 'diarias_admin'
   | 'configuracoes';
 
 const DEFAULT_COMPANY: CompanySettings = {
@@ -70,6 +73,7 @@ const DEFAULT_COMPANY: CompanySettings = {
   address: '',
   phone: '',
   logoDataUrl: '/assets/refrimaxx-logo.png',
+  loginBgColor: '#140F5E',
 };
 
 const DEFAULT_THEME: ThemeSettings = {
@@ -444,8 +448,8 @@ export default function App() {
     },
     {
       id: 'sucatas',
-      label: 'Sucatas & Fiscal',
-      shortDesc: 'Baixas e controle fiscal',
+      label: 'NF Retorno · MTF',
+      shortDesc: 'Sucatas, retidos e coleta Metalfrio',
       group: 'Movimentação & Controle',
       icon: Recycle,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
@@ -468,6 +472,15 @@ export default function App() {
       icon: FileText,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
       visible: !isTecnico && !isAuditor && (hasPerm('export_reports') || hasPerm('print_reports')),
+    },
+    {
+      id: 'diarias_admin',
+      label: 'Diárias & Adiantamentos',
+      shortDesc: 'Exclusivo Admin · diárias, carga e vales',
+      group: 'Relatórios & Sistema',
+      icon: Wallet,
+      accentClass: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400',
+      visible: isAdmin,
     },
     {
       id: 'configuracoes',
@@ -714,7 +727,7 @@ export default function App() {
       )}
 
       {/* Main Content Area */}
-      <div className={`print-main flex-1 ${sidebarCollapsed ? 'md:pl-16' : 'md:pl-64'} flex flex-col min-h-screen pb-16 md:pb-0 transition-all duration-200`}>
+      <div className={`print-main flex-1 min-w-0 ${sidebarCollapsed ? 'md:pl-16' : 'md:pl-64'} flex flex-col min-h-screen pb-16 md:pb-0 transition-all duration-200`}>
         {/* Top Bar */}
         <header className="no-print sticky top-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-3">
           <div className="min-w-0">
@@ -855,7 +868,12 @@ export default function App() {
 
           {activeTab === 'sucatas' && !isAuditor && (hasPerm('manage_scrap') || hasPerm('manage_fiscal')) && (
             <ScrapFiscalView
+              company={company}
               syncTrigger={syncTrigger}
+              onOpenEquipment={(rg) => {
+                setOpenRgTab('dados');
+                setOpenRg(rg);
+              }}
               onOpenFiscalSheet={(rg) => {
                 setOpenRgTab('fiscal');
                 setOpenRg(rg);
@@ -881,6 +899,10 @@ export default function App() {
               preselectedRgs={preselectedExportRgs}
               stockColumnsConfig={stockColumnsConfig}
             />
+          )}
+
+          {activeTab === 'diarias_admin' && isAdmin && (
+            <AdminDiariasView company={company} syncTrigger={syncTrigger} />
           )}
 
           {safeActiveTab === 'configuracoes' && (
@@ -997,13 +1019,19 @@ export default function App() {
                 icon: Wrench,
                 visible: hasPerm('view_oficina'),
               },
-              { id: 'sucatas' as NavTab, label: 'Sucatas & Controle Fiscal', icon: Recycle, visible: hasPerm('manage_scrap') || hasPerm('manage_fiscal') },
+              { id: 'sucatas' as NavTab, label: 'NF Retorno · Metalfrio', icon: Recycle, visible: hasPerm('manage_scrap') || hasPerm('manage_fiscal') },
               { id: 'saidas' as NavTab, label: 'Histórico de Saídas', icon: History, visible: hasPerm('record_exit') },
               {
                 id: 'relatorios' as NavTab,
                 label: 'Relatórios & PDF',
                 icon: FileText,
                 visible: hasPerm('export_reports') || hasPerm('print_reports'),
+              },
+              {
+                id: 'diarias_admin' as NavTab,
+                label: 'Diárias & Adiantamentos (Admin)',
+                icon: Wallet,
+                visible: isAdmin,
               },
               { id: 'configuracoes' as NavTab, label: 'Configurações, Wi-Fi & Backup', icon: Settings, visible: true },
             ]

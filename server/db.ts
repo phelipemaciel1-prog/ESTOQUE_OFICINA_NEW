@@ -112,7 +112,7 @@ export function reopenDb(): Database.Database {
 export function recordAuditLog(
   db: Database.Database,
   opts: {
-    module: 'ESTOQUE' | 'OFICINA' | 'INVENTARIO' | 'IMPORTACAO' | 'FISCAL' | 'ROTAS' | 'MURAL' | 'SISTEMA' | 'USUARIOS';
+    module: 'ESTOQUE' | 'OFICINA' | 'INVENTARIO' | 'IMPORTACAO' | 'FISCAL' | 'ROTAS' | 'MURAL' | 'ADMIN_DIARIAS' | 'SISTEMA' | 'USUARIOS';
     action: string;
     entityRg?: string;
     entityId?: string | number;
@@ -314,6 +314,75 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     );
 
     CREATE INDEX IF NOT EXISTS idx_fiscal_rg ON fiscal_records(equipment_rg);
+
+    CREATE TABLE IF NOT EXISTS segregated_equipments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rg TEXT NOT NULL,
+      cdd TEXT NOT NULL DEFAULT '',
+      logomarca TEXT NOT NULL DEFAULT '',
+      modelo TEXT NOT NULL DEFAULT '',
+      etiqueta TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT '',
+      condicao TEXT NOT NULL DEFAULT '',
+      sta TEXT NOT NULL DEFAULT '',
+      data_estoque TEXT NOT NULL DEFAULT '',
+      hu TEXT NOT NULL DEFAULT '',
+      contrato TEXT NOT NULL DEFAULT '',
+      nf TEXT NOT NULL DEFAULT '',
+      os TEXT NOT NULL DEFAULT '',
+      descricao TEXT NOT NULL DEFAULT '',
+      endereco TEXT NOT NULL DEFAULT '',
+      rua TEXT NOT NULL DEFAULT '',
+      data_fabricacao TEXT NOT NULL DEFAULT '',
+      patrimonio TEXT NOT NULL DEFAULT '',
+      voltagem TEXT NOT NULL DEFAULT '',
+      legenda TEXT NOT NULL DEFAULT '',
+      cliente_nacional TEXT NOT NULL DEFAULT 'Não',
+      canal TEXT NOT NULL DEFAULT 'Off',
+      conectividade TEXT NOT NULL DEFAULT 'Não',
+      segregation_reason TEXT NOT NULL DEFAULT '',
+      investigation_status TEXT NOT NULL DEFAULT 'Em análise',
+      tag_type TEXT NOT NULL DEFAULT '',
+      tag_comment TEXT NOT NULL DEFAULT '',
+      tag_highlight INTEGER NOT NULL DEFAULT 0,
+      promoted_to_stock INTEGER NOT NULL DEFAULT 0,
+      promoted_at TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      created_by TEXT NOT NULL DEFAULT '',
+      updated_by TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_segregated_rg ON segregated_equipments(rg);
+    CREATE INDEX IF NOT EXISTS idx_segregated_status ON segregated_equipments(investigation_status);
+
+    CREATE TABLE IF NOT EXISTS segregated_observations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      segregated_id INTEGER NOT NULL,
+      content TEXT NOT NULL,
+      author_id INTEGER,
+      author_name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (segregated_id) REFERENCES segregated_equipments(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_segregated_obs_sid ON segregated_observations(segregated_id);
+
+    CREATE TABLE IF NOT EXISTS segregated_attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      segregated_id INTEGER NOT NULL,
+      category TEXT NOT NULL DEFAULT 'DOCUMENTO',
+      original_name TEXT NOT NULL,
+      stored_name TEXT NOT NULL,
+      rel_path TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      uploaded_by TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      FOREIGN KEY (segregated_id) REFERENCES segregated_equipments(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_segregated_att_sid ON segregated_attachments(segregated_id);
 
     CREATE TABLE IF NOT EXISTS import_versions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -573,6 +642,9 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
       needs_attention INTEGER NOT NULL DEFAULT 0,
       is_done INTEGER NOT NULL DEFAULT 0,
       due_date TEXT NOT NULL DEFAULT '',
+      recipient_scope TEXT NOT NULL DEFAULT 'ALL',
+      recipient_ids_json TEXT NOT NULL DEFAULT '[]',
+      recipient_names_json TEXT NOT NULL DEFAULT '[]',
       author_id INTEGER,
       author_name TEXT NOT NULL DEFAULT 'Sistema',
       author_role TEXT NOT NULL DEFAULT '',
@@ -587,6 +659,37 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     CREATE INDEX IF NOT EXISTS idx_logistics_routes_cod_pdv ON logistics_routes(cod_pdv);
     CREATE INDEX IF NOT EXISTS idx_logistics_routes_rg ON logistics_routes(rg);
     CREATE INDEX IF NOT EXISTS idx_mural_posts_state ON mural_posts(is_done, needs_attention, created_at);
+
+    CREATE TABLE IF NOT EXISTS admin_diarias_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      person_name TEXT NOT NULL,
+      entry_date TEXT NOT NULL,
+      entry_type TEXT NOT NULL DEFAULT 'DIARIA',
+      amount REAL NOT NULL DEFAULT 0,
+      notes TEXT NOT NULL DEFAULT '',
+      is_settled INTEGER NOT NULL DEFAULT 0,
+      settled_at TEXT,
+      created_by TEXT NOT NULL DEFAULT 'Administrador',
+      updated_by TEXT NOT NULL DEFAULT 'Administrador',
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_admin_diarias_date ON admin_diarias_entries(entry_date DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_admin_diarias_person ON admin_diarias_entries(person_name);
+    CREATE INDEX IF NOT EXISTS idx_admin_diarias_settled ON admin_diarias_entries(is_settled);
+
+    CREATE TABLE IF NOT EXISTS admin_diarias_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      title TEXT NOT NULL DEFAULT '',
+      content TEXT NOT NULL DEFAULT '',
+      is_pinned INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL DEFAULT 'Administrador',
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_admin_diarias_notes_pin ON admin_diarias_notes(is_pinned DESC, updated_at DESC);
   `);
 
   // Additive migrations on equipments
@@ -622,6 +725,35 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
   }
   if (!colNames.has('rua')) {
     db.exec(`ALTER TABLE equipments ADD COLUMN rua TEXT NOT NULL DEFAULT ''`);
+  }
+
+  // Additive migrations on fiscal_records (NF de Retorno sent/collected tracking)
+  const fiscalCols = db.prepare('PRAGMA table_info(fiscal_records)').all() as Array<{ name: string }>;
+  const fiscalColNames = new Set(fiscalCols.map((c) => c.name));
+  if (!fiscalColNames.has('sent_date')) {
+    db.exec(`ALTER TABLE fiscal_records ADD COLUMN sent_date TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!fiscalColNames.has('collected_date')) {
+    db.exec(`ALTER TABLE fiscal_records ADD COLUMN collected_date TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!fiscalColNames.has('collected_by')) {
+    db.exec(`ALTER TABLE fiscal_records ADD COLUMN collected_by TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!fiscalColNames.has('collected_notes')) {
+    db.exec(`ALTER TABLE fiscal_records ADD COLUMN collected_notes TEXT NOT NULL DEFAULT ''`);
+  }
+
+  // Additive migrations on mural_posts (direct user messaging support)
+  const muralCols = db.prepare('PRAGMA table_info(mural_posts)').all() as Array<{ name: string }>;
+  const muralColNames = new Set(muralCols.map((c) => c.name));
+  if (!muralColNames.has('recipient_scope')) {
+    db.exec(`ALTER TABLE mural_posts ADD COLUMN recipient_scope TEXT NOT NULL DEFAULT 'ALL'`);
+  }
+  if (!muralColNames.has('recipient_ids_json')) {
+    db.exec(`ALTER TABLE mural_posts ADD COLUMN recipient_ids_json TEXT NOT NULL DEFAULT '[]'`);
+  }
+  if (!muralColNames.has('recipient_names_json')) {
+    db.exec(`ALTER TABLE mural_posts ADD COLUMN recipient_names_json TEXT NOT NULL DEFAULT '[]'`);
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_equipments_tag_type ON equipments(tag_type)');
 

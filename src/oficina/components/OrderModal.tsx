@@ -57,6 +57,7 @@ import {
   Search,
   CheckCircle2,
   ClipboardCheck,
+  ClipboardList,
   AlertCircle,
   AlertTriangle,
   Paperclip,
@@ -72,6 +73,7 @@ import {
   Minus,
   Plus,
   QrCode,
+  Save,
   Thermometer,
   Clock,
   Copy,
@@ -276,7 +278,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   });
 
   const [formData, setFormData] = useState<ServiceOrder>(createEmptyOrder);
-  const [modalTab, setModalTab] = useState<'dados' | 'avaliacao' | 'anexos'>('dados');
+  const [modalTab, setModalTab] = useState<'dados' | 'avaliacao' | 'anexos' | 'historico'>('dados');
   const [partSearch, setPartSearch] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [attachNotice, setAttachNotice] = useState('');
@@ -661,20 +663,35 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           situacaoAtual: formData.situacaoAtual || 'PENDENTE',
         };
 
-    if (base.avaliado && evaluatorAllowed) {
-      const who = (base.avaliadoPor || base.tecnicoResponsavel || currentUserName || '').trim();
-      base.avaliadoPor = who;
-      base.avaliadoEm = base.avaliadoEm || nowStamp;
-      base.avaliadoPorPerfil = base.avaliadoPorPerfil || userRole;
-      base.tecnicoResponsavel = base.tecnicoResponsavel || who;
-      if (base.checklistPdfData || who) {
-        base.checklistPdfData = {
-          ...(base.checklistPdfData || {}),
-          tecnicoAvaliador: (base.checklistPdfData?.tecnicoAvaliador || '').trim() || who,
-        };
+    if (evaluatorAllowed) {
+      if (base.avaliado) {
+        const who = (base.avaliadoPor || base.tecnicoResponsavel || currentUserName || '').trim();
+        base.avaliadoPor = who;
+        base.avaliadoEm = base.avaliadoEm || nowStamp;
+        base.avaliadoPorPerfil = 'TECNICO';
+        base.tecnicoResponsavel = base.tecnicoResponsavel || who;
+        if (base.checklistPdfData || who) {
+          base.checklistPdfData = {
+            ...(base.checklistPdfData || {}),
+            tecnicoAvaliador: (base.checklistPdfData?.tecnicoAvaliador || '').trim() || who,
+          };
+        }
+      } else {
+        base.avaliado = false;
       }
-    } else if (!base.avaliado) {
-      base.avaliado = false;
+    } else {
+      // Non-technician users perform audit/management only — preserve any existing Technician evaluation
+      base.avaliado = Boolean(initialOrder && hasOrderBeenTouched(initialOrder));
+      base.avaliadoPor = initialOrder?.avaliadoPor || '';
+      base.avaliadoEm = initialOrder?.avaliadoEm || '';
+      base.avaliadoPorPerfil = initialOrder?.avaliadoPorPerfil || '';
+      base.avaliadoResumo = initialOrder?.avaliadoResumo || '';
+      if (currentUserName) {
+        base.auditadoPor = currentUserName;
+        base.auditadoEm = nowStamp;
+        base.auditadoPorPerfil = userRole || '';
+        base.auditadoResumo = forceConclude ? 'Ficha concluída / auditada' : 'Ficha auditada / revisada';
+      }
     }
 
     if (features.technicianAndTimeline) {
@@ -919,1199 +936,1293 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   const willMoveToCompleted = isOrderCompleted(formData);
 
+  const slaDays =
+    features.slaTracking && initialOrder
+      ? getOrderOpenDays(
+          formData.dataAvaliacao,
+          willMoveToCompleted ? formData.dataFinalizacao : undefined
+        )
+      : null;
+
+  const headerTitle = formData.rg.trim()
+    ? `RG ${formData.rg.trim()}`
+    : formData.osOrcamento.trim()
+    ? `OS ${formData.osOrcamento.trim()}`
+    : !canEdit
+    ? 'Visualizar Ficha Técnica'
+    : 'Nova Ficha Técnica';
+
+  const headerMetaParts = [formData.cdd, formData.marca, formData.modelo].filter(Boolean);
+  const historyCount = (formData.historico || []).length + (formData.integratedSources || []).length;
+
   return (
     <div
       onPaste={handleModalPaste}
-      className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-1.5 sm:p-4"
     >
-      <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden">
-        {/* Header */}
-        <div style={{ backgroundColor: 'var(--tec-primary)' }} className="text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <h3 className="text-lg font-bold">
-                {!canEdit ? 'Visualizar Ordem de Serviço' : initialOrder ? 'Editar Ordem de Serviço' : 'Nova Ordem de Serviço'}
-              </h3>
-              {features.slaTracking && initialOrder && (() => {
-                const days = getOrderOpenDays(
-                  formData.dataAvaliacao,
-                  isOrderCompleted(formData) ? formData.dataFinalizacao : undefined
-                );
-                if (days === null) return null;
-                return (
-                  <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-white/15 text-amber-200">
-                    {isOrderCompleted(formData) ? `Concluída em ${days}d` : `${days}d em aberto`}
+      <div className="w-full max-w-5xl max-h-[96dvh] sm:max-h-[94vh] flex flex-col bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+        {/* Header — Mesmo layout limpo da Ficha de Produto do Estoque */}
+        <div className="shrink-0 px-3.5 py-3 sm:px-5 sm:py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                <span className="font-mono text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
+                  {headerTitle}
+                </span>
+                {headerMetaParts.length > 0 && (
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate max-w-full">
+                    · {headerMetaParts.join(' · ')}
                   </span>
-                );
-              })()}
-            </div>
-            <p className="text-xs text-amber-300 truncate">
-              {!canEdit
-                ? 'Modo somente visualização — seu perfil não permite editar OS'
-                : initialOrder
-                ? 'Edite os dados, peças e anexos da OS'
-                : 'Campos limpos para preenchimento — bloqueio de OS duplicada ativo'}
-            </p>
-          </div>
-          <div className="flex items-center space-x-1.5 shrink-0">
-            {onOpenChecklistPdf && (
+                )}
+                {slaDays !== null && (
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border tabular-nums ${
+                      willMoveToCompleted
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                        : 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {willMoveToCompleted ? `Concluída em ${slaDays}d` : `${slaDays}d em aberto`}
+                  </span>
+                )}
+                {isChecklistDone(formData) && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800">
+                    <ClipboardCheck className="w-3 h-3" />
+                    Checklist Feito
+                  </span>
+                )}
+                {hasOrderBeenTouched(formData) && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-blue-50 text-blue-800 border border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800">
+                    Avaliado{getOrderEvaluatorName(formData) ? ` · ${getOrderEvaluatorName(formData)}` : ''}
+                  </span>
+                )}
+                {formData.auditadoPor && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-slate-100 text-slate-700 border border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700">
+                    Auditado por {formData.auditadoPor}
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => onOpenChecklistPdf(formData)}
-                className="px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 rounded-lg text-xs font-extrabold flex items-center space-x-1 transition shadow-sm"
-                title="Gerar / Preencher Checklist Ambev CO (PDF)"
+                onClick={onClose}
+                className="sm:hidden p-1.5 -mr-1 -mt-1 rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800 shrink-0"
+                aria-label="Fechar ficha técnica"
               >
-                <FileText className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Checklist PDF</span>
+                <X className="w-5 h-5" />
               </button>
-            )}
+            </div>
+            <div className="text-[11px] sm:text-xs text-slate-500 mt-1 tabular-nums leading-snug">
+              OS Orç.: <span className="font-mono">{formData.osOrcamento || '—'}</span>
+              {' · '}OS Reproc.: <span className="font-mono">{formData.osReprocesso || '—'}</span>
+              {' · '}Avaliação: {formData.dataAvaliacao || '—'}
+              {formData.tecnicoResponsavel ? ` · Técnico: ${formData.tecnicoResponsavel}` : ''}
+              {!canEdit ? ' · Somente visualização' : ''}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0 no-print">
             {features.refrigerationChecklistAndQr && onOpenQrLabel && (formData.osOrcamento || formData.rg) && (
               <button
                 type="button"
                 onClick={() => onOpenQrLabel(formData)}
-                className="px-2.5 py-1.5 bg-white/10 hover:bg-white/20 text-amber-200 rounded-lg text-xs font-bold flex items-center space-x-1 transition"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] sm:text-xs font-medium rounded-lg border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/30 hover:bg-blue-100 dark:hover:bg-blue-950/50 whitespace-nowrap"
                 title="Gerar Etiqueta QR Code"
               >
                 <QrCode className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">QR Code</span>
+                <span>QR Code</span>
+              </button>
+            )}
+            {onOpenChecklistPdf && (
+              <button
+                type="button"
+                onClick={() => onOpenChecklistPdf(formData)}
+                className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-medium text-white rounded-lg whitespace-nowrap"
+                style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                title="Gerar / Preencher Checklist Ambev CO (PDF)"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                <span>Checklist PDF</span>
               </button>
             )}
             <button
               type="button"
               onClick={onClose}
-              className="text-slate-300 hover:text-white p-1.5 rounded-lg hover:bg-white/10 transition"
+              className="hidden sm:inline-flex p-1.5 rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800"
+              aria-label="Fechar ficha técnica"
             >
-              <X className="w-6 h-6" />
+              <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* 3 Abas Internas do Modal */}
-        <div className="px-4 sm:px-6 pt-2.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto">
-          {(
-            [
-              { id: 'dados' as const, label: '1. Dados & Status', icon: ClipboardCheck },
+        {/* Navigation Tabs — Mesmo padrão do Estoque */}
+        <div className="shrink-0 px-2.5 py-2 sm:px-5 sm:py-0 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900">
+          <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 sm:gap-1">
+            {[
+              { id: 'dados' as const, label: 'Ficha Técnica', icon: ClipboardList },
               {
                 id: 'avaliacao' as const,
-                label: `2. Avaliação & Peças${formData.pecasSelecionadas.length > 0 ? ` (${formData.pecasSelecionadas.length})` : ''}`,
+                label: `Avaliação & Peças (${formData.pecasSelecionadas.length})`,
                 icon: Wrench,
               },
               {
                 id: 'anexos' as const,
-                label: `3. Fotos & Anexos (${(formData.anexos || []).length}/7)`,
+                label: `Fotos & Anexos (${(formData.anexos || []).length}/7)`,
                 icon: Paperclip,
               },
-            ]
-          ).map((t) => {
-            const Icon = t.icon;
-            const active = modalTab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setModalTab(t.id)}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold border-b-2 transition-colors whitespace-nowrap ${
-                  active
-                    ? 'border-blue-600 text-blue-700 dark:text-blue-400 bg-white dark:bg-slate-800/70 rounded-t-lg'
-                    : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Form Body */}
-        <form onSubmit={handleSubmit} className="p-4 sm:p-6 overflow-y-auto space-y-5 flex-1 text-slate-700 dark:text-slate-200">
-          {errorMsg && (
-            <div className="bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200 px-4 py-3 rounded-xl text-xs sm:text-sm font-bold flex items-center space-x-2">
-              <AlertCircle className="w-5 h-5 text-rose-600 shrink-0" />
-              <span>{errorMsg}</span>
-            </div>
-          )}
-
-          {willMoveToCompleted && (
-            <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 px-4 py-2.5 rounded-xl text-xs font-semibold flex items-center space-x-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>
-                Caixinha <strong>Concluído</strong> marcada — esta OS ficará na aba <strong>OS Concluídas</strong>.
-              </span>
-            </div>
-          )}
-
-          {(hasOrderBeenTouched(formData) || isChecklistDone(formData)) && (
-            <div className="bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 px-4 py-2 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                {isChecklistDone(formData) && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600 text-white font-extrabold">
-                    <ClipboardCheck className="w-3.5 h-3.5" />
-                    CHECKLIST FEITO
-                  </span>
-                )}
-                {hasOrderBeenTouched(formData) && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white font-bold">
-                    AVALIADO{getOrderEvaluatorName(formData) ? ` · ${getOrderEvaluatorName(formData)}` : ''}
-                  </span>
-                )}
-                {(formData.avaliadoEm || formData.lastTouchedAt) && (
-                  <span className="text-indigo-900 dark:text-indigo-200 font-semibold">
-                    Em {formData.avaliadoEm || formData.lastTouchedAt}
-                    {(formData.avaliadoResumo || formData.lastTouchedSummary)
-                      ? ` (${formData.avaliadoResumo || formData.lastTouchedSummary})`
-                      : ''}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-
-          {modalTab === 'dados' && (
-          <>
-          {/* Controles Principais: Concluído Manual, Metalfrio, Avaliado & Cold */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 bg-slate-50/80 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 rounded-xl p-3">
-            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/60 dark:bg-emerald-950/20">
-              <input
-                type="checkbox"
-                disabled={!canEdit || !canConclude}
-                checked={Boolean(formData.concluidoManual)}
-                onChange={e =>
-                  setFormData({
-                    ...formData,
-                    concluidoManual: e.target.checked,
-                    concluidoEm: e.target.checked ? formData.concluidoEm || getNowTimestampPtBr() : '',
-                    concluidoPor: e.target.checked ? formData.concluidoPor || currentUserName || '' : '',
-                    dataFinalizacao: e.target.checked
-                      ? formData.dataFinalizacao || getTodayFormatted()
-                      : formData.dataFinalizacao,
-                  })
-                }
-                className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
-              />
-              <div>
-                <div className="font-extrabold text-emerald-900 dark:text-emerald-200">
-                  Concluído (Mover p/ Concluídas)
-                </div>
-                <div className="text-[11px] text-emerald-700/90 dark:text-emerald-300/80">
-                  Só sai da fila aberta quando esta caixinha estiver marcada.
-                </div>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-violet-200 dark:border-violet-800/70 bg-violet-50/60 dark:bg-violet-950/20">
-              <input
-                type="checkbox"
-                disabled={!canEdit}
-                checked={Boolean(formData.enviadoMetalfrio)}
-                onChange={e =>
-                  setFormData({
-                    ...formData,
-                    enviadoMetalfrio: e.target.checked,
-                    enviadoMetalfrioEm: e.target.checked
-                      ? formData.enviadoMetalfrioEm || getNowTimestampPtBr()
-                      : '',
-                    enviadoMetalfrioPor: e.target.checked
-                      ? formData.enviadoMetalfrioPor || currentUserName || ''
-                      : '',
-                  })
-                }
-                className="mt-0.5 accent-violet-600 w-4 h-4 shrink-0"
-              />
-              <div>
-                <div className="font-extrabold text-violet-900 dark:text-violet-200">
-                  Enviado para Metalfrio
-                </div>
-                <div className="text-[11px] text-violet-700/90 dark:text-violet-300/80">
-                  {formData.enviadoMetalfrio
-                    ? `Enviado${formData.enviadoMetalfrioEm ? ` em ${formData.enviadoMetalfrioEm}` : ''}`
-                    : 'Marque após enviar os dados à Metalfrio.'}
-                </div>
-              </div>
-            </label>
-
-            <label
-              className={`flex items-start gap-2 text-xs p-2 rounded-lg border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/60 dark:bg-indigo-950/20 ${
-                evaluatorAllowed && canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'
-              }`}
-            >
-              <input
-                type="checkbox"
-                disabled={!canEdit || !evaluatorAllowed}
-                checked={Boolean(formData.avaliado)}
-                onChange={e =>
-                  setFormData({
-                    ...formData,
-                    avaliado: e.target.checked,
-                    avaliadoPor: e.target.checked
-                      ? formData.avaliadoPor || formData.tecnicoResponsavel || currentUserName || ''
-                      : '',
-                    avaliadoEm: e.target.checked ? formData.avaliadoEm || getNowTimestampPtBr() : '',
-                    avaliadoPorPerfil: e.target.checked ? userRole || formData.avaliadoPorPerfil : '',
-                  })
-                }
-                className="mt-0.5 accent-indigo-600 w-4 h-4 shrink-0"
-              />
-              <div>
-                <div className="font-extrabold text-indigo-900 dark:text-indigo-200">
-                  Avaliado (Técnico / Admin / Sup)
-                </div>
-                <div className="text-[11px] text-indigo-700/90 dark:text-indigo-300/80">
-                  {evaluatorAllowed
-                    ? formData.avaliado
-                      ? `Por ${getOrderEvaluatorName(formData) || currentUserName || 'Avaliador'}`
-                      : 'Marque para enviar à fila de Avaliações'
-                    : 'Somente Técnico, Admin ou Supervisor'}
-                </div>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-sky-200 dark:border-sky-800/70 bg-sky-50/50 dark:bg-sky-950/20">
-              <input
-                type="checkbox"
-                disabled={!canEdit}
-                checked={Boolean(formData.encerradoColdOrcamento)}
-                onChange={e =>
-                  setFormData({
-                    ...formData,
-                    encerradoColdOrcamento: e.target.checked,
-                    encerradoColdOrcamentoEm: e.target.checked
-                      ? formData.encerradoColdOrcamentoEm || getNowTimestampPtBr()
-                      : '',
-                  })
-                }
-                className="mt-0.5 accent-sky-600 w-4 h-4 shrink-0"
-              />
-              <div>
-                <div className="font-bold text-slate-800 dark:text-slate-100">
-                  Encerrado Cold (Orçamento)
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Move para Orçamentos Encerrados.
-                </div>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-2 cursor-pointer text-xs p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
-              <input
-                type="checkbox"
-                disabled={!canEdit}
-                checked={Boolean(formData.encerradoColdReprocesso)}
-                onChange={e =>
-                  setFormData({
-                    ...formData,
-                    encerradoColdReprocesso: e.target.checked,
-                    encerradoColdReprocessoEm: e.target.checked
-                      ? formData.encerradoColdReprocessoEm || getNowTimestampPtBr()
-                      : '',
-                  })
-                }
-                className="mt-0.5 accent-indigo-600 w-4 h-4 shrink-0"
-              />
-              <div>
-                <div className="font-bold text-slate-800 dark:text-slate-100">
-                  Encerrado Cold (Reprocesso)
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Reprocesso baixado no Cold.
-                </div>
-              </div>
-            </label>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
-                Data Avaliação (DD/MM/AAAA)
-              </label>
-              <DateInput
-                value={formData.dataAvaliacao}
-                onChange={val => canEdit && setFormData({ ...formData, dataAvaliacao: val })}
-                placeholder="DD/MM/AAAA"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-emerald-700 dark:text-emerald-400 uppercase mb-1">
-                Data Finalização (DD/MM/AAAA)
-              </label>
-              <DateInput
-                value={formData.dataFinalizacao || ''}
-                onChange={val => canEdit && setFormData({ ...formData, dataFinalizacao: val })}
-                placeholder="DD/MM/AAAA"
-                className="w-full bg-emerald-50/40 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3 py-2 pr-9 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">CDD</label>
-              <select
-                disabled={!canEdit}
-                value={formData.cdd}
-                onChange={e => setFormData({ ...formData, cdd: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione o CDD...</option>
-                {cddOptions.map((c, idx) => (
-                  <option key={idx} value={c}>{c}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-amber-700 dark:text-amber-400 uppercase mb-1">OS Orçamento *</label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.osOrcamento}
-                onChange={e => {
-                  setFormData({ ...formData, osOrcamento: e.target.value });
-                  if (errorMsg) setErrorMsg('');
-                }}
-                className="w-full bg-amber-50/50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-amber-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-                placeholder="Ex: 13831147"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-indigo-700 dark:text-indigo-400 uppercase mb-1">OS Reprocesso</label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.osReprocesso}
-                onChange={e => {
-                  setFormData({ ...formData, osReprocesso: e.target.value });
-                  if (errorMsg) setErrorMsg('');
-                }}
-                className="w-full bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-2 text-sm font-bold text-slate-900 dark:text-indigo-100 focus:outline-none focus:border-indigo-500 disabled:opacity-70"
-                placeholder="Ex: 14163926"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">RG (Equipamento) *</label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.rg}
-                onChange={e => handleRgChange(e.target.value)}
-                onBlur={handleRgBlur}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-                placeholder="Ex: 2210207360091-4"
-              />
-              {stockLookupStatus.state !== 'idle' &&
-                normalizeOrderRg(stockLookupStatus.rg) === normalizeOrderRg(formData.rg) && (
-                  <p
-                    className={`mt-1 text-[11px] ${
-                      stockLookupStatus.state === 'error'
-                        ? 'text-red-600 dark:text-red-400'
-                        : stockLookupStatus.state === 'not-found'
-                          ? 'text-amber-700 dark:text-amber-300'
-                          : stockLookupStatus.state === 'loading'
-                            ? 'text-blue-700 dark:text-blue-300'
-                            : 'text-emerald-700 dark:text-emerald-300'
-                    }`}
-                  >
-                    {stockLookupStatus.state === 'loading'
-                      ? 'Buscando dados do estoque pelo RG...'
-                      : stockLookupStatus.message}
-                  </p>
-                )}
-              {features.rgHistory && rgHistoryInfo.count > 0 && (
-                <div
-                  className={`mt-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center justify-between gap-2 ${
-                    rgHistoryInfo.warrantyDaysAgo !== null
-                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200'
-                      : 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200'
+              {
+                id: 'historico' as const,
+                label: `Histórico (${historyCount})`,
+                icon: History,
+              },
+            ].map((t) => {
+              const Icon = t.icon;
+              const active = modalTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setModalTab(t.id)}
+                  className={`inline-flex items-center justify-center sm:justify-start gap-1.5 px-2.5 py-2 sm:px-3.5 sm:py-2.5 text-[11px] sm:text-xs font-medium rounded-lg sm:rounded-none border sm:border-0 sm:border-b-2 transition-colors min-w-0 ${
+                    active
+                      ? 'bg-blue-600 text-white border-blue-600 sm:bg-transparent sm:border-blue-600 sm:text-blue-700 sm:dark:text-blue-400 shadow-sm sm:shadow-none'
+                      : 'bg-white dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 sm:bg-transparent sm:border-transparent sm:text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
                   }`}
                 >
-                  <span className="flex items-center space-x-1 min-w-0">
-                    {rgHistoryInfo.warrantyDaysAgo !== null ? (
-                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    ) : (
-                      <History className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                    )}
-                    <span className="truncate">
-                      {rgHistoryInfo.warrantyDaysAgo !== null
-                        ? `Reincidência (${rgHistoryInfo.warrantyDaysAgo}d) • ${rgHistoryInfo.count} OS anterior(es)`
-                        : `Histórico: ${rgHistoryInfo.count} passagem(ns)`}
-                    </span>
-                  </span>
-                  {onOpenRgHistory && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenRgHistory(formData.rg, formData.id)}
-                      className="underline hover:no-underline shrink-0"
-                    >
-                      Ver Prontuário
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Logo</label>
-              <select
-                disabled={!canEdit}
-                value={formData.marca}
-                onChange={e => setFormData({ ...formData, marca: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione a logo...</option>
-                {marcaOptions.map((m, idx) => (
-                  <option key={idx} value={m}>{m}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Modelo</label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                list="modelos-sugestoes"
-                value={formData.modelo}
-                onChange={e => setFormData({ ...formData, modelo: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-                placeholder="Ex: VN28RCD064"
-              />
-              <datalist id="modelos-sugestoes">
-                {(config.modelos || []).map((mod, idx) => (
-                  <option key={idx} value={mod} />
-                ))}
-              </datalist>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Situação / Status</label>
-              <select
-                disabled={!canEdit}
-                value={formData.situacaoAtual || formData.statusOS}
-                onChange={e => handleSituacaoChange(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione a situação...</option>
-                {Array.from(new Set([...situacaoOptions, ...statusOSOptions].filter(Boolean))).map((sit, idx) => (
-                  <option key={idx} value={sit}>{sit}</option>
-                ))}
-              </select>
-            </div>
-
-            {features.technicianAndTimeline && (
-              <div>
-                <label className="block text-xs font-bold text-indigo-700 dark:text-indigo-400 uppercase mb-1">
-                  Técnico Responsável
-                </label>
-                <select
-                  disabled={!canEdit}
-                  value={formData.tecnicoResponsavel || ''}
-                  onChange={e => setFormData({ ...formData, tecnicoResponsavel: e.target.value })}
-                  className="w-full bg-indigo-50/40 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-70"
-                >
-                  <option value="">Sem técnico atribuído...</option>
-                  {technicianOptions.map((tech, idx) => (
-                    <option key={idx} value={tech}>{tech}</option>
-                  ))}
-                </select>
+        {/* Form wrapper with scrollable body + pinned footer */}
+        <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
+          <div className="p-3 sm:p-5 overflow-y-auto flex-1 space-y-4 text-slate-700 dark:text-slate-200">
+            {errorMsg && (
+              <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{errorMsg}</span>
               </div>
             )}
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
-                Referência / Código Interno
-              </label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.referenciaAmbev}
-                onChange={e => setFormData({ ...formData, referenciaAmbev: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-                placeholder="Código / referência interna..."
-              />
-            </div>
-          </div>
 
-          <div>
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Observações Gerais</label>
-            <textarea
-              rows={2}
-              disabled={!canEdit}
-              value={formData.observacoes}
-              onChange={e => setFormData({ ...formData, observacoes: e.target.value })}
-              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              placeholder="Observações adicionais..."
-            />
-          </div>
-
-          {/* Order Timeline */}
-          {features.technicianAndTimeline && (formData.historico || []).length > 0 && (
-            <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/60 dark:bg-slate-800/30 space-y-2">
-              <div className="flex items-center space-x-2 text-slate-700 dark:text-slate-200 font-bold text-xs uppercase">
-                <Clock className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                <span>Linha do Tempo da OS ({(formData.historico || []).length})</span>
+            {willMoveToCompleted && (
+              <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  Opção <strong>Concluído</strong> marcada — esta OS ficará registrada na aba <strong>OS Concluídas</strong>.
+                </span>
               </div>
-              <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
-                {(formData.historico || []).map((entry, idx) => (
-                  <div
-                    key={idx}
-                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-1.5 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="truncate">
-                      <span className="font-bold text-slate-800 dark:text-slate-100">{entry.action}</span>
-                      {entry.detail && (
-                        <span className="text-slate-500 dark:text-slate-400 ml-2">— {entry.detail}</span>
-                      )}
-                    </div>
-                    <span className="text-[11px] font-mono text-slate-400 shrink-0">{entry.at}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          </>
-          )}
+            )}
 
-          {modalTab === 'avaliacao' && (
-          <>
-          {/* Parecer, Checklist & Gabinete */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Parecer Técnico</label>
-              <select
-                disabled={!canEdit}
-                value={formData.parecerTecnico}
-                onChange={e => {
-                  const val = e.target.value;
-                  const nextDraft = { ...formData, parecerTecnico: val };
-                  setFormData(!isPlaceholderParecer(val) ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
-                }}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione o parecer...</option>
-                {parecerOptions.map((p, idx) => (
-                  <option key={idx} value={p}>{p}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Status Checklist</label>
-              <select
-                disabled={!canEdit}
-                value={formData.statusChecklist}
-                onChange={e => setFormData({ ...formData, statusChecklist: e.target.value })}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              >
-                <option value="">Selecione o checklist...</option>
-                {checklistOptions.map((sc, idx) => (
-                  <option key={idx} value={sc}>{sc}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Dados do Gabinete p/ Checklist PDF: Tipo de Porta & Fabricante */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-indigo-50/40 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-800/70 rounded-xl p-3.5">
-            <div>
-              <label className="block text-xs font-bold text-indigo-900 dark:text-indigo-200 uppercase mb-1.5">
-                Tipo de Porta (Preenche no PDF Checklist)
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {DOOR_TYPES.map(tipo => {
-                  const active = (formData.checklistPdfData?.tipoPorta || '').trim().toUpperCase() === tipo;
-                  return (
-                    <button
-                      key={tipo}
-                      type="button"
+            {modalTab === 'dados' && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">RG (Equipamento) *</label>
+                    <input
+                      type="text"
                       disabled={!canEdit}
-                      onClick={() =>
+                      value={formData.rg}
+                      onChange={e => handleRgChange(e.target.value)}
+                      onBlur={handleRgBlur}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
+                      placeholder="Ex: 2210207360091-4"
+                    />
+                    {stockLookupStatus.state !== 'idle' &&
+                      normalizeOrderRg(stockLookupStatus.rg) === normalizeOrderRg(formData.rg) && (
+                        <p
+                          className={`mt-1 text-[11px] ${
+                            stockLookupStatus.state === 'error'
+                              ? 'text-red-600 dark:text-red-400'
+                              : stockLookupStatus.state === 'not-found'
+                                ? 'text-amber-700 dark:text-amber-300'
+                                : stockLookupStatus.state === 'loading'
+                                  ? 'text-blue-700 dark:text-blue-300'
+                                  : 'text-emerald-700 dark:text-emerald-300'
+                          }`}
+                        >
+                          {stockLookupStatus.state === 'loading'
+                            ? 'Buscando dados do estoque pelo RG...'
+                            : stockLookupStatus.message}
+                        </p>
+                      )}
+                    {features.rgHistory && rgHistoryInfo.count > 0 && (
+                      <div
+                        className={`mt-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center justify-between gap-2 ${
+                          rgHistoryInfo.warrantyDaysAgo !== null
+                            ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                            : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1 min-w-0">
+                          {rgHistoryInfo.warrantyDaysAgo !== null ? (
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          ) : (
+                            <History className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {rgHistoryInfo.warrantyDaysAgo !== null
+                              ? `Reincidência (${rgHistoryInfo.warrantyDaysAgo}d) · ${rgHistoryInfo.count} OS anterior(es)`
+                              : `Histórico: ${rgHistoryInfo.count} passagem(ns)`}
+                          </span>
+                        </span>
+                        {onOpenRgHistory && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenRgHistory(formData.rg, formData.id)}
+                            className="text-blue-700 dark:text-blue-400 hover:underline shrink-0"
+                          >
+                            Ver Prontuário
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">OS Orçamento *</label>
+                    <input
+                      type="text"
+                      disabled={!canEdit}
+                      value={formData.osOrcamento}
+                      onChange={e => {
+                        setFormData({ ...formData, osOrcamento: e.target.value });
+                        if (errorMsg) setErrorMsg('');
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
+                      placeholder="Ex: 13831147"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">OS Reprocesso</label>
+                    <input
+                      type="text"
+                      disabled={!canEdit}
+                      value={formData.osReprocesso}
+                      onChange={e => {
+                        setFormData({ ...formData, osReprocesso: e.target.value });
+                        if (errorMsg) setErrorMsg('');
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
+                      placeholder="Ex: 14163926"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">CDD</label>
+                    <select
+                      disabled={!canEdit}
+                      value={formData.cdd}
+                      onChange={e => setFormData({ ...formData, cdd: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                    >
+                      <option value="">Não informado</option>
+                      {cddOptions.map((c, idx) => (
+                        <option key={idx} value={c}>{c}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Logomarca</label>
+                    <select
+                      disabled={!canEdit}
+                      value={formData.marca}
+                      onChange={e => setFormData({ ...formData, marca: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                    >
+                      <option value="">Não informada</option>
+                      {marcaOptions.map((m, idx) => (
+                        <option key={idx} value={m}>{m}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Modelo</label>
+                    <input
+                      type="text"
+                      disabled={!canEdit}
+                      list="modelos-sugestoes"
+                      value={formData.modelo}
+                      onChange={e => setFormData({ ...formData, modelo: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                      placeholder="Ex: VN28RCD064"
+                    />
+                    <datalist id="modelos-sugestoes">
+                      {(config.modelos || []).map((mod, idx) => (
+                        <option key={idx} value={mod} />
+                      ))}
+                    </datalist>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Situação / Status</label>
+                    <select
+                      disabled={!canEdit}
+                      value={formData.situacaoAtual || formData.statusOS}
+                      onChange={e => handleSituacaoChange(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                    >
+                      <option value="">Não informado</option>
+                      {Array.from(new Set([...situacaoOptions, ...statusOSOptions].filter(Boolean))).map((sit, idx) => (
+                        <option key={idx} value={sit}>{sit}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Data Avaliação (DD/MM/AAAA)</label>
+                    <DateInput
+                      value={formData.dataAvaliacao}
+                      onChange={val => canEdit && setFormData({ ...formData, dataAvaliacao: val })}
+                      placeholder="DD/MM/AAAA"
+                      className="w-full px-3 py-2 pr-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Data Finalização (DD/MM/AAAA)</label>
+                    <DateInput
+                      value={formData.dataFinalizacao || ''}
+                      onChange={val => canEdit && setFormData({ ...formData, dataFinalizacao: val })}
+                      placeholder="DD/MM/AAAA"
+                      className="w-full px-3 py-2 pr-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                  </div>
+
+                  {features.technicianAndTimeline && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1">Técnico Responsável</label>
+                      <select
+                        disabled={!canEdit}
+                        value={formData.tecnicoResponsavel || ''}
+                        onChange={e => setFormData({ ...formData, tecnicoResponsavel: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                      >
+                        <option value="">Sem técnico atribuído</option>
+                        {technicianOptions.map((tech, idx) => (
+                          <option key={idx} value={tech}>{tech}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Referência / Código Interno</label>
+                    <input
+                      type="text"
+                      disabled={!canEdit}
+                      value={formData.referenciaAmbev}
+                      onChange={e => setFormData({ ...formData, referenciaAmbev: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
+                      placeholder="Código / referência interna..."
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2 lg:col-span-3">
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Observações Gerais</label>
+                    <textarea
+                      rows={2}
+                      disabled={!canEdit}
+                      value={formData.observacoes}
+                      onChange={e => setFormData({ ...formData, observacoes: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                      placeholder="Observações adicionais sobre o equipamento ou atendimento..."
+                    />
+                  </div>
+                </div>
+
+                {/* Controles da Ordem de Serviço — Bloco neutro igual à seção de Marcação do Estoque */}
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                      <ClipboardCheck className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Status Operacional da Ordem de Serviço</span>
+                    </div>
+                    {hasOrderBeenTouched(formData) && (formData.avaliadoEm || formData.lastTouchedAt) && (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        Avaliado em {formData.avaliadoEm || formData.lastTouchedAt}
+                        {(formData.avaliadoResumo || formData.lastTouchedSummary)
+                          ? ` (${formData.avaliadoResumo || formData.lastTouchedSummary})`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
+                        formData.concluidoManual
+                          ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/40 dark:bg-emerald-950/20'
+                          : 'border-slate-200 dark:border-slate-700'
+                      } ${canEdit && canConclude ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit || !canConclude}
+                        checked={Boolean(formData.concluidoManual)}
+                        onChange={e =>
+                          setFormData({
+                            ...formData,
+                            concluidoManual: e.target.checked,
+                            concluidoEm: e.target.checked ? formData.concluidoEm || getNowTimestampPtBr() : '',
+                            concluidoPor: e.target.checked ? formData.concluidoPor || currentUserName || '' : '',
+                            dataFinalizacao: e.target.checked
+                              ? formData.dataFinalizacao || getTodayFormatted()
+                              : formData.dataFinalizacao,
+                          })
+                        }
+                        className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Concluído (Mover p/ Concluídas)
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Só sai da fila aberta quando marcado.
+                        </div>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
+                        formData.enviadoMetalfrio
+                          ? 'border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20'
+                          : 'border-slate-200 dark:border-slate-700'
+                      } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit}
+                        checked={Boolean(formData.enviadoMetalfrio)}
+                        onChange={e =>
+                          setFormData({
+                            ...formData,
+                            enviadoMetalfrio: e.target.checked,
+                            enviadoMetalfrioEm: e.target.checked
+                              ? formData.enviadoMetalfrioEm || getNowTimestampPtBr()
+                              : '',
+                            enviadoMetalfrioPor: e.target.checked
+                              ? formData.enviadoMetalfrioPor || currentUserName || ''
+                              : '',
+                          })
+                        }
+                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Enviado para Metalfrio
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {formData.enviadoMetalfrio
+                            ? `Enviado${formData.enviadoMetalfrioEm ? ` em ${formData.enviadoMetalfrioEm}` : ''}`
+                            : 'Marque após enviar os dados à Metalfrio.'}
+                        </div>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
+                        formData.avaliado
+                          ? 'border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20'
+                          : 'border-slate-200 dark:border-slate-700'
+                      } ${evaluatorAllowed && canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit || !evaluatorAllowed}
+                        checked={Boolean(formData.avaliado)}
+                        onChange={e =>
+                          setFormData({
+                            ...formData,
+                            avaliado: e.target.checked,
+                            avaliadoPor: e.target.checked
+                              ? formData.avaliadoPor || formData.tecnicoResponsavel || currentUserName || ''
+                              : '',
+                            avaliadoEm: e.target.checked ? formData.avaliadoEm || getNowTimestampPtBr() : '',
+                            avaliadoPorPerfil: e.target.checked ? userRole || formData.avaliadoPorPerfil : '',
+                          })
+                        }
+                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Avaliado (Somente Técnico)
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {evaluatorAllowed
+                            ? formData.avaliado
+                              ? `Avaliado por ${getOrderEvaluatorName(formData) || currentUserName || 'Técnico'}`
+                              : 'Marque após avaliação técnica.'
+                            : 'Somente Técnico avalia. Suas alterações registram Auditoria.'}
+                        </div>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
+                        formData.encerradoColdOrcamento
+                          ? 'border-slate-400 dark:border-slate-600'
+                          : 'border-slate-200 dark:border-slate-700'
+                      } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit}
+                        checked={Boolean(formData.encerradoColdOrcamento)}
+                        onChange={e =>
+                          setFormData({
+                            ...formData,
+                            encerradoColdOrcamento: e.target.checked,
+                            encerradoColdOrcamentoEm: e.target.checked
+                              ? formData.encerradoColdOrcamentoEm || getNowTimestampPtBr()
+                              : '',
+                          })
+                        }
+                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Encerrado Cold (Orçamento)
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Move para Orçamentos Encerrados.
+                        </div>
+                      </div>
+                    </label>
+
+                    <label
+                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
+                        formData.encerradoColdReprocesso
+                          ? 'border-slate-400 dark:border-slate-600'
+                          : 'border-slate-200 dark:border-slate-700'
+                      } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit}
+                        checked={Boolean(formData.encerradoColdReprocesso)}
+                        onChange={e =>
+                          setFormData({
+                            ...formData,
+                            encerradoColdReprocesso: e.target.checked,
+                            encerradoColdReprocessoEm: e.target.checked
+                              ? formData.encerradoColdReprocessoEm || getNowTimestampPtBr()
+                              : '',
+                          })
+                        }
+                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Encerrado Cold (Reprocesso)
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Reprocesso baixado no Cold.
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {modalTab === 'avaliacao' && (
+              <div className="space-y-4">
+                {/* Parecer, Checklist & Dados do Gabinete */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Parecer Técnico</label>
+                    <select
+                      disabled={!canEdit}
+                      value={formData.parecerTecnico}
+                      onChange={e => {
+                        const val = e.target.value;
+                        const nextDraft = { ...formData, parecerTecnico: val };
+                        setFormData(!isPlaceholderParecer(val) ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                    >
+                      <option value="">Selecione o parecer...</option>
+                      {parecerOptions.map((p, idx) => (
+                        <option key={idx} value={p}>{p}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Status Checklist</label>
+                    <select
+                      disabled={!canEdit}
+                      value={formData.statusChecklist}
+                      onChange={e => setFormData({ ...formData, statusChecklist: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                    >
+                      <option value="">Selecione o checklist...</option>
+                      {checklistOptions.map((sc, idx) => (
+                        <option key={idx} value={sc}>{sc}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Fabricante (Checklist PDF)</label>
+                    <input
+                      type="text"
+                      disabled={!canEdit}
+                      value={formData.checklistPdfData?.fabricante || ''}
+                      onChange={e =>
                         setFormData(prev => ({
                           ...prev,
                           checklistPdfData: {
                             ...(prev.checklistPdfData || {}),
-                            tipoPorta: active ? '' : tipo,
+                            fabricante: e.target.value.toUpperCase(),
                           },
                         }))
                       }
-                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition ${
-                        active
-                          ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
-                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
-                      }`}
-                    >
-                      {tipo}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+                      placeholder="Ex: METALFRIO, IMBERA, GELOPAR..."
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 uppercase disabled:opacity-70"
+                    />
+                  </div>
+                </div>
 
-            <div>
-              <label className="block text-xs font-bold text-indigo-900 dark:text-indigo-200 uppercase mb-1.5">
-                Fabricante (Preenche no PDF Checklist)
-              </label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.checklistPdfData?.fabricante || ''}
-                onChange={e =>
-                  setFormData(prev => ({
-                    ...prev,
-                    checklistPdfData: {
-                      ...(prev.checklistPdfData || {}),
-                      fabricante: e.target.value.toUpperCase(),
-                    },
-                  }))
-                }
-                placeholder="Ex: METALFRIO, IMBERA, GELOPAR, FRICON..."
-                className="w-full bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 rounded-xl px-3 py-1.5 text-sm font-semibold uppercase text-slate-800 dark:text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-70"
-              />
-            </div>
-          </div>
-          </>
-          )}
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30">
+                  <label className="block text-xs font-medium text-slate-500 mb-2">
+                    Tipo de Porta (preenche no Checklist PDF)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DOOR_TYPES.map(tipo => {
+                      const active = (formData.checklistPdfData?.tipoPorta || '').trim().toUpperCase() === tipo;
+                      return (
+                        <button
+                          key={tipo}
+                          type="button"
+                          disabled={!canEdit}
+                          onClick={() =>
+                            setFormData(prev => ({
+                              ...prev,
+                              checklistPdfData: {
+                                ...(prev.checklistPdfData || {}),
+                                tipoPorta: active ? '' : tipo,
+                              },
+                            }))
+                          }
+                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                            active
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-blue-400'
+                          }`}
+                        >
+                          {tipo}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
 
-          {modalTab === 'anexos' && (
-          <>
-          {/* 7 Optional Attachments Section */}
-          <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 uppercase flex items-center space-x-1.5">
-                  <Paperclip className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-                  <span>Anexos da OS (7 Slots — Arrastar, Colar Ctrl+V ou Procurar na Pasta)</span>
-                </h4>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Salvos com o número da OS (ex: <code>{(formData.osOrcamento || 'OS')}_EQUIP.jpg</code>)
-                  {linkedFolderName ? (
-                    <span className="ml-1 text-emerald-700 dark:text-emerald-400 font-bold">
-                      • Sincronizando com a pasta "{linkedFolderName}"
+                {/* Multi-Select Parts Selection */}
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        Peças Aplicadas (Seleção Múltipla)
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Selecione os itens do checklist aplicados nesta ordem de serviço
+                      </p>
+                    </div>
+                    <span className="font-mono tabular-nums text-xs font-semibold px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                      {formData.pecasSelecionadas.length} selecionada(s)
                     </span>
-                  ) : null}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {onOpenFolderManager && (
-                  <button
-                    type="button"
-                    onClick={onOpenFolderManager}
-                    className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs px-2.5 py-1.5 rounded-lg flex items-center space-x-1 transition"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
-                    <span>{linkedFolderName ? `Pasta: ${linkedFolderName}` : 'Vincular / Abrir Pasta'}</span>
-                  </button>
-                )}
-                <span className="bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 font-bold text-xs px-2.5 py-1 rounded-lg">
-                  {(formData.anexos || []).length} / 7 anexados
-                </span>
-              </div>
-            </div>
+                  </div>
 
-            {attachNotice && (
-              <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2">
-                <span>{attachNotice}</span>
-                <button
-                  type="button"
-                  onClick={() => setAttachNotice('')}
-                  className="text-emerald-700 dark:text-emerald-300 hover:text-emerald-900"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      placeholder="Filtrar peças do catálogo..."
+                      value={partSearch}
+                      onChange={e => setPartSearch(e.target.value)}
+                      className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                    />
+                  </div>
 
-            {/* Quick Drop / Paste Banner */}
-            {canEdit && (
-              <div
-                onDragOver={e => {
-                  e.preventDefault();
-                  setDragOverSlot('ZONE');
-                }}
-                onDragLeave={() => setDragOverSlot(null)}
-                onDrop={e => handleDropOnSlot(e)}
-                className={`rounded-xl border-2 border-dashed px-4 py-3 transition flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
-                  dragOverSlot === 'ZONE'
-                    ? 'border-amber-500 bg-amber-50 dark:bg-amber-950/30'
-                    : 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/40 dark:bg-indigo-950/20'
-                }`}
-              >
-                <div className="text-xs text-slate-700 dark:text-slate-300">
-                  <strong className="text-indigo-900 dark:text-indigo-300">Arraste uma imagem/PDF aqui</strong> (da pasta do PC ou do navegador) ou copie uma imagem e aperte{' '}
-                  <kbd className="px-1.5 py-0.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded text-[11px] font-bold">
-                    Ctrl+V
-                  </kbd>
-                </div>
-                <div className="flex items-center space-x-1.5 text-xs shrink-0">
-                  <span className="font-semibold text-slate-500 dark:text-slate-400">Destino Ctrl+V:</span>
-                  <select
-                    value={targetPasteSlot}
-                    onChange={e => setTargetPasteSlot(e.target.value as AttachmentSlotKey)}
-                    className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none"
-                  >
-                    {ATTACHMENT_SLOTS.map(s => (
-                      <option key={s.key} value={s.key}>
-                        {s.suffix}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {ATTACHMENT_SLOTS.map(slotDef => {
-                const existing = (formData.anexos || []).find(a => a.slot === slotDef.key);
-                const isUploading = uploadingSlot === slotDef.key;
-                const isDraggingHere = dragOverSlot === slotDef.key;
-
-                return (
-                  <div
-                    key={slotDef.key}
-                    onDragOver={e => {
-                      if (!canEdit) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setDragOverSlot(slotDef.key);
-                    }}
-                    onDragLeave={e => {
-                      e.stopPropagation();
-                      setDragOverSlot(null);
-                    }}
-                    onDrop={e => canEdit && handleDropOnSlot(e, slotDef.key)}
-                    onClick={() => setTargetPasteSlot(slotDef.key)}
-                    className={`rounded-xl border p-3 flex flex-col justify-between gap-2 transition ${
-                      isDraggingHere
-                        ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-500 ring-2 ring-amber-400'
-                        : existing
-                        ? 'bg-white dark:bg-slate-900 border-indigo-300 dark:border-indigo-700 shadow-sm'
-                        : targetPasteSlot === slotDef.key
-                        ? 'bg-white dark:bg-slate-900 border-indigo-200 dark:border-indigo-800'
-                        : 'bg-white/60 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'
-                    }`}
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase">
-                          {slotDef.label}
-                        </span>
-                        {canEdit && targetPasteSlot === slotDef.key && !existing && (
-                          <span className="text-[9px] font-extrabold bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 px-1.5 py-0.5 rounded">
-                            Ctrl+V
-                          </span>
-                        )}
-                      </div>
-                      {existing ? (
-                        <>
-                          <SlotThumbnail
-                            orderId={formData.id}
-                            alternateOrderIds={(formData.integratedSources || []).map((s) => s.id).filter(Boolean)}
-                            rg={formData.rg}
-                            meta={existing}
-                            onClick={() => onOpenAttachment(formData.id, existing)}
-                          />
-                          <p
-                            className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 truncate"
-                            title={existing.fileName}
+                  <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {filteredPartsForModal.map((part, idx) => {
+                      const selected = formData.pecasSelecionadas.includes(part);
+                      const qty = Math.max(1, formData.pecasQuantidades?.[part] || 1);
+                      return (
+                        <div
+                          key={idx}
+                          className={`flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-left text-xs font-medium transition border ${
+                            selected
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            disabled={!canEdit}
+                            onClick={() => handlePartToggle(part)}
+                            className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
                           >
-                            {existing.fileName}
-                          </p>
-                        </>
-                      ) : (
-                        <div className="h-24 rounded-lg border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center px-2 text-center">
-                          <p className="text-[11px] text-slate-400">
-                            {isDraggingHere
-                              ? 'Solte o arquivo aqui!'
-                              : `${formData.osOrcamento || 'OS'}_${slotDef.suffix}`}
-                          </p>
+                            {selected && <Check className="w-3.5 h-3.5 shrink-0 text-white" />}
+                            <span className="truncate">{part}</span>
+                          </button>
+                          {selected && canEdit && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handlePartQtyDelta(part, -1)}
+                                className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
+                                title="Diminuir"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="font-mono text-[11px] px-1 tabular-nums">{qty}</span>
+                              <button
+                                type="button"
+                                onClick={() => handlePartQtyDelta(part, 1)}
+                                className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
+                                title="Aumentar"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
                         </div>
-                      )}
+                      );
+                    })}
+                  </div>
+
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-700">
+                    <div className="text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
+                      Critério de Sucata no Checklist PDF (Opcional)
                     </div>
-
-                    <div className="flex flex-wrap items-center gap-1 pt-1">
-                      {canEdit && (
-                        <>
-                          <label className="flex-1 min-w-[78px] text-center px-2 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-amber-500 hover:text-white text-slate-700 dark:text-slate-200 text-[11px] font-bold cursor-pointer transition flex items-center justify-center space-x-1">
-                            <Upload className="w-3 h-3" />
-                            <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Procurar'}</span>
-                            <input
-                              type="file"
-                              accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg,.webp"
-                              className="hidden"
-                              onChange={e => {
-                                const f = e.target.files?.[0];
-                                handleAttachFile(slotDef.key, f);
-                                e.target.value = '';
-                              }}
-                            />
-                          </label>
-
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['ESTRUTURA', 'CARENAGEM', 'MODELO OBSOLETO'] as SucataMotivo[]).map((motivo) => {
+                        const checked = (formData.checklistPdfData?.sucataMotivos || []).includes(motivo);
+                        return (
                           <button
+                            key={motivo}
                             type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              handlePasteButtonClick(slotDef.key);
+                            disabled={!canEdit}
+                            onClick={() => {
+                              const curPdf = formData.checklistPdfData || {};
+                              const curList = Array.isArray(curPdf.sucataMotivos) ? curPdf.sucataMotivos : [];
+                              const nextList = checked
+                                ? curList.filter((m) => m !== motivo)
+                                : [...curList, motivo];
+                              setFormData({
+                                ...formData,
+                                checklistPdfData: {
+                                  ...curPdf,
+                                  sucataMotivos: nextList,
+                                },
+                              });
                             }}
-                            className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-sky-600 hover:text-white text-slate-700 dark:text-slate-200 transition"
-                            title="Colar imagem copiada (Ctrl+V / Print)"
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                              checked
+                                ? 'bg-red-600 text-white border-red-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                            }`}
                           >
-                            <ClipboardPaste className="w-3.5 h-3.5" />
+                            {checked ? `[X] ${motivo}` : motivo}
                           </button>
-
-                          {onOpenFolderForSlot && (
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                onOpenFolderForSlot(slotDef.key, file => {
-                                  handleAttachFile(slotDef.key, file);
-                                });
-                              }}
-                              className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-500 hover:text-white text-amber-700 dark:text-amber-300 transition"
-                              title="Procurar na Pasta de Anexos / Pasta do PC"
-                            >
-                              <FolderOpen className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </>
-                      )}
-
-                      {existing && (
-                        <>
-                          {isImageAttachment(existing.fileName, existing.mimeType) && (
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                void handleCopyAttachmentImage(existing);
-                              }}
-                              className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-500 hover:text-white text-amber-700 dark:text-amber-300 transition"
-                              title="Copiar foto para colar em outros sites (Ctrl+V)"
-                            >
-                              <Copy className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          {canShareAttachments && (
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                void handleShareAttachment(existing);
-                              }}
-                              className="p-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-600 hover:text-white text-sky-700 dark:text-sky-300 transition"
-                              title="Compartilhar arquivo com outros apps"
-                            >
-                              <Share2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              onOpenAttachment(formData.id, existing);
-                            }}
-                            className="p-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-600 hover:text-white text-indigo-700 dark:text-indigo-300 transition"
-                            title="Abrir no Programa"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation();
-                              handleDownloadAttachment(existing);
-                            }}
-                            className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-600 hover:text-white text-emerald-700 dark:text-emerald-300 transition"
-                            title="Baixar Arquivo"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </button>
-                          {canEdit && (
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                handleRemoveAttachment(slotDef.key);
-                              }}
-                              className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-600 hover:text-white text-rose-600 dark:text-rose-400 transition"
-                              title="Remover Anexo"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </>
-                      )}
+                        );
+                      })}
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          </div>
 
-          {(formData.integratedSources || []).length > 0 && (
-            <section className="space-y-2 rounded-2xl border border-sky-200 bg-sky-50/60 p-4 dark:border-sky-900 dark:bg-sky-950/20">
-              <h4 className="text-sm font-bold text-sky-900 dark:text-sky-200">
-                Registros de origem integrados ({formData.integratedSources?.length})
-              </h4>
-              <p className="text-xs text-slate-600 dark:text-slate-300">
-                Os dados originais continuam guardados. Anexos permanecem associados ao ID da OS de origem.
-              </p>
-              {formData.integratedSources?.map((source) => (
-                <details key={source.id} className="rounded-lg border border-sky-200 bg-white p-3 dark:border-sky-900 dark:bg-slate-900">
-                  <summary className="cursor-pointer text-xs font-semibold">
-                    OS {source.osOrcamento || '-'} · RG {source.rg || '-'} · {source.cdd || '-'}
-                  </summary>
-                  <div className="mt-3 space-y-3">
-                    {(source.anexos || []).length > 0 && (
-                      <div className="flex flex-wrap gap-2">
-                        {source.anexos?.map((attachment) => (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-slate-200 dark:border-slate-700 text-sm">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1">Resumo das Peças</label>
+                      <input
+                        type="text"
+                        disabled={!canEdit}
+                        value={formData.resumoPecas}
+                        onChange={e => setFormData({ ...formData, resumoPecas: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                        placeholder="Gerado automaticamente ao marcar peças..."
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1">
+                        Peças / Detalhamento (Obs.)
+                      </label>
+                      <input
+                        type="text"
+                        disabled={!canEdit}
+                        value={formData.pecasObservacao}
+                        onChange={e => setFormData({ ...formData, pecasObservacao: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                        placeholder="Ex: 2 dobradiças, 1 gaxeta..."
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Refrigeration Technical Checklist & Final Temp */}
+                {features.refrigerationChecklistAndQr && (
+                  <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                        <Thermometer className="w-4 h-4 text-blue-600" />
+                        <span>Checklist Técnico de Refrigeração &amp; Teste Final</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <label className="text-xs font-medium text-slate-500">Temp. Final:</label>
+                        <input
+                          type="text"
+                          disabled={!canEdit}
+                          value={formData.temperaturaFinal || ''}
+                          onChange={e => setFormData({ ...formData, temperaturaFinal: e.target.value })}
+                          placeholder="Ex: -5,2°C"
+                          className="w-32 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                      {(config.refrigerationChecklistItems || DEFAULT_REFRIGERATION_CHECKLIST).map((item, idx) => {
+                        const currentList = formData.checklistTecnico || [];
+                        const checked = currentList.includes(item);
+                        return (
                           <button
-                            key={`${source.id}-${attachment.slot}-${attachment.fileName}`}
+                            key={idx}
                             type="button"
-                            onClick={() => onOpenAttachment(source.id, attachment)}
-                            className="inline-flex items-center gap-1 rounded border border-indigo-200 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:text-indigo-300 dark:hover:bg-indigo-950/40"
+                            disabled={!canEdit}
+                            onClick={() => {
+                              const next = checked
+                                ? currentList.filter(x => x !== item)
+                                : [...currentList, item];
+                              setFormData({ ...formData, checklistTecnico: next });
+                            }}
+                            className={`flex items-center justify-between px-2.5 py-2 rounded-lg text-left text-xs font-medium border transition ${
+                              checked
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                            }`}
                           >
-                            <Eye className="h-3 w-3" />
-                            {attachment.fileName}
+                            <span className="pr-2">{item}</span>
+                            {checked && <Check className="w-3.5 h-3.5 shrink-0 text-white" />}
                           </button>
-                        ))}
-                      </div>
-                    )}
-                    <details>
-                      <summary className="cursor-pointer text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                        Ver todos os campos e histórico originais
-                      </summary>
-                      <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-100 p-2 text-[10px] dark:bg-slate-800">
-                        {JSON.stringify(source, null, 2)}
-                      </pre>
-                    </details>
+                        );
+                      })}
+                    </div>
                   </div>
-                </details>
-              ))}
-            </section>
-          )}
-          </>
-          )}
-
-          {modalTab === 'avaliacao' && (
-          <>
-          {/* Multi-Select Parts Selection */}
-          <div className="border border-slate-200 dark:border-slate-800 rounded-2xl p-4 bg-slate-50/50 dark:bg-slate-800/30">
-            <div className="flex items-center justify-between mb-3">
-              <div>
-                <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 uppercase">Peças (Seleção Múltipla)</h4>
-                <p className="text-xs text-slate-500 dark:text-slate-400">Selecione os itens do checklist aplicados nesta OS</p>
+                )}
               </div>
-              <div className="bg-amber-100 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 font-bold text-xs px-2.5 py-1 rounded-lg">
-                {formData.pecasSelecionadas.length} selecionadas
-              </div>
-            </div>
+            )}
 
-            <div className="relative mb-3">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                placeholder="Filtrar peças do catálogo..."
-                value={partSearch}
-                onChange={e => setPartSearch(e.target.value)}
-                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl pl-9 pr-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-amber-500"
-              />
-            </div>
-
-            <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 p-1">
-              {filteredPartsForModal.map((part, idx) => {
-                const selected = formData.pecasSelecionadas.includes(part);
-                const qty = Math.max(1, formData.pecasQuantidades?.[part] || 1);
-                return (
-                  <div
-                    key={idx}
-                    className={`flex items-center justify-between gap-1 p-2 rounded-xl text-left text-xs font-semibold transition border ${
-                      selected
-                        ? 'bg-amber-500 text-white border-amber-600 shadow-sm'
-                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      disabled={!canEdit}
-                      onClick={() => handlePartToggle(part)}
-                      className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
-                    >
-                      {selected && <Check className="w-3.5 h-3.5 shrink-0 text-white" />}
-                      <span className="truncate">{part}</span>
-                    </button>
-                    {selected && canEdit && (
-                      <div className="flex items-center gap-1 shrink-0">
+            {modalTab === 'anexos' && (
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                        <Paperclip className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Anexos da OS (7 Slots — Arrastar, Colar Ctrl+V ou Procurar)</span>
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        Salvos com o número da OS (ex: <code className="font-mono">{(formData.osOrcamento || 'OS')}_EQUIP.jpg</code>)
+                        {linkedFolderName ? (
+                          <span className="ml-1.5 text-emerald-700 dark:text-emerald-400 font-medium">
+                            · Pasta vinculada: &quot;{linkedFolderName}&quot;
+                          </span>
+                        ) : null}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {onOpenFolderManager && (
                         <button
                           type="button"
-                          onClick={() => handlePartQtyDelta(part, -1)}
-                          className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
-                          title="Diminuir"
+                          onClick={onOpenFolderManager}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800"
                         >
-                          <Minus className="w-3 h-3" />
+                          <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
+                          <span>{linkedFolderName ? `Pasta: ${linkedFolderName}` : 'Vincular / Abrir Pasta'}</span>
                         </button>
-                        <span className="font-mono text-[11px] px-1">{qty}</span>
-                        <button
-                          type="button"
-                          onClick={() => handlePartQtyDelta(part, 1)}
-                          className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
-                          title="Aumentar"
-                        >
-                          <Plus className="w-3 h-3" />
-                        </button>
-                      </div>
-                    )}
+                      )}
+                      <span className="font-mono tabular-nums text-xs font-semibold px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                        {(formData.anexos || []).length} / 7
+                      </span>
+                    </div>
                   </div>
-                );
-              })}
-            </div>
 
-            <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-700">
-              <div className="text-[11px] font-bold uppercase text-rose-700 dark:text-rose-300 mb-1.5">
-                Critério de Sucata no Checklist PDF (Opcional)
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {(['ESTRUTURA', 'CARENAGEM', 'MODELO OBSOLETO'] as SucataMotivo[]).map((motivo) => {
-                  const checked = (formData.checklistPdfData?.sucataMotivos || []).includes(motivo);
-                  return (
-                    <button
-                      key={motivo}
-                      type="button"
-                      disabled={!canEdit}
-                      onClick={() => {
-                        const curPdf = formData.checklistPdfData || {};
-                        const curList = Array.isArray(curPdf.sucataMotivos) ? curPdf.sucataMotivos : [];
-                        const nextList = checked
-                          ? curList.filter((m) => m !== motivo)
-                          : [...curList, motivo];
-                        setFormData({
-                          ...formData,
-                          checklistPdfData: {
-                            ...curPdf,
-                            sucataMotivos: nextList,
-                          },
-                        });
+                  {attachNotice && (
+                    <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs flex items-center justify-between gap-2">
+                      <span>{attachNotice}</span>
+                      <button
+                        type="button"
+                        onClick={() => setAttachNotice('')}
+                        className="text-emerald-700 dark:text-emerald-300 hover:text-emerald-900"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {canEdit && (
+                    <div
+                      onDragOver={e => {
+                        e.preventDefault();
+                        setDragOverSlot('ZONE');
                       }}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
-                        checked
-                          ? 'bg-rose-600 text-white border-rose-700'
-                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                      onDragLeave={() => setDragOverSlot(null)}
+                      onDrop={e => handleDropOnSlot(e)}
+                      className={`rounded-lg border border-dashed px-3.5 py-2.5 transition flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                        dragOverSlot === 'ZONE'
+                          ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/30'
+                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900'
                       }`}
                     >
-                      {checked ? `[X] ${motivo}` : motivo}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+                      <div className="text-xs text-slate-600 dark:text-slate-300">
+                        <strong className="text-slate-900 dark:text-slate-100">Arraste uma imagem/PDF aqui</strong> ou cole com{' '}
+                        <kbd className="px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-600 rounded text-[11px] font-mono">
+                          Ctrl+V
+                        </kbd>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-xs shrink-0">
+                        <span className="text-slate-500 dark:text-slate-400">Destino Ctrl+V:</span>
+                        <select
+                          value={targetPasteSlot}
+                          onChange={e => setTargetPasteSlot(e.target.value as AttachmentSlotKey)}
+                          className="px-2 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                        >
+                          {ATTACHMENT_SLOTS.map(s => (
+                            <option key={s.key} value={s.key}>
+                              {s.suffix}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
 
-            <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-700">
-              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">Resumo das Peças</label>
-              <input
-                type="text"
-                disabled={!canEdit}
-                value={formData.resumoPecas}
-                onChange={e => setFormData({ ...formData, resumoPecas: e.target.value })}
-                className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-                placeholder="Resumo gerado automaticamente ao marcar peças ou digite manualmente..."
-              />
-            </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    {ATTACHMENT_SLOTS.map(slotDef => {
+                      const existing = (formData.anexos || []).find(a => a.slot === slotDef.key);
+                      const isUploading = uploadingSlot === slotDef.key;
+                      const isDraggingHere = dragOverSlot === slotDef.key;
+
+                      return (
+                        <div
+                          key={slotDef.key}
+                          onDragOver={e => {
+                            if (!canEdit) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setDragOverSlot(slotDef.key);
+                          }}
+                          onDragLeave={e => {
+                            e.stopPropagation();
+                            setDragOverSlot(null);
+                          }}
+                          onDrop={e => canEdit && handleDropOnSlot(e, slotDef.key)}
+                          onClick={() => setTargetPasteSlot(slotDef.key)}
+                          className={`rounded-xl border p-2.5 flex flex-col justify-between gap-2 transition ${
+                            isDraggingHere
+                              ? 'bg-blue-50 dark:bg-blue-950/30 border-blue-500 ring-1 ring-blue-500'
+                              : existing
+                              ? 'bg-white dark:bg-slate-900 border-blue-300 dark:border-blue-800'
+                              : targetPasteSlot === slotDef.key
+                              ? 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-600'
+                              : 'bg-white/70 dark:bg-slate-900/60 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 truncate">
+                                {slotDef.label}
+                              </span>
+                              {canEdit && targetPasteSlot === slotDef.key && !existing && (
+                                <span className="text-[10px] font-mono bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 px-1.5 py-0.5 rounded">
+                                  Ctrl+V
+                                </span>
+                              )}
+                            </div>
+                            {existing ? (
+                              <>
+                                <SlotThumbnail
+                                  orderId={formData.id}
+                                  alternateOrderIds={(formData.integratedSources || []).map((s) => s.id).filter(Boolean)}
+                                  rg={formData.rg}
+                                  meta={existing}
+                                  onClick={() => onOpenAttachment(formData.id, existing)}
+                                />
+                                <p
+                                  className="text-[11px] font-medium text-blue-700 dark:text-blue-400 truncate"
+                                  title={existing.fileName}
+                                >
+                                  {existing.fileName}
+                                </p>
+                              </>
+                            ) : (
+                              <div className="h-24 rounded-lg border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center px-2 text-center">
+                                <p className="text-[11px] font-mono text-slate-400">
+                                  {isDraggingHere
+                                    ? 'Solte o arquivo aqui'
+                                    : `${formData.osOrcamento || 'OS'}_${slotDef.suffix}`}
+                                </p>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1 pt-1">
+                            {canEdit && (
+                              <>
+                                <label className="flex-1 min-w-[74px] text-center px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-medium cursor-pointer transition flex items-center justify-center gap-1">
+                                  <Upload className="w-3 h-3" />
+                                  <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Enviar'}</span>
+                                  <input
+                                    type="file"
+                                    accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg,.webp"
+                                    className="hidden"
+                                    onChange={e => {
+                                      const f = e.target.files?.[0];
+                                      handleAttachFile(slotDef.key, f);
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+
+                                <button
+                                  type="button"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    handlePasteButtonClick(slotDef.key);
+                                  }}
+                                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition"
+                                  title="Colar imagem copiada (Ctrl+V / Print)"
+                                >
+                                  <ClipboardPaste className="w-3.5 h-3.5" />
+                                </button>
+
+                                {onOpenFolderForSlot && (
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      onOpenFolderForSlot(slotDef.key, file => {
+                                        handleAttachFile(slotDef.key, file);
+                                      });
+                                    }}
+                                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-amber-600 dark:text-amber-400 transition"
+                                    title="Procurar na Pasta de Anexos / Pasta do PC"
+                                  >
+                                    <FolderOpen className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </>
+                            )}
+
+                            {existing && (
+                              <>
+                                {isImageAttachment(existing.fileName, existing.mimeType) && (
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      void handleCopyAttachmentImage(existing);
+                                    }}
+                                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition"
+                                    title="Copiar foto para colar em outros sites (Ctrl+V)"
+                                  >
+                                    <Copy className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                {canShareAttachments && (
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      void handleShareAttachment(existing);
+                                    }}
+                                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition"
+                                    title="Compartilhar arquivo"
+                                  >
+                                    <Share2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    onOpenAttachment(formData.id, existing);
+                                  }}
+                                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-blue-600 dark:text-blue-400 transition"
+                                  title="Visualizar"
+                                >
+                                  <Eye className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    handleDownloadAttachment(existing);
+                                  }}
+                                  className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-emerald-600 dark:text-emerald-400 transition"
+                                  title="Baixar Arquivo"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                </button>
+                                {canEdit && (
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      handleRemoveAttachment(slotDef.key);
+                                    }}
+                                    className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/30 text-red-600 dark:text-red-400 transition"
+                                    title="Remover Anexo"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {modalTab === 'historico' && (
+              <div className="space-y-4">
+                {(hasOrderBeenTouched(formData) || Boolean(formData.auditadoPor)) && (
+                  <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <div className="text-[11px] font-medium text-slate-500">Avaliação Técnica</div>
+                      <div className="font-semibold text-slate-800 dark:text-slate-100 mt-0.5">
+                        {hasOrderBeenTouched(formData)
+                          ? `${getOrderEvaluatorName(formData) || 'Técnico'}${formData.avaliadoEm || formData.lastTouchedAt ? ` · ${formData.avaliadoEm || formData.lastTouchedAt}` : ''}`
+                          : 'Ainda não avaliado por Técnico'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] font-medium text-slate-500">Última Auditoria</div>
+                      <div className="font-semibold text-slate-800 dark:text-slate-100 mt-0.5">
+                        {formData.auditadoPor
+                          ? `${formData.auditadoPor}${formData.auditadoEm ? ` · ${formData.auditadoEm}` : ''}`
+                          : 'Sem registro de auditoria'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                    <Clock className="w-3.5 h-3.5 text-slate-500" />
+                    <span>Linha do Tempo da OS ({(formData.historico || []).length})</span>
+                  </div>
+                  {(formData.historico || []).length === 0 ? (
+                    <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+                      Nenhuma movimentação registrada ainda nesta OS.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {(formData.historico || []).map((entry, idx) => (
+                        <div
+                          key={idx}
+                          className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-slate-800 dark:text-slate-100">{entry.action}</span>
+                            {entry.detail && (
+                              <span className="text-slate-500 dark:text-slate-400 ml-2">— {entry.detail}</span>
+                            )}
+                          </div>
+                          <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">{entry.at}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {(formData.integratedSources || []).length > 0 && (
+                  <section className="space-y-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-3.5">
+                    <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                      Registros de origem integrados ({formData.integratedSources?.length})
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Os dados originais continuam guardados. Anexos permanecem associados ao ID da OS de origem.
+                    </p>
+                    {formData.integratedSources?.map((source) => (
+                      <details key={source.id} className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-3">
+                        <summary className="cursor-pointer text-xs font-semibold">
+                          OS {source.osOrcamento || '-'} · RG {source.rg || '-'} · {source.cdd || '-'}
+                        </summary>
+                        <div className="mt-3 space-y-3">
+                          {(source.anexos || []).length > 0 && (
+                            <div className="flex flex-wrap gap-2">
+                              {source.anexos?.map((attachment) => (
+                                <button
+                                  key={`${source.id}-${attachment.slot}-${attachment.fileName}`}
+                                  type="button"
+                                  onClick={() => onOpenAttachment(source.id, attachment)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-blue-200 dark:border-blue-800 px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40"
+                                >
+                                  <Eye className="h-3 w-3" />
+                                  {attachment.fileName}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <details>
+                            <summary className="cursor-pointer text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                              Ver todos os campos e histórico originais
+                            </summary>
+                            <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-100 p-2 text-[10px] dark:bg-slate-800">
+                              {JSON.stringify(source, null, 2)}
+                            </pre>
+                          </details>
+                        </div>
+                      </details>
+                    ))}
+                  </section>
+                )}
+              </div>
+            )}
           </div>
 
-          <div>
-            <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 uppercase mb-1">
-              Peças / Detalhamento (Obs.)
-            </label>
-            <input
-              type="text"
-              disabled={!canEdit}
-              value={formData.pecasObservacao}
-              onChange={e => setFormData({ ...formData, pecasObservacao: e.target.value })}
-              className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:border-amber-500 disabled:opacity-70"
-              placeholder="Ex: 2 dobradiças, 1 gaxeta..."
-            />
-          </div>
-
-          {/* Refrigeration Technical Checklist & Final Temp */}
-          {features.refrigerationChecklistAndQr && (
-            <div className="border border-sky-200 dark:border-sky-900 rounded-2xl p-4 bg-sky-50/40 dark:bg-sky-950/20 space-y-3">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="flex items-center space-x-2 text-sky-900 dark:text-sky-300 font-bold text-xs uppercase">
-                  <Thermometer className="w-4 h-4 text-sky-600 dark:text-sky-400" />
-                  <span>Checklist Técnico de Refrigeração &amp; Teste Final</span>
-                </div>
-                <div className="flex items-center space-x-2">
-                  <label className="text-xs font-bold text-slate-600 dark:text-slate-300">Temp. Final:</label>
-                  <input
-                    type="text"
-                    disabled={!canEdit}
-                    value={formData.temperaturaFinal || ''}
-                    onChange={e => setFormData({ ...formData, temperaturaFinal: e.target.value })}
-                    placeholder="Ex: -5,2°C ou +2°C"
-                    className="w-36 bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-800 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-sky-500 disabled:opacity-70"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {(config.refrigerationChecklistItems || DEFAULT_REFRIGERATION_CHECKLIST).map((item, idx) => {
-                  const currentList = formData.checklistTecnico || [];
-                  const checked = currentList.includes(item);
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      disabled={!canEdit}
-                      onClick={() => {
-                        const next = checked
-                          ? currentList.filter(x => x !== item)
-                          : [...currentList, item];
-                        setFormData({ ...formData, checklistTecnico: next });
-                      }}
-                      className={`flex items-center justify-between p-2 rounded-xl text-left text-xs font-semibold border transition ${
-                        checked
-                          ? 'bg-sky-600 text-white border-sky-700 shadow-sm'
-                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-sky-300'
-                      }`}
-                    >
-                      <span className="pr-2">{item}</span>
-                      {checked && <Check className="w-4 h-4 shrink-0 text-white" />}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-          </>
-          )}
-
-          {/* Footer Buttons */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-4 border-t border-slate-100 dark:border-slate-800">
+          {/* Sticky Footer — Mesmo padrão do Estoque */}
+          <div className="shrink-0 px-3.5 py-3 sm:px-5 sm:py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
             <div>
               {canEdit && canConclude && !willMoveToCompleted && formData.osOrcamento.trim() && (
                 <button
                   type="button"
                   onClick={handleSaveAndConclude}
-                  className="w-full sm:w-auto px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-bold shadow transition flex items-center justify-center space-x-1.5"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-medium transition"
                 >
-                  <CheckCircle2 className="w-4 h-4" />
+                  <CheckCircle2 className="w-3.5 h-3.5" />
                   <span>Salvar e Concluir OS</span>
                 </button>
               )}
             </div>
-            <div className="flex items-center justify-end space-x-3">
+            <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2.5 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
               >
                 {canEdit ? 'Cancelar' : 'Fechar'}
               </button>
               {canEdit && (
                 <button
                   type="submit"
-                  className="px-6 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-sm font-bold shadow-md transition transform active:scale-95"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg transition"
+                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
                 >
-                  Salvar Ordem de Serviço
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Salvar Ficha Técnica</span>
                 </button>
               )}
             </div>

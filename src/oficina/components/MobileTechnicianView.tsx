@@ -1007,27 +1007,34 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       let updatedOrder: ServiceOrder = {
         ...formData,
         osOrcamento: isRestrictedTech ? originalOs : formData.osOrcamento,
-        tecnicoResponsavel: evaluatorName,
+        tecnicoResponsavel: evaluatorAllowed ? evaluatorName : formData.tecnicoResponsavel || '',
         pecasSelecionadas: normalizedParts,
         pecasQuantidades: normalizedQty,
         resumoPecas: formattedParts,
-        checklistPdfData: {
-          ...(formData.checklistPdfData || {}),
-          tecnicoAvaliador:
-            (formData.checklistPdfData?.tecnicoAvaliador || '').trim() || evaluatorName,
-        },
+        checklistPdfData: evaluatorAllowed
+          ? {
+              ...(formData.checklistPdfData || {}),
+              tecnicoAvaliador:
+                (formData.checklistPdfData?.tecnicoAvaliador || '').trim() || evaluatorName,
+            }
+          : formData.checklistPdfData,
         ...(evaluatorAllowed
           ? {
               avaliado: true,
               avaliadoPor: user.full_name,
               avaliadoEm: nowStamp,
-              avaliadoPorPerfil: user.role,
+              avaliadoPorPerfil: 'TECNICO',
               avaliadoResumo: touchSummary,
               lastTouchedBy: user.full_name,
               lastTouchedAt: nowStamp,
               lastTouchedSummary: touchSummary,
             }
-          : {}),
+          : {
+              auditadoPor: user.full_name,
+              auditadoEm: nowStamp,
+              auditadoPorPerfil: user.role,
+              auditadoResumo: touchSummary,
+            }),
       };
 
       if (forceConclude && !isRestrictedTech) {
@@ -1061,7 +1068,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       const historyEntry = {
         at: nowStamp,
-        action: forceConclude && !isRestrictedTech ? `Concluída por ${user.full_name}` : `Avaliada por ${user.full_name}`,
+        action:
+          forceConclude && !isRestrictedTech
+            ? `Concluída por ${user.full_name}`
+            : evaluatorAllowed
+            ? `Avaliada por ${user.full_name}`
+            : `Auditada por ${user.full_name}`,
         detail: `${touchSummary}${!isRestrictedTech && updatedOrder.situacaoAtual ? ` | Situação: ${updatedOrder.situacaoAtual}` : ''}`,
       };
 
@@ -1092,6 +1104,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           avaliadoEm: updatedOrder.avaliadoEm,
           avaliadoPorPerfil: updatedOrder.avaliadoPorPerfil,
           avaliadoResumo: updatedOrder.avaliadoResumo,
+          auditadoPor: updatedOrder.auditadoPor,
+          auditadoEm: updatedOrder.auditadoEm,
+          auditadoPorPerfil: updatedOrder.auditadoPorPerfil,
+          auditadoResumo: updatedOrder.auditadoResumo,
           concluidoManual: updatedOrder.concluidoManual,
           lastTouchedBy: updatedOrder.lastTouchedBy,
           lastTouchedAt: updatedOrder.lastTouchedAt,
@@ -1486,6 +1502,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       {(formData.avaliadoEm || formData.lastTouchedAt)
                         ? ` (${formData.avaliadoEm || formData.lastTouchedAt})`
                         : ''}
+                    </span>
+                  )}
+                  {formData.auditadoPor && (
+                    <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Auditado por {formData.auditadoPor}
+                      {formData.auditadoEm ? ` (${formData.auditadoEm})` : ''}
                     </span>
                   )}
                 </div>

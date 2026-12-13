@@ -1,6 +1,7 @@
 import atexit
 import base64
 import csv
+import hashlib
 import io
 import json
 import os
@@ -432,6 +433,7 @@ def list_equipments(
     logomarca: str = "TODOS",
     tagFilter: str = "TODOS",
     scrapOnly: str = "0",
+    includeCollectedExits: str = "0",
     pendingFiscalOnly: str = "0",
     nfRetornoFilter: str = "TODOS",
     sort: str = "rg",
@@ -447,13 +449,31 @@ def list_equipments(
     }
     sort_col = sort if sort in allowed_sort else "rg"
     direction = "DESC" if dir.lower() == "desc" else "ASC"
-    where = ["e.is_active = 1"]
+    return_eligible_sql = (
+        "(NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.status) LIKE '%descart%' "
+        "OR NORM_PT(e.status) LIKE '%retid%' OR NORM_PT(e.status) LIKE '%hub%' "
+        "OR NORM_PT(e.status) LIKE '%devolu%' OR NORM_PT(e.status) LIKE '%inserv%' "
+        "OR NORM_PT(e.status) LIKE '%baixa%' OR NORM_PT(e.condicao) LIKE '%sucat%' "
+        "OR NORM_PT(e.condicao) LIKE '%descart%' OR NORM_PT(e.condicao) LIKE '%retid%' "
+        "OR NORM_PT(e.condicao) LIKE '%hub%' OR NORM_PT(e.condicao) LIKE '%inserv%' "
+        "OR NORM_PT(e.tag_type) LIKE '%sucat%' OR NORM_PT(e.tag_type) LIKE '%retid%' "
+        "OR NORM_PT(e.tag_type) LIKE '%descart%' "
+        "OR EXISTS (SELECT 1 FROM fiscal_records fr_any WHERE fr_any.equipment_rg = e.rg AND fr_any.nf_type = 'RETORNO'))"
+    )
+    active_clause = (
+        "(e.is_active = 1 OR EXISTS (SELECT 1 FROM fiscal_records fr_col WHERE fr_col.equipment_rg = e.rg AND fr_col.nf_type = 'RETORNO' AND (fr_col.status = 'Recolhido' OR TRIM(COALESCE(fr_col.collected_date, '')) != '')))"
+        if includeCollectedExits in ("1", "true")
+        else "e.is_active = 1"
+    )
+    where = [active_clause]
     params: List[Any] = []
     if q.strip():
         from database import norm_pt_sql
         like = f"%{norm_pt_sql(q.strip())}%"
-        where.append("(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)")
-        params.extend([like] * 11)
+        where.append(
+            "(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ? OR EXISTS (SELECT 1 FROM fiscal_records fr_q WHERE fr_q.equipment_rg = e.rg AND fr_q.nf_type = 'RETORNO' AND (NORM_PT(fr_q.nf_number) LIKE ? OR NORM_PT(fr_q.notes) LIKE ?)))"
+        )
+        params.extend([like] * 13)
     if cdd and cdd != "TODOS":
         where.append("NORM_PT(e.cdd) = NORM_PT(?)")
         params.append(cdd)
@@ -478,20 +498,33 @@ def list_equipments(
             where.append("e.tag_type = ?")
             params.append(tagFilter)
     if scrapOnly in ("1", "true"):
-        where.append("(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')")
+        where.append(return_eligible_sql)
     if pendingFiscalOnly in ("1", "true"):
         where.append(
-            "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
+            "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Enviada MTF','Recolhido','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
         )
     nf_ret_norm = nfRetornoFilter.strip().upper()
-    if nf_ret_norm == "EMITIDA":
-        where.append(
-            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Emitida', 'Conferida', 'Documento anexado'))"
+    nf_filter_clause: Optional[str] = None
+    if nf_ret_norm in ("ENVIADA", "EMITIDA"):
+        nf_filter_clause = (
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado') "
+            "AND TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) = '')"
+        )
+    elif nf_ret_norm == "RECOLHIDO":
+        nf_filter_clause = (
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) = 'Recolhido' "
+            "OR TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) != '')"
+        )
+    elif nf_ret_norm == "QUALQUER_NF":
+        nf_filter_clause = (
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido'))"
         )
     elif nf_ret_norm == "PENDENTE":
-        where.append(
-            "(COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica'))"
+        nf_filter_clause = (
+            f"({return_eligible_sql} AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica'))"
         )
+    if nf_filter_clause:
+        where.append(nf_filter_clause)
 
     where_sql = " AND ".join(where)
     conn = get_connection()
@@ -503,6 +536,16 @@ def list_equipments(
           (SELECT COUNT(*) FROM attachments a WHERE a.equipment_rg = e.rg) as attachment_count,
           (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_status,
           (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_num,
+          (SELECT COALESCE(NULLIF(sent_date, ''), issue_date) FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_date,
+          (SELECT collected_date FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_date,
+          (SELECT collected_by FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_by,
+          (SELECT collected_notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_notes,
+          (SELECT notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_notes,
+          (SELECT access_key FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_access_key,
+          (SELECT CASE WHEN pdf_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_has_pdf,
+          (SELECT CASE WHEN xml_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_has_xml,
+          (SELECT pdf_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_pdf_id,
+          (SELECT xml_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_xml_id,
           (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_status,
           (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_num
         FROM equipments e WHERE {where_sql} ORDER BY e.{sort_col} {direction}, e.id ASC
@@ -529,12 +572,14 @@ def list_equipments(
     for equipment in rows:
         equipment["in_workshop"] = normalize_rg_for_lookup(equipment.get("rg")) in workshop_rgs
 
-    non_status_where = ["e.is_active = 1"]
+    non_status_where = [active_clause]
     non_status_params: List[Any] = []
     if q.strip():
         like = f"%{norm_pt_sql(q.strip())}%"
-        non_status_where.append("(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)")
-        non_status_params.extend([like] * 11)
+        non_status_where.append(
+            "(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ? OR EXISTS (SELECT 1 FROM fiscal_records fr_q WHERE fr_q.equipment_rg = e.rg AND fr_q.nf_type = 'RETORNO' AND (NORM_PT(fr_q.nf_number) LIKE ? OR NORM_PT(fr_q.notes) LIKE ?)))"
+        )
+        non_status_params.extend([like] * 13)
     if cdd and cdd != "TODOS":
         non_status_where.append("NORM_PT(e.cdd) = NORM_PT(?)")
         non_status_params.append(cdd)
@@ -556,19 +601,13 @@ def list_equipments(
             non_status_where.append("e.tag_type = ?")
             non_status_params.append(tagFilter)
     if scrapOnly in ("1", "true"):
-        non_status_where.append("(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')")
+        non_status_where.append(return_eligible_sql)
     if pendingFiscalOnly in ("1", "true"):
         non_status_where.append(
-            "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
+            "(NOT EXISTS (SELECT 1 FROM fiscal_records f1 WHERE f1.equipment_rg = e.rg AND f1.nf_type='RETORNO' AND f1.status IN ('Conferida','Documento anexado','Emitida','Enviada MTF','Recolhido','Não se aplica')) OR NOT EXISTS (SELECT 1 FROM fiscal_records f2 WHERE f2.equipment_rg = e.rg AND f2.nf_type='ARMAZENAGEM' AND f2.status IN ('Conferida','Documento anexado','Emitida','Não se aplica')))"
         )
-    if nf_ret_norm == "EMITIDA":
-        non_status_where.append(
-            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Emitida', 'Conferida', 'Documento anexado'))"
-        )
-    elif nf_ret_norm == "PENDENTE":
-        non_status_where.append(
-            "(COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica'))"
-        )
+    if nf_filter_clause:
+        non_status_where.append(nf_filter_clause)
 
     non_status_sql = " AND ".join(non_status_where)
     status_counts = [dict(r) for r in conn.execute(f"SELECT e.status, COUNT(*) as count FROM equipments e WHERE {non_status_sql} GROUP BY e.status ORDER BY count DESC", non_status_params).fetchall()]
@@ -974,6 +1013,668 @@ async def delete_attachment(att_id: int, user: Dict[str, Any] = Depends(require_
     return {"ok": True}
 
 
+# ============================================================
+# EQUIPAMENTOS SEGREGADOS (Isolados das contagens do estoque)
+# ============================================================
+SEGREGATED_EDITABLE_FIELDS = (
+    "rg", "cdd", "logomarca", "modelo", "etiqueta", "status", "condicao",
+    "sta", "data_estoque", "hu", "contrato", "nf", "os", "descricao",
+    "endereco", "rua", "data_fabricacao", "patrimonio", "voltagem",
+    "legenda", "cliente_nacional", "canal", "conectividade",
+    "segregation_reason", "investigation_status",
+    "tag_type", "tag_comment", "tag_highlight",
+)
+
+SEGREGATED_ALLOWED_EXT = {
+    ".jpg", ".jpeg", ".png", ".webp", ".pdf", ".xml",
+    ".csv", ".xlsx", ".xls", ".doc", ".docx", ".txt",
+}
+
+
+def _safe_subpath(root_dir: Path, rel_path: str) -> Path:
+    root_resolved = root_dir.resolve()
+    target = (root_resolved / rel_path).resolve()
+    if target != root_resolved and not str(target).startswith(str(root_resolved) + os.sep):
+        raise HTTPException(status_code=400, detail="Caminho de arquivo inválido.")
+    return target
+
+
+@app.get("/api/segregated")
+def list_segregated(
+    q: str = "",
+    cdd: str = "",
+    investigationStatus: str = "",
+    tagFilter: str = "",
+    logomarca: str = "",
+    _user: Dict[str, Any] = Depends(require_perm("view_stock")),
+):
+    conn = get_connection()
+    where = ["1 = 1"]
+    params: List[Any] = []
+
+    if q.strip():
+        like = f"%{norm_pt_sql(q)}%"
+        where.append(
+            "("
+            "NORM_PT(s.rg) LIKE ? OR NORM_PT(s.etiqueta) LIKE ? OR NORM_PT(s.cdd) LIKE ? OR "
+            "NORM_PT(s.logomarca) LIKE ? OR NORM_PT(s.modelo) LIKE ? OR NORM_PT(s.patrimonio) LIKE ? OR "
+            "NORM_PT(s.rua) LIKE ? OR NORM_PT(s.segregation_reason) LIKE ? OR NORM_PT(s.tag_comment) LIKE ? OR "
+            "NORM_PT(s.nf) LIKE ? OR NORM_PT(s.os) LIKE ?"
+            ")"
+        )
+        params.extend([like] * 11)
+    if cdd and cdd != "TODOS":
+        where.append("s.cdd = ?")
+        params.append(cdd)
+    if investigationStatus and investigationStatus != "TODOS":
+        where.append("s.investigation_status = ?")
+        params.append(investigationStatus)
+    if logomarca and logomarca != "TODOS":
+        where.append("s.logomarca = ?")
+        params.append(logomarca)
+    if tagFilter and tagFilter != "TODOS":
+        if tagFilter == "MARCADOS":
+            where.append("TRIM(COALESCE(s.tag_type, '')) != ''")
+        elif tagFilter == "SEM_MARCACAO":
+            where.append("TRIM(COALESCE(s.tag_type, '')) = ''")
+        else:
+            where.append("s.tag_type = ?")
+            params.append(tagFilter)
+
+    items = [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT s.*,
+              (SELECT COUNT(*) FROM segregated_attachments a WHERE a.segregated_id = s.id) AS attachments_count,
+              (SELECT COUNT(*) FROM segregated_observations o WHERE o.segregated_id = s.id) AS observations_count
+            FROM segregated_equipments s
+            WHERE {' AND '.join(where)}
+            ORDER BY s.updated_at DESC, s.id DESC
+            """,
+            params,
+        ).fetchall()
+    ]
+
+    all_stats = conn.execute("SELECT investigation_status, cdd FROM segregated_equipments").fetchall()
+    conn.close()
+
+    em_analise = aguardando = regularizados = descarte = 0
+    cdd_map: Dict[str, int] = {}
+    for row in all_stats:
+        st = norm_pt_sql(row["investigation_status"])
+        if "regulariz" in st:
+            regularizados += 1
+        elif "aguard" in st:
+            aguardando += 1
+        elif "descart" in st or "baixa" in st:
+            descarte += 1
+        else:
+            em_analise += 1
+        if row["cdd"]:
+            cdd_map[row["cdd"]] = cdd_map.get(row["cdd"], 0) + 1
+
+    return {
+        "items": items,
+        "total": len(items),
+        "summary": {
+            "total": len(all_stats),
+            "emAnalise": em_analise,
+            "aguardando": aguardando,
+            "regularizados": regularizados,
+            "descarte": descarte,
+            "cddCounts": [
+                {"cdd": k, "count": v}
+                for k, v in sorted(cdd_map.items(), key=lambda kv: kv[1], reverse=True)
+            ],
+        },
+    }
+
+
+@app.post("/api/segregated", status_code=201)
+async def create_segregated(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["create_stock", "edit_stock"])),
+):
+    rg = str(payload.get("rg") or "").strip()
+    if not rg:
+        raise HTTPException(status_code=400, detail="Informe o RG (ou código identificador) do equipamento segregado.")
+    now = datetime.now(timezone.utc).isoformat()
+    today_br = datetime.now().strftime("%d/%m/%Y")
+    conn = get_connection()
+    duplicate = conn.execute(
+        """
+        SELECT id, investigation_status FROM segregated_equipments
+        WHERE LOWER(TRIM(rg)) = LOWER(?) AND COALESCE(investigation_status, '') != 'Regularizado'
+        LIMIT 1
+        """,
+        (rg,),
+    ).fetchone()
+    if duplicate:
+        st = duplicate["investigation_status"] or "Em análise"
+        conn.close()
+        raise HTTPException(
+            status_code=409,
+            detail=f"O RG {rg} já está cadastrado em Equipamentos Segregados ({st}). Abra a ficha existente em vez de duplicar.",
+        )
+    cur = conn.execute(
+        """
+        INSERT INTO segregated_equipments (
+          rg, cdd, logomarca, modelo, etiqueta, status, condicao, sta, data_estoque,
+          hu, contrato, nf, os, descricao, endereco, rua, data_fabricacao, patrimonio,
+          voltagem, legenda, cliente_nacional, canal, conectividade,
+          segregation_reason, investigation_status, tag_type, tag_comment, tag_highlight,
+          created_at, updated_at, created_by, updated_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            rg,
+            str(payload.get("cdd") or ""),
+            str(payload.get("logomarca") or ""),
+            str(payload.get("modelo") or ""),
+            str(payload.get("etiqueta") or ""),
+            str(payload.get("status") or ""),
+            str(payload.get("condicao") or ""),
+            str(payload.get("sta") or ""),
+            str(payload.get("data_estoque") or today_br),
+            str(payload.get("hu") or ""),
+            str(payload.get("contrato") or ""),
+            str(payload.get("nf") or ""),
+            str(payload.get("os") or ""),
+            str(payload.get("descricao") or ""),
+            str(payload.get("endereco") or ""),
+            str(payload.get("rua") or ""),
+            str(payload.get("data_fabricacao") or ""),
+            str(payload.get("patrimonio") or ""),
+            str(payload.get("voltagem") or ""),
+            str(payload.get("legenda") or ""),
+            str(payload.get("cliente_nacional") or "Não"),
+            str(payload.get("canal") or "Off"),
+            str(payload.get("conectividade") or "Não"),
+            str(payload.get("segregation_reason") or "Não localizado no estoque padrão"),
+            str(payload.get("investigation_status") or "Em análise"),
+            str(payload.get("tag_type") or ""),
+            str(payload.get("tag_comment") or ""),
+            1 if payload.get("tag_highlight") else 0,
+            now,
+            now,
+            user["full_name"],
+            user["full_name"],
+        ),
+    )
+    created_id = cur.lastrowid
+    item = dict(conn.execute("SELECT * FROM segregated_equipments WHERE id = ?", (created_id,)).fetchone())
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("segregated", "create", str(created_id), user["full_name"])
+    return {"item": item}
+
+
+@app.get("/api/segregated/{seg_id}")
+def get_segregated_detail(seg_id: int, _user: Dict[str, Any] = Depends(require_perm("view_stock"))):
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM segregated_equipments WHERE id = ?", (seg_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Equipamento segregado não encontrado.")
+    item = dict(row)
+    observations = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM segregated_observations WHERE segregated_id = ? ORDER BY created_at DESC, id DESC",
+            (seg_id,),
+        ).fetchall()
+    ]
+    attachments = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM segregated_attachments WHERE segregated_id = ? ORDER BY created_at DESC, id DESC",
+            (seg_id,),
+        ).fetchall()
+    ]
+    rg_str = str(item.get("rg") or "").strip()
+    stock_row = (
+        conn.execute(
+            "SELECT rg, is_active, cdd, status, condicao, updated_at FROM equipments WHERE rg = ? LIMIT 1",
+            (rg_str,),
+        ).fetchone()
+        if rg_str
+        else None
+    )
+    last_exit = (
+        conn.execute(
+            "SELECT exit_date, reason FROM exit_history WHERE equipment_rg = ? ORDER BY id DESC LIMIT 1",
+            (rg_str,),
+        ).fetchone()
+        if rg_str
+        else None
+    )
+    conn.close()
+
+    if stock_row:
+        stock_match: Dict[str, Any] = {
+            "exists": True,
+            "is_active": int(stock_row["is_active"] or 0),
+            "cdd": str(stock_row["cdd"] or ""),
+            "status": str(stock_row["status"] or ""),
+            "condicao": str(stock_row["condicao"] or ""),
+            "updated_at": str(stock_row["updated_at"] or ""),
+            "last_exit_date": last_exit["exit_date"] if last_exit else None,
+            "last_exit_reason": last_exit["reason"] if last_exit else None,
+        }
+    else:
+        stock_match = {
+            "exists": False,
+            "last_exit_date": last_exit["exit_date"] if last_exit else None,
+            "last_exit_reason": last_exit["reason"] if last_exit else None,
+        }
+
+    return {
+        "item": item,
+        "observations": observations,
+        "attachments": attachments,
+        "stockMatch": stock_match,
+    }
+
+
+@app.put("/api/segregated/{seg_id}")
+async def update_segregated(
+    seg_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "create_stock"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM segregated_equipments WHERE id = ?", (seg_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Equipamento segregado não encontrado.")
+
+    if "rg" in payload:
+        next_rg = str(payload.get("rg") or "").strip()
+        next_status = (
+            str(payload.get("investigation_status") or "").strip()
+            if "investigation_status" in payload
+            else str(existing["investigation_status"] or "")
+        )
+        if next_rg and next_status != "Regularizado":
+            dup = conn.execute(
+                """
+                SELECT id, investigation_status FROM segregated_equipments
+                WHERE id != ? AND LOWER(TRIM(rg)) = LOWER(?) AND COALESCE(investigation_status, '') != 'Regularizado'
+                LIMIT 1
+                """,
+                (seg_id, next_rg),
+            ).fetchone()
+            if dup:
+                st = dup["investigation_status"] or "Em análise"
+                conn.close()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Já existe outro registro em Equipamentos Segregados com o RG {next_rg} ({st}).",
+                )
+
+    sets = []
+    params: List[Any] = []
+    for field in SEGREGATED_EDITABLE_FIELDS:
+        if field in payload:
+            sets.append(f"{field} = ?")
+            if field == "tag_highlight":
+                params.append(1 if payload[field] else 0)
+            else:
+                params.append(str(payload[field] if payload[field] is not None else "").strip())
+
+    if sets:
+        now = datetime.now(timezone.utc).isoformat()
+        sets.extend(["updated_at = ?", "updated_by = ?"])
+        params.extend([now, user["full_name"], seg_id])
+        conn.execute(f"UPDATE segregated_equipments SET {', '.join(sets)} WHERE id = ?", params)
+        conn.commit()
+
+    updated = dict(conn.execute("SELECT * FROM segregated_equipments WHERE id = ?", (seg_id,)).fetchone())
+    conn.close()
+    await ws_manager.broadcast("segregated", "update", str(seg_id), user["full_name"])
+    return {"item": updated}
+
+
+@app.post("/api/segregated/batch-tag")
+async def batch_tag_segregated(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "batch_edit"])),
+):
+    ids = [int(x) for x in (payload.get("ids") or []) if str(x).isdigit() and int(x) > 0]
+    if not ids:
+        raise HTTPException(status_code=400, detail="Selecione ao menos um equipamento segregado.")
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    for sid in ids:
+        conn.execute(
+            "UPDATE segregated_equipments SET tag_type = ?, tag_comment = ?, tag_highlight = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+            (
+                str(payload.get("tag_type") or ""),
+                str(payload.get("tag_comment") or ""),
+                1 if payload.get("tag_highlight") else 0,
+                now,
+                user["full_name"],
+                sid,
+            ),
+        )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("segregated", "batch_tag", str(len(ids)), user["full_name"])
+    return {"ok": True, "count": len(ids)}
+
+
+@app.delete("/api/segregated/{seg_id}")
+async def delete_segregated(
+    seg_id: int,
+    user: Dict[str, Any] = Depends(require_any_perm(["delete_stock", "edit_stock"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT rg FROM segregated_equipments WHERE id = ?", (seg_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Equipamento segregado não encontrado.")
+
+    atts = conn.execute("SELECT rel_path FROM segregated_attachments WHERE segregated_id = ?", (seg_id,)).fetchall()
+    root_dir = Path(get_tec_paths()["root"])
+    for att in atts:
+        try:
+            p = _safe_subpath(root_dir, att["rel_path"])
+            if p.exists():
+                p.unlink()
+        except Exception:
+            pass
+
+    conn.execute("DELETE FROM segregated_equipments WHERE id = ?", (seg_id,))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("segregated", "delete", str(seg_id), user["full_name"])
+    return {"ok": True}
+
+
+@app.post("/api/segregated/{seg_id}/observations", status_code=201)
+async def add_segregated_observation(
+    seg_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "create_stock", "view_stock"])),
+):
+    content = str(payload.get("content") or "").strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="Informe o texto da observação.")
+    conn = get_connection()
+    exists = conn.execute("SELECT id FROM segregated_equipments WHERE id = ?", (seg_id,)).fetchone()
+    if not exists:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Equipamento segregado não encontrado.")
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        "INSERT INTO segregated_observations (segregated_id, content, author_id, author_name, created_at) VALUES (?, ?, ?, ?, ?)",
+        (seg_id, content, user["id"], user["full_name"], now),
+    )
+    conn.execute("UPDATE segregated_equipments SET updated_at = ?, updated_by = ? WHERE id = ?", (now, user["full_name"], seg_id))
+    conn.commit()
+    obs_id = cur.lastrowid
+    conn.close()
+    await ws_manager.broadcast("segregated", "observation", str(seg_id), user["full_name"])
+    return {
+        "observation": {
+            "id": obs_id,
+            "segregated_id": seg_id,
+            "content": content,
+            "author_id": user["id"],
+            "author_name": user["full_name"],
+            "created_at": now,
+        }
+    }
+
+
+@app.delete("/api/segregated/observations/{obs_id}")
+async def delete_segregated_observation(
+    obs_id: int,
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "delete_stock"])),
+):
+    conn = get_connection()
+    conn.execute("DELETE FROM segregated_observations WHERE id = ?", (obs_id,))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("segregated", "observation_delete", str(obs_id), user["full_name"])
+    return {"ok": True}
+
+
+@app.post("/api/segregated/{seg_id}/attachments", status_code=201)
+async def upload_segregated_attachments(
+    seg_id: int,
+    category: str = Form("DOCUMENTO"),
+    files: List[UploadFile] = File(...),
+    user: Dict[str, Any] = Depends(require_any_perm(["manage_attachments", "edit_stock", "create_stock"])),
+):
+    conn = get_connection()
+    exists = conn.execute("SELECT id FROM segregated_equipments WHERE id = ?", (seg_id,)).fetchone()
+    if not exists:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Equipamento segregado não encontrado.")
+
+    paths = ensure_tec_directories()
+    now = datetime.now(timezone.utc).isoformat()
+    cat_upper = category.upper()
+    saved = []
+
+    for f in files:
+        orig_name = Path(f.filename or "arquivo").name
+        ext = Path(orig_name).suffix.lower()
+        if ext not in SEGREGATED_ALLOWED_EXT:
+            conn.close()
+            raise HTTPException(
+                status_code=400,
+                detail=f"Extensão não permitida ({orig_name}). Aceitos: JPG, PNG, WEBP, PDF, XML, XLSX, CSV, DOCX, TXT.",
+            )
+        data = await f.read()
+        is_photo = cat_upper == "FOTO" or ext in (".jpg", ".jpeg", ".png", ".webp")
+        base_folder = Path(paths["fotografias"] if is_photo else paths["documentos"])
+        prefix = "fotografias" if is_photo else "documentos"
+        sub_folder = f"segregado_{seg_id}"
+        target_dir = _safe_subpath(base_folder, sub_folder)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        safe_base = "".join(c if c.isalnum() or c in "._-" else "_" for c in orig_name)
+        stored_name = f"{int(datetime.now().timestamp() * 1000)}_{safe_base}"
+        abs_target = _safe_subpath(target_dir, stored_name)
+        abs_target.write_bytes(data)
+
+        rel_path = f"{prefix}/{sub_folder}/{stored_name}"
+        cur = conn.execute(
+            """
+            INSERT INTO segregated_attachments (
+              segregated_id, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (seg_id, cat_upper, orig_name, stored_name, rel_path, f.content_type or "application/octet-stream", len(data), user["full_name"], now),
+        )
+        saved.append({
+            "id": cur.lastrowid,
+            "segregated_id": seg_id,
+            "category": cat_upper,
+            "original_name": orig_name,
+            "stored_name": stored_name,
+            "rel_path": rel_path,
+            "mime_type": f.content_type or "application/octet-stream",
+            "size_bytes": len(data),
+            "uploaded_by": user["full_name"],
+            "created_at": now,
+        })
+
+    conn.execute("UPDATE segregated_equipments SET updated_at = ?, updated_by = ? WHERE id = ?", (now, user["full_name"], seg_id))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("segregated", "attachment_upload", str(seg_id), user["full_name"])
+    return {"attachments": saved}
+
+
+@app.get("/api/segregated/attachments/{att_id}/file")
+def get_segregated_attachment_file(
+    att_id: int,
+    download: str = "0",
+    _user: Dict[str, Any] = Depends(get_current_user),
+):
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM segregated_attachments WHERE id = ?", (att_id,)).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
+    abs_path = _safe_subpath(Path(get_tec_paths()["root"]), row["rel_path"])
+    if not abs_path.exists():
+        raise HTTPException(status_code=404, detail="Arquivo físico ausente.")
+    disp = "attachment" if download == "1" else "inline"
+    safe_header_name = urllib.parse.quote(row["original_name"])
+    return FileResponse(
+        str(abs_path),
+        media_type=row["mime_type"] or "application/octet-stream",
+        headers={"Content-Disposition": f'{disp}; filename="{safe_header_name}"'},
+    )
+
+
+@app.delete("/api/segregated/attachments/{att_id}")
+async def delete_segregated_attachment(
+    att_id: int,
+    user: Dict[str, Any] = Depends(require_any_perm(["manage_attachments", "edit_stock", "delete_stock"])),
+):
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM segregated_attachments WHERE id = ?", (att_id,)).fetchone()
+    if row:
+        try:
+            p = _safe_subpath(Path(get_tec_paths()["root"]), row["rel_path"])
+            if p.exists():
+                p.unlink()
+        except Exception:
+            pass
+        conn.execute("DELETE FROM segregated_attachments WHERE id = ?", (att_id,))
+        conn.commit()
+    conn.close()
+    await ws_manager.broadcast("segregated", "attachment_delete", str(att_id), user["full_name"])
+    return {"ok": True}
+
+
+@app.post("/api/segregated/{seg_id}/promote")
+async def promote_segregated_to_stock(
+    seg_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["create_stock", "edit_stock"])),
+):
+    remove_from_seg = bool(payload.get("removeFromSegregated"))
+    conn = get_connection()
+    seg = conn.execute("SELECT * FROM segregated_equipments WHERE id = ?", (seg_id,)).fetchone()
+    if not seg:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Equipamento segregado não encontrado.")
+
+    rg = str(seg["rg"] or "").strip()
+    if not rg:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe um RG válido antes de mover para o Estoque Padrão.")
+
+    existing_eq = conn.execute("SELECT id, is_active FROM equipments WHERE rg = ?", (rg,)).fetchone()
+    if existing_eq and int(existing_eq["is_active"] or 0) == 1:
+        conn.close()
+        raise HTTPException(
+            status_code=409,
+            detail=f"O RG {rg} já está ativo no Estoque Padrão. Atualize no Estoque Padrão ou marque como Regularizado.",
+        )
+
+    now = datetime.now(timezone.utc).isoformat()
+    today_br = datetime.now().strftime("%d/%m/%Y")
+    if existing_eq:
+        conn.execute(
+            """
+            UPDATE equipments SET
+              cdd=?, logomarca=?, modelo=?, etiqueta=?, status=?, condicao=?,
+              sta=?, data_estoque=?, hu=?, contrato=?, nf=?, os=?,
+              descricao=?, endereco=?, rua=?, data_fabricacao=?, patrimonio=?,
+              voltagem=?, legenda=?, cliente_nacional=?, canal=?, conectividade=?,
+              tag_type=?, tag_comment=?, tag_highlight=?,
+              is_active=1, updated_at=?, updated_by=?
+            WHERE rg=?
+            """,
+            (
+                seg["cdd"], seg["logomarca"], seg["modelo"], seg["etiqueta"],
+                seg["status"] or "Disponível", seg["condicao"],
+                seg["sta"], seg["data_estoque"] or today_br, seg["hu"], seg["contrato"],
+                seg["nf"], seg["os"], seg["descricao"], seg["endereco"], seg["rua"],
+                seg["data_fabricacao"], seg["patrimonio"], seg["voltagem"], seg["legenda"],
+                seg["cliente_nacional"] or "Não", seg["canal"] or "Off", seg["conectividade"] or "Não",
+                seg["tag_type"], seg["tag_comment"], int(seg["tag_highlight"] or 0),
+                now, user["full_name"], rg,
+            ),
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO equipments (
+              rg, cdd, logomarca, modelo, etiqueta, status, condicao, sta, data_estoque,
+              hu, contrato, nf, os, descricao, endereco, rua, data_fabricacao, patrimonio,
+              voltagem, legenda, cliente_nacional, canal, conectividade,
+              tag_type, tag_comment, tag_highlight,
+              is_active, created_at, updated_at, updated_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            """,
+            (
+                rg, seg["cdd"], seg["logomarca"], seg["modelo"], seg["etiqueta"],
+                seg["status"] or "Disponível", seg["condicao"], seg["sta"], seg["data_estoque"] or today_br,
+                seg["hu"], seg["contrato"], seg["nf"], seg["os"], seg["descricao"], seg["endereco"], seg["rua"],
+                seg["data_fabricacao"], seg["patrimonio"], seg["voltagem"], seg["legenda"],
+                seg["cliente_nacional"] or "Não", seg["canal"] or "Off", seg["conectividade"] or "Não",
+                seg["tag_type"], seg["tag_comment"], int(seg["tag_highlight"] or 0),
+                now, now, user["full_name"],
+            ),
+        )
+
+    for obs in conn.execute("SELECT content, author_id, author_name, created_at FROM segregated_observations WHERE segregated_id = ?", (seg_id,)).fetchall():
+        conn.execute(
+            "INSERT INTO observations (equipment_rg, content, author_id, author_name, created_at) VALUES (?, ?, ?, ?, ?)",
+            (rg, f"[Segregado] {obs['content']}", obs["author_id"], obs["author_name"], obs["created_at"]),
+        )
+
+    paths = ensure_tec_directories()
+    root_dir = Path(paths["root"])
+    safe_rg = "".join(c if c.isalnum() or c in "-_" else "_" for c in rg)
+    for att in conn.execute("SELECT * FROM segregated_attachments WHERE segregated_id = ?", (seg_id,)).fetchall():
+        try:
+            src_abs = _safe_subpath(root_dir, att["rel_path"])
+            if not src_abs.exists():
+                continue
+            is_photo = str(att["rel_path"]).startswith("fotografias/")
+            dest_base = Path(paths["fotografias"] if is_photo else paths["documentos"])
+            prefix = "fotografias" if is_photo else "documentos"
+            dest_dir = _safe_subpath(dest_base, safe_rg)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_stored = f"{int(datetime.now().timestamp() * 1000)}_{att['stored_name']}"
+            dest_abs = _safe_subpath(dest_dir, dest_stored)
+            shutil.copy2(str(src_abs), str(dest_abs))
+            conn.execute(
+                "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (rg, att["category"], att["original_name"], dest_stored, f"{prefix}/{safe_rg}/{dest_stored}", att["mime_type"], att["size_bytes"], att["uploaded_by"], att["created_at"]),
+            )
+        except Exception:
+            pass
+
+    conn.execute(
+        "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'SEGREGADO_REGULARIZADO', ?, ?, ?, ?, ?)",
+        (rg, f"Regularizado a partir de Equipamentos Segregados ({seg['segregation_reason'] or 'Apuração concluída'})", json.dumps({"segregated_id": seg_id}), user["id"], user["full_name"], now),
+    )
+
+    if remove_from_seg:
+        conn.execute("DELETE FROM segregated_equipments WHERE id = ?", (seg_id,))
+    else:
+        conn.execute(
+            "UPDATE segregated_equipments SET investigation_status = 'Regularizado', promoted_to_stock = 1, promoted_at = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+            (now, now, user["full_name"], seg_id),
+        )
+
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("segregated", "promote", rg, user["full_name"])
+    await ws_manager.broadcast("equipments", "create", rg, user["full_name"])
+    return {"ok": True, "rg": rg}
+
+
 @app.post("/api/equipments/{rg:path}/fiscal", status_code=201)
 async def add_fiscal(rg: str, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("manage_fiscal"))):
     decoded = urllib.parse.unquote(rg)
@@ -1090,60 +1791,392 @@ async def quick_nf_retorno(
     if not rg_list:
         raise HTTPException(status_code=400, detail="Nenhum equipamento informado.")
 
-    marked = payload.get("marked") is not False
+    raw_stage = str(payload.get("stage") or "").strip().upper()
+    if raw_stage in ("PENDENTE", "ENVIADA_MTF", "RECOLHIDO"):
+        resolved_stage = raw_stage
+    else:
+        resolved_stage = "PENDENTE" if payload.get("marked") is False else "ENVIADA_MTF"
+
     nf_number = str(payload.get("nf_number") or "").strip()
+    access_key = re.sub(r"\D+", "", str(payload.get("access_key") or ""))[:44]
     issue_date = str(payload.get("issue_date") or "").strip()
+    sent_date = str(payload.get("sent_date") or "").strip()
+    collected_date = str(payload.get("collected_date") or "").strip()
+    collected_by = str(payload.get("collected_by") or "").strip()
+    collected_notes = str(payload.get("collected_notes") or "").strip()
     notes = str(payload.get("notes") or "").strip()
+    record_exit = bool(payload.get("record_exit"))
     now = datetime.now(timezone.utc).isoformat()
+    today_iso = now[:10]
     conn = get_connection()
 
     for rg in rg_list:
         existing = conn.execute(
-            "SELECT id, nf_number, issue_date, notes FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
+            "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, notes FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
             (rg,),
         ).fetchone()
-        if marked:
+        if resolved_stage == "ENVIADA_MTF":
             final_num = nf_number or str((existing["nf_number"] if existing else "") or "").strip()
-            final_date = issue_date or str((existing["issue_date"] if existing else "") or "").strip() or now[:10]
+            final_access_key = access_key or str((existing["access_key"] if existing else "") or "").strip()
+            final_sent = sent_date or issue_date or str((existing["sent_date"] if existing else "") or (existing["issue_date"] if existing else "") or "").strip() or today_iso
+            final_issue = issue_date or str((existing["issue_date"] if existing else "") or "").strip() or final_sent
             final_notes = notes or str((existing["notes"] if existing else "") or "").strip()
             if existing:
                 conn.execute(
-                    "UPDATE fiscal_records SET status = ?, nf_number = ?, issue_date = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
-                    ("Emitida", final_num, final_date, final_notes, user["full_name"], now, existing["id"]),
+                    "UPDATE fiscal_records SET status = ?, nf_number = ?, access_key = ?, issue_date = ?, sent_date = ?, collected_date = '', collected_by = '', collected_notes = '', notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Enviada MTF", final_num, final_access_key, final_issue, final_sent, final_notes, user["full_name"], now, existing["id"]),
                 )
             else:
                 conn.execute(
-                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, '', ?, 'Emitida', ?, NULL, NULL, ?, ?, ?)",
-                    (rg, final_num, final_date, final_notes, user["full_name"], now, now),
+                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, ?, ?, ?, '', '', '', 'Enviada MTF', ?, NULL, NULL, ?, ?, ?)",
+                    (rg, final_num, final_access_key, final_issue, final_sent, final_notes, user["full_name"], now, now),
                 )
             conn.execute(
                 "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
-                (rg, f"Nota de Retorno marcada como Emitida{f' (NF {final_num})' if final_num else ''}", json.dumps({"marked": True, "nf_number": final_num, "issue_date": final_date}), user["id"], user["full_name"], now),
+                (rg, f"NF de Retorno enviada p/ Metalfrio em {final_sent}{f' (NF {final_num})' if final_num else ''}", json.dumps({"stage": "ENVIADA_MTF", "nf_number": final_num, "access_key": final_access_key, "sent_date": final_sent}), user["id"], user["full_name"], now),
             )
+        elif resolved_stage == "RECOLHIDO":
+            final_num = nf_number or str((existing["nf_number"] if existing else "") or "").strip()
+            final_access_key = access_key or str((existing["access_key"] if existing else "") or "").strip()
+            final_sent = sent_date or issue_date or str((existing["sent_date"] if existing else "") or (existing["issue_date"] if existing else "") or "").strip() or today_iso
+            final_issue = issue_date or str((existing["issue_date"] if existing else "") or "").strip() or final_sent
+            final_col = collected_date or str((existing["collected_date"] if existing else "") or "").strip() or today_iso
+            final_col_by = collected_by or str((existing["collected_by"] if existing else "") or "").strip() or user["full_name"]
+            final_col_notes = collected_notes or notes or str((existing["collected_notes"] if existing else "") or "").strip()
+            final_notes = str((existing["notes"] if existing else "") or "").strip() or notes
+            if existing:
+                conn.execute(
+                    "UPDATE fiscal_records SET status = ?, nf_number = ?, access_key = ?, issue_date = ?, sent_date = ?, collected_date = ?, collected_by = ?, collected_notes = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Recolhido", final_num, final_access_key, final_issue, final_sent, final_col, final_col_by, final_col_notes, final_notes, user["full_name"], now, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, ?, ?, ?, ?, ?, ?, 'Recolhido', ?, NULL, NULL, ?, ?, ?)",
+                    (rg, final_num, final_access_key, final_issue, final_sent, final_col, final_col_by, final_col_notes, final_notes, user["full_name"], now, now),
+                )
+            conn.execute(
+                "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
+                (rg, f"Equipamento marcado como Recolhido pela Metalfrio em {final_col}{f' (NF {final_num})' if final_num else ''}", json.dumps({"stage": "RECOLHIDO", "nf_number": final_num, "access_key": final_access_key, "collected_date": final_col, "collected_by": final_col_by, "record_exit": record_exit}), user["id"], user["full_name"], now),
+            )
+            if record_exit:
+                eq_row = conn.execute("SELECT is_active, cdd, logomarca, modelo FROM equipments WHERE rg = ?", (rg,)).fetchone()
+                if eq_row and eq_row["is_active"] == 1:
+                    conn.execute("UPDATE equipments SET is_active = 0, updated_at = ?, updated_by = ? WHERE rg = ?", (now, user["full_name"], rg))
+                    conn.execute(
+                        "INSERT INTO exit_history (equipment_rg, cdd, logomarca, modelo, exit_date, responsible, reason, observations, recorded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (rg, eq_row["cdd"] or "", eq_row["logomarca"] or "", eq_row["modelo"] or "", final_col, final_col_by, f"Recolhido Metalfrio{f' (NF Retorno {final_num})' if final_num else ''}", final_col_notes or final_notes, user["full_name"], now),
+                    )
         else:
             if existing:
                 conn.execute(
-                    "UPDATE fiscal_records SET status = ?, nf_number = ?, issue_date = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
-                    ("Pendente", str(existing["nf_number"] or ""), str(existing["issue_date"] or ""), notes or str(existing["notes"] or ""), user["full_name"], now, existing["id"]),
+                    "UPDATE fiscal_records SET status = ?, nf_number = ?, access_key = ?, issue_date = ?, sent_date = '', collected_date = '', collected_by = '', collected_notes = '', notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Pendente", str(existing["nf_number"] or ""), access_key or str(existing["access_key"] or ""), str(existing["issue_date"] or ""), notes or str(existing["notes"] or ""), user["full_name"], now, existing["id"]),
                 )
             conn.execute(
                 "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
-                (rg, "Marcação de Nota de Retorno removida (Pendente)", json.dumps({"marked": False}), user["id"], user["full_name"], now),
+                (rg, "NF de Retorno retornada para Pendente", json.dumps({"stage": "PENDENTE"}), user["id"], user["full_name"], now),
             )
+
+    audit_action = (
+        "NF_RETORNO_RECOLHIDO"
+        if resolved_stage == "RECOLHIDO"
+        else "NF_RETORNO_ENVIADA_MTF"
+        if resolved_stage == "ENVIADA_MTF"
+        else "NF_RETORNO_PENDENTE"
+    )
+    audit_summary = (
+        f"{len(rg_list)} equipamento(s) marcados como Recolhidos pela Metalfrio"
+        if resolved_stage == "RECOLHIDO"
+        else f"NF de Retorno enviada p/ Metalfrio para {len(rg_list)} equipamento(s)" + (f" (NF {nf_number})" if nf_number else "")
+        if resolved_stage == "ENVIADA_MTF"
+        else f"NF de Retorno retornada para Pendente em {len(rg_list)} equipamento(s)"
+    )
+    record_audit_log(conn, "ESTOQUE", audit_action, audit_summary, user["full_name"], user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("fiscal", "quick_retorno", rg_list[0], user["full_name"])
+    await ws_manager.broadcast("equipments", "quick_retorno", rg_list[0], user["full_name"])
+    return {"ok": True, "count": len(rg_list), "stage": resolved_stage, "marked": resolved_stage != "PENDENTE"}
+
+
+@app.post("/api/fiscal/download-batch")
+async def download_fiscal_batch(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "manage_fiscal", "export_reports"])),
+):
+    raw_rgs = payload.get("rgs")
+    rg_list: List[str] = []
+    seen_rgs: Set[str] = set()
+    if isinstance(raw_rgs, list):
+        for r in raw_rgs:
+            val = str(r or "").strip()
+            if val and val not in seen_rgs:
+                seen_rgs.add(val)
+                rg_list.append(val)
+                if len(rg_list) >= 2000:
+                    break
+    if not rg_list:
+        raise HTTPException(status_code=400, detail="Nenhum equipamento selecionado para baixar os arquivos.")
+
+    raw_ft = str(payload.get("fileTypes") or "ALL").strip().upper()
+    file_types = "XML" if raw_ft == "XML" else "PDF" if raw_ft == "PDF" else "ALL"
+    raw_nt = str(payload.get("nfType") or "RETORNO").strip().upper()
+    nf_type = "ARMAZENAGEM" if raw_nt == "ARMAZENAGEM" else "ALL" if raw_nt == "ALL" else "RETORNO"
+    deduplicate = payload.get("deduplicate") is not False
+
+    conn = get_connection()
+    root_dir = Path(get_tec_paths()["root"])
+    placeholders = ", ".join(["?"] * len(rg_list))
+    nf_filter_sql = "" if nf_type == "ALL" else " AND fr.nf_type = ?"
+    fiscal_params: List[Any] = list(rg_list) if nf_type == "ALL" else [*rg_list, nf_type]
+
+    fiscal_rows = conn.execute(
+        f"""
+        SELECT
+          fr.id,
+          fr.equipment_rg,
+          fr.nf_type,
+          fr.nf_number,
+          fr.access_key,
+          COALESCE(NULLIF(fr.sent_date, ''), fr.issue_date) as ref_date,
+          fr.status,
+          pdf.id as pdf_id,
+          pdf.original_name as pdf_name,
+          pdf.rel_path as pdf_rel_path,
+          xml.id as xml_id,
+          xml.original_name as xml_name,
+          xml.rel_path as xml_rel_path
+        FROM fiscal_records fr
+        LEFT JOIN attachments pdf ON pdf.id = fr.pdf_attachment_id
+        LEFT JOIN attachments xml ON xml.id = fr.xml_attachment_id
+        WHERE fr.equipment_rg IN ({placeholders}){nf_filter_sql}
+        ORDER BY fr.id DESC
+        """,
+        fiscal_params,
+    ).fetchall()
+
+    seen_rg_type: Set[str] = set()
+    latest_records = []
+    for row in fiscal_rows:
+        k = f"{row['equipment_rg']}::{row['nf_type']}"
+        if k not in seen_rg_type:
+            seen_rg_type.add(k)
+            latest_records.append(row)
+
+    candidates: List[Dict[str, Any]] = []
+    seen_att_ids: Set[int] = set()
+
+    def push_candidate(c: Dict[str, Any]):
+        if file_types == "XML" and c["kind"] != "XML":
+            return
+        if file_types == "PDF" and c["kind"] != "PDF":
+            return
+        if c["attachment_id"] in seen_att_ids:
+            return
+        seen_att_ids.add(c["attachment_id"])
+        candidates.append(c)
+
+    for row in latest_records:
+        if row["xml_id"] and row["xml_rel_path"]:
+            push_candidate({
+                "kind": "XML",
+                "rg": row["equipment_rg"],
+                "nf_number": str(row["nf_number"] or "").strip(),
+                "access_key": str(row["access_key"] or "").strip(),
+                "ref_date": str(row["ref_date"] or "").strip(),
+                "original_name": str(row["xml_name"] or f"NF_{row['nf_number'] or row['equipment_rg']}.xml"),
+                "rel_path": row["xml_rel_path"],
+                "attachment_id": int(row["xml_id"]),
+            })
+        if row["pdf_id"] and row["pdf_rel_path"]:
+            push_candidate({
+                "kind": "PDF",
+                "rg": row["equipment_rg"],
+                "nf_number": str(row["nf_number"] or "").strip(),
+                "access_key": str(row["access_key"] or "").strip(),
+                "ref_date": str(row["ref_date"] or "").strip(),
+                "original_name": str(row["pdf_name"] or f"NF_{row['nf_number'] or row['equipment_rg']}.pdf"),
+                "rel_path": row["pdf_rel_path"],
+                "attachment_id": int(row["pdf_id"]),
+            })
+
+    allowed_categories: List[str] = []
+    if nf_type in ("RETORNO", "ALL"):
+        allowed_categories.extend(["NF_RETORNO_PDF", "NF_RETORNO_XML"])
+    if nf_type in ("ARMAZENAGEM", "ALL"):
+        allowed_categories.extend(["NF_ARMAZENAGEM_PDF", "NF_ARMAZENAGEM_XML"])
+
+    if allowed_categories:
+        cat_placeholders = ", ".join(["?"] * len(allowed_categories))
+        extra_atts = conn.execute(
+            f"""
+            SELECT id, equipment_rg, category, original_name, rel_path
+            FROM attachments
+            WHERE equipment_rg IN ({placeholders}) AND category IN ({cat_placeholders})
+            ORDER BY id DESC
+            """,
+            [*rg_list, *allowed_categories],
+        ).fetchall()
+        latest_by_rg: Dict[str, Any] = {}
+        for r in latest_records:
+            if r["equipment_rg"] not in latest_by_rg:
+                latest_by_rg[r["equipment_rg"]] = r
+        for att in extra_atts:
+            orig_name = str(att["original_name"] or f"doc_{att['id']}")
+            is_xml = str(att["category"] or "").endswith("_XML") or orig_name.lower().endswith(".xml")
+            info = latest_by_rg.get(att["equipment_rg"])
+            push_candidate({
+                "kind": "XML" if is_xml else "PDF",
+                "rg": att["equipment_rg"],
+                "nf_number": str((info["nf_number"] if info else "") or "").strip(),
+                "access_key": str((info["access_key"] if info else "") or "").strip(),
+                "ref_date": str((info["ref_date"] if info else "") or "").strip(),
+                "original_name": orig_name,
+                "rel_path": att["rel_path"],
+                "attachment_id": int(att["id"]),
+            })
+
+    def sanitize_entry_filename(raw_name: str, fallback_ext: str, nf_num: str) -> str:
+        base = os.path.basename(raw_name or "")
+        normalized = unicodedata.normalize("NFD", base)
+        ascii_only = "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
+        cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", ascii_only).strip("_")
+        if not cleaned:
+            cleaned = f"documento.{fallback_ext}"
+        if not cleaned.lower().endswith(f".{fallback_ext}"):
+            cleaned = f"{cleaned}.{fallback_ext}"
+        clean_nf = re.sub(r"[^a-zA-Z0-9_-]", "", nf_num or "")
+        if clean_nf and clean_nf.lower() not in cleaned.lower():
+            cleaned = f"NF_{clean_nf}_{cleaned}"
+        return cleaned[:140]
+
+    mem_zip = io.BytesIO()
+    seen_hashes: Dict[str, str] = {}
+    used_zip_names: Set[str] = set()
+    files_per_group: Dict[str, Set[str]] = {}
+    xml_count = 0
+    pdf_count = 0
+
+    with zipfile.ZipFile(mem_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        for c in candidates:
+            try:
+                abs_path = _safe_subpath(root_dir, str(c["rel_path"]))
+            except Exception:
+                continue
+            if not abs_path.exists() or not abs_path.is_file():
+                continue
+            try:
+                data = abs_path.read_bytes()
+            except Exception:
+                continue
+
+            hash_key = f"{c['kind']}:{hashlib.sha256(data).hexdigest()}"
+            group_key = f"{c['nf_number'] or 'SEM_NF'}||{c['access_key'] or ''}"
+            files_per_group.setdefault(group_key, set())
+
+            if deduplicate and hash_key in seen_hashes:
+                files_per_group[group_key].add(seen_hashes[hash_key])
+                continue
+
+            ext = "xml" if c["kind"] == "XML" else "pdf"
+            folder = "XML" if c["kind"] == "XML" else "PDF"
+            base_file = sanitize_entry_filename(c["original_name"], ext, c["nf_number"])
+            entry_path = f"{folder}/{base_file}"
+            if entry_path.lower() in used_zip_names:
+                stem = base_file[: -(len(ext) + 1)]
+                suffix = 2
+                while f"{folder}/{stem}_{suffix}.{ext}".lower() in used_zip_names:
+                    suffix += 1
+                entry_path = f"{folder}/{stem}_{suffix}.{ext}"
+
+            used_zip_names.add(entry_path.lower())
+            seen_hashes[hash_key] = entry_path
+            files_per_group[group_key].add(entry_path)
+            zf.writestr(entry_path, data)
+            if c["kind"] == "XML":
+                xml_count += 1
+            else:
+                pdf_count += 1
+
+        total_files = xml_count + pdf_count
+        if total_files == 0:
+            conn.close()
+            err_msg = (
+                "Nenhum arquivo XML anexado foi encontrado para os equipamentos selecionados."
+                if file_types == "XML"
+                else "Nenhum arquivo PDF anexado foi encontrado para os equipamentos selecionados."
+                if file_types == "PDF"
+                else "Nenhum arquivo XML ou PDF anexado foi encontrado para os equipamentos selecionados."
+            )
+            raise HTTPException(status_code=404, detail=err_msg)
+
+        group_map: Dict[str, Dict[str, Any]] = {}
+        for row in latest_records:
+            nf_num = str(row["nf_number"] or "").strip()
+            acc_key = str(row["access_key"] or "").strip()
+            g_key = f"{nf_num or 'SEM_NF'}||{acc_key or ''}"
+            if g_key not in group_map:
+                group_map[g_key] = {
+                    "nf_number": nf_num,
+                    "access_key": acc_key,
+                    "ref_date": str(row["ref_date"] or "").strip(),
+                    "rgs": [],
+                    "files": set(files_per_group.get(g_key, set())),
+                }
+            g = group_map[g_key]
+            if row["equipment_rg"] not in g["rgs"]:
+                g["rgs"].append(row["equipment_rg"])
+            if not g["ref_date"] and row["ref_date"]:
+                g["ref_date"] = str(row["ref_date"]).strip()
+
+        manifest_lines = [
+            "========================================================================",
+            "PACOTE DE NOTAS FISCAIS DE RETORNO - METALFRIO (TEC REFRIMAXX)",
+            "========================================================================",
+            f"Gerado em: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
+            f"Equipamentos no lote: {len(rg_list)}",
+            f"Arquivos no pacote: {total_files} ({xml_count} XML(s) | {pdf_count} PDF(s))",
+            f"Filtro aplicado: {'XML + PDF' if file_types == 'ALL' else file_types} | Deduplicado: {'Sim' if deduplicate else 'Não'}",
+            "",
+        ]
+        for idx, g in enumerate(group_map.values(), start=1):
+            manifest_lines.append(
+                f"[{idx}] NF: {g['nf_number'] or '(Sem número)'}" + (f" | Data: {g['ref_date']}" if g["ref_date"] else "")
+            )
+            manifest_lines.append(f"    Chave de Acesso (44 díg.): {g['access_key'] or '(Não informada)'}")
+            manifest_lines.append(f"    RGs ({len(g['rgs'])}): {', '.join(g['rgs'])}")
+            if g["files"]:
+                manifest_lines.append(f"    Arquivos: {' | '.join(sorted(g['files']))}")
+            manifest_lines.append("")
+
+        zf.writestr("RESUMO_NFS.txt", ("\ufeff" + "\r\n".join(manifest_lines)).encode("utf-8"))
 
     record_audit_log(
         conn,
         "ESTOQUE",
-        "NF_RETORNO_MARCADA" if marked else "NF_RETORNO_DESMARCADA",
-        f"Nota de Retorno {'marcada' if marked else 'desmarcada'} para {len(rg_list)} equipamento(s)" + (f" (NF {nf_number})" if nf_number else ""),
+        "NF_RETORNO_DOWNLOAD_LOTE",
+        f"Download em lote ({file_types}): {total_files} arquivo(s) ({xml_count} XML, {pdf_count} PDF) de {len(rg_list)} equipamento(s)",
         user["full_name"],
         user_id=user["id"],
     )
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("fiscal", "quick_retorno", rg_list[0], user["full_name"])
-    await ws_manager.broadcast("equipments", "quick_retorno", rg_list[0], user["full_name"])
-    return {"ok": True, "count": len(rg_list), "marked": marked}
+
+    date_stamp = datetime.now().strftime("%Y-%m-%d")
+    suffix_label = "XMLs" if file_types == "XML" else "PDFs" if file_types == "PDF" else "XML_PDF"
+    download_name = f"NF_Retorno_MTF_{suffix_label}_{date_stamp}.zip"
+
+    return Response(
+        content=mem_zip.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{download_name}"',
+            "X-Files-Count": str(total_files),
+            "X-Xml-Count": str(xml_count),
+            "X-Pdf-Count": str(pdf_count),
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count",
+        },
+    )
 
 
 @app.put("/api/fiscal/{fid}")
@@ -3960,6 +4993,7 @@ async def technician_update_order(
         "checklistTecnico", "statusChecklist", "checklistPdfData", "anexos",
         "tecnicoResponsavel", "avaliado", "avaliadoPor", "avaliadoEm",
         "avaliadoPorPerfil", "avaliadoResumo",
+        "auditadoPor", "auditadoEm", "auditadoPorPerfil", "auditadoResumo",
         "enviadoMetalfrio", "enviadoMetalfrioEm", "enviadoMetalfrioPor",
         "lastTouchedBy", "lastTouchedAt", "lastTouchedSummary",
     )
@@ -3971,12 +5005,12 @@ async def technician_update_order(
     if not isinstance(updated_order.get("anexos"), list):
         updated_order["anexos"] = []
 
-    can_evaluate = str(user.get("role") or "").strip().upper() in ("TECNICO", "ADMINISTRADOR", "SUPERVISOR")
+    can_evaluate = str(user.get("role") or "").strip().upper() == "TECNICO"
     if can_evaluate and patch.get("avaliado") is not False:
         updated_order["avaliado"] = True
         updated_order["avaliadoPor"] = str(patch.get("avaliadoPor") or user["full_name"])
         updated_order["avaliadoEm"] = str(patch.get("avaliadoEm") or now)
-        updated_order["avaliadoPorPerfil"] = str(patch.get("avaliadoPorPerfil") or user["role"])
+        updated_order["avaliadoPorPerfil"] = "TECNICO"
         updated_order["avaliadoResumo"] = str(patch.get("avaliadoResumo") or summary_text or updated_order.get("lastTouchedSummary") or "")
         updated_order["tecnicoResponsavel"] = str(patch.get("tecnicoResponsavel") or updated_order.get("tecnicoResponsavel") or user["full_name"])
         updated_order["tecnico"] = str(updated_order.get("tecnico") or updated_order.get("tecnicoResponsavel") or user["full_name"])
@@ -3985,7 +5019,16 @@ async def technician_update_order(
         if summary_text:
             updated_order["lastTouchedSummary"] = summary_text
     elif not can_evaluate:
-        updated_order["avaliado"] = bool(orders[idx].get("avaliado")) if idx >= 0 else False
+        existing = orders[idx] if idx >= 0 else {}
+        updated_order["avaliado"] = bool(existing.get("avaliado"))
+        updated_order["avaliadoPor"] = str(existing.get("avaliadoPor") or "")
+        updated_order["avaliadoEm"] = str(existing.get("avaliadoEm") or "")
+        updated_order["avaliadoPorPerfil"] = str(existing.get("avaliadoPorPerfil") or "")
+        updated_order["avaliadoResumo"] = str(existing.get("avaliadoResumo") or "")
+        updated_order["auditadoPor"] = str(patch.get("auditadoPor") or user["full_name"])
+        updated_order["auditadoEm"] = str(patch.get("auditadoEm") or now)
+        updated_order["auditadoPorPerfil"] = str(user.get("role") or "")
+        updated_order["auditadoResumo"] = str(patch.get("auditadoResumo") or summary_text or "Auditoria / Revisão")
 
     hist_entry = payload.get("historyEntry")
     if isinstance(hist_entry, dict):
@@ -5201,8 +6244,222 @@ def _norm_mural_date(val: Any) -> str:
     return s if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s) else ""
 
 
+def _norm_mural_recipient_scope(val: Any) -> str:
+    s = str(val or "ALL").strip().upper()
+    return "USER" if s in ("USER", "DIRECT") else "ALL"
+
+
+def _parse_int_array_json(raw: Any) -> List[int]:
+    items = raw
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(items, list):
+        return []
+    seen = set()
+    out: List[int] = []
+    for v in items:
+        try:
+            n = int(v)
+        except Exception:
+            continue
+        if n > 0 and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def _parse_str_array_json(raw: Any) -> List[str]:
+    items = raw
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return []
+        try:
+            items = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(items, list):
+        return []
+    return [str(v).strip() for v in items if str(v or "").strip()]
+
+
+def _serialize_mural_post(row: Any) -> Optional[Dict[str, Any]]:
+    if not row:
+        return None
+    d = dict(row)
+    scope = _norm_mural_recipient_scope(d.get("recipient_scope"))
+    d["recipient_scope"] = scope
+    d["recipient_ids"] = _parse_int_array_json(d.get("recipient_ids_json")) if scope == "USER" else []
+    d["recipient_names"] = _parse_str_array_json(d.get("recipient_names_json")) if scope == "USER" else []
+    return d
+
+
+def _can_user_access_mural_post(row: Any, user_id: int) -> bool:
+    scope = _norm_mural_recipient_scope(row["recipient_scope"] if "recipient_scope" in row.keys() else "ALL")
+    if scope == "ALL":
+        return True
+    if row["author_id"] == user_id:
+        return True
+    ids = _parse_int_array_json(row["recipient_ids_json"] if "recipient_ids_json" in row.keys() else "[]")
+    return user_id in ids
+
+
+def _resolve_mural_recipients(conn: Any, raw_ids: Any) -> tuple[List[int], List[str]]:
+    candidate_ids = _parse_int_array_json(raw_ids)
+    if not candidate_ids:
+        return [], []
+    placeholders = ", ".join("?" for _ in candidate_ids)
+    rows = conn.execute(
+        f"SELECT id, full_name FROM users WHERE is_active = 1 AND id IN ({placeholders}) ORDER BY full_name ASC",
+        tuple(candidate_ids),
+    ).fetchall()
+    return [int(r["id"]) for r in rows], [str(r["full_name"] or "") for r in rows]
+
+
+def _norm_route_status_key(status: Any) -> str:
+    s = str(status or "").strip().upper()
+    if s in ("CONCLUIDO", "CONCLUÍDO", "FINALIZADO"):
+        return "CONCLUÍDO"
+    if s in ("CANCELADO", "CANCELADA"):
+        return "CANCELADO"
+    if "AUTORIZ" in s or s in ("N AUTORIZ.", "Ñ AUTORIZ.", "NAO AUTORIZADO"):
+        return "Ñ AUTORIZ."
+    if "FECHADO" in s:
+        return "PDV FECHADO"
+    if "REAGEND" in s:
+        return "REAGENDADO"
+    if "ANDAMENTO" in s:
+        return "EM ANDAMENTO"
+    if "ROTA" in s:
+        return "EM ROTA"
+    if "AGEND" in s:
+        return "AGENDADO"
+    return s or "AGENDADO"
+
+
+@app.get("/api/mural/recipients")
+def list_mural_recipients(_user: Dict[str, Any] = Depends(get_current_user)):
+    conn = get_connection()
+    rows = conn.execute("SELECT id, full_name, role FROM users WHERE is_active = 1 ORDER BY full_name ASC").fetchall()
+    conn.close()
+    return {"users": [dict(r) for r in rows]}
+
+
+@app.get("/api/mural/route-summary")
+def get_mural_route_summary(
+    date: str = "",
+    _user: Dict[str, Any] = Depends(get_current_user),
+):
+    target_date = _norm_mural_date(date) or datetime.now().strftime("%Y-%m-%d")
+    conn = get_connection()
+    rows = conn.execute(
+        """
+        SELECT id, cod_pdv, cliente, cidade_bairro, mov, rg, status, is_nok, canal, solicitante, num_chamado
+        FROM logistics_routes
+        WHERE previsao = ?
+        ORDER BY sort_order ASC, id ASC
+        LIMIT 250
+        """,
+        (target_date,),
+    ).fetchall()
+    note_row = conn.execute("SELECT * FROM logistics_daily_notes WHERE route_date = ?", (target_date,)).fetchone()
+
+    concluidos = 0
+    em_rota = 0
+    agendados = 0
+    ocorrencias = 0
+    posicoes = 0
+    retiradas = 0
+    pdv_set = set()
+
+    for r in rows:
+        st = _norm_route_status_key(r["status"])
+        is_nok = int(r["is_nok"] or 0) == 1
+        if st == "CONCLUÍDO":
+            concluidos += 1
+        elif is_nok or st in ("PDV FECHADO", "Ñ AUTORIZ.", "REAGENDADO", "CANCELADO"):
+            ocorrencias += 1
+        elif st in ("EM ROTA", "EM ANDAMENTO"):
+            em_rota += 1
+        else:
+            agendados += 1
+
+        mov = str(r["mov"] or "").strip().upper()
+        if mov.startswith("P"):
+            posicoes += 1
+        elif mov.startswith("R"):
+            retiradas += 1
+
+        pdv_key = str(r["cod_pdv"] or "").strip().upper() or str(r["cliente"] or "").strip().upper()
+        if pdv_key:
+            pdv_set.add(pdv_key)
+
+    next_row = conn.execute(
+        """
+        SELECT previsao AS date, COUNT(*) AS count
+        FROM logistics_routes
+        WHERE previsao > ? AND previsao != ''
+        GROUP BY previsao
+        ORDER BY previsao ASC
+        LIMIT 1
+        """,
+        (target_date,),
+    ).fetchone()
+    prev_row = conn.execute(
+        """
+        SELECT previsao AS date, COUNT(*) AS count
+        FROM logistics_routes
+        WHERE previsao < ? AND previsao != ''
+        GROUP BY previsao
+        ORDER BY previsao DESC
+        LIMIT 1
+        """,
+        (target_date,),
+    ).fetchone()
+    conn.close()
+
+    return {
+        "date": target_date,
+        "dailyNote": dict(note_row) if note_row else None,
+        "stats": {
+            "total": len(rows),
+            "pdvCount": len(pdv_set),
+            "concluidos": concluidos,
+            "emRota": em_rota,
+            "agendados": agendados,
+            "ocorrencias": ocorrencias,
+            "posicoes": posicoes,
+            "retiradas": retiradas,
+        },
+        "stops": [
+            {
+                "id": int(r["id"]),
+                "cod_pdv": str(r["cod_pdv"] or ""),
+                "cliente": str(r["cliente"] or ""),
+                "cidade_bairro": str(r["cidade_bairro"] or ""),
+                "mov": str(r["mov"] or ""),
+                "rg": str(r["rg"] or ""),
+                "status": str(r["status"] or "Agendado"),
+                "is_nok": int(r["is_nok"] or 0),
+                "canal": str(r["canal"] or ""),
+                "solicitante": str(r["solicitante"] or ""),
+                "num_chamado": str(r["num_chamado"] or ""),
+            }
+            for r in rows[:80]
+        ],
+        "nextScheduled": {"date": str(next_row["date"]), "count": int(next_row["count"])} if next_row else None,
+        "prevScheduled": {"date": str(prev_row["date"]), "count": int(prev_row["count"])} if prev_row else None,
+    }
+
+
 @app.get("/api/mural")
-def list_mural_posts(_user: Dict[str, Any] = Depends(get_current_user)):
+def list_mural_posts(user: Dict[str, Any] = Depends(get_current_user)):
     conn = get_connection()
     rows = conn.execute(
         """
@@ -5212,11 +6469,13 @@ def list_mural_posts(_user: Dict[str, Any] = Depends(get_current_user)):
           needs_attention DESC,
           CASE priority WHEN 'URGENTE' THEN 0 WHEN 'ATENCAO' THEN 1 ELSE 2 END ASC,
           id DESC
-        LIMIT 200
+        LIMIT 300
         """
     ).fetchall()
     conn.close()
-    return {"posts": [dict(r) for r in rows]}
+    user_id = int(user["id"])
+    posts = [_serialize_mural_post(r) for r in rows if _can_user_access_mural_post(r, user_id)][:200]
+    return {"posts": posts}
 
 
 @app.post("/api/mural", status_code=201)
@@ -5231,6 +6490,7 @@ async def create_mural_post(
     emoji = (str(payload.get("emoji") or "📌").strip() or "📌")[:16]
     due_date = _norm_mural_date(payload.get("due_date"))
     needs_attention = 1 if payload.get("needs_attention") in (True, 1, "1") else 0
+    recipient_scope = _norm_mural_recipient_scope(payload.get("recipient_scope"))
 
     if not title and not content:
         raise HTTPException(status_code=400, detail="Escreva um título ou uma mensagem para publicar no mural.")
@@ -5238,22 +6498,51 @@ async def create_mural_post(
     now = datetime.now(timezone.utc).isoformat()
     actor = user["full_name"]
     conn = get_connection()
+    recipient_ids: List[int] = []
+    recipient_names: List[str] = []
+    if recipient_scope == "USER":
+        recipient_ids, recipient_names = _resolve_mural_recipients(conn, payload.get("recipient_ids"))
+        if not recipient_ids:
+            conn.close()
+            raise HTTPException(
+                status_code=400,
+                detail="Selecione ao menos um usuário destinatário ou escolha 'Todos'.",
+            )
+
     cur = conn.execute(
         """
         INSERT INTO mural_posts (
           kind, title, content, emoji, priority, needs_attention, is_done, due_date,
+          recipient_scope, recipient_ids_json, recipient_names_json,
           author_id, author_name, author_role, completed_by, completed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', NULL, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
         """,
-        (kind, title, content, emoji, priority, needs_attention, due_date, user["id"], actor, user["role"], now, now),
+        (
+            kind,
+            title,
+            content,
+            emoji,
+            priority,
+            needs_attention,
+            due_date,
+            recipient_scope,
+            json.dumps(recipient_ids),
+            json.dumps(recipient_names, ensure_ascii=False),
+            user["id"],
+            actor,
+            user["role"],
+            now,
+            now,
+        ),
     )
     post_id = cur.lastrowid
     created = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
+    dest_summary = f" → {', '.join(recipient_names)}" if recipient_scope == "USER" else " (Todos)"
     record_audit_log(
         conn,
         "MURAL",
         "CRIAR_POST",
-        f"[{kind}] {title or content[:60]}",
+        f"[{kind}{dest_summary}] {title or content[:60]}",
         actor,
         entity_id=str(post_id),
         user_id=user["id"],
@@ -5261,7 +6550,7 @@ async def create_mural_post(
     conn.commit()
     conn.close()
     await ws_manager.broadcast("mural", "create", post_id, actor)
-    return {"ok": True, "post": dict(created) if created else None}
+    return {"ok": True, "post": _serialize_mural_post(created)}
 
 
 @app.put("/api/mural/{post_id}")
@@ -5276,10 +6565,25 @@ async def update_mural_post(
         conn.close()
         raise HTTPException(status_code=404, detail="Publicação não encontrada no mural.")
 
+    if not _can_user_access_mural_post(existing, int(user["id"])):
+        conn.close()
+        raise HTTPException(status_code=403, detail="Você não tem permissão para acessar esta mensagem privada.")
+
     is_privileged = user["role"] in ("ADMINISTRADOR", "SUPERVISOR")
     is_owner = existing["author_id"] == user["id"]
     editing_content = any(
-        k in payload for k in ("title", "content", "kind", "emoji", "priority", "needs_attention", "due_date")
+        k in payload
+        for k in (
+            "title",
+            "content",
+            "kind",
+            "emoji",
+            "priority",
+            "needs_attention",
+            "due_date",
+            "recipient_scope",
+            "recipient_ids",
+        )
     )
     if editing_content and not is_owner and not is_privileged:
         conn.close()
@@ -5299,6 +6603,30 @@ async def update_mural_post(
         if "needs_attention" in payload
         else int(existing["needs_attention"] or 0)
     )
+
+    recipient_scope = (
+        _norm_mural_recipient_scope(payload["recipient_scope"])
+        if "recipient_scope" in payload
+        else _norm_mural_recipient_scope(existing["recipient_scope"])
+    )
+    recipient_ids_json = str(existing["recipient_ids_json"] or "[]")
+    recipient_names_json = str(existing["recipient_names_json"] or "[]")
+    if recipient_scope == "ALL":
+        recipient_ids_json = "[]"
+        recipient_names_json = "[]"
+    elif "recipient_ids" in payload or "recipient_scope" in payload:
+        r_ids, r_names = _resolve_mural_recipients(
+            conn,
+            payload["recipient_ids"] if "recipient_ids" in payload else existing["recipient_ids_json"],
+        )
+        if not r_ids:
+            conn.close()
+            raise HTTPException(
+                status_code=400,
+                detail="Selecione ao menos um usuário destinatário ou escolha 'Todos'.",
+            )
+        recipient_ids_json = json.dumps(r_ids)
+        recipient_names_json = json.dumps(r_names, ensure_ascii=False)
 
     if not title and not content:
         conn.close()
@@ -5323,16 +6651,33 @@ async def update_mural_post(
         """
         UPDATE mural_posts SET
           kind = ?, title = ?, content = ?, emoji = ?, priority = ?, needs_attention = ?,
-          is_done = ?, due_date = ?, completed_by = ?, completed_at = ?, updated_at = ?
+          is_done = ?, due_date = ?, recipient_scope = ?, recipient_ids_json = ?, recipient_names_json = ?,
+          completed_by = ?, completed_at = ?, updated_at = ?
         WHERE id = ?
         """,
-        (kind, title, content, emoji, priority, needs_attention, is_done, due_date, completed_by, completed_at, now, post_id),
+        (
+            kind,
+            title,
+            content,
+            emoji,
+            priority,
+            needs_attention,
+            is_done,
+            due_date,
+            recipient_scope,
+            recipient_ids_json,
+            recipient_names_json,
+            completed_by,
+            completed_at,
+            now,
+            post_id,
+        ),
     )
     updated = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
     conn.commit()
     conn.close()
     await ws_manager.broadcast("mural", "update", post_id, actor)
-    return {"ok": True, "post": dict(updated) if updated else None}
+    return {"ok": True, "post": _serialize_mural_post(updated)}
 
 
 @app.delete("/api/mural/{post_id}")
@@ -5345,6 +6690,10 @@ async def delete_mural_post(
     if not existing:
         conn.close()
         raise HTTPException(status_code=404, detail="Publicação não encontrada no mural.")
+
+    if not _can_user_access_mural_post(existing, int(user["id"])):
+        conn.close()
+        raise HTTPException(status_code=403, detail="Você não tem permissão para excluir esta mensagem.")
 
     is_privileged = user["role"] in ("ADMINISTRADOR", "SUPERVISOR")
     is_owner = existing["author_id"] == user["id"]
@@ -5368,6 +6717,401 @@ async def delete_mural_post(
     conn.commit()
     conn.close()
     await ws_manager.broadcast("mural", "delete", post_id, user["full_name"])
+    return {"ok": True}
+
+
+# ============================================================================
+# ADMIN-ONLY MODULE: DIÁRIAS, CARGA/DESCARGA, ADIANTAMENTOS & ANOTAÇÕES
+# Strictly gated to ADMINISTRADOR role via Depends(require_admin) on every route
+# ============================================================================
+ALLOWED_DIARIA_TYPES = {"DIARIA", "CARGA_DESCARGA", "ADIANTAMENTO"}
+
+
+def _normalize_diaria_amount(raw: Any) -> Optional[float]:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val != val or val < 0 or val > 10000000:
+            return None
+        return round(val, 2)
+    s = re.sub(r"\s+", "", str(raw or "").strip())
+    if not s:
+        return None
+    if "," in s:
+        s = s.replace(".", "").replace(",", ".")
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    if val != val or val < 0 or val > 10000000:
+        return None
+    return round(val, 2)
+
+
+def _get_admin_diarias_config(conn: sqlite3.Connection) -> Dict[str, float]:
+    row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'admin_diarias_config'").fetchone()
+    if not row:
+        return {"defaultDailyRate": 0.0, "defaultCargoRate": 0.0}
+    try:
+        parsed = json.loads(row["value_json"])
+        return {
+            "defaultDailyRate": _normalize_diaria_amount(parsed.get("defaultDailyRate")) or 0.0,
+            "defaultCargoRate": _normalize_diaria_amount(parsed.get("defaultCargoRate")) or 0.0,
+        }
+    except Exception:
+        return {"defaultDailyRate": 0.0, "defaultCargoRate": 0.0}
+
+
+@app.get("/api/admin/diarias")
+async def get_admin_diarias(_user: Dict[str, Any] = Depends(require_admin)):
+    conn = get_connection()
+    config = _get_admin_diarias_config(conn)
+    entries = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM admin_diarias_entries ORDER BY entry_date DESC, id DESC LIMIT 2000"
+        ).fetchall()
+    ]
+    notes = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM admin_diarias_notes ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT 300"
+        ).fetchall()
+    ]
+    name_set: Set[str] = set()
+    for r in conn.execute(
+        "SELECT DISTINCT person_name FROM admin_diarias_entries WHERE TRIM(person_name) != '' ORDER BY person_name ASC"
+    ).fetchall():
+        name_set.add(str(r["person_name"]).strip())
+
+    for r in conn.execute(
+        "SELECT motorista, ajudante FROM logistics_daily_notes WHERE TRIM(motorista) != '' OR TRIM(ajudante) != ''"
+    ).fetchall():
+        for raw_field in (r["motorista"], r["ajudante"]):
+            cleaned = str(raw_field or "").strip()
+            if cleaned:
+                for part in re.split(r"[,/;&]+", cleaned):
+                    p = part.strip()
+                    if len(p) >= 2:
+                        name_set.add(p)
+
+    conn.close()
+    suggested_names = sorted(name_set, key=lambda x: x.lower())
+    return {"config": config, "entries": entries, "notes": notes, "suggestedNames": suggested_names}
+
+
+@app.put("/api/admin/diarias/config")
+async def update_admin_diarias_config(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    default_daily = _normalize_diaria_amount(payload.get("defaultDailyRate"))
+    raw_cargo = payload.get("defaultCargoRate")
+    default_cargo = 0.0 if raw_cargo in (None, "") else _normalize_diaria_amount(raw_cargo)
+    if default_daily is None or default_cargo is None:
+        raise HTTPException(status_code=400, detail="Informe valores numéricos válidos para as tarifas padrão.")
+
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    config = {"defaultDailyRate": default_daily, "defaultCargoRate": default_cargo}
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at)
+        VALUES ('admin_diarias_config', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (json.dumps(config), now),
+    )
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "ATUALIZAR_CONFIG",
+        f"Valor padrão da diária atualizado para R$ {default_daily:.2f}",
+        user["full_name"],
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "config": config}
+
+
+@app.post("/api/admin/diarias/entries", status_code=201)
+async def create_admin_diaria_entry(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    person_name = str(payload.get("person_name") or "").strip()[:120]
+    entry_date = str(payload.get("entry_date") or "").strip()[:10]
+    entry_type = str(payload.get("entry_type") or "DIARIA").strip().upper()
+    amount = _normalize_diaria_amount(payload.get("amount"))
+    notes = str(payload.get("notes") or "").strip()[:500]
+    is_settled = 1 if payload.get("is_settled") else 0
+
+    if not person_name:
+        raise HTTPException(status_code=400, detail="Informe o nome do motorista ou ajudante.")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", entry_date):
+        raise HTTPException(status_code=400, detail="Informe uma data válida (AAAA-MM-DD).")
+    if entry_type not in ALLOWED_DIARIA_TYPES:
+        raise HTTPException(status_code=400, detail="Tipo de lançamento inválido.")
+    if amount is None or amount <= 0:
+        raise HTTPException(status_code=400, detail="Informe um valor maior que zero.")
+
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user.get("full_name") or user.get("username") or "Administrador"
+    cur = conn.execute(
+        """
+        INSERT INTO admin_diarias_entries (
+          person_name, entry_date, entry_type, amount, notes, is_settled, settled_at, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (person_name, entry_date, entry_type, amount, notes, is_settled, now if is_settled else None, actor, actor, now, now),
+    )
+    eid = cur.lastrowid
+    created = dict(conn.execute("SELECT * FROM admin_diarias_entries WHERE id = ?", (eid,)).fetchone())
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "CRIAR_LANCAMENTO",
+        f"{entry_type} · {person_name} · {entry_date} · R$ {amount:.2f}",
+        actor,
+        entity_id=str(eid),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "entry": created}
+
+
+@app.put("/api/admin/diarias/entries/{entry_id}")
+async def update_admin_diaria_entry(
+    entry_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM admin_diarias_entries WHERE id = ?", (entry_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
+
+    person_name = (
+        str(payload.get("person_name") or "").strip()[:120]
+        if "person_name" in payload
+        else str(existing["person_name"])
+    )
+    entry_date = (
+        str(payload.get("entry_date") or "").strip()[:10]
+        if "entry_date" in payload
+        else str(existing["entry_date"])
+    )
+    entry_type = (
+        str(payload.get("entry_type") or "").strip().upper()
+        if "entry_type" in payload
+        else str(existing["entry_type"])
+    )
+    amount = (
+        _normalize_diaria_amount(payload.get("amount"))
+        if "amount" in payload
+        else float(existing["amount"])
+    )
+    notes = (
+        str(payload.get("notes") or "").strip()[:500]
+        if "notes" in payload
+        else str(existing["notes"])
+    )
+    is_settled = (
+        (1 if payload.get("is_settled") else 0)
+        if "is_settled" in payload
+        else int(existing["is_settled"])
+    )
+
+    if not person_name:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe o nome.")
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", entry_date):
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe uma data válida.")
+    if entry_type not in ALLOWED_DIARIA_TYPES:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Tipo de lançamento inválido.")
+    if amount is None or amount <= 0:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe um valor maior que zero.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user.get("full_name") or user.get("username") or "Administrador"
+    settled_at = (existing["settled_at"] or now) if is_settled == 1 else None
+
+    conn.execute(
+        """
+        UPDATE admin_diarias_entries
+        SET person_name = ?, entry_date = ?, entry_type = ?, amount = ?, notes = ?, is_settled = ?, settled_at = ?, updated_by = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (person_name, entry_date, entry_type, amount, notes, is_settled, settled_at, actor, now, entry_id),
+    )
+    updated = dict(conn.execute("SELECT * FROM admin_diarias_entries WHERE id = ?", (entry_id,)).fetchone())
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "ATUALIZAR_LANCAMENTO",
+        f"Atualizado {entry_type} · {person_name} · R$ {amount:.2f} ({'Acertado' if is_settled else 'Aberto'})",
+        actor,
+        entity_id=str(entry_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "entry": updated}
+
+
+@app.post("/api/admin/diarias/entries/settle")
+async def settle_admin_diaria_entries(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    raw_ids = payload.get("ids")
+    ids: List[int] = []
+    if isinstance(raw_ids, list):
+        seen: Set[int] = set()
+        for v in raw_ids:
+            try:
+                n = int(v)
+                if n > 0 and n not in seen:
+                    seen.add(n)
+                    ids.append(n)
+            except (TypeError, ValueError):
+                continue
+    if not ids:
+        raise HTTPException(status_code=400, detail="Nenhum lançamento informado para acerto.")
+
+    settled = 1 if payload.get("is_settled") is not False else 0
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user.get("full_name") or user.get("username") or "Administrador"
+    placeholders = ", ".join(["?"] * len(ids))
+    conn.execute(
+        f"""
+        UPDATE admin_diarias_entries
+        SET is_settled = ?, settled_at = ?, updated_by = ?, updated_at = ?
+        WHERE id IN ({placeholders})
+        """,
+        [settled, now if settled else None, actor, now, *ids],
+    )
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "ACERTAR_LOTE" if settled else "REABRIR_LOTE",
+        f"{len(ids)} lançamento(s) marcado(s) como {'Acertado/Pago' if settled else 'Em Aberto'}",
+        actor,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "count": len(ids), "is_settled": settled}
+
+
+@app.delete("/api/admin/diarias/entries/{entry_id}")
+async def delete_admin_diaria_entry(
+    entry_id: int,
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    conn = get_connection()
+    existing = conn.execute(
+        "SELECT person_name, entry_type, amount FROM admin_diarias_entries WHERE id = ?",
+        (entry_id,),
+    ).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Lançamento não encontrado.")
+    conn.execute("DELETE FROM admin_diarias_entries WHERE id = ?", (entry_id,))
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "EXCLUIR_LANCAMENTO",
+        f"Removido {existing['entry_type']} de {existing['person_name']} (R$ {float(existing['amount']):.2f})",
+        user["full_name"],
+        entity_id=str(entry_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True}
+
+
+@app.post("/api/admin/diarias/notes", status_code=201)
+async def create_admin_diaria_note(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    title = str(payload.get("title") or "").strip()[:140]
+    content = str(payload.get("content") or "").strip()[:4000]
+    is_pinned = 1 if payload.get("is_pinned") else 0
+    if not title and not content:
+        raise HTTPException(status_code=400, detail="Escreva um título ou texto para a anotação.")
+
+    conn = get_connection()
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user.get("full_name") or user.get("username") or "Administrador"
+    cur = conn.execute(
+        """
+        INSERT INTO admin_diarias_notes (title, content, is_pinned, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (title, content, is_pinned, actor, now, now),
+    )
+    nid = cur.lastrowid
+    note = dict(conn.execute("SELECT * FROM admin_diarias_notes WHERE id = ?", (nid,)).fetchone())
+    conn.commit()
+    conn.close()
+    return {"ok": True, "note": note}
+
+
+@app.put("/api/admin/diarias/notes/{note_id}")
+async def update_admin_diaria_note(
+    note_id: int,
+    payload: Dict[str, Any],
+    _user: Dict[str, Any] = Depends(require_admin),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM admin_diarias_notes WHERE id = ?", (note_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Anotação não encontrada.")
+
+    title = str(payload.get("title") or "").strip()[:140] if "title" in payload else str(existing["title"])
+    content = str(payload.get("content") or "").strip()[:4000] if "content" in payload else str(existing["content"])
+    is_pinned = (1 if payload.get("is_pinned") else 0) if "is_pinned" in payload else int(existing["is_pinned"])
+    if not title and not content:
+        conn.close()
+        raise HTTPException(status_code=400, detail="A anotação não pode ficar vazia.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE admin_diarias_notes SET title = ?, content = ?, is_pinned = ?, updated_at = ? WHERE id = ?",
+        (title, content, is_pinned, now, note_id),
+    )
+    note = dict(conn.execute("SELECT * FROM admin_diarias_notes WHERE id = ?", (note_id,)).fetchone())
+    conn.commit()
+    conn.close()
+    return {"ok": True, "note": note}
+
+
+@app.delete("/api/admin/diarias/notes/{note_id}")
+async def delete_admin_diaria_note(
+    note_id: int,
+    _user: Dict[str, Any] = Depends(require_admin),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT id FROM admin_diarias_notes WHERE id = ?", (note_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Anotação não encontrada.")
+    conn.execute("DELETE FROM admin_diarias_notes WHERE id = ?", (note_id,))
+    conn.commit()
+    conn.close()
     return {"ok": True}
 
 

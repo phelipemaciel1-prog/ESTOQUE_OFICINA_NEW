@@ -172,6 +172,10 @@ export interface ServiceOrder {
   avaliadoEm?: string;
   avaliadoPorPerfil?: string;
   avaliadoResumo?: string;
+  auditadoPor?: string;
+  auditadoEm?: string;
+  auditadoPorPerfil?: string;
+  auditadoResumo?: string;
   enviadoMetalfrio?: boolean;
   enviadoMetalfrioEm?: string;
   enviadoMetalfrioPor?: string;
@@ -184,7 +188,7 @@ export interface ServiceOrder {
 export const DOOR_TYPES = ['CARENADO', 'VIDRO', 'CEGA', 'SLIM VIDRO', 'VISOR'] as const;
 export type DoorTypeOption = (typeof DOOR_TYPES)[number];
 
-export const ALLOWED_EVALUATOR_ROLES = ['TECNICO', 'ADMINISTRADOR', 'SUPERVISOR'] as const;
+export const ALLOWED_EVALUATOR_ROLES = ['TECNICO'] as const;
 
 export function canRoleEvaluateOrder(role?: string | null): boolean {
   const normalized = String(role || '').trim().toUpperCase();
@@ -380,14 +384,24 @@ export function isPlaceholderParecer(val?: string | null): boolean {
 }
 
 export function getOrderEvaluatorName(order: ServiceOrder): string {
+  if (order.avaliadoPorPerfil && !canRoleEvaluateOrder(order.avaliadoPorPerfil)) {
+    return '';
+  }
   return (
     (order.avaliadoPor || '').trim() ||
-    (order.lastTouchedBy || '').trim() ||
-    (order.tecnicoResponsavel || '').trim()
+    (order.tecnicoResponsavel || '').trim() ||
+    (order.lastTouchedBy || '').trim()
   );
 }
 
+export function getOrderAuditorName(order: ServiceOrder): string {
+  return (order.auditadoPor || '').trim();
+}
+
 export function hasOrderBeenTouched(order: ServiceOrder): boolean {
+  if (order.avaliadoPorPerfil && !canRoleEvaluateOrder(order.avaliadoPorPerfil)) {
+    return false;
+  }
   if (typeof order.avaliado === 'boolean') {
     return order.avaliado;
   }

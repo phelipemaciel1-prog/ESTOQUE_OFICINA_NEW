@@ -915,7 +915,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           avaliado: isTechEvalField,
           avaliadoPor: isTechEvalField ? user.full_name : '',
           avaliadoEm: isTechEvalField ? stampNow : '',
-          avaliadoPorPerfil: isTechEvalField ? user.role : '',
+          avaliadoPorPerfil: isTechEvalField ? 'TECNICO' : '',
+          auditadoPor: !canRoleEvaluateOrder(user.role) ? user.full_name : '',
+          auditadoEm: !canRoleEvaluateOrder(user.role) ? stampNow : '',
+          auditadoPorPerfil: !canRoleEvaluateOrder(user.role) ? user.role : '',
+          auditadoResumo: !canRoleEvaluateOrder(user.role) ? `Criada / auditada por ${user.full_name}` : '',
           concluidoManual: false,
           enviadoMetalfrio: false,
           historico: [{ at: stampNow, action: `Criada a partir do Estoque por ${user.full_name}` }],
@@ -1037,8 +1041,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               avaliado: true,
               avaliadoPor: o.avaliadoPor || o.tecnicoResponsavel || user.full_name,
               avaliadoEm: o.avaliadoEm || stamp,
-              avaliadoPorPerfil: o.avaliadoPorPerfil || user.role,
+              avaliadoPorPerfil: 'TECNICO',
               avaliadoResumo: `Parecer: ${value}`,
+            }
+          : !canRoleEvaluateOrder(user.role)
+          ? {
+              auditadoPor: user.full_name,
+              auditadoEm: stamp,
+              auditadoPorPerfil: user.role,
+              auditadoResumo: `Campo ${String(field)} auditado`,
             }
           : {}),
       };
@@ -1478,11 +1489,16 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             avaliado: true,
             avaliadoPor: order.avaliadoPor || pdfData.tecnicoAvaliador || user.full_name,
             avaliadoEm: order.avaliadoEm || stamp,
-            avaliadoPorPerfil: order.avaliadoPorPerfil || user.role,
+            avaliadoPorPerfil: 'TECNICO',
             lastTouchedAt: stamp,
             lastTouchedBy: user.full_name,
           }
-        : {}),
+        : {
+            auditadoPor: user.full_name,
+            auditadoEm: stamp,
+            auditadoPorPerfil: user.role,
+            auditadoResumo: 'Checklist PDF anexado / auditado',
+          }),
       historico: [
         ...(order.historico || []),
         {

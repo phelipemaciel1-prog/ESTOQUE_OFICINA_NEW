@@ -187,9 +187,13 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
             )}
           </div>
 
-          {/* Right Column — Team Tasks, Messages & Reminders Mural */}
+          {/* Right Column — Daily Route Summary & Team/Direct Mural */}
           <div className="xl:col-span-5">
-            <MuralBoard user={user} syncTrigger={syncTrigger} />
+            <MuralBoard
+              user={user}
+              syncTrigger={syncTrigger}
+              onOpenRotas={items.some((i) => i.id === 'rotas') ? () => onSelectModule('rotas') : undefined}
+            />
           </div>
         </div>
       </main>

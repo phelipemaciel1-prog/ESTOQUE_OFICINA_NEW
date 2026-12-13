@@ -108,10 +108,27 @@ test('avoids false AVALIADO on placeholders or Cold toggles and enforces evaluat
   );
   assert.equal(hasOrderBeenTouched(legacyTouchedToday), true);
 
+  const nonTechMarked = normalizeOrderRecord(
+    {
+      rg: 'RG-25',
+      avaliado: true,
+      avaliadoPor: 'Admin Chefe',
+      avaliadoPorPerfil: 'ADMINISTRADOR',
+      auditadoPor: 'Admin Chefe',
+      auditadoEm: '12/12/2026 11:00',
+      auditadoPorPerfil: 'ADMINISTRADOR',
+    },
+    5
+  );
+  assert.equal(hasOrderBeenTouched(nonTechMarked), false);
+  assert.equal(nonTechMarked.auditadoPor, 'Admin Chefe');
+  assert.equal(nonTechMarked.auditadoPorPerfil, 'ADMINISTRADOR');
+
   assert.equal(canRoleEvaluateOrder('TECNICO'), true);
-  assert.equal(canRoleEvaluateOrder('ADMINISTRADOR'), true);
-  assert.equal(canRoleEvaluateOrder('SUPERVISOR'), true);
+  assert.equal(canRoleEvaluateOrder('ADMINISTRADOR'), false);
+  assert.equal(canRoleEvaluateOrder('SUPERVISOR'), false);
   assert.equal(canRoleEvaluateOrder('OPERADOR'), false);
+  assert.equal(canRoleEvaluateOrder('AUDITOR'), false);
 });
 
 test('unifies legacy menus while preserving custom user-created items and styling unified statuses', () => {

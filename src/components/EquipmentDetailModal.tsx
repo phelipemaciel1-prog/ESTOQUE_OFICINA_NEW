@@ -39,6 +39,11 @@ import {
   type ParsedNFeData,
 } from '../lib/nfeXmlParser';
 import {
+  formatIsoDateBr,
+  getFiscalRecordRetornoStage,
+  isEligibleForNfRetorno,
+} from '../lib/nfRetorno';
+import {
   EQUIPMENT_TAG_OPTIONS,
   type AttachmentItem,
   type AuthUser,
@@ -212,8 +217,19 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   }, [rg]);
 
   useEffect(() => {
+    setDetail(null);
+    setError('');
+    setInfoMsg('');
+  }, [rg]);
+
+  useEffect(() => {
     loadDetail();
   }, [loadDetail, syncTrigger]);
+
+  const latestRetornoRecord = useMemo(
+    () => (detail?.fiscalRecords || []).find((f) => f.nf_type === 'RETORNO') || null,
+    [detail?.fiscalRecords]
+  );
 
   if (!rg) return null;
 
@@ -544,35 +560,43 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   const eq = detail?.equipment;
   const blocked = eq ? isBlockedEquipment(eq) : false;
 
-  const latestRetornoRecord = useMemo(
-    () => (detail?.fiscalRecords || []).find((f) => f.nf_type === 'RETORNO'),
-    [detail?.fiscalRecords]
+  const retornoStage = getFiscalRecordRetornoStage(latestRetornoRecord);
+  const retornoDateLabel = formatIsoDateBr(
+    latestRetornoRecord?.sent_date || latestRetornoRecord?.issue_date
   );
-  const isNfRetornoMarked = Boolean(
-    latestRetornoRecord &&
-      ['Emitida', 'Conferida', 'Documento anexado'].includes(latestRetornoRecord.status)
+  const collectedDateLabel = formatIsoDateBr(latestRetornoRecord?.collected_date);
+  const showQuickNfRetorno = Boolean(
+    eq && (isEligibleForNfRetorno(eq) || Boolean(latestRetornoRecord))
   );
 
   const handleToggleQuickNfRetorno = async () => {
     if (!rg) return;
+    if (retornoStage === 'RECOLHIDO') {
+      setTab('fiscal');
+      return;
+    }
     setQuickNfSaving(true);
     setError('');
     setInfoMsg('');
     try {
-      const nextMarked = !isNfRetornoMarked;
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const nextStage = retornoStage === 'PENDENTE' ? 'ENVIADA_MTF' : 'RECOLHIDO';
       await apiFetch('/api/equipments/quick-nf-retorno', {
         method: 'POST',
         body: JSON.stringify({
           rgs: [rg],
-          marked: nextMarked,
+          stage: nextStage,
+          marked: true,
           nf_number: latestRetornoRecord?.nf_number || '',
-          issue_date: new Date().toISOString().slice(0, 10),
+          issue_date: latestRetornoRecord?.issue_date || todayIso,
+          sent_date: latestRetornoRecord?.sent_date || latestRetornoRecord?.issue_date || todayIso,
+          collected_date: nextStage === 'RECOLHIDO' ? todayIso : '',
         }),
       });
       setInfoMsg(
-        nextMarked
-          ? 'Nota de Retorno marcada como Emitida para este equipamento.'
-          : 'Marcação de Nota de Retorno removida (Pendente).'
+        nextStage === 'ENVIADA_MTF'
+          ? `NF de Retorno marcada como enviada em ${formatIsoDateBr(todayIso)}.`
+          : `Equipamento marcado como Recolhido pela Metalfrio em ${formatIsoDateBr(todayIso)}.`
       );
       await loadDetail();
       onUpdated();
@@ -785,29 +809,35 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                     EQUIPAMENTO BLOQUEADO
                   </span>
                 )}
-                {detail && (
+                {detail && showQuickNfRetorno && (
                   <button
                     type="button"
                     disabled={quickNfSaving || (!canEdit && !canFiscal)}
                     onClick={handleToggleQuickNfRetorno}
                     title={
-                      isNfRetornoMarked
-                        ? 'Nota de Retorno Emitida — clique para alterar/desmarcar'
-                        : 'Clique para marcar Nota de Retorno como Emitida'
+                      retornoStage === 'RECOLHIDO'
+                        ? 'Equipamento Recolhido pela Metalfrio — clique para ver Controle Fiscal'
+                        : retornoStage === 'ENVIADA_MTF'
+                        ? 'NF de Retorno enviada p/ Metalfrio — clique para marcar como Recolhido'
+                        : 'Marcar NF de Retorno enviada para Metalfrio'
                     }
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border transition ${
-                      isNfRetornoMarked
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border transition ${
+                      retornoStage === 'RECOLHIDO'
                         ? 'bg-emerald-100 text-emerald-800 border-emerald-300 hover:bg-emerald-200 dark:bg-emerald-950/60 dark:text-emerald-200 dark:border-emerald-700'
-                        : 'bg-slate-100 text-slate-600 border-slate-300 hover:bg-teal-50 hover:text-teal-800 hover:border-teal-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                        : retornoStage === 'ENVIADA_MTF'
+                        ? 'bg-blue-100 text-blue-800 border-blue-300 hover:bg-blue-200 dark:bg-blue-950/60 dark:text-blue-200 dark:border-blue-700'
+                        : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-200 dark:border-amber-700'
                     }`}
                   >
                     <Receipt className="w-3 h-3" />
                     <span>
                       {quickNfSaving
                         ? 'Salvando...'
-                        : isNfRetornoMarked
-                        ? `NF Retorno Emitida${latestRetornoRecord?.nf_number ? ` #${latestRetornoRecord.nf_number}` : ''}`
-                        : 'Marcar NF Retorno'}
+                        : retornoStage === 'RECOLHIDO'
+                        ? `Recolhido MTF${collectedDateLabel ? ` · ${collectedDateLabel}` : ''}`
+                        : retornoStage === 'ENVIADA_MTF'
+                        ? `NF Retorno enviada${retornoDateLabel ? ` · ${retornoDateLabel}` : ''}${latestRetornoRecord?.nf_number ? ` (#${latestRetornoRecord.nf_number})` : ''}`
+                        : 'Marcar NF Retorno enviada'}
                     </span>
                   </button>
                 )}
@@ -886,7 +916,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                     title="Ir para o módulo Oficina (OS)"
                   >
                     <Wrench className="w-3.5 h-3.5" />
-                    Oficina (OS)
+                    Abrir na Oficina
                   </button>
                 )}
               </>
@@ -959,6 +989,10 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                     onChange={(e) => setForm((p) => ({ ...p, cdd: e.target.value }))}
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                   >
+                    {!form.cdd && <option value="">Não informado</option>}
+                    {form.cdd && !cddCatalog.some((c) => c.name === form.cdd) && (
+                      <option value={form.cdd}>{form.cdd}</option>
+                    )}
                     {cddCatalog.map((c) => (
                       <option key={c.id} value={c.name}>
                         {c.name}
@@ -974,6 +1008,10 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                     onChange={(e) => setForm((p) => ({ ...p, status: e.target.value }))}
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                   >
+                    {!form.status && <option value="">Não informado</option>}
+                    {form.status && !statusCatalog.some((s) => s.name === form.status) && (
+                      <option value={form.status}>{form.status}</option>
+                    )}
                     {statusCatalog.map((s) => (
                       <option key={s.id} value={s.name}>
                         {s.name}
@@ -990,6 +1028,9 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                   >
                     <option value="">Não informado</option>
+                    {form.condicao && !condicaoCatalog.some((c) => c.name === form.condicao) && (
+                      <option value={form.condicao}>{form.condicao}</option>
+                    )}
                     {condicaoCatalog.map((c) => (
                       <option key={c.id} value={c.name}>
                         {c.name}
@@ -1396,18 +1437,36 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
               {(canEdit || canFiscal) && (
                 <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
                   <div className="flex items-center gap-2 text-xs">
-                    <Receipt className={`w-4 h-4 ${isNfRetornoMarked ? 'text-emerald-600' : 'text-amber-600'}`} />
+                    <Receipt
+                      className={`w-4 h-4 ${
+                        retornoStage === 'RECOLHIDO'
+                          ? 'text-emerald-600'
+                          : retornoStage === 'ENVIADA_MTF'
+                          ? 'text-blue-600'
+                          : 'text-amber-600'
+                      }`}
+                    />
                     <div>
                       <div className="font-bold text-slate-800 dark:text-slate-100">
-                        Status Rápido da Nota de Retorno:{' '}
-                        <span className={isNfRetornoMarked ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-700 dark:text-amber-300'}>
-                          {isNfRetornoMarked
-                            ? `Emitida${latestRetornoRecord?.nf_number ? ` (NF ${latestRetornoRecord.nf_number})` : ''}`
-                            : 'Pendente'}
+                        Etapa da NF de Retorno (Metalfrio):{' '}
+                        <span
+                          className={
+                            retornoStage === 'RECOLHIDO'
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : retornoStage === 'ENVIADA_MTF'
+                              ? 'text-blue-700 dark:text-blue-300'
+                              : 'text-amber-700 dark:text-amber-300'
+                          }
+                        >
+                          {retornoStage === 'RECOLHIDO'
+                            ? `Recolhido MTF${collectedDateLabel ? ` · ${collectedDateLabel}` : ''}${latestRetornoRecord?.nf_number ? ` (NF ${latestRetornoRecord.nf_number})` : ''}`
+                            : retornoStage === 'ENVIADA_MTF'
+                            ? `NF Retorno enviada${retornoDateLabel ? ` · ${retornoDateLabel}` : ''}${latestRetornoRecord?.nf_number ? ` (NF ${latestRetornoRecord.nf_number})` : ''}`
+                            : 'Aguardando NF'}
                         </span>
                       </div>
                       <div className="text-[11px] text-slate-500">
-                        Marca rapidamente no painel de estoque para controle visual sem precisar anexar XML/PDF agora.
+                        Atualize a etapa rapidamente aqui ou gerencie em lote na aba NF Retorno · MTF.
                       </div>
                     </div>
                   </div>
@@ -1416,16 +1475,20 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                     disabled={quickNfSaving}
                     onClick={handleToggleQuickNfRetorno}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
-                      isNfRetornoMarked
-                        ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
-                        : 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700'
+                      retornoStage === 'RECOLHIDO'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+                        : retornoStage === 'ENVIADA_MTF'
+                        ? 'bg-emerald-600 text-white border-emerald-700 hover:bg-emerald-700'
+                        : 'bg-blue-600 text-white border-blue-700 hover:bg-blue-700'
                     }`}
                   >
                     {quickNfSaving
                       ? 'Salvando...'
-                      : isNfRetornoMarked
-                      ? 'Desmarcar NF de Retorno'
-                      : 'Marcar NF de Retorno Emitida'}
+                      : retornoStage === 'RECOLHIDO'
+                      ? 'Voltar p/ Pendente'
+                      : retornoStage === 'ENVIADA_MTF'
+                      ? 'Marcar como Recolhido MTF'
+                      : 'Marcar NF Retorno Enviada'}
                   </button>
                 </div>
               )}

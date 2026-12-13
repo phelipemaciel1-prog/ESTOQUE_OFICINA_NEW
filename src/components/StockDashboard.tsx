@@ -7,6 +7,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   Barcode,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronLeft,
@@ -15,6 +16,8 @@ import {
   Cog,
   Edit3,
   Eye,
+  FolderLock,
+  Package,
   Plus,
   Printer,
   QrCode,
@@ -24,6 +27,7 @@ import {
   Square,
   Tag,
   Trash2,
+  Truck,
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
@@ -34,6 +38,13 @@ import {
   isBlockedEquipment,
   MASTER_COLUMNS,
 } from '../lib/columns';
+import {
+  formatIsoDateBr,
+  getEquipmentNfRetornoStage,
+  getReturnCategoryLabel,
+  isEligibleForNfRetorno,
+  type NfRetornoStage,
+} from '../lib/nfRetorno';
 import {
   EQUIPMENT_TAG_OPTIONS,
   type AuthUser,
@@ -50,6 +61,7 @@ import { loadOrdersWithMigration, normalizeOrderRecord } from '../oficina/utils/
 import { BarcodeLabelModal } from './BarcodeLabelModal';
 import { BatchFiscalModal } from './BatchFiscalModal';
 import { ColumnConfiguratorModal } from './ColumnConfiguratorModal';
+import { SegregatedStockView } from './SegregatedStockView';
 
 interface StockDashboardProps {
   user: AuthUser;
@@ -86,6 +98,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   onOpenEquipment,
   onQuickExportSelected,
 }) => {
+  const [stockSection, setStockSection] = useState<'PADRAO' | 'SEGREGADOS'>('PADRAO');
+  const [segregatedCount, setSegregatedCount] = useState<number | null>(null);
   const [data, setData] = useState<EquipmentsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -103,7 +117,9 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [condicao, setCondicao] = useState('TODOS');
   const [logomarca, setLogomarca] = useState('TODOS');
   const [tagFilter, setTagFilter] = useState('TODOS');
-  const [nfRetornoFilter, setNfRetornoFilter] = useState<'TODOS' | 'EMITIDA' | 'PENDENTE'>('TODOS');
+  const [nfRetornoFilter, setNfRetornoFilter] = useState<
+    'TODOS' | 'ENVIADA' | 'RECOLHIDO' | 'PENDENTE' | 'QUALQUER_NF'
+  >('TODOS');
   const [sort, setSort] = useState('rg');
   const [dir, setDir] = useState<'asc' | 'desc'>('asc');
   const [page, setPage] = useState(1);
@@ -130,9 +146,13 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [markHighlight, setMarkHighlight] = useState(true);
   const [markSaving, setMarkSaving] = useState(false);
   const [quickNfRgs, setQuickNfRgs] = useState<string[] | null>(null);
+  const [quickNfStage, setQuickNfStage] = useState<NfRetornoStage>('ENVIADA_MTF');
   const [quickNfNumber, setQuickNfNumber] = useState('');
-  const [quickNfDate, setQuickNfDate] = useState(new Date().toISOString().slice(0, 10));
-  const [quickNfMarked, setQuickNfMarked] = useState(true);
+  const [quickNfSentDate, setQuickNfSentDate] = useState(new Date().toISOString().slice(0, 10));
+  const [quickNfCollectedDate, setQuickNfCollectedDate] = useState(new Date().toISOString().slice(0, 10));
+  const [quickNfCollectedBy, setQuickNfCollectedBy] = useState('');
+  const [quickNfNotes, setQuickNfNotes] = useState('');
+  const [quickNfRecordExit, setQuickNfRecordExit] = useState(false);
   const [quickNfSaving, setQuickNfSaving] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingBatch, setDeletingBatch] = useState(false);
@@ -217,6 +237,20 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   useEffect(() => {
     loadEquipments();
   }, [loadEquipments, syncTrigger]);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ summary?: { total?: number } }>('/api/segregated')
+      .then((resp) => {
+        if (!cancelled) setSegregatedCount(resp.summary?.total ?? 0);
+      })
+      .catch(() => {
+        // Keep standard stock unobstructed if segregated summary fails
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [syncTrigger]);
 
   useEffect(() => {
     const handleOrdersStorageChange = (event: StorageEvent) => {
@@ -509,20 +543,26 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     }
   };
 
-  const isNfRetornoDone = (eq: Equipment) =>
-    ['Emitida', 'Conferida', 'Documento anexado'].includes(String(eq.nf_retorno_status || ''));
-
   const openQuickNfRetornoModal = (rgs: string[], existingEq?: Equipment) => {
+    const today = new Date().toISOString().slice(0, 10);
     setQuickNfRgs(rgs);
     if (existingEq) {
-      const done = isNfRetornoDone(existingEq);
-      setQuickNfMarked(!done ? true : true);
+      const currentStage = getEquipmentNfRetornoStage(existingEq);
+      setQuickNfStage(currentStage === 'PENDENTE' ? 'ENVIADA_MTF' : currentStage);
       setQuickNfNumber(existingEq.nf_retorno_num || '');
+      setQuickNfSentDate((existingEq.nf_retorno_date || '').slice(0, 10) || today);
+      setQuickNfCollectedDate((existingEq.nf_retorno_collected_date || '').slice(0, 10) || today);
+      setQuickNfCollectedBy(existingEq.nf_retorno_collected_by || '');
+      setQuickNfNotes(existingEq.nf_retorno_collected_notes || existingEq.nf_retorno_notes || '');
     } else {
-      setQuickNfMarked(true);
+      setQuickNfStage('ENVIADA_MTF');
       setQuickNfNumber('');
+      setQuickNfSentDate(today);
+      setQuickNfCollectedDate(today);
+      setQuickNfCollectedBy('');
+      setQuickNfNotes('');
     }
-    setQuickNfDate(new Date().toISOString().slice(0, 10));
+    setQuickNfRecordExit(false);
   };
 
   const handleQuickNfRetornoSubmit = async (e: React.FormEvent) => {
@@ -535,21 +575,31 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
         method: 'POST',
         body: JSON.stringify({
           rgs: quickNfRgs,
-          marked: quickNfMarked,
+          stage: quickNfStage,
+          marked: quickNfStage !== 'PENDENTE',
           nf_number: quickNfNumber.trim(),
-          issue_date: quickNfDate,
+          sent_date: quickNfSentDate,
+          issue_date: quickNfSentDate,
+          collected_date: quickNfStage === 'RECOLHIDO' ? quickNfCollectedDate : '',
+          collected_by: quickNfStage === 'RECOLHIDO' ? quickNfCollectedBy.trim() : '',
+          collected_notes: quickNfStage === 'RECOLHIDO' ? quickNfNotes.trim() : '',
+          notes: quickNfNotes.trim(),
+          record_exit: quickNfStage === 'RECOLHIDO' && quickNfRecordExit,
         }),
       });
+      const count = quickNfRgs.length;
       setBatchFeedback(
-        quickNfMarked
-          ? `Nota de Retorno marcada como Emitida para ${quickNfRgs.length} equipamento(s)!`
-          : `Marcação de Nota de Retorno removida (Pendente) para ${quickNfRgs.length} equipamento(s).`
+        quickNfStage === 'RECOLHIDO'
+          ? `${count} equipamento(s) marcado(s) como Recolhido pela Metalfrio${quickNfRecordExit ? ' (com saída registrada no estoque)' : ''}.`
+          : quickNfStage === 'ENVIADA_MTF'
+          ? `NF de Retorno marcada como enviada p/ Metalfrio (${formatIsoDateBr(quickNfSentDate)}) para ${count} equipamento(s).`
+          : `NF de Retorno retornada para Pendente em ${count} equipamento(s).`
       );
       setQuickNfRgs(null);
       setSelectedRgs((prev) => (quickNfRgs.length > 1 ? [] : prev));
       await loadEquipments();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao marcar Nota de Retorno.');
+      setError(err instanceof Error ? err.message : 'Erro ao atualizar Nota de Retorno.');
     } finally {
       setQuickNfSaving(false);
     }
@@ -768,6 +818,77 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
         </div>
       </div>
 
+      {/* Sub-menu do Estoque: Estoque Padrão vs Equipamentos Segregados (isolado) */}
+      <div className="no-print flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-2.5 py-2">
+        <div className="inline-flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setStockSection('PADRAO')}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              stockSection === 'PADRAO'
+                ? 'bg-slate-900 text-white dark:bg-blue-600 dark:text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Package className="w-3.5 h-3.5" />
+            <span>Estoque Padrão</span>
+            {typeof summary?.totalActive === 'number' && (
+              <span
+                className={`font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded ${
+                  stockSection === 'PADRAO'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {summary.totalActive}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setStockSection('SEGREGADOS')}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+              stockSection === 'SEGREGADOS'
+                ? 'bg-amber-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 hover:text-amber-800 dark:hover:text-amber-200'
+            }`}
+          >
+            <FolderLock className="w-3.5 h-3.5" />
+            <span>Equipamentos Segregados</span>
+            {segregatedCount !== null && (
+              <span
+                className={`font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded ${
+                  stockSection === 'SEGREGADOS'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-amber-100/80 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                {segregatedCount}
+              </span>
+            )}
+          </button>
+        </div>
+
+        <div className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
+          {stockSection === 'SEGREGADOS'
+            ? 'Área de apuração isolada · não soma nas contagens nem inventários do estoque padrão'
+            : 'Equipamentos segregados ficam separados e não alteram as contagens abaixo'}
+        </div>
+      </div>
+
+      {stockSection === 'SEGREGADOS' ? (
+        <SegregatedStockView
+          user={user}
+          catalogs={catalogs}
+          syncTrigger={syncTrigger}
+          onCountChange={setSegregatedCount}
+          onPromotedToStock={() => {
+            loadEquipments();
+          }}
+        />
+      ) : (
+        <>
       {/* KPI Status Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         <button
@@ -929,11 +1050,15 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             <select
               value={nfRetornoFilter}
               onChange={(e) => {
-                setNfRetornoFilter(e.target.value as 'TODOS' | 'EMITIDA' | 'PENDENTE');
+                setNfRetornoFilter(
+                  e.target.value as 'TODOS' | 'ENVIADA' | 'RECOLHIDO' | 'PENDENTE' | 'QUALQUER_NF'
+                );
                 setPage(1);
               }}
               className={`px-2.5 py-2 text-xs font-semibold rounded-lg border bg-white dark:bg-slate-800 ${
-                nfRetornoFilter === 'EMITIDA'
+                nfRetornoFilter === 'ENVIADA' || nfRetornoFilter === 'QUALQUER_NF'
+                  ? 'border-blue-400 text-blue-800 dark:text-blue-300'
+                  : nfRetornoFilter === 'RECOLHIDO'
                   ? 'border-emerald-400 text-emerald-800 dark:text-emerald-300'
                   : nfRetornoFilter === 'PENDENTE'
                   ? 'border-amber-400 text-amber-800 dark:text-amber-300'
@@ -941,8 +1066,10 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
               }`}
             >
               <option value="TODOS">NF Retorno: Todas</option>
-              <option value="EMITIDA">NF Retorno Emitida</option>
-              <option value="PENDENTE">NF Retorno Pendente</option>
+              <option value="ENVIADA">NF Enviada p/ Metalfrio</option>
+              <option value="RECOLHIDO">Recolhido p/ Metalfrio</option>
+              <option value="PENDENTE">Aguardando NF (Sucata/Retido)</option>
+              <option value="QUALQUER_NF">Qualquer NF Retorno</option>
             </select>
           </div>
         </div>
@@ -1257,7 +1384,9 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                       {orderedVisibleColumns.map((col) => {
                         const val = getEquipmentCellValue(eq, col.key);
                         if (col.key === 'rg') {
-                          const nfRetDone = isNfRetornoDone(eq);
+                          const nfStage = getEquipmentNfRetornoStage(eq);
+                          const sentDateBr = formatIsoDateBr(eq.nf_retorno_date);
+                          const collectedDateBr = formatIsoDateBr(eq.nf_retorno_collected_date);
                           return (
                             <td key={col.key} className="px-3 py-2.5 whitespace-nowrap">
                               <div className="flex flex-col gap-0.5">
@@ -1280,16 +1409,31 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                       Oficina
                                     </span>
                                   )}
-                                  {nfRetDone && (
+                                  {nfStage === 'ENVIADA_MTF' && (
                                     <button
                                       type="button"
                                       onClick={() => canQuickNfRetorno && openQuickNfRetornoModal([eq.rg], eq)}
-                                      title={`Nota de Retorno: ${eq.nf_retorno_status}${eq.nf_retorno_num ? ` · NF ${eq.nf_retorno_num}` : ''}`}
-                                      className="inline-flex items-center gap-1 rounded-full border border-emerald-400 bg-emerald-100 px-2 py-0.5 text-[10px] font-bold leading-none text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-200 hover:bg-emerald-200 transition"
+                                      title={`NF de Retorno enviada p/ Metalfrio${sentDateBr ? ` em ${sentDateBr}` : ''}${eq.nf_retorno_num ? ` · NF #${eq.nf_retorno_num}` : ''} — clique para atualizar ou marcar recolhimento`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-blue-300 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold leading-none text-blue-800 dark:border-blue-700 dark:bg-blue-950/60 dark:text-blue-200 hover:bg-blue-100 transition"
                                     >
-                                      <Receipt className="h-3 w-3" />
+                                      <Receipt className="h-3 w-3 shrink-0" />
                                       <span>
-                                        NF Retorno{eq.nf_retorno_num ? ` #${eq.nf_retorno_num}` : ' Emitida'}
+                                        NF Retorno enviada{sentDateBr ? ` · ${sentDateBr}` : ''}
+                                        {eq.nf_retorno_num ? ` · #${eq.nf_retorno_num}` : ''}
+                                      </span>
+                                    </button>
+                                  )}
+                                  {nfStage === 'RECOLHIDO' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => canQuickNfRetorno && openQuickNfRetornoModal([eq.rg], eq)}
+                                      title={`Recolhido pela Metalfrio${collectedDateBr ? ` em ${collectedDateBr}` : ''}${eq.nf_retorno_num ? ` · NF #${eq.nf_retorno_num}` : ''}${eq.nf_retorno_collected_by ? ` · ${eq.nf_retorno_collected_by}` : ''}`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold leading-none text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-200 hover:bg-emerald-100 transition"
+                                    >
+                                      <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                      <span>
+                                        Recolhido MTF{collectedDateBr ? ` · ${collectedDateBr}` : ''}
+                                        {eq.nf_retorno_num ? ` · #${eq.nf_retorno_num}` : ''}
                                       </span>
                                     </button>
                                   )}
@@ -1345,25 +1489,43 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
 
                       <td className="no-print px-3 py-2.5 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
-                          {canQuickNfRetorno && (
-                            <button
-                              type="button"
-                              onClick={() => openQuickNfRetornoModal([eq.rg], eq)}
-                              title={
-                                isNfRetornoDone(eq)
-                                  ? `Nota de Retorno marcada (${eq.nf_retorno_status}${eq.nf_retorno_num ? ` · NF ${eq.nf_retorno_num}` : ''}) — clique para alterar`
-                                  : 'Marcar Nota de Retorno feita para este equipamento'
-                              }
-                              className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md border transition ${
-                                isNfRetornoDone(eq)
-                                  ? 'border-emerald-400 text-emerald-800 dark:text-emerald-200 bg-emerald-100/80 dark:bg-emerald-950/50 hover:bg-emerald-200'
-                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-teal-50 hover:border-teal-300 hover:text-teal-800'
-                              }`}
-                            >
-                              <Receipt className="w-3.5 h-3.5" />
-                              <span className="hidden xl:inline">{isNfRetornoDone(eq) ? 'NF OK' : 'NF Ret.'}</span>
-                            </button>
-                          )}
+                          {canQuickNfRetorno && isEligibleForNfRetorno(eq) && (() => {
+                            const rowNfStage = getEquipmentNfRetornoStage(eq);
+                            const rowCat = getReturnCategoryLabel(eq);
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => openQuickNfRetornoModal([eq.rg], eq)}
+                                title={
+                                  rowNfStage === 'RECOLHIDO'
+                                    ? `Recolhido pela Metalfrio (${formatIsoDateBr(eq.nf_retorno_collected_date) || 'confirmado'}) — clique para editar`
+                                    : rowNfStage === 'ENVIADA_MTF'
+                                    ? `NF Retorno enviada p/ Metalfrio (${formatIsoDateBr(eq.nf_retorno_date) || 'enviada'}) — clique para marcar Recolhido ou editar`
+                                    : `Marcar NF de Retorno enviada p/ Metalfrio (${rowCat})`
+                                }
+                                className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md border transition ${
+                                  rowNfStage === 'RECOLHIDO'
+                                    ? 'border-emerald-300 text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100'
+                                    : rowNfStage === 'ENVIADA_MTF'
+                                    ? 'border-blue-300 text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100'
+                                    : 'border-amber-300 text-amber-800 dark:text-amber-200 bg-amber-50/70 dark:bg-amber-950/40 hover:bg-amber-100'
+                                }`}
+                              >
+                                {rowNfStage === 'RECOLHIDO' ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Receipt className="w-3.5 h-3.5" />
+                                )}
+                                <span className="hidden xl:inline">
+                                  {rowNfStage === 'RECOLHIDO'
+                                    ? 'Recolhido'
+                                    : rowNfStage === 'ENVIADA_MTF'
+                                    ? 'NF Enviada'
+                                    : 'NF Retorno'}
+                                </span>
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             onClick={() => {
@@ -1849,19 +2011,24 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
         initialViewMode={labelInitialMode}
       />
 
-      {/* Quick Nota de Retorno Modal */}
+      {/* Quick Nota de Retorno Metalfrio Modal */}
       {quickNfRgs && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
           <form
             onSubmit={handleQuickNfRetornoSubmit}
-            className="w-full max-w-md bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-xl"
+            className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 space-y-4 shadow-xl"
           >
-            <div className="flex items-center justify-between">
-              <h3 className="font-display font-semibold text-base flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display font-semibold text-base flex items-center gap-2 text-blue-700 dark:text-blue-300">
                 <Receipt className="w-4 h-4" />
-                Nota de Retorno ({quickNfRgs.length} {quickNfRgs.length === 1 ? 'equipamento' : 'equipamentos'})
+                NF de Retorno · Metalfrio ({quickNfRgs.length}{' '}
+                {quickNfRgs.length === 1 ? 'equipamento' : 'equipamentos'})
               </h3>
-              <button type="button" onClick={() => setQuickNfRgs(null)}>
+              <button
+                type="button"
+                onClick={() => setQuickNfRgs(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
@@ -1871,61 +2038,148 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                 RG: {quickNfRgs.join(', ')}
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setQuickNfMarked(true)}
-                  className={`p-2.5 rounded-lg border font-bold text-center transition ${
-                    quickNfMarked
-                      ? 'bg-emerald-600 text-white border-emerald-700'
-                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
-                  }`}
-                >
-                  Nota de Retorno Feita (Emitida)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setQuickNfMarked(false)}
-                  className={`p-2.5 rounded-lg border font-bold text-center transition ${
-                    !quickNfMarked
-                      ? 'bg-amber-600 text-white border-amber-700'
-                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
-                  }`}
-                >
-                  Desmarcar (Pendente)
-                </button>
+              <div>
+                <label className="block font-medium mb-1.5 text-slate-600 dark:text-slate-300">
+                  Etapa do Retorno para Metalfrio
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setQuickNfStage('ENVIADA_MTF')}
+                    className={`p-2.5 rounded-lg border font-semibold text-left transition flex flex-col gap-0.5 ${
+                      quickNfStage === 'ENVIADA_MTF'
+                        ? 'bg-blue-600 text-white border-blue-700'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <Receipt className="w-3.5 h-3.5" />
+                      NF Enviada p/ MTF
+                    </span>
+                    <span className={`text-[10px] font-normal ${quickNfStage === 'ENVIADA_MTF' ? 'text-blue-100' : 'text-slate-500'}`}>
+                      Aguardando coleta
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickNfStage('RECOLHIDO')}
+                    className={`p-2.5 rounded-lg border font-semibold text-left transition flex flex-col gap-0.5 ${
+                      quickNfStage === 'RECOLHIDO'
+                        ? 'bg-emerald-600 text-white border-emerald-700'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <Truck className="w-3.5 h-3.5" />
+                      Recolhido MTF
+                    </span>
+                    <span className={`text-[10px] font-normal ${quickNfStage === 'RECOLHIDO' ? 'text-emerald-100' : 'text-slate-500'}`}>
+                      Coleta concluída
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickNfStage('PENDENTE')}
+                    className={`p-2.5 rounded-lg border font-semibold text-left transition flex flex-col gap-0.5 ${
+                      quickNfStage === 'PENDENTE'
+                        ? 'bg-amber-600 text-white border-amber-700'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span>Aguardando NF</span>
+                    <span className={`text-[10px] font-normal ${quickNfStage === 'PENDENTE' ? 'text-amber-100' : 'text-slate-500'}`}>
+                      Voltar p/ pendente
+                    </span>
+                  </button>
+                </div>
               </div>
 
-              {quickNfMarked && (
-                <div className="grid grid-cols-2 gap-2.5">
+              {quickNfStage !== 'PENDENTE' && (
+                <div className="space-y-3 pt-1">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block font-medium mb-1 text-slate-600 dark:text-slate-300">
+                        Número da NF de Retorno
+                      </label>
+                      <input
+                        type="text"
+                        value={quickNfNumber}
+                        onChange={(e) => setQuickNfNumber(e.target.value)}
+                        placeholder="Ex: 001234"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium mb-1 text-slate-600 dark:text-slate-300">
+                        Data de Envio p/ Metalfrio
+                      </label>
+                      <input
+                        type="date"
+                        value={quickNfSentDate}
+                        onChange={(e) => setQuickNfSentDate(e.target.value)}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  {quickNfStage === 'RECOLHIDO' && (
+                    <div className="p-3 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/50 dark:bg-emerald-950/20 space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block font-medium mb-1 text-emerald-900 dark:text-emerald-200">
+                            Data do Recolhimento
+                          </label>
+                          <input
+                            type="date"
+                            value={quickNfCollectedDate}
+                            onChange={(e) => setQuickNfCollectedDate(e.target.value)}
+                            className="w-full px-3 py-2 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-800 font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-medium mb-1 text-emerald-900 dark:text-emerald-200">
+                            Motorista / Romaneio / Resp.
+                          </label>
+                          <input
+                            type="text"
+                            value={quickNfCollectedBy}
+                            onChange={(e) => setQuickNfCollectedBy(e.target.value)}
+                            placeholder="Ex: Transp. Metalfrio · João"
+                            className="w-full px-3 py-2 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-white dark:bg-slate-800"
+                          />
+                        </div>
+                      </div>
+                      <label className="flex items-start gap-2 text-[11px] text-emerald-900 dark:text-emerald-200 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={quickNfRecordExit}
+                          onChange={(e) => setQuickNfRecordExit(e.target.checked)}
+                          className="mt-0.5 rounded border-emerald-400"
+                        />
+                        <span>
+                          Também dar <strong>baixa / saída no Estoque</strong> agora (o equipamento continuará visível na aba <em>NF Retorno · MTF</em> como Recolhido).
+                        </span>
+                      </label>
+                    </div>
+                  )}
+
                   <div>
                     <label className="block font-medium mb-1 text-slate-600 dark:text-slate-300">
-                      Número da NF (opcional)
+                      Observação / Lote (opcional)
                     </label>
                     <input
                       type="text"
-                      value={quickNfNumber}
-                      onChange={(e) => setQuickNfNumber(e.target.value)}
-                      placeholder="Ex: 001234"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-medium mb-1 text-slate-600 dark:text-slate-300">
-                      Data Emissão
-                    </label>
-                    <input
-                      type="date"
-                      value={quickNfDate}
-                      onChange={(e) => setQuickNfDate(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                      value={quickNfNotes}
+                      onChange={(e) => setQuickNfNotes(e.target.value)}
+                      placeholder="Ex: Lote sucata maio / Retido Hub Gama"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                     />
                   </div>
                 </div>
               )}
             </div>
 
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => setQuickNfRgs(null)}
@@ -1936,9 +2190,15 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
               <button
                 type="submit"
                 disabled={quickNfSaving}
-                className="px-4 py-2 text-xs font-semibold text-white rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60"
+                className={`px-4 py-2 text-xs font-semibold text-white rounded-lg disabled:opacity-60 ${
+                  quickNfStage === 'RECOLHIDO'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : quickNfStage === 'PENDENTE'
+                    ? 'bg-amber-600 hover:bg-amber-700'
+                    : 'bg-blue-600 hover:bg-blue-700'
+                }`}
               >
-                {quickNfSaving ? 'Salvando...' : 'Confirmar'}
+                {quickNfSaving ? 'Salvando...' : 'Confirmar Etapa'}
               </button>
             </div>
           </form>
@@ -1956,6 +2216,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           loadEquipments();
         }}
       />
+        </>
+      )}
     </div>
   );
 };

@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -43,6 +43,7 @@ import {
   APP_VERSION,
   DEFAULT_USER_COLUMNS,
   getDb,
+  normalizePtSql,
   recordAuditLog,
   reopenDb,
   syncEquipmentCatalogs,
@@ -544,6 +545,8 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
   const logomarca = String(req.query.logomarca || '').trim();
   const tagFilter = String(req.query.tagFilter || '').trim();
   const scrapOnly = req.query.scrapOnly === '1' || req.query.scrapOnly === 'true';
+  const includeCollectedExits =
+    req.query.includeCollectedExits === '1' || req.query.includeCollectedExits === 'true';
   const pendingFiscalOnly = req.query.pendingFiscalOnly === '1' || req.query.pendingFiscalOnly === 'true';
   const nfRetornoFilter = String(req.query.nfRetornoFilter || 'TODOS').trim().toUpperCase();
   const sortRaw = String(req.query.sort || 'rg');
@@ -553,7 +556,30 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
   const page = Math.max(1, Number(req.query.page || 1));
   const pageSize = Math.min(200, Math.max(10, Number(req.query.pageSize || 50)));
 
-  const whereParts: string[] = ['e.is_active = 1'];
+  const returnEligibleSql = `(
+    NORM_PT(e.status) LIKE '%sucat%'
+    OR NORM_PT(e.status) LIKE '%descart%'
+    OR NORM_PT(e.status) LIKE '%retid%'
+    OR NORM_PT(e.status) LIKE '%hub%'
+    OR NORM_PT(e.status) LIKE '%devolu%'
+    OR NORM_PT(e.status) LIKE '%inserv%'
+    OR NORM_PT(e.status) LIKE '%baixa%'
+    OR NORM_PT(e.condicao) LIKE '%sucat%'
+    OR NORM_PT(e.condicao) LIKE '%descart%'
+    OR NORM_PT(e.condicao) LIKE '%retid%'
+    OR NORM_PT(e.condicao) LIKE '%hub%'
+    OR NORM_PT(e.condicao) LIKE '%inserv%'
+    OR NORM_PT(e.tag_type) LIKE '%sucat%'
+    OR NORM_PT(e.tag_type) LIKE '%retid%'
+    OR NORM_PT(e.tag_type) LIKE '%descart%'
+    OR EXISTS (SELECT 1 FROM fiscal_records fr_any WHERE fr_any.equipment_rg = e.rg AND fr_any.nf_type = 'RETORNO')
+  )`;
+
+  const activeClause = includeCollectedExits
+    ? "(e.is_active = 1 OR EXISTS (SELECT 1 FROM fiscal_records fr_col WHERE fr_col.equipment_rg = e.rg AND fr_col.nf_type = 'RETORNO' AND (fr_col.status = 'Recolhido' OR TRIM(COALESCE(fr_col.collected_date, '')) != '')))"
+    : 'e.is_active = 1';
+
+  const whereParts: string[] = [activeClause];
   const params: unknown[] = [];
 
   if (q) {
@@ -562,8 +588,10 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase();
     const like = `%${normQ}%`;
-    whereParts.push('(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)');
-    params.push(like, like, like, like, like, like, like, like, like, like, like);
+    whereParts.push(
+      "(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ? OR EXISTS (SELECT 1 FROM fiscal_records fr_q WHERE fr_q.equipment_rg = e.rg AND fr_q.nf_type = 'RETORNO' AND (NORM_PT(fr_q.nf_number) LIKE ? OR NORM_PT(fr_q.notes) LIKE ?)))"
+    );
+    params.push(like, like, like, like, like, like, like, like, like, like, like, like, like);
   }
   if (cdd && cdd !== 'TODOS') {
     whereParts.push('NORM_PT(e.cdd) = NORM_PT(?)');
@@ -596,15 +624,13 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
     }
   }
   if (scrapOnly) {
-    whereParts.push(
-      "(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')"
-    );
+    whereParts.push(returnEligibleSql);
   }
   if (pendingFiscalOnly) {
     whereParts.push(`(
       NOT EXISTS (
         SELECT 1 FROM fiscal_records fr1
-        WHERE fr1.equipment_rg = e.rg AND fr1.nf_type = 'RETORNO' AND fr1.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Não se aplica')
+        WHERE fr1.equipment_rg = e.rg AND fr1.nf_type = 'RETORNO' AND fr1.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Enviada MTF', 'Recolhido', 'Não se aplica')
       )
       OR NOT EXISTS (
         SELECT 1 FROM fiscal_records fr2
@@ -612,16 +638,38 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       )
     )`);
   }
-  if (nfRetornoFilter === 'EMITIDA') {
-    whereParts.push(`(
-      (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
-      IN ('Emitida', 'Conferida', 'Documento anexado')
-    )`);
-  } else if (nfRetornoFilter === 'PENDENTE') {
-    whereParts.push(`(
-      COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente')
-      NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica')
-    )`);
+  const nfRetornoFilterSql = (filterKey: string): string | null => {
+    if (filterKey === 'ENVIADA' || filterKey === 'EMITIDA') {
+      return `(
+        (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
+        IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado')
+        AND TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) = ''
+      )`;
+    }
+    if (filterKey === 'RECOLHIDO') {
+      return `(
+        (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) = 'Recolhido'
+        OR TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) != ''
+      )`;
+    }
+    if (filterKey === 'QUALQUER_NF') {
+      return `(
+        (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
+        IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido')
+      )`;
+    }
+    if (filterKey === 'PENDENTE') {
+      return `(
+        ${returnEligibleSql}
+        AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente')
+        NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica')
+      )`;
+    }
+    return null;
+  };
+  const nfFilterClause = nfRetornoFilterSql(nfRetornoFilter);
+  if (nfFilterClause) {
+    whereParts.push(nfFilterClause);
   }
 
   const whereSql = whereParts.join(' AND ');
@@ -636,6 +684,16 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       (SELECT COUNT(*) FROM attachments a WHERE a.equipment_rg = e.rg) as attachment_count,
       (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_status,
       (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_num,
+      (SELECT COALESCE(NULLIF(sent_date, ''), issue_date) FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_date,
+      (SELECT collected_date FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_date,
+      (SELECT collected_by FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_by,
+      (SELECT collected_notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_notes,
+      (SELECT notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_notes,
+      (SELECT access_key FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_access_key,
+      (SELECT CASE WHEN pdf_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_has_pdf,
+      (SELECT CASE WHEN xml_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_has_xml,
+      (SELECT pdf_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_pdf_id,
+      (SELECT xml_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_xml_id,
       (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_status,
       (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_num
     FROM equipments e
@@ -678,7 +736,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
   }));
 
   // Build non-status WHERE clause so status KPI cards match active search/CDD/condition/brand/tag/scrap/fiscal filters
-  const nonStatusWhereParts: string[] = ['e.is_active = 1'];
+  const nonStatusWhereParts: string[] = [activeClause];
   const nonStatusParams: unknown[] = [];
   if (q) {
     const normQ = q
@@ -686,8 +744,10 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase();
     const like = `%${normQ}%`;
-    nonStatusWhereParts.push('(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ?)');
-    nonStatusParams.push(like, like, like, like, like, like, like, like, like, like, like);
+    nonStatusWhereParts.push(
+      "(NORM_PT(e.rg) LIKE ? OR NORM_PT(e.etiqueta) LIKE ? OR NORM_PT(e.modelo) LIKE ? OR NORM_PT(e.logomarca) LIKE ? OR NORM_PT(e.patrimonio) LIKE ? OR NORM_PT(e.descricao) LIKE ? OR NORM_PT(e.nf) LIKE ? OR NORM_PT(e.os) LIKE ? OR NORM_PT(e.hu) LIKE ? OR NORM_PT(e.rua) LIKE ? OR NORM_PT(e.tag_comment) LIKE ? OR EXISTS (SELECT 1 FROM fiscal_records fr_q WHERE fr_q.equipment_rg = e.rg AND fr_q.nf_type = 'RETORNO' AND (NORM_PT(fr_q.nf_number) LIKE ? OR NORM_PT(fr_q.notes) LIKE ?)))"
+    );
+    nonStatusParams.push(like, like, like, like, like, like, like, like, like, like, like, like, like);
   }
   if (cdd && cdd !== 'TODOS') {
     nonStatusWhereParts.push('NORM_PT(e.cdd) = NORM_PT(?)');
@@ -716,15 +776,13 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
     }
   }
   if (scrapOnly) {
-    nonStatusWhereParts.push(
-      "(NORM_PT(e.status) LIKE '%descart%' OR NORM_PT(e.status) LIKE '%sucat%' OR NORM_PT(e.condicao) LIKE '%sucat%')"
-    );
+    nonStatusWhereParts.push(returnEligibleSql);
   }
   if (pendingFiscalOnly) {
     nonStatusWhereParts.push(`(
       NOT EXISTS (
         SELECT 1 FROM fiscal_records fr1
-        WHERE fr1.equipment_rg = e.rg AND fr1.nf_type = 'RETORNO' AND fr1.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Não se aplica')
+        WHERE fr1.equipment_rg = e.rg AND fr1.nf_type = 'RETORNO' AND fr1.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Enviada MTF', 'Recolhido', 'Não se aplica')
       )
       OR NOT EXISTS (
         SELECT 1 FROM fiscal_records fr2
@@ -732,16 +790,8 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       )
     )`);
   }
-  if (nfRetornoFilter === 'EMITIDA') {
-    nonStatusWhereParts.push(`(
-      (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
-      IN ('Emitida', 'Conferida', 'Documento anexado')
-    )`);
-  } else if (nfRetornoFilter === 'PENDENTE') {
-    nonStatusWhereParts.push(`(
-      COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente')
-      NOT IN ('Emitida', 'Conferida', 'Documento anexado', 'Não se aplica')
-    )`);
+  if (nfFilterClause) {
+    nonStatusWhereParts.push(nfFilterClause);
   }
   const nonStatusSql = nonStatusWhereParts.join(' AND ');
 
@@ -1490,6 +1540,877 @@ app.delete('/api/attachments/:id', authenticateMiddleware, requirePermission('ma
   res.json({ ok: true });
 });
 
+// ============================================================
+// EQUIPAMENTOS SEGREGADOS (Isolados das contagens do estoque)
+// ============================================================
+const SEGREGATED_EDITABLE_FIELDS = [
+  'rg',
+  'cdd',
+  'logomarca',
+  'modelo',
+  'etiqueta',
+  'status',
+  'condicao',
+  'sta',
+  'data_estoque',
+  'hu',
+  'contrato',
+  'nf',
+  'os',
+  'descricao',
+  'endereco',
+  'rua',
+  'data_fabricacao',
+  'patrimonio',
+  'voltagem',
+  'legenda',
+  'cliente_nacional',
+  'canal',
+  'conectividade',
+  'segregation_reason',
+  'investigation_status',
+  'tag_type',
+  'tag_comment',
+  'tag_highlight',
+] as const;
+
+const SEGREGATED_ALLOWED_EXT = new Set([
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.pdf',
+  '.xml',
+  '.csv',
+  '.xlsx',
+  '.xls',
+  '.doc',
+  '.docx',
+  '.txt',
+]);
+
+app.get('/api/segregated', authenticateMiddleware, requirePermission('view_stock'), (req: AuthenticatedRequest, res) => {
+  const db = getDb();
+  const q = String(req.query.q || '').trim();
+  const cdd = String(req.query.cdd || '').trim();
+  const investigationStatus = String(req.query.investigationStatus || '').trim();
+  const tagFilter = String(req.query.tagFilter || '').trim();
+  const logomarca = String(req.query.logomarca || '').trim();
+
+  const where: string[] = ['1 = 1'];
+  const params: unknown[] = [];
+
+  if (q) {
+    const norm = normalizePtSql(q);
+    const like = `%${norm}%`;
+    where.push(`(
+      NORM_PT(s.rg) LIKE ? OR
+      NORM_PT(s.etiqueta) LIKE ? OR
+      NORM_PT(s.cdd) LIKE ? OR
+      NORM_PT(s.logomarca) LIKE ? OR
+      NORM_PT(s.modelo) LIKE ? OR
+      NORM_PT(s.patrimonio) LIKE ? OR
+      NORM_PT(s.rua) LIKE ? OR
+      NORM_PT(s.segregation_reason) LIKE ? OR
+      NORM_PT(s.tag_comment) LIKE ? OR
+      NORM_PT(s.nf) LIKE ? OR
+      NORM_PT(s.os) LIKE ?
+    )`);
+    params.push(like, like, like, like, like, like, like, like, like, like, like);
+  }
+  if (cdd && cdd !== 'TODOS') {
+    where.push('s.cdd = ?');
+    params.push(cdd);
+  }
+  if (investigationStatus && investigationStatus !== 'TODOS') {
+    where.push('s.investigation_status = ?');
+    params.push(investigationStatus);
+  }
+  if (logomarca && logomarca !== 'TODOS') {
+    where.push('s.logomarca = ?');
+    params.push(logomarca);
+  }
+  if (tagFilter && tagFilter !== 'TODOS') {
+    if (tagFilter === 'MARCADOS') {
+      where.push("TRIM(COALESCE(s.tag_type, '')) != ''");
+    } else if (tagFilter === 'SEM_MARCACAO') {
+      where.push("TRIM(COALESCE(s.tag_type, '')) = ''");
+    } else {
+      where.push('s.tag_type = ?');
+      params.push(tagFilter);
+    }
+  }
+
+  const items = db
+    .prepare(`
+      SELECT s.*,
+        (SELECT COUNT(*) FROM segregated_attachments a WHERE a.segregated_id = s.id) AS attachments_count,
+        (SELECT COUNT(*) FROM segregated_observations o WHERE o.segregated_id = s.id) AS observations_count
+      FROM segregated_equipments s
+      WHERE ${where.join(' AND ')}
+      ORDER BY s.updated_at DESC, s.id DESC
+    `)
+    .all(...params) as Array<Record<string, unknown>>;
+
+  const allStats = db
+    .prepare('SELECT investigation_status, cdd FROM segregated_equipments')
+    .all() as Array<{ investigation_status: string; cdd: string }>;
+
+  let emAnalise = 0;
+  let aguardando = 0;
+  let regularizados = 0;
+  let descarte = 0;
+  const cddMap = new Map<string, number>();
+  for (const row of allStats) {
+    const st = normalizePtSql(row.investigation_status);
+    if (st.includes('regulariz')) regularizados += 1;
+    else if (st.includes('aguard')) aguardando += 1;
+    else if (st.includes('descart') || st.includes('baixa')) descarte += 1;
+    else emAnalise += 1;
+    if (row.cdd) cddMap.set(row.cdd, (cddMap.get(row.cdd) || 0) + 1);
+  }
+
+  res.json({
+    items,
+    total: items.length,
+    summary: {
+      total: allStats.length,
+      emAnalise,
+      aguardando,
+      regularizados,
+      descarte,
+      cddCounts: Array.from(cddMap.entries())
+        .map(([name, count]) => ({ cdd: name, count }))
+        .sort((a, b) => b.count - a.count),
+    },
+  });
+});
+
+app.post(
+  '/api/segregated',
+  authenticateMiddleware,
+  requireAnyPermission(['create_stock', 'edit_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rg = String(body.rg || '').trim();
+    if (!rg) {
+      res.status(400).json({ error: 'Informe o RG (ou código identificador) do equipamento segregado.' });
+      return;
+    }
+
+    const db = getDb();
+    const duplicate = db
+      .prepare(
+        `SELECT id, investigation_status FROM segregated_equipments
+         WHERE LOWER(TRIM(rg)) = LOWER(?) AND COALESCE(investigation_status, '') != 'Regularizado'
+         LIMIT 1`
+      )
+      .get(rg) as { id: number; investigation_status: string } | undefined;
+    if (duplicate) {
+      res.status(409).json({
+        error: `O RG ${rg} já está cadastrado em Equipamentos Segregados (${duplicate.investigation_status || 'Em análise'}). Abra a ficha existente em vez de duplicar.`,
+        existingId: duplicate.id,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const info = db
+      .prepare(`
+        INSERT INTO segregated_equipments (
+          rg, cdd, logomarca, modelo, etiqueta, status, condicao, sta, data_estoque,
+          hu, contrato, nf, os, descricao, endereco, rua, data_fabricacao, patrimonio,
+          voltagem, legenda, cliente_nacional, canal, conectividade,
+          segregation_reason, investigation_status, tag_type, tag_comment, tag_highlight,
+          created_at, updated_at, created_by, updated_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        rg,
+        String(body.cdd || ''),
+        String(body.logomarca || ''),
+        String(body.modelo || ''),
+        String(body.etiqueta || ''),
+        String(body.status || ''),
+        String(body.condicao || ''),
+        String(body.sta || ''),
+        String(body.data_estoque || new Date().toLocaleDateString('pt-BR')),
+        String(body.hu || ''),
+        String(body.contrato || ''),
+        String(body.nf || ''),
+        String(body.os || ''),
+        String(body.descricao || ''),
+        String(body.endereco || ''),
+        String(body.rua || ''),
+        String(body.data_fabricacao || ''),
+        String(body.patrimonio || ''),
+        String(body.voltagem || ''),
+        String(body.legenda || ''),
+        String(body.cliente_nacional || 'Não'),
+        String(body.canal || 'Off'),
+        String(body.conectividade || 'Não'),
+        String(body.segregation_reason || 'Não localizado no estoque padrão'),
+        String(body.investigation_status || 'Em análise'),
+        String(body.tag_type || ''),
+        String(body.tag_comment || ''),
+        body.tag_highlight ? 1 : 0,
+        now,
+        now,
+        req.user!.full_name,
+        req.user!.full_name
+      );
+
+    const createdId = Number(info.lastInsertRowid);
+    const created = db.prepare('SELECT * FROM segregated_equipments WHERE id = ?').get(createdId);
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'SEGREGADO_CREATE',
+      entityRg: rg,
+      entityId: createdId,
+      summary: `Equipamento RG ${rg} incluído em Segregados (${String(body.segregation_reason || 'Em apuração')})`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+    broadcastSync('segregated', 'create', String(createdId), req.user!.full_name);
+    res.status(201).json({ item: created });
+  }
+);
+
+app.get(
+  '/api/segregated/:id',
+  authenticateMiddleware,
+  requirePermission('view_stock'),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    const item = db.prepare('SELECT * FROM segregated_equipments WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!item) {
+      res.status(404).json({ error: 'Equipamento segregado não encontrado.' });
+      return;
+    }
+
+    const observations = db
+      .prepare('SELECT * FROM segregated_observations WHERE segregated_id = ? ORDER BY created_at DESC, id DESC')
+      .all(id);
+    const attachments = db
+      .prepare('SELECT * FROM segregated_attachments WHERE segregated_id = ? ORDER BY created_at DESC, id DESC')
+      .all(id);
+
+    // Diagnostic check against official stock & exits history
+    const rgStr = String(item.rg || '').trim();
+    const stockRow = rgStr
+      ? (db
+          .prepare('SELECT rg, is_active, cdd, status, condicao, updated_at FROM equipments WHERE rg = ? LIMIT 1')
+          .get(rgStr) as Record<string, unknown> | undefined)
+      : undefined;
+    const lastExit = rgStr
+      ? (db
+          .prepare('SELECT exit_date, reason FROM exit_history WHERE equipment_rg = ? ORDER BY id DESC LIMIT 1')
+          .get(rgStr) as { exit_date?: string; reason?: string } | undefined)
+      : undefined;
+
+    const stockMatch = stockRow
+      ? {
+          exists: true,
+          is_active: Number(stockRow.is_active || 0),
+          cdd: String(stockRow.cdd || ''),
+          status: String(stockRow.status || ''),
+          condicao: String(stockRow.condicao || ''),
+          updated_at: String(stockRow.updated_at || ''),
+          last_exit_date: lastExit?.exit_date || null,
+          last_exit_reason: lastExit?.reason || null,
+        }
+      : {
+          exists: false,
+          last_exit_date: lastExit?.exit_date || null,
+          last_exit_reason: lastExit?.reason || null,
+        };
+
+    res.json({ item, observations, attachments, stockMatch });
+  }
+);
+
+app.put(
+  '/api/segregated/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'create_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT * FROM segregated_equipments WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Equipamento segregado não encontrado.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    if (body.rg !== undefined) {
+      const nextRg = String(body.rg ?? '').trim();
+      const nextStatus =
+        body.investigation_status !== undefined
+          ? String(body.investigation_status ?? '').trim()
+          : String(existing.investigation_status ?? '');
+      if (nextRg && nextStatus !== 'Regularizado') {
+        const dup = db
+          .prepare(
+            `SELECT id, investigation_status FROM segregated_equipments
+             WHERE id != ? AND LOWER(TRIM(rg)) = LOWER(?) AND COALESCE(investigation_status, '') != 'Regularizado'
+             LIMIT 1`
+          )
+          .get(id, nextRg) as { id: number; investigation_status: string } | undefined;
+        if (dup) {
+          res.status(409).json({
+            error: `Já existe outro registro em Equipamentos Segregados com o RG ${nextRg} (${dup.investigation_status || 'Em análise'}).`,
+          });
+          return;
+        }
+      }
+    }
+    const sets: string[] = [];
+    const params: unknown[] = [];
+
+    for (const field of SEGREGATED_EDITABLE_FIELDS) {
+      if (field in body) {
+        sets.push(`${field} = ?`);
+        if (field === 'tag_highlight') {
+          params.push(body[field] ? 1 : 0);
+        } else {
+          params.push(String(body[field] ?? '').trim());
+        }
+      }
+    }
+
+    if (sets.length === 0) {
+      res.json({ item: existing });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    sets.push('updated_at = ?', 'updated_by = ?');
+    params.push(now, req.user!.full_name, id);
+    db.prepare(`UPDATE segregated_equipments SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+
+    const updated = db.prepare('SELECT * FROM segregated_equipments WHERE id = ?').get(id);
+    broadcastSync('segregated', 'update', String(id), req.user!.full_name);
+    res.json({ item: updated });
+  }
+);
+
+app.post(
+  '/api/segregated/batch-tag',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'batch_edit']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      ids?: number[];
+      tag_type?: string;
+      tag_comment?: string;
+      tag_highlight?: boolean;
+    };
+    const ids = (body.ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    if (ids.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos um equipamento segregado.' });
+      return;
+    }
+    const db = getDb();
+    const now = new Date().toISOString();
+    const stmt = db.prepare(
+      'UPDATE segregated_equipments SET tag_type = ?, tag_comment = ?, tag_highlight = ?, updated_at = ?, updated_by = ? WHERE id = ?'
+    );
+    const tx = db.transaction(() => {
+      for (const sid of ids) {
+        stmt.run(
+          String(body.tag_type || ''),
+          String(body.tag_comment || ''),
+          body.tag_highlight ? 1 : 0,
+          now,
+          req.user!.full_name,
+          sid
+        );
+      }
+    });
+    tx();
+    broadcastSync('segregated', 'batch_tag', `${ids.length}`, req.user!.full_name);
+    res.json({ ok: true, count: ids.length });
+  }
+);
+
+app.delete(
+  '/api/segregated/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['delete_stock', 'edit_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT rg FROM segregated_equipments WHERE id = ?').get(id) as
+      | { rg: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Equipamento segregado não encontrado.' });
+      return;
+    }
+
+    const atts = db
+      .prepare('SELECT rel_path FROM segregated_attachments WHERE segregated_id = ?')
+      .all(id) as Array<{ rel_path: string }>;
+    const paths = getTecPaths();
+    for (const att of atts) {
+      try {
+        const abs = resolveSafeSubpath(paths.root, att.rel_path);
+        if (fs.existsSync(abs)) fs.unlinkSync(abs);
+      } catch {
+        // ignore missing physical files
+      }
+    }
+
+    db.prepare('DELETE FROM segregated_equipments WHERE id = ?').run(id);
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'SEGREGADO_DELETE',
+      entityRg: existing.rg,
+      entityId: id,
+      summary: `Equipamento segregado RG ${existing.rg} removido`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+    broadcastSync('segregated', 'delete', String(id), req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/segregated/:id/observations',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'create_stock', 'view_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    const content = String(req.body?.content || '').trim();
+    if (!Number.isInteger(id) || id <= 0 || !content) {
+      res.status(400).json({ error: 'Informe o texto da observação.' });
+      return;
+    }
+    const db = getDb();
+    const exists = db.prepare('SELECT id FROM segregated_equipments WHERE id = ?').get(id);
+    if (!exists) {
+      res.status(404).json({ error: 'Equipamento segregado não encontrado.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const info = db
+      .prepare(
+        'INSERT INTO segregated_observations (segregated_id, content, author_id, author_name, created_at) VALUES (?, ?, ?, ?, ?)'
+      )
+      .run(id, content, req.user!.id, req.user!.full_name, now);
+    db.prepare('UPDATE segregated_equipments SET updated_at = ?, updated_by = ? WHERE id = ?').run(
+      now,
+      req.user!.full_name,
+      id
+    );
+    broadcastSync('segregated', 'observation', String(id), req.user!.full_name);
+    res.status(201).json({
+      observation: {
+        id: Number(info.lastInsertRowid),
+        segregated_id: id,
+        content,
+        author_id: req.user!.id,
+        author_name: req.user!.full_name,
+        created_at: now,
+      },
+    });
+  }
+);
+
+app.delete(
+  '/api/segregated/observations/:obsId',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'delete_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const obsId = Number(req.params.obsId);
+    if (!Number.isInteger(obsId) || obsId <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    db.prepare('DELETE FROM segregated_observations WHERE id = ?').run(obsId);
+    broadcastSync('segregated', 'observation_delete', String(obsId), req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/segregated/:id/attachments',
+  authenticateMiddleware,
+  requireAnyPermission(['manage_attachments', 'edit_stock', 'create_stock']),
+  uploadMemory.array('files', 20),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    const eqRow = db.prepare('SELECT id, rg FROM segregated_equipments WHERE id = ?').get(id) as
+      | { id: number; rg: string }
+      | undefined;
+    if (!eqRow) {
+      res.status(404).json({ error: 'Equipamento segregado não encontrado.' });
+      return;
+    }
+    const files = (req.files as Express.Multer.File[]) || [];
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Nenhum arquivo enviado.' });
+      return;
+    }
+
+    const category = String(req.body?.category || 'DOCUMENTO').toUpperCase();
+    const paths = ensureTecDirectories();
+    const now = new Date().toISOString();
+    const saved: Array<Record<string, unknown>> = [];
+
+    for (const file of files) {
+      const ext = path.extname(file.originalname).toLowerCase();
+      if (!SEGREGATED_ALLOWED_EXT.has(ext)) {
+        res.status(400).json({
+          error: `Extensão não permitida (${file.originalname}). Aceitos: JPG, PNG, WEBP, PDF, XML, XLSX, CSV, DOCX, TXT.`,
+        });
+        return;
+      }
+      const isPhoto = category === 'FOTO' || ['.jpg', '.jpeg', '.png', '.webp'].includes(ext);
+      const baseFolder = isPhoto ? paths.fotografias : paths.documentos;
+      const folderPrefix = isPhoto ? 'fotografias' : 'documentos';
+      const subFolder = `segregado_${id}`;
+      const targetDir = resolveSafeSubpath(baseFolder, subFolder);
+      fs.mkdirSync(targetDir, { recursive: true });
+
+      const cleanBase = path.basename(file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const storedName = `${Date.now()}_${cleanBase}`;
+      const absTarget = resolveSafeSubpath(targetDir, storedName);
+      fs.writeFileSync(absTarget, file.buffer);
+
+      const relPath = `${folderPrefix}/${subFolder}/${storedName}`;
+      const info = db
+        .prepare(`
+          INSERT INTO segregated_attachments (
+            segregated_id, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          id,
+          category,
+          path.basename(file.originalname),
+          storedName,
+          relPath,
+          file.mimetype || 'application/octet-stream',
+          file.size,
+          req.user!.full_name,
+          now
+        );
+
+      saved.push({
+        id: Number(info.lastInsertRowid),
+        segregated_id: id,
+        category,
+        original_name: path.basename(file.originalname),
+        stored_name: storedName,
+        rel_path: relPath,
+        mime_type: file.mimetype || 'application/octet-stream',
+        size_bytes: file.size,
+        uploaded_by: req.user!.full_name,
+        created_at: now,
+      });
+    }
+
+    db.prepare('UPDATE segregated_equipments SET updated_at = ?, updated_by = ? WHERE id = ?').run(
+      now,
+      req.user!.full_name,
+      id
+    );
+    broadcastSync('segregated', 'attachment_upload', String(id), req.user!.full_name);
+    res.status(201).json({ attachments: saved });
+  }
+);
+
+app.get('/api/segregated/attachments/:attId/file', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const attId = Number(req.params.attId);
+  if (!Number.isInteger(attId) || attId <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const row = db.prepare('SELECT * FROM segregated_attachments WHERE id = ?').get(attId) as
+    | { id: number; original_name: string; rel_path: string; mime_type: string }
+    | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'Arquivo não encontrado.' });
+    return;
+  }
+  const paths = getTecPaths();
+  const abs = resolveSafeSubpath(paths.root, row.rel_path);
+  if (!fs.existsSync(abs)) {
+    res.status(404).json({ error: 'Arquivo físico ausente no servidor.' });
+    return;
+  }
+  const download = req.query.download === '1';
+  res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.original_name)}"`
+  );
+  fs.createReadStream(abs).pipe(res);
+});
+
+app.delete(
+  '/api/segregated/attachments/:attId',
+  authenticateMiddleware,
+  requireAnyPermission(['manage_attachments', 'edit_stock', 'delete_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const attId = Number(req.params.attId);
+    if (!Number.isInteger(attId) || attId <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    const row = db.prepare('SELECT * FROM segregated_attachments WHERE id = ?').get(attId) as
+      | { segregated_id: number; rel_path: string }
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Anexo não encontrado.' });
+      return;
+    }
+    const paths = getTecPaths();
+    try {
+      const abs = resolveSafeSubpath(paths.root, row.rel_path);
+      if (fs.existsSync(abs)) fs.unlinkSync(abs);
+    } catch {
+      // ignore missing file
+    }
+    db.prepare('DELETE FROM segregated_attachments WHERE id = ?').run(attId);
+    broadcastSync('segregated', 'attachment_delete', String(row.segregated_id), req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/segregated/:id/promote',
+  authenticateMiddleware,
+  requireAnyPermission(['create_stock', 'edit_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const removeFromSegregated = Boolean(req.body?.removeFromSegregated);
+    const db = getDb();
+    const seg = db.prepare('SELECT * FROM segregated_equipments WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!seg) {
+      res.status(404).json({ error: 'Equipamento segregado não encontrado.' });
+      return;
+    }
+
+    const rg = String(seg.rg || '').trim();
+    if (!rg) {
+      res.status(400).json({ error: 'Informe um RG válido antes de mover para o Estoque Padrão.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const existingEq = db.prepare('SELECT id, is_active FROM equipments WHERE rg = ?').get(rg) as
+      | { id: number; is_active: number }
+      | undefined;
+
+    if (existingEq && existingEq.is_active === 1) {
+      res.status(409).json({
+        error: `O RG ${rg} já está ativo no Estoque Padrão. Atualize o registro no Estoque Padrão ou marque este segregado como Regularizado.`,
+      });
+      return;
+    }
+
+    const tx = db.transaction(() => {
+      if (existingEq) {
+        db.prepare(`
+          UPDATE equipments SET
+            cdd = ?, logomarca = ?, modelo = ?, etiqueta = ?, status = ?, condicao = ?,
+            sta = ?, data_estoque = ?, hu = ?, contrato = ?, nf = ?, os = ?,
+            descricao = ?, endereco = ?, rua = ?, data_fabricacao = ?, patrimonio = ?,
+            voltagem = ?, legenda = ?, cliente_nacional = ?, canal = ?, conectividade = ?,
+            tag_type = ?, tag_comment = ?, tag_highlight = ?,
+            is_active = 1, updated_at = ?, updated_by = ?
+          WHERE rg = ?
+        `).run(
+          seg.cdd || '',
+          seg.logomarca || '',
+          seg.modelo || '',
+          seg.etiqueta || '',
+          seg.status || 'Disponível',
+          seg.condicao || '',
+          seg.sta || '',
+          seg.data_estoque || new Date().toLocaleDateString('pt-BR'),
+          seg.hu || '',
+          seg.contrato || '',
+          seg.nf || '',
+          seg.os || '',
+          seg.descricao || '',
+          seg.endereco || '',
+          seg.rua || '',
+          seg.data_fabricacao || '',
+          seg.patrimonio || '',
+          seg.voltagem || '',
+          seg.legenda || '',
+          seg.cliente_nacional || 'Não',
+          seg.canal || 'Off',
+          seg.conectividade || 'Não',
+          seg.tag_type || '',
+          seg.tag_comment || '',
+          Number(seg.tag_highlight || 0),
+          now,
+          req.user!.full_name,
+          rg
+        );
+      } else {
+        db.prepare(`
+          INSERT INTO equipments (
+            rg, cdd, logomarca, modelo, etiqueta, status, condicao, sta, data_estoque,
+            hu, contrato, nf, os, descricao, endereco, rua, data_fabricacao, patrimonio,
+            voltagem, legenda, cliente_nacional, canal, conectividade,
+            tag_type, tag_comment, tag_highlight,
+            is_active, created_at, updated_at, updated_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+        `).run(
+          rg,
+          seg.cdd || '',
+          seg.logomarca || '',
+          seg.modelo || '',
+          seg.etiqueta || '',
+          seg.status || 'Disponível',
+          seg.condicao || '',
+          seg.sta || '',
+          seg.data_estoque || new Date().toLocaleDateString('pt-BR'),
+          seg.hu || '',
+          seg.contrato || '',
+          seg.nf || '',
+          seg.os || '',
+          seg.descricao || '',
+          seg.endereco || '',
+          seg.rua || '',
+          seg.data_fabricacao || '',
+          seg.patrimonio || '',
+          seg.voltagem || '',
+          seg.legenda || '',
+          seg.cliente_nacional || 'Não',
+          seg.canal || 'Off',
+          seg.conectividade || 'Não',
+          seg.tag_type || '',
+          seg.tag_comment || '',
+          Number(seg.tag_highlight || 0),
+          now,
+          now,
+          req.user!.full_name
+        );
+      }
+
+      // Copy observations into official equipment record
+      const obsList = db
+        .prepare('SELECT content, author_id, author_name, created_at FROM segregated_observations WHERE segregated_id = ?')
+        .all(id) as Array<{ content: string; author_id: number | null; author_name: string; created_at: string }>;
+      for (const obs of obsList) {
+        db.prepare(
+          'INSERT INTO observations (equipment_rg, content, author_id, author_name, created_at) VALUES (?, ?, ?, ?, ?)'
+        ).run(rg, `[Segregado] ${obs.content}`, obs.author_id, obs.author_name, obs.created_at);
+      }
+
+      // Copy attachment files into official equipment attachments
+      const attList = db
+        .prepare('SELECT * FROM segregated_attachments WHERE segregated_id = ?')
+        .all(id) as Array<{
+          category: string;
+          original_name: string;
+          stored_name: string;
+          rel_path: string;
+          mime_type: string;
+          size_bytes: number;
+          uploaded_by: string;
+          created_at: string;
+        }>;
+      const paths = ensureTecDirectories();
+      const safeRg = rg.replace(/[^a-zA-Z0-9_-]/g, '_');
+      for (const att of attList) {
+        try {
+          const srcAbs = resolveSafeSubpath(paths.root, att.rel_path);
+          if (!fs.existsSync(srcAbs)) continue;
+          const isPhoto = att.rel_path.startsWith('fotografias/');
+          const destBase = isPhoto ? paths.fotografias : paths.documentos;
+          const prefix = isPhoto ? 'fotografias' : 'documentos';
+          const destDir = resolveSafeSubpath(destBase, safeRg);
+          fs.mkdirSync(destDir, { recursive: true });
+          const destStored = `${Date.now()}_${att.stored_name}`;
+          const destAbs = resolveSafeSubpath(destDir, destStored);
+          fs.copyFileSync(srcAbs, destAbs);
+          db.prepare(`
+            INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            rg,
+            att.category,
+            att.original_name,
+            destStored,
+            `${prefix}/${safeRg}/${destStored}`,
+            att.mime_type,
+            att.size_bytes,
+            att.uploaded_by,
+            att.created_at
+          );
+        } catch {
+          // continue copying remaining files
+        }
+      }
+
+      db.prepare(`
+        INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+        VALUES (?, 'SEGREGADO_REGULARIZADO', ?, ?, ?, ?, ?)
+      `).run(
+        rg,
+        `Regularizado a partir de Equipamentos Segregados (${String(seg.segregation_reason || 'Apuração concluída')})`,
+        JSON.stringify({ segregated_id: id }),
+        req.user!.id,
+        req.user!.full_name,
+        now
+      );
+
+      if (removeFromSegregated) {
+        db.prepare('DELETE FROM segregated_equipments WHERE id = ?').run(id);
+      } else {
+        db.prepare(
+          "UPDATE segregated_equipments SET investigation_status = 'Regularizado', promoted_to_stock = 1, promoted_at = ?, updated_at = ?, updated_by = ? WHERE id = ?"
+        ).run(now, now, req.user!.full_name, id);
+      }
+    });
+
+    tx();
+    broadcastSync('segregated', 'promote', rg, req.user!.full_name);
+    broadcastSync('equipments', 'create', rg, req.user!.full_name);
+    res.json({ ok: true, rg });
+  }
+);
+
 // Fiscal records (NF de Retorno & NF de Armazenagem)
 app.post('/api/equipments/:rg/fiscal', authenticateMiddleware, requirePermission('manage_fiscal'), (req: AuthenticatedRequest, res) => {
   const rg = decodeURIComponent(String(req.params.rg));
@@ -1715,10 +2636,17 @@ app.post(
   (req: AuthenticatedRequest, res) => {
     const body = (req.body || {}) as {
       rgs?: unknown;
+      stage?: 'PENDENTE' | 'ENVIADA_MTF' | 'RECOLHIDO';
       marked?: boolean;
       nf_number?: string;
       issue_date?: string;
+      sent_date?: string;
+      collected_date?: string;
+      collected_by?: string;
+      collected_notes?: string;
       notes?: string;
+      access_key?: string;
+      record_exit?: boolean;
     };
     const rgs = Array.isArray(body.rgs)
       ? body.rgs.map((r) => String(r || '').trim()).filter(Boolean)
@@ -1728,58 +2656,207 @@ app.post(
       return;
     }
 
-    const marked = body.marked !== false;
+    const rawStage = String(body.stage || '').trim().toUpperCase();
+    const resolvedStage: 'PENDENTE' | 'ENVIADA_MTF' | 'RECOLHIDO' =
+      rawStage === 'RECOLHIDO'
+        ? 'RECOLHIDO'
+        : rawStage === 'PENDENTE'
+        ? 'PENDENTE'
+        : rawStage === 'ENVIADA_MTF'
+        ? 'ENVIADA_MTF'
+        : body.marked === false
+        ? 'PENDENTE'
+        : 'ENVIADA_MTF';
+
     const nfNumber = String(body.nf_number || '').trim();
+    const accessKey = String(body.access_key || '').replace(/\D/g, '').slice(0, 44);
     const issueDate = String(body.issue_date || '').trim();
+    const sentDate = String(body.sent_date || '').trim();
+    const collectedDate = String(body.collected_date || '').trim();
+    const collectedBy = String(body.collected_by || '').trim();
+    const collectedNotes = String(body.collected_notes || '').trim();
     const notes = String(body.notes || '').trim();
+    const recordExit = Boolean(body.record_exit);
     const db = getDb();
     const now = new Date().toISOString();
+    const todayIso = now.slice(0, 10);
 
     const tx = db.transaction(() => {
       const findLatest = db.prepare(
-        "SELECT id, nf_number, issue_date, notes FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
+        "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, notes FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
       );
-      const updateFiscal = db.prepare(
-        'UPDATE fiscal_records SET status = ?, nf_number = ?, issue_date = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?'
-      );
+      const updateFiscal = db.prepare(`
+        UPDATE fiscal_records
+        SET status = ?, nf_number = ?, access_key = ?, issue_date = ?, sent_date = ?, collected_date = ?, collected_by = ?, collected_notes = ?, notes = ?, updated_by = ?, updated_at = ?
+        WHERE id = ?
+      `);
       const insertFiscal = db.prepare(`
         INSERT INTO fiscal_records (
-          equipment_rg, nf_type, nf_number, access_key, issue_date, status, notes,
+          equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes,
           pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
-        ) VALUES (?, 'RETORNO', ?, '', ?, ?, ?, NULL, NULL, ?, ?, ?)
+        ) VALUES (?, 'RETORNO', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)
       `);
       const insertLog = db.prepare(`
         INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
         VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)
       `);
+      const getEquip = db.prepare('SELECT * FROM equipments WHERE rg = ?');
+      const deactivateEquip = db.prepare(
+        'UPDATE equipments SET is_active = 0, updated_at = ?, updated_by = ? WHERE rg = ?'
+      );
+      const insertExit = db.prepare(`
+        INSERT INTO exit_history (equipment_rg, cdd, logomarca, modelo, exit_date, responsible, reason, observations, recorded_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
 
       for (const rg of rgs) {
         const existing = findLatest.get(rg) as
-          | { id: number; nf_number?: string; issue_date?: string; notes?: string }
+          | {
+              id: number;
+              nf_number?: string;
+              access_key?: string;
+              issue_date?: string;
+              sent_date?: string;
+              collected_date?: string;
+              collected_by?: string;
+              collected_notes?: string;
+              notes?: string;
+            }
           | undefined;
-        if (marked) {
+
+        if (resolvedStage === 'ENVIADA_MTF') {
           const finalNum = nfNumber || String(existing?.nf_number || '').trim();
-          const finalDate = issueDate || String(existing?.issue_date || '').trim() || now.slice(0, 10);
+          const finalAccessKey = accessKey || String(existing?.access_key || '').trim();
+          const finalSent = sentDate || issueDate || String(existing?.sent_date || existing?.issue_date || '').trim() || todayIso;
+          const finalIssue = issueDate || String(existing?.issue_date || '').trim() || finalSent;
           const finalNotes = notes || String(existing?.notes || '').trim();
           if (existing) {
-            updateFiscal.run('Emitida', finalNum, finalDate, finalNotes, req.user!.full_name, now, existing.id);
+            updateFiscal.run(
+              'Enviada MTF',
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
+              '',
+              '',
+              '',
+              finalNotes,
+              req.user!.full_name,
+              now,
+              existing.id
+            );
           } else {
-            insertFiscal.run(rg, finalNum, finalDate, 'Emitida', finalNotes, req.user!.full_name, now, now);
+            insertFiscal.run(
+              rg,
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
+              '',
+              '',
+              '',
+              'Enviada MTF',
+              finalNotes,
+              req.user!.full_name,
+              now,
+              now
+            );
           }
           insertLog.run(
             rg,
-            `Nota de Retorno marcada como Emitida${finalNum ? ` (NF ${finalNum})` : ''}`,
-            JSON.stringify({ marked: true, nf_number: finalNum, issue_date: finalDate }),
+            `NF de Retorno enviada p/ Metalfrio em ${finalSent}${finalNum ? ` (NF ${finalNum})` : ''}`,
+            JSON.stringify({ stage: 'ENVIADA_MTF', nf_number: finalNum, access_key: finalAccessKey, sent_date: finalSent }),
             req.user!.id,
             req.user!.full_name,
             now
           );
+        } else if (resolvedStage === 'RECOLHIDO') {
+          const finalNum = nfNumber || String(existing?.nf_number || '').trim();
+          const finalAccessKey = accessKey || String(existing?.access_key || '').trim();
+          const finalSent = sentDate || issueDate || String(existing?.sent_date || existing?.issue_date || '').trim() || todayIso;
+          const finalIssue = issueDate || String(existing?.issue_date || '').trim() || finalSent;
+          const finalCollected = collectedDate || String(existing?.collected_date || '').trim() || todayIso;
+          const finalCollectedBy = collectedBy || String(existing?.collected_by || '').trim() || req.user!.full_name;
+          const finalCollectedNotes = collectedNotes || notes || String(existing?.collected_notes || '').trim();
+          const finalNotes = String(existing?.notes || '').trim() || notes;
+          if (existing) {
+            updateFiscal.run(
+              'Recolhido',
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
+              finalCollected,
+              finalCollectedBy,
+              finalCollectedNotes,
+              finalNotes,
+              req.user!.full_name,
+              now,
+              existing.id
+            );
+          } else {
+            insertFiscal.run(
+              rg,
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
+              finalCollected,
+              finalCollectedBy,
+              finalCollectedNotes,
+              'Recolhido',
+              finalNotes,
+              req.user!.full_name,
+              now,
+              now
+            );
+          }
+          insertLog.run(
+            rg,
+            `Equipamento marcado como Recolhido pela Metalfrio em ${finalCollected}${finalNum ? ` (NF ${finalNum})` : ''}`,
+            JSON.stringify({
+              stage: 'RECOLHIDO',
+              nf_number: finalNum,
+              access_key: finalAccessKey,
+              collected_date: finalCollected,
+              collected_by: finalCollectedBy,
+              record_exit: recordExit,
+            }),
+            req.user!.id,
+            req.user!.full_name,
+            now
+          );
+          if (recordExit) {
+            const eqRow = getEquip.get(rg) as
+              | { is_active?: number; cdd?: string; logomarca?: string; modelo?: string }
+              | undefined;
+            if (eqRow && eqRow.is_active === 1) {
+              deactivateEquip.run(now, req.user!.full_name, rg);
+              insertExit.run(
+                rg,
+                String(eqRow.cdd || ''),
+                String(eqRow.logomarca || ''),
+                String(eqRow.modelo || ''),
+                finalCollected,
+                finalCollectedBy,
+                `Recolhido Metalfrio${finalNum ? ` (NF Retorno ${finalNum})` : ''}`,
+                finalCollectedNotes || finalNotes,
+                req.user!.full_name,
+                now
+              );
+            }
+          }
         } else {
           if (existing) {
             updateFiscal.run(
               'Pendente',
               String(existing.nf_number || ''),
+              accessKey || String(existing.access_key || ''),
               String(existing.issue_date || ''),
+              '',
+              '',
+              '',
+              '',
               notes || String(existing.notes || ''),
               req.user!.full_name,
               now,
@@ -1788,8 +2865,8 @@ app.post(
           }
           insertLog.run(
             rg,
-            'Marcação de Nota de Retorno removida (Pendente)',
-            JSON.stringify({ marked: false }),
+            'NF de Retorno retornada para Pendente',
+            JSON.stringify({ stage: 'PENDENTE' }),
             req.user!.id,
             req.user!.full_name,
             now
@@ -1799,10 +2876,18 @@ app.post(
 
       recordAuditLog(db, {
         module: 'ESTOQUE',
-        action: marked ? 'NF_RETORNO_MARCADA' : 'NF_RETORNO_DESMARCADA',
-        summary: marked
-          ? `Nota de Retorno marcada para ${rgs.length} equipamento(s)${nfNumber ? ` (NF ${nfNumber})` : ''}`
-          : `Nota de Retorno desmarcada para ${rgs.length} equipamento(s)`,
+        action:
+          resolvedStage === 'RECOLHIDO'
+            ? 'NF_RETORNO_RECOLHIDO'
+            : resolvedStage === 'ENVIADA_MTF'
+            ? 'NF_RETORNO_ENVIADA_MTF'
+            : 'NF_RETORNO_PENDENTE',
+        summary:
+          resolvedStage === 'RECOLHIDO'
+            ? `${rgs.length} equipamento(s) marcados como Recolhidos pela Metalfrio`
+            : resolvedStage === 'ENVIADA_MTF'
+            ? `NF de Retorno enviada p/ Metalfrio para ${rgs.length} equipamento(s)${nfNumber ? ` (NF ${nfNumber})` : ''}`
+            : `NF de Retorno retornada para Pendente em ${rgs.length} equipamento(s)`,
         userId: req.user!.id,
         userName: req.user!.full_name,
       });
@@ -1811,7 +2896,336 @@ app.post(
     tx();
     broadcastSync('fiscal', 'quick_retorno', rgs[0], req.user!.full_name);
     broadcastSync('equipments', 'quick_retorno', rgs[0], req.user!.full_name);
-    res.json({ ok: true, count: rgs.length, marked });
+    res.json({ ok: true, count: rgs.length, stage: resolvedStage, marked: resolvedStage !== 'PENDENTE' });
+  }
+);
+
+app.post(
+  '/api/fiscal/download-batch',
+  authenticateMiddleware,
+  requireAnyPermission(['view_stock', 'manage_fiscal', 'export_reports']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      rgs?: unknown[];
+      fileTypes?: string;
+      nfType?: string;
+      deduplicate?: boolean;
+    };
+    const rgs = Array.isArray(body.rgs)
+      ? Array.from(new Set(body.rgs.map((r) => String(r || '').trim()).filter(Boolean))).slice(0, 2000)
+      : [];
+    if (rgs.length === 0) {
+      res.status(400).json({ error: 'Nenhum equipamento selecionado para baixar os arquivos.' });
+      return;
+    }
+
+    const rawFileTypes = String(body.fileTypes || 'ALL').trim().toUpperCase();
+    const fileTypes: 'ALL' | 'XML' | 'PDF' =
+      rawFileTypes === 'XML' ? 'XML' : rawFileTypes === 'PDF' ? 'PDF' : 'ALL';
+    const rawNfType = String(body.nfType || 'RETORNO').trim().toUpperCase();
+    const nfType: 'RETORNO' | 'ARMAZENAGEM' | 'ALL' =
+      rawNfType === 'ARMAZENAGEM' ? 'ARMAZENAGEM' : rawNfType === 'ALL' ? 'ALL' : 'RETORNO';
+    const deduplicate = body.deduplicate !== false;
+
+    const db = getDb();
+    const paths = getTecPaths();
+    const placeholders = rgs.map(() => '?').join(', ');
+
+    const nfFilterSql = nfType === 'ALL' ? '' : ' AND fr.nf_type = ?';
+    const fiscalParams: unknown[] = nfType === 'ALL' ? [...rgs] : [...rgs, nfType];
+    const fiscalRows = db
+      .prepare(
+        `
+        SELECT
+          fr.id,
+          fr.equipment_rg,
+          fr.nf_type,
+          fr.nf_number,
+          fr.access_key,
+          COALESCE(NULLIF(fr.sent_date, ''), fr.issue_date) as ref_date,
+          fr.status,
+          pdf.id as pdf_id,
+          pdf.original_name as pdf_name,
+          pdf.rel_path as pdf_rel_path,
+          xml.id as xml_id,
+          xml.original_name as xml_name,
+          xml.rel_path as xml_rel_path
+        FROM fiscal_records fr
+        LEFT JOIN attachments pdf ON pdf.id = fr.pdf_attachment_id
+        LEFT JOIN attachments xml ON xml.id = fr.xml_attachment_id
+        WHERE fr.equipment_rg IN (${placeholders})${nfFilterSql}
+        ORDER BY fr.id DESC
+      `
+      )
+      .all(...fiscalParams) as Array<{
+      id: number;
+      equipment_rg: string;
+      nf_type: string;
+      nf_number: string;
+      access_key: string;
+      ref_date: string;
+      status: string;
+      pdf_id: number | null;
+      pdf_name: string | null;
+      pdf_rel_path: string | null;
+      xml_id: number | null;
+      xml_name: string | null;
+      xml_rel_path: string | null;
+    }>;
+
+    // Keep latest record per (equipment_rg, nf_type) while still collecting all attached docs
+    const seenRgType = new Set<string>();
+    const latestRecords: typeof fiscalRows = [];
+    for (const row of fiscalRows) {
+      const k = `${row.equipment_rg}::${row.nf_type}`;
+      if (!seenRgType.has(k)) {
+        seenRgType.add(k);
+        latestRecords.push(row);
+      }
+    }
+
+    type FileCandidate = {
+      kind: 'XML' | 'PDF';
+      rg: string;
+      nfNumber: string;
+      accessKey: string;
+      refDate: string;
+      originalName: string;
+      relPath: string;
+      attachmentId: number;
+    };
+
+    const candidates: FileCandidate[] = [];
+    const seenAttachmentIds = new Set<number>();
+
+    const pushCandidate = (c: FileCandidate) => {
+      if (fileTypes === 'XML' && c.kind !== 'XML') return;
+      if (fileTypes === 'PDF' && c.kind !== 'PDF') return;
+      if (seenAttachmentIds.has(c.attachmentId)) return;
+      seenAttachmentIds.add(c.attachmentId);
+      candidates.push(c);
+    };
+
+    for (const row of latestRecords) {
+      if (row.xml_id && row.xml_rel_path) {
+        pushCandidate({
+          kind: 'XML',
+          rg: row.equipment_rg,
+          nfNumber: String(row.nf_number || '').trim(),
+          accessKey: String(row.access_key || '').trim(),
+          refDate: String(row.ref_date || '').trim(),
+          originalName: String(row.xml_name || `NF_${row.nf_number || row.equipment_rg}.xml`),
+          relPath: row.xml_rel_path,
+          attachmentId: row.xml_id,
+        });
+      }
+      if (row.pdf_id && row.pdf_rel_path) {
+        pushCandidate({
+          kind: 'PDF',
+          rg: row.equipment_rg,
+          nfNumber: String(row.nf_number || '').trim(),
+          accessKey: String(row.access_key || '').trim(),
+          refDate: String(row.ref_date || '').trim(),
+          originalName: String(row.pdf_name || `NF_${row.nf_number || row.equipment_rg}.pdf`),
+          relPath: row.pdf_rel_path,
+          attachmentId: row.pdf_id,
+        });
+      }
+    }
+
+    // Fallback: attachments directly categorized under NF_RETORNO_PDF / NF_RETORNO_XML
+    const allowedCategories: string[] = [];
+    if (nfType === 'RETORNO' || nfType === 'ALL') {
+      allowedCategories.push('NF_RETORNO_PDF', 'NF_RETORNO_XML');
+    }
+    if (nfType === 'ARMAZENAGEM' || nfType === 'ALL') {
+      allowedCategories.push('NF_ARMAZENAGEM_PDF', 'NF_ARMAZENAGEM_XML');
+    }
+    if (allowedCategories.length > 0) {
+      const catPlaceholders = allowedCategories.map(() => '?').join(', ');
+      const extraAtts = db
+        .prepare(
+          `SELECT id, equipment_rg, category, original_name, rel_path
+           FROM attachments
+           WHERE equipment_rg IN (${placeholders}) AND category IN (${catPlaceholders})
+           ORDER BY id DESC`
+        )
+        .all(...rgs, ...allowedCategories) as Array<{
+        id: number;
+        equipment_rg: string;
+        category: string;
+        original_name: string;
+        rel_path: string;
+      }>;
+
+      const latestByRg = new Map<string, (typeof latestRecords)[number]>();
+      for (const r of latestRecords) {
+        if (!latestByRg.has(r.equipment_rg)) latestByRg.set(r.equipment_rg, r);
+      }
+
+      for (const att of extraAtts) {
+        const isXml = att.category.endsWith('_XML') || att.original_name.toLowerCase().endsWith('.xml');
+        const info = latestByRg.get(att.equipment_rg);
+        pushCandidate({
+          kind: isXml ? 'XML' : 'PDF',
+          rg: att.equipment_rg,
+          nfNumber: String(info?.nf_number || '').trim(),
+          accessKey: String(info?.access_key || '').trim(),
+          refDate: String(info?.ref_date || '').trim(),
+          originalName: String(att.original_name || `doc_${att.id}`),
+          relPath: att.rel_path,
+          attachmentId: att.id,
+        });
+      }
+    }
+
+    const sanitizeEntryFilename = (rawName: string, fallbackExt: string, nfNum: string): string => {
+      const base = path.basename(rawName || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      let cleaned = base.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
+      if (!cleaned) cleaned = `documento.${fallbackExt}`;
+      if (!cleaned.toLowerCase().endsWith(`.${fallbackExt}`)) {
+        cleaned = `${cleaned}.${fallbackExt}`;
+      }
+      const cleanNf = nfNum.replace(/[^a-zA-Z0-9_-]/g, '');
+      if (cleanNf && !cleaned.toLowerCase().includes(cleanNf.toLowerCase())) {
+        cleaned = `NF_${cleanNf}_${cleaned}`;
+      }
+      return cleaned.slice(0, 140);
+    };
+
+    const zip = new AdmZip();
+    const seenHashes = new Map<string, string>();
+    const usedZipNames = new Set<string>();
+    const filesPerGroup = new Map<string, Set<string>>();
+    let xmlCount = 0;
+    let pdfCount = 0;
+
+    for (const c of candidates) {
+      let absPath: string;
+      try {
+        absPath = resolveSafeSubpath(paths.root, c.relPath);
+      } catch {
+        continue;
+      }
+      if (!fs.existsSync(absPath)) continue;
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(absPath);
+      } catch {
+        continue;
+      }
+
+      const hashKey = `${c.kind}:${createHash('sha256').update(buf).digest('hex')}`;
+      const groupKey = `${c.nfNumber || 'SEM_NF'}||${c.accessKey || ''}`;
+      if (!filesPerGroup.has(groupKey)) filesPerGroup.set(groupKey, new Set());
+
+      if (deduplicate && seenHashes.has(hashKey)) {
+        filesPerGroup.get(groupKey)!.add(seenHashes.get(hashKey)!);
+        continue;
+      }
+
+      const ext = c.kind === 'XML' ? 'xml' : 'pdf';
+      const folder = c.kind === 'XML' ? 'XML' : 'PDF';
+      const baseFile = sanitizeEntryFilename(c.originalName, ext, c.nfNumber);
+      let entryPath = `${folder}/${baseFile}`;
+      if (usedZipNames.has(entryPath.toLowerCase())) {
+        const stem = baseFile.slice(0, -(ext.length + 1));
+        let suffix = 2;
+        while (usedZipNames.has(`${folder}/${stem}_${suffix}.${ext}`.toLowerCase())) {
+          suffix += 1;
+        }
+        entryPath = `${folder}/${stem}_${suffix}.${ext}`;
+      }
+
+      usedZipNames.add(entryPath.toLowerCase());
+      seenHashes.set(hashKey, entryPath);
+      filesPerGroup.get(groupKey)!.add(entryPath);
+      zip.addFile(entryPath, buf);
+      if (c.kind === 'XML') xmlCount += 1;
+      else pdfCount += 1;
+    }
+
+    const totalFiles = xmlCount + pdfCount;
+    if (totalFiles === 0) {
+      res.status(404).json({
+        error:
+          fileTypes === 'XML'
+            ? 'Nenhum arquivo XML anexado foi encontrado para os equipamentos selecionados.'
+            : fileTypes === 'PDF'
+            ? 'Nenhum arquivo PDF anexado foi encontrado para os equipamentos selecionados.'
+            : 'Nenhum arquivo XML ou PDF anexado foi encontrado para os equipamentos selecionados.',
+      });
+      return;
+    }
+
+    // Build clean UTF-8 manifest with NF numbers, 44-digit keys, and linked RGs
+    const groupMap = new Map<
+      string,
+      { nfNumber: string; accessKey: string; refDate: string; rgs: string[]; files: Set<string> }
+    >();
+    for (const row of latestRecords) {
+      const nfNumber = String(row.nf_number || '').trim();
+      const accessKey = String(row.access_key || '').trim();
+      const groupKey = `${nfNumber || 'SEM_NF'}||${accessKey || ''}`;
+      if (!groupMap.has(groupKey)) {
+        groupMap.set(groupKey, {
+          nfNumber,
+          accessKey,
+          refDate: String(row.ref_date || '').trim(),
+          rgs: [],
+          files: new Set(filesPerGroup.get(groupKey) || []),
+        });
+      }
+      const g = groupMap.get(groupKey)!;
+      if (!g.rgs.includes(row.equipment_rg)) g.rgs.push(row.equipment_rg);
+      if (!g.refDate && row.ref_date) g.refDate = String(row.ref_date).trim();
+    }
+
+    const manifestLines: string[] = [
+      '========================================================================',
+      'PACOTE DE NOTAS FISCAIS DE RETORNO - METALFRIO (TEC REFRIMAXX)',
+      '========================================================================',
+      `Gerado em: ${new Date().toLocaleString('pt-BR')}`,
+      `Equipamentos no lote: ${rgs.length}`,
+      `Arquivos no pacote: ${totalFiles} (${xmlCount} XML(s) | ${pdfCount} PDF(s))`,
+      `Filtro aplicado: ${fileTypes === 'ALL' ? 'XML + PDF' : fileTypes} | Deduplicado: ${deduplicate ? 'Sim' : 'Não'}`,
+      '',
+    ];
+
+    let idx = 1;
+    for (const g of groupMap.values()) {
+      manifestLines.push(`[${idx}] NF: ${g.nfNumber || '(Sem número)'}${g.refDate ? ` | Data: ${g.refDate}` : ''}`);
+      manifestLines.push(`    Chave de Acesso (44 díg.): ${g.accessKey || '(Não informada)'}`);
+      manifestLines.push(`    RGs (${g.rgs.length}): ${g.rgs.join(', ')}`);
+      if (g.files.size > 0) {
+        manifestLines.push(`    Arquivos: ${Array.from(g.files).join(' | ')}`);
+      }
+      manifestLines.push('');
+      idx += 1;
+    }
+
+    zip.addFile('RESUMO_NFS.txt', Buffer.from(`\uFEFF${manifestLines.join('\r\n')}`, 'utf8'));
+
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'NF_RETORNO_DOWNLOAD_LOTE',
+      summary: `Download em lote (${fileTypes}): ${totalFiles} arquivo(s) (${xmlCount} XML, ${pdfCount} PDF) de ${rgs.length} equipamento(s)`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+
+    const zipBuffer = zip.toBuffer();
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const suffixLabel = fileTypes === 'XML' ? 'XMLs' : fileTypes === 'PDF' ? 'PDFs' : 'XML_PDF';
+    const downloadName = `NF_Retorno_MTF_${suffixLabel}_${dateStamp}.zip`;
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    res.setHeader('X-Files-Count', String(totalFiles));
+    res.setHeader('X-Xml-Count', String(xmlCount));
+    res.setHeader('X-Pdf-Count', String(pdfCount));
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count');
+    res.send(zipBuffer);
   }
 );
 
@@ -4660,6 +6074,10 @@ app.post(
       'avaliadoEm',
       'avaliadoPorPerfil',
       'avaliadoResumo',
+      'auditadoPor',
+      'auditadoEm',
+      'auditadoPorPerfil',
+      'auditadoResumo',
       'enviadoMetalfrio',
       'enviadoMetalfrioEm',
       'enviadoMetalfrioPor',
@@ -4727,14 +6145,12 @@ app.post(
       updatedOrder.anexos = [];
     }
 
-    const canEvaluate = ['TECNICO', 'ADMINISTRADOR', 'SUPERVISOR'].includes(
-      String(req.user!.role || '').trim().toUpperCase()
-    );
+    const canEvaluate = String(req.user!.role || '').trim().toUpperCase() === 'TECNICO';
     if (canEvaluate && patch.avaliado !== false) {
       updatedOrder.avaliado = true;
       updatedOrder.avaliadoPor = String(patch.avaliadoPor || req.user!.full_name);
       updatedOrder.avaliadoEm = String(patch.avaliadoEm || now);
-      updatedOrder.avaliadoPorPerfil = String(patch.avaliadoPorPerfil || req.user!.role);
+      updatedOrder.avaliadoPorPerfil = 'TECNICO';
       updatedOrder.avaliadoResumo = String(
         patch.avaliadoResumo || summaryText || updatedOrder.lastTouchedSummary || ''
       );
@@ -4750,7 +6166,16 @@ app.post(
         updatedOrder.lastTouchedSummary = summaryText;
       }
     } else if (!canEvaluate) {
-      updatedOrder.avaliado = Boolean(orders[idx]?.avaliado);
+      const existing = idx >= 0 ? orders[idx] : undefined;
+      updatedOrder.avaliado = Boolean(existing?.avaliado);
+      updatedOrder.avaliadoPor = existing?.avaliadoPor ?? '';
+      updatedOrder.avaliadoEm = existing?.avaliadoEm ?? '';
+      updatedOrder.avaliadoPorPerfil = existing?.avaliadoPorPerfil ?? '';
+      updatedOrder.avaliadoResumo = existing?.avaliadoResumo ?? '';
+      updatedOrder.auditadoPor = String(patch.auditadoPor || req.user!.full_name);
+      updatedOrder.auditadoEm = String(patch.auditadoEm || now);
+      updatedOrder.auditadoPorPerfil = String(req.user!.role || '');
+      updatedOrder.auditadoResumo = String(patch.auditadoResumo || summaryText || 'Auditoria / Revisão');
     }
 
     const histEntry = body.historyEntry;
@@ -6189,9 +7614,217 @@ function normalizeMuralDate(val: unknown): string {
   return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '';
 }
 
-app.get('/api/mural', authenticateMiddleware, (_req: AuthenticatedRequest, res) => {
+function normalizeMuralRecipientScope(val: unknown): 'ALL' | 'USER' {
+  const s = String(val ?? 'ALL').trim().toUpperCase();
+  return s === 'USER' || s === 'DIRECT' ? 'USER' : 'ALL';
+}
+
+function parseIntArrayJson(raw: unknown): number[] {
+  if (Array.isArray(raw)) {
+    return Array.from(new Set(raw.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)));
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return Array.from(new Set(parsed.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)));
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function parseStringArrayJson(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((v) => String(v ?? '').trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => String(v ?? '').trim()).filter(Boolean);
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function serializeMuralPost(row: Record<string, unknown> | undefined) {
+  if (!row) return null;
+  const scope = normalizeMuralRecipientScope(row.recipient_scope);
+  const recipientIds = scope === 'USER' ? parseIntArrayJson(row.recipient_ids_json) : [];
+  const recipientNames = scope === 'USER' ? parseStringArrayJson(row.recipient_names_json) : [];
+  return {
+    ...row,
+    recipient_scope: scope,
+    recipient_ids: recipientIds,
+    recipient_names: recipientNames,
+  };
+}
+
+function canUserAccessMuralPost(row: Record<string, unknown>, userId: number): boolean {
+  const scope = normalizeMuralRecipientScope(row.recipient_scope);
+  if (scope === 'ALL') return true;
+  if (Number(row.author_id) === userId) return true;
+  const recipientIds = parseIntArrayJson(row.recipient_ids_json);
+  return recipientIds.includes(userId);
+}
+
+function resolveMuralRecipients(
+  db: ReturnType<typeof getDb>,
+  rawIds: unknown
+): { ids: number[]; names: string[] } {
+  const candidateIds = parseIntArrayJson(rawIds);
+  if (candidateIds.length === 0) return { ids: [], names: [] };
+  const placeholders = candidateIds.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`SELECT id, full_name FROM users WHERE is_active = 1 AND id IN (${placeholders}) ORDER BY full_name ASC`)
+    .all(...candidateIds) as Array<{ id: number; full_name: string }>;
+  return {
+    ids: rows.map((r) => Number(r.id)),
+    names: rows.map((r) => String(r.full_name || '')),
+  };
+}
+
+function normalizeRouteStatusKey(status: unknown): string {
+  const s = String(status ?? '').trim().toUpperCase();
+  if (s === 'CONCLUIDO' || s === 'CONCLUÍDO' || s === 'FINALIZADO') return 'CONCLUÍDO';
+  if (s === 'CANCELADO' || s === 'CANCELADA') return 'CANCELADO';
+  if (s.includes('AUTORIZ') || s === 'N AUTORIZ.' || s === 'Ñ AUTORIZ.' || s === 'NAO AUTORIZADO') return 'Ñ AUTORIZ.';
+  if (s.includes('FECHADO')) return 'PDV FECHADO';
+  if (s.includes('REAGEND')) return 'REAGENDADO';
+  if (s.includes('ANDAMENTO')) return 'EM ANDAMENTO';
+  if (s.includes('ROTA')) return 'EM ROTA';
+  if (s.includes('AGEND')) return 'AGENDADO';
+  return s || 'AGENDADO';
+}
+
+function localTodayIso(): string {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+app.get('/api/mural/recipients', authenticateMiddleware, (_req: AuthenticatedRequest, res) => {
   const db = getDb();
-  const posts = db
+  const users = db
+    .prepare('SELECT id, full_name, role FROM users WHERE is_active = 1 ORDER BY full_name ASC')
+    .all();
+  res.json({ users });
+});
+
+app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const db = getDb();
+  const requestedDate = normalizeMuralDate(req.query.date);
+  const date = requestedDate || localTodayIso();
+
+  const rows = db
+    .prepare(`
+      SELECT id, cod_pdv, cliente, cidade_bairro, mov, rg, status, is_nok, canal, solicitante, num_chamado
+      FROM logistics_routes
+      WHERE previsao = ?
+      ORDER BY sort_order ASC, id ASC
+      LIMIT 250
+    `)
+    .all(date) as Array<Record<string, unknown>>;
+
+  const dailyNote =
+    (db.prepare('SELECT * FROM logistics_daily_notes WHERE route_date = ?').get(date) as
+      | Record<string, unknown>
+      | undefined) ?? null;
+
+  let concluidos = 0;
+  let emRota = 0;
+  let agendados = 0;
+  let ocorrencias = 0;
+  let posicoes = 0;
+  let retiradas = 0;
+  const pdvSet = new Set<string>();
+
+  for (const r of rows) {
+    const st = normalizeRouteStatusKey(r.status);
+    const isNok = Number(r.is_nok || 0) === 1;
+    if (st === 'CONCLUÍDO') {
+      concluidos++;
+    } else if (isNok || st === 'PDV FECHADO' || st === 'Ñ AUTORIZ.' || st === 'REAGENDADO' || st === 'CANCELADO') {
+      ocorrencias++;
+    } else if (st === 'EM ROTA' || st === 'EM ANDAMENTO') {
+      emRota++;
+    } else {
+      agendados++;
+    }
+
+    const mov = String(r.mov ?? '').trim().toUpperCase();
+    if (mov.startsWith('P')) posicoes++;
+    else if (mov.startsWith('R')) retiradas++;
+
+    const pdvKey = String(r.cod_pdv ?? '').trim().toUpperCase() || String(r.cliente ?? '').trim().toUpperCase();
+    if (pdvKey) pdvSet.add(pdvKey);
+  }
+
+  const nextRow = db
+    .prepare(`
+      SELECT previsao AS date, COUNT(*) AS count
+      FROM logistics_routes
+      WHERE previsao > ? AND previsao != ''
+      GROUP BY previsao
+      ORDER BY previsao ASC
+      LIMIT 1
+    `)
+    .get(date) as { date: string; count: number } | undefined;
+
+  const prevRow = db
+    .prepare(`
+      SELECT previsao AS date, COUNT(*) AS count
+      FROM logistics_routes
+      WHERE previsao < ? AND previsao != ''
+      GROUP BY previsao
+      ORDER BY previsao DESC
+      LIMIT 1
+    `)
+    .get(date) as { date: string; count: number } | undefined;
+
+  res.json({
+    date,
+    dailyNote,
+    stats: {
+      total: rows.length,
+      pdvCount: pdvSet.size,
+      concluidos,
+      emRota,
+      agendados,
+      ocorrencias,
+      posicoes,
+      retiradas,
+    },
+    stops: rows.slice(0, 80).map((r) => ({
+      id: Number(r.id),
+      cod_pdv: String(r.cod_pdv ?? ''),
+      cliente: String(r.cliente ?? ''),
+      cidade_bairro: String(r.cidade_bairro ?? ''),
+      mov: String(r.mov ?? ''),
+      rg: String(r.rg ?? ''),
+      status: String(r.status ?? 'Agendado'),
+      is_nok: Number(r.is_nok || 0),
+      canal: String(r.canal ?? ''),
+      solicitante: String(r.solicitante ?? ''),
+      num_chamado: String(r.num_chamado ?? ''),
+    })),
+    nextScheduled: nextRow ? { date: String(nextRow.date), count: Number(nextRow.count) } : null,
+    prevScheduled: prevRow ? { date: String(prevRow.date), count: Number(prevRow.count) } : null,
+  });
+});
+
+app.get('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const db = getDb();
+  const userId = req.user!.id;
+  const rows = db
     .prepare(`
       SELECT * FROM mural_posts
       ORDER BY
@@ -6199,9 +7832,15 @@ app.get('/api/mural', authenticateMiddleware, (_req: AuthenticatedRequest, res) 
         needs_attention DESC,
         CASE priority WHEN 'URGENTE' THEN 0 WHEN 'ATENCAO' THEN 1 ELSE 2 END ASC,
         id DESC
-      LIMIT 200
+      LIMIT 300
     `)
-    .all();
+    .all() as Array<Record<string, unknown>>;
+
+  const posts = rows
+    .filter((row) => canUserAccessMuralPost(row, userId))
+    .slice(0, 200)
+    .map((row) => serializeMuralPost(row));
+
   res.json({ posts });
 });
 
@@ -6214,6 +7853,7 @@ app.post('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) 
   const emoji = (String(b.emoji ?? '📌').trim() || '📌').slice(0, 16);
   const dueDate = normalizeMuralDate(b.due_date);
   const needsAttention = b.needs_attention === true || b.needs_attention === 1 ? 1 : 0;
+  const recipientScope = normalizeMuralRecipientScope(b.recipient_scope);
 
   if (!title && !content) {
     res.status(400).json({ error: 'Escreva um título ou uma mensagem para publicar no mural.' });
@@ -6221,28 +7861,60 @@ app.post('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) 
   }
 
   const db = getDb();
+  let recipientIds: number[] = [];
+  let recipientNames: string[] = [];
+  if (recipientScope === 'USER') {
+    const resolved = resolveMuralRecipients(db, b.recipient_ids);
+    if (resolved.ids.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos um usuário destinatário ou escolha "Todos".' });
+      return;
+    }
+    recipientIds = resolved.ids;
+    recipientNames = resolved.names;
+  }
+
   const now = new Date().toISOString();
   const actor = req.user!.full_name;
   const info = db
     .prepare(`
       INSERT INTO mural_posts (
         kind, title, content, emoji, priority, needs_attention, is_done, due_date,
+        recipient_scope, recipient_ids_json, recipient_names_json,
         author_id, author_name, author_role, completed_by, completed_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, '', NULL, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?)
     `)
-    .run(kind, title, content, emoji, priority, needsAttention, dueDate, req.user!.id, actor, req.user!.role, now, now);
+    .run(
+      kind,
+      title,
+      content,
+      emoji,
+      priority,
+      needsAttention,
+      dueDate,
+      recipientScope,
+      JSON.stringify(recipientIds),
+      JSON.stringify(recipientNames),
+      req.user!.id,
+      actor,
+      req.user!.role,
+      now,
+      now
+    );
 
-  const created = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(info.lastInsertRowid);
+  const createdRow = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(info.lastInsertRowid) as
+    | Record<string, unknown>
+    | undefined;
+  const destSummary = recipientScope === 'USER' ? ` → ${recipientNames.join(', ')}` : ' (Todos)';
   recordAuditLog(db, {
     module: 'MURAL',
     action: 'CRIAR_POST',
     entityId: String(info.lastInsertRowid),
-    summary: `[${kind}] ${title || content.slice(0, 60)}`,
+    summary: `[${kind}${destSummary}] ${title || content.slice(0, 60)}`,
     userId: req.user!.id,
     userName: actor,
   });
   broadcastSync('mural', 'create', Number(info.lastInsertRowid), actor);
-  res.status(201).json({ ok: true, post: created });
+  res.status(201).json({ ok: true, post: serializeMuralPost(createdRow) });
 });
 
 app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
@@ -6258,6 +7930,11 @@ app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, re
     return;
   }
 
+  if (!canUserAccessMuralPost(existing, req.user!.id)) {
+    res.status(403).json({ error: 'Você não tem permissão para acessar esta mensagem privada.' });
+    return;
+  }
+
   const b = (req.body || {}) as Record<string, unknown>;
   const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.role === 'SUPERVISOR';
   const isOwner = Number(existing.author_id) === req.user!.id;
@@ -6268,7 +7945,9 @@ app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, re
     b.emoji !== undefined ||
     b.priority !== undefined ||
     b.needs_attention !== undefined ||
-    b.due_date !== undefined;
+    b.due_date !== undefined ||
+    b.recipient_scope !== undefined ||
+    b.recipient_ids !== undefined;
 
   if (editingContentFields && !isOwner && !isPrivileged) {
     res.status(403).json({ error: 'Somente o autor ou um Administrador/Supervisor pode editar esta publicação.' });
@@ -6287,6 +7966,28 @@ app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, re
         ? 1
         : 0
       : Number(existing.needs_attention || 0);
+
+  const recipientScope =
+    b.recipient_scope !== undefined
+      ? normalizeMuralRecipientScope(b.recipient_scope)
+      : normalizeMuralRecipientScope(existing.recipient_scope);
+  let recipientIdsJson = String(existing.recipient_ids_json || '[]');
+  let recipientNamesJson = String(existing.recipient_names_json || '[]');
+  if (recipientScope === 'ALL') {
+    recipientIdsJson = '[]';
+    recipientNamesJson = '[]';
+  } else if (b.recipient_ids !== undefined || b.recipient_scope !== undefined) {
+    const resolved = resolveMuralRecipients(
+      db,
+      b.recipient_ids !== undefined ? b.recipient_ids : existing.recipient_ids_json
+    );
+    if (resolved.ids.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos um usuário destinatário ou escolha "Todos".' });
+      return;
+    }
+    recipientIdsJson = JSON.stringify(resolved.ids);
+    recipientNamesJson = JSON.stringify(resolved.names);
+  }
 
   if (!title && !content) {
     res.status(400).json({ error: 'A publicação precisa ter título ou conteúdo.' });
@@ -6314,13 +8015,30 @@ app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, re
   db.prepare(`
     UPDATE mural_posts SET
       kind = ?, title = ?, content = ?, emoji = ?, priority = ?, needs_attention = ?,
-      is_done = ?, due_date = ?, completed_by = ?, completed_at = ?, updated_at = ?
+      is_done = ?, due_date = ?, recipient_scope = ?, recipient_ids_json = ?, recipient_names_json = ?,
+      completed_by = ?, completed_at = ?, updated_at = ?
     WHERE id = ?
-  `).run(kind, title, content, emoji, priority, needsAttention, isDone, dueDate, completedBy, completedAt, now, id);
+  `).run(
+    kind,
+    title,
+    content,
+    emoji,
+    priority,
+    needsAttention,
+    isDone,
+    dueDate,
+    recipientScope,
+    recipientIdsJson,
+    recipientNamesJson,
+    completedBy,
+    completedAt,
+    now,
+    id
+  );
 
-  const updated = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(id);
+  const updatedRow = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   broadcastSync('mural', 'update', id, actor);
-  res.json({ ok: true, post: updated });
+  res.json({ ok: true, post: serializeMuralPost(updatedRow) });
 });
 
 app.delete('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
@@ -6333,6 +8051,10 @@ app.delete('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest,
   const existing = db.prepare('SELECT * FROM mural_posts WHERE id = ?').get(id) as Record<string, unknown> | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Publicação não encontrada no mural.' });
+    return;
+  }
+  if (!canUserAccessMuralPost(existing, req.user!.id)) {
+    res.status(403).json({ error: 'Você não tem permissão para excluir esta mensagem.' });
     return;
   }
   const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.role === 'SUPERVISOR';
@@ -6352,6 +8074,360 @@ app.delete('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest,
     userName: req.user!.full_name,
   });
   broadcastSync('mural', 'delete', id, req.user!.full_name);
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// ADMIN-ONLY MODULE: DIÁRIAS, CARGA/DESCARGA, ADIANTAMENTOS & ANOTAÇÕES
+// Strictly gated to ADMINISTRADOR role via requireAdmin on every route
+// ============================================================================
+const ALLOWED_DIARIA_TYPES = new Set(['DIARIA', 'CARGA_DESCARGA', 'ADIANTAMENTO']);
+
+function normalizeDiariaAmount(raw: unknown): number | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0 || raw > 10000000) return null;
+    return Math.round(raw * 100) / 100;
+  }
+  const s = String(raw ?? '').trim().replace(/\s+/g, '');
+  if (!s) return null;
+  const normalized = s.includes(',') ? s.replace(/\./g, '').replace(',', '.') : s;
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10000000) return null;
+  return Math.round(parsed * 100) / 100;
+}
+
+function getAdminDiariasConfig(db: ReturnType<typeof getDb>): { defaultDailyRate: number; defaultCargoRate: number } {
+  const row = db.prepare("SELECT value_json FROM app_settings WHERE key = 'admin_diarias_config'").get() as
+    | { value_json: string }
+    | undefined;
+  if (!row) return { defaultDailyRate: 0, defaultCargoRate: 0 };
+  try {
+    const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+    return {
+      defaultDailyRate: normalizeDiariaAmount(parsed.defaultDailyRate) ?? 0,
+      defaultCargoRate: normalizeDiariaAmount(parsed.defaultCargoRate) ?? 0,
+    };
+  } catch {
+    return { defaultDailyRate: 0, defaultCargoRate: 0 };
+  }
+}
+
+app.get('/api/admin/diarias', authenticateMiddleware, requireAdmin, (_req: AuthenticatedRequest, res) => {
+  const db = getDb();
+  const config = getAdminDiariasConfig(db);
+  const entries = db
+    .prepare('SELECT * FROM admin_diarias_entries ORDER BY entry_date DESC, id DESC LIMIT 2000')
+    .all();
+  const notes = db
+    .prepare('SELECT * FROM admin_diarias_notes ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT 300')
+    .all();
+
+  const nameSet = new Set<string>();
+  const entryNames = db
+    .prepare("SELECT DISTINCT person_name FROM admin_diarias_entries WHERE TRIM(person_name) != '' ORDER BY person_name ASC")
+    .all() as Array<{ person_name: string }>;
+  for (const r of entryNames) nameSet.add(r.person_name.trim());
+
+  const routeNames = db
+    .prepare("SELECT motorista, ajudante FROM logistics_daily_notes WHERE TRIM(motorista) != '' OR TRIM(ajudante) != ''")
+    .all() as Array<{ motorista: string; ajudante: string }>;
+  for (const r of routeNames) {
+    for (const raw of [r.motorista, r.ajudante]) {
+      const cleaned = String(raw || '').trim();
+      if (cleaned) {
+        for (const part of cleaned.split(/[,/;&]+/)) {
+          const p = part.trim();
+          if (p.length >= 2) nameSet.add(p);
+        }
+      }
+    }
+  }
+
+  const suggestedNames = Array.from(nameSet).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  res.json({ config, entries, notes, suggestedNames });
+});
+
+app.put('/api/admin/diarias/config', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const defaultDailyRate = normalizeDiariaAmount(body.defaultDailyRate);
+  const defaultCargoRate =
+    body.defaultCargoRate === undefined || body.defaultCargoRate === ''
+      ? 0
+      : normalizeDiariaAmount(body.defaultCargoRate);
+  if (defaultDailyRate === null || defaultCargoRate === null) {
+    res.status(400).json({ error: 'Informe valores numéricos válidos para as tarifas padrão.' });
+    return;
+  }
+  const db = getDb();
+  const now = new Date().toISOString();
+  const config = { defaultDailyRate, defaultCargoRate };
+  db.prepare(
+    `INSERT INTO app_settings (key, value_json, updated_at)
+     VALUES ('admin_diarias_config', ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+  ).run(JSON.stringify(config), now);
+
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: 'ATUALIZAR_CONFIG',
+    summary: `Valor padrão da diária atualizado para R$ ${defaultDailyRate.toFixed(2)}`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+  res.json({ ok: true, config });
+});
+
+app.post('/api/admin/diarias/entries', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const personName = String(body.person_name || '').trim().slice(0, 120);
+  const entryDate = String(body.entry_date || '').trim().slice(0, 10);
+  const entryType = String(body.entry_type || 'DIARIA').trim().toUpperCase();
+  const amount = normalizeDiariaAmount(body.amount);
+  const notes = String(body.notes || '').trim().slice(0, 500);
+  const isSettled = body.is_settled ? 1 : 0;
+
+  if (!personName) {
+    res.status(400).json({ error: 'Informe o nome do motorista ou ajudante.' });
+    return;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(entryDate)) {
+    res.status(400).json({ error: 'Informe uma data válida (AAAA-MM-DD).' });
+    return;
+  }
+  if (!ALLOWED_DIARIA_TYPES.has(entryType)) {
+    res.status(400).json({ error: 'Tipo de lançamento inválido.' });
+    return;
+  }
+  if (amount === null || amount <= 0) {
+    res.status(400).json({ error: 'Informe um valor maior que zero.' });
+    return;
+  }
+
+  const db = getDb();
+  const now = new Date().toISOString();
+  const actor = req.user!.full_name || req.user!.username;
+  const result = db
+    .prepare(
+      `INSERT INTO admin_diarias_entries (
+        person_name, entry_date, entry_type, amount, notes, is_settled, settled_at, created_by, updated_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(personName, entryDate, entryType, amount, notes, isSettled, isSettled ? now : null, actor, actor, now, now);
+
+  const id = Number(result.lastInsertRowid);
+  const created = db.prepare('SELECT * FROM admin_diarias_entries WHERE id = ?').get(id);
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: 'CRIAR_LANCAMENTO',
+    entityId: String(id),
+    summary: `${entryType} · ${personName} · ${entryDate} · R$ ${amount.toFixed(2)}`,
+    userId: req.user!.id,
+    userName: actor,
+  });
+  res.status(201).json({ ok: true, entry: created });
+});
+
+app.put('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM admin_diarias_entries WHERE id = ?').get(id) as
+    | {
+        id: number;
+        person_name: string;
+        entry_date: string;
+        entry_type: string;
+        amount: number;
+        notes: string;
+        is_settled: number;
+        settled_at: string | null;
+      }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Lançamento não encontrado.' });
+    return;
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const personName =
+    body.person_name !== undefined ? String(body.person_name || '').trim().slice(0, 120) : existing.person_name;
+  const entryDate =
+    body.entry_date !== undefined ? String(body.entry_date || '').trim().slice(0, 10) : existing.entry_date;
+  const entryType =
+    body.entry_type !== undefined ? String(body.entry_type || '').trim().toUpperCase() : existing.entry_type;
+  const amount =
+    body.amount !== undefined ? normalizeDiariaAmount(body.amount) : existing.amount;
+  const notes =
+    body.notes !== undefined ? String(body.notes || '').trim().slice(0, 500) : existing.notes;
+  const isSettled =
+    body.is_settled !== undefined ? (body.is_settled ? 1 : 0) : existing.is_settled;
+
+  if (!personName) {
+    res.status(400).json({ error: 'Informe o nome.' });
+    return;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(entryDate)) {
+    res.status(400).json({ error: 'Informe uma data válida.' });
+    return;
+  }
+  if (!ALLOWED_DIARIA_TYPES.has(entryType)) {
+    res.status(400).json({ error: 'Tipo de lançamento inválido.' });
+    return;
+  }
+  if (amount === null || amount <= 0) {
+    res.status(400).json({ error: 'Informe um valor maior que zero.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const actor = req.user!.full_name || req.user!.username;
+  const settledAt =
+    isSettled === 1 ? existing.settled_at || now : null;
+
+  db.prepare(
+    `UPDATE admin_diarias_entries
+     SET person_name = ?, entry_date = ?, entry_type = ?, amount = ?, notes = ?, is_settled = ?, settled_at = ?, updated_by = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(personName, entryDate, entryType, amount, notes, isSettled, settledAt, actor, now, id);
+
+  const updated = db.prepare('SELECT * FROM admin_diarias_entries WHERE id = ?').get(id);
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: 'ATUALIZAR_LANCAMENTO',
+    entityId: String(id),
+    summary: `Atualizado ${entryType} · ${personName} · R$ ${amount.toFixed(2)} (${isSettled ? 'Acertado' : 'Aberto'})`,
+    userId: req.user!.id,
+    userName: actor,
+  });
+  res.json({ ok: true, entry: updated });
+});
+
+app.post('/api/admin/diarias/entries/settle', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as { ids?: unknown[]; is_settled?: boolean };
+  const ids = Array.isArray(body.ids)
+    ? Array.from(new Set(body.ids.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)))
+    : [];
+  if (ids.length === 0) {
+    res.status(400).json({ error: 'Nenhum lançamento informado para acerto.' });
+    return;
+  }
+  const settled = body.is_settled !== false ? 1 : 0;
+  const db = getDb();
+  const now = new Date().toISOString();
+  const actor = req.user!.full_name || req.user!.username;
+  const placeholders = ids.map(() => '?').join(', ');
+
+  db.prepare(
+    `UPDATE admin_diarias_entries
+     SET is_settled = ?, settled_at = ?, updated_by = ?, updated_at = ?
+     WHERE id IN (${placeholders})`
+  ).run(settled, settled ? now : null, actor, now, ...ids);
+
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: settled ? 'ACERTAR_LOTE' : 'REABRIR_LOTE',
+    summary: `${ids.length} lançamento(s) marcado(s) como ${settled ? 'Acertado/Pago' : 'Em Aberto'}`,
+    userId: req.user!.id,
+    userName: actor,
+  });
+  res.json({ ok: true, count: ids.length, is_settled: settled });
+});
+
+app.delete('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT person_name, entry_type, amount FROM admin_diarias_entries WHERE id = ?').get(id) as
+    | { person_name: string; entry_type: string; amount: number }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Lançamento não encontrado.' });
+    return;
+  }
+  db.prepare('DELETE FROM admin_diarias_entries WHERE id = ?').run(id);
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: 'EXCLUIR_LANCAMENTO',
+    entityId: String(id),
+    summary: `Removido ${existing.entry_type} de ${existing.person_name} (R$ ${Number(existing.amount).toFixed(2)})`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/diarias/notes', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const title = String(body.title || '').trim().slice(0, 140);
+  const content = String(body.content || '').trim().slice(0, 4000);
+  const isPinned = body.is_pinned ? 1 : 0;
+  if (!title && !content) {
+    res.status(400).json({ error: 'Escreva um título ou texto para a anotação.' });
+    return;
+  }
+  const db = getDb();
+  const now = new Date().toISOString();
+  const actor = req.user!.full_name || req.user!.username;
+  const result = db
+    .prepare(
+      `INSERT INTO admin_diarias_notes (title, content, is_pinned, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(title, content, isPinned, actor, now, now);
+  const id = Number(result.lastInsertRowid);
+  const note = db.prepare('SELECT * FROM admin_diarias_notes WHERE id = ?').get(id);
+  res.status(201).json({ ok: true, note });
+});
+
+app.put('/api/admin/diarias/notes/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM admin_diarias_notes WHERE id = ?').get(id) as
+    | { id: number; title: string; content: string; is_pinned: number }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Anotação não encontrada.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const title = body.title !== undefined ? String(body.title || '').trim().slice(0, 140) : existing.title;
+  const content = body.content !== undefined ? String(body.content || '').trim().slice(0, 4000) : existing.content;
+  const isPinned = body.is_pinned !== undefined ? (body.is_pinned ? 1 : 0) : existing.is_pinned;
+  if (!title && !content) {
+    res.status(400).json({ error: 'A anotação não pode ficar vazia.' });
+    return;
+  }
+  const now = new Date().toISOString();
+  db.prepare(
+    'UPDATE admin_diarias_notes SET title = ?, content = ?, is_pinned = ?, updated_at = ? WHERE id = ?'
+  ).run(title, content, isPinned, now, id);
+  const note = db.prepare('SELECT * FROM admin_diarias_notes WHERE id = ?').get(id);
+  res.json({ ok: true, note });
+});
+
+app.delete('/api/admin/diarias/notes/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT id FROM admin_diarias_notes WHERE id = ?').get(id);
+  if (!existing) {
+    res.status(404).json({ error: 'Anotação não encontrada.' });
+    return;
+  }
+  db.prepare('DELETE FROM admin_diarias_notes WHERE id = ?').run(id);
   res.json({ ok: true });
 });
 

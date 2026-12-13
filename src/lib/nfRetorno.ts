@@ -1,0 +1,109 @@
+import type { Equipment, FiscalRecord } from '../types';
+
+export type NfRetornoStage = 'PENDENTE' | 'ENVIADA_MTF' | 'RECOLHIDO';
+
+export function normalizePtText(value?: string | null): string {
+  return String(value || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+}
+
+const RETURN_KEYWORDS = [
+  'SUCAT',
+  'DESCART',
+  'RETID',
+  'HUB',
+  'DEVOLU',
+  'INSERV',
+  'BAIXA',
+  'RETORNO MTF',
+  'METALFRIO',
+];
+
+export function getReturnCategoryLabel(
+  eq: Pick<Equipment, 'status' | 'condicao' | 'tag_type' | 'legenda'>
+): string {
+  const combined = [eq.status, eq.condicao, eq.tag_type, eq.legenda]
+    .map((v) => normalizePtText(v))
+    .join(' | ');
+
+  if (combined.includes('SUCAT')) return 'Sucata';
+  if (combined.includes('RETID') || combined.includes('HUB')) return 'Retido no Hub';
+  if (combined.includes('DESCART')) return 'Descarte';
+  if (combined.includes('INSERV')) return 'Inservível';
+  if (combined.includes('DEVOLU')) return 'Devolução';
+  if (combined.includes('BAIXA')) return 'Baixa';
+  return 'Retorno MTF';
+}
+
+/**
+ * Returns true when an equipment belongs to the return-to-Metalfrio flow
+ * (Sucata, Retido no Hub, Descarte, Inservível, Devolução, etc.) OR already has an NF Retorno record.
+ */
+export function isEligibleForNfRetorno(
+  eq: Pick<
+    Equipment,
+    'status' | 'condicao' | 'tag_type' | 'legenda' | 'nf_retorno_status' | 'nf_retorno_num'
+  >
+): boolean {
+  if (hasExplicitNfRetornoRecord(eq)) return true;
+  const haystacks = [eq.status, eq.condicao, eq.tag_type, eq.legenda].map((v) =>
+    normalizePtText(v)
+  );
+  return haystacks.some((h) => h && RETURN_KEYWORDS.some((kw) => h.includes(kw)));
+}
+
+export function hasExplicitNfRetornoRecord(
+  eq: Pick<Equipment, 'nf_retorno_status' | 'nf_retorno_num'>
+): boolean {
+  const st = normalizePtText(eq.nf_retorno_status);
+  if (!st) return Boolean((eq.nf_retorno_num || '').trim());
+  return (
+    st === 'RECOLHIDO' ||
+    st === 'ENVIADA MTF' ||
+    st === 'ENVIADA' ||
+    st === 'EMITIDA' ||
+    st === 'CONFERIDA' ||
+    st === 'DOCUMENTO ANEXADO'
+  );
+}
+
+export function getNfRetornoStageFromStatus(status?: string | null): NfRetornoStage {
+  const norm = normalizePtText(status);
+  if (norm === 'RECOLHIDO' || norm === 'COLETADO' || norm === 'RECOLHIDO MTF') {
+    return 'RECOLHIDO';
+  }
+  if (
+    norm === 'ENVIADA MTF' ||
+    norm === 'ENVIADA' ||
+    norm === 'EMITIDA' ||
+    norm === 'CONFERIDA' ||
+    norm === 'DOCUMENTO ANEXADO'
+  ) {
+    return 'ENVIADA_MTF';
+  }
+  return 'PENDENTE';
+}
+
+export function getEquipmentNfRetornoStage(
+  eq: Pick<Equipment, 'nf_retorno_status' | 'nf_retorno_collected_date'>
+): NfRetornoStage {
+  if ((eq.nf_retorno_collected_date || '').trim()) return 'RECOLHIDO';
+  return getNfRetornoStageFromStatus(eq.nf_retorno_status);
+}
+
+export function getFiscalRecordRetornoStage(record?: FiscalRecord | null): NfRetornoStage {
+  if (!record) return 'PENDENTE';
+  if ((record.collected_date || '').trim()) return 'RECOLHIDO';
+  return getNfRetornoStageFromStatus(record.status);
+}
+
+export function formatIsoDateBr(raw?: string | null): string {
+  const val = String(raw || '').trim();
+  if (!val) return '';
+  const m = val.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+  return val;
+}
