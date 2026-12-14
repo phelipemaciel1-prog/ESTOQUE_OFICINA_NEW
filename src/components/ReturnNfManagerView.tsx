@@ -35,6 +35,7 @@ import {
   exportDriverSignatureManifestPdf,
   exportReturnManagerExcel,
 } from '../lib/returnCollectionPdf';
+import { BatchReturnDatesModal } from './BatchReturnDatesModal';
 import { ReturnCollectionModal } from './ReturnCollectionModal';
 
 interface ReturnNfManagerViewProps {
@@ -73,6 +74,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
   const todayIso = new Date().toISOString().slice(0, 10);
   const canManage =
     user.permissions.includes('manage_fiscal') || user.permissions.includes('manage_scrap');
+  const canEditDates = canManage || user.permissions.includes('edit_stock');
 
   const [subTab, setSubTab] = useState<ManagerSubTab>('DASHBOARD');
   const [loading, setLoading] = useState(true);
@@ -99,6 +101,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
   // UI interactions
   const [expandedManifestIds, setExpandedManifestIds] = useState<Record<number, boolean>>({});
   const [selectedRgs, setSelectedRgs] = useState<string[]>([]);
+  const [batchDatesOpen, setBatchDatesOpen] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingManifest, setEditingManifest] = useState<ReturnCollectionManifest | null>(null);
   const [modalInitialRgs, setModalInitialRgs] = useState<string[] | undefined>(undefined);
@@ -1486,6 +1489,17 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                   >
                     Limpar seleção
                   </button>
+                  {canEditDates && (
+                    <button
+                      type="button"
+                      onClick={() => setBatchDatesOpen(true)}
+                      title="Alterar em lote a Data de Envio p/ MTF e/ou a Data de Recolha"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold whitespace-nowrap"
+                    >
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Alterar Datas ({selectedRgs.length})</span>
+                    </button>
+                  )}
                   {canManage && (
                     <button
                       type="button"
@@ -1640,6 +1654,22 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
           onDataChanged?.();
           setSubTab('COLETAS');
           setExpandedManifestIds((prev) => ({ ...prev, [saved.id]: true }));
+        }}
+      />
+      {/* Batch Return Dates Modal (Envio MTF / Recolha) */}
+      <BatchReturnDatesModal
+        open={batchDatesOpen}
+        selectedRgs={selectedRgs}
+        onClose={() => setBatchDatesOpen(false)}
+        onSuccess={async ({ updatedCount, sentDateLabel, collectedDateLabel }) => {
+          setBatchDatesOpen(false);
+          setSelectedRgs([]);
+          const parts = [sentDateLabel, collectedDateLabel].filter(Boolean).join(' · ');
+          setFeedback(
+            `Datas atualizadas em lote para ${updatedCount} equipamento(s)${parts ? ` (${parts})` : ''}.`
+          );
+          await loadData();
+          onDataChanged?.();
         }}
       />
     </div>

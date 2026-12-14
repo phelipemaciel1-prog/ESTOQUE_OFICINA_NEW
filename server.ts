@@ -2918,6 +2918,214 @@ app.post(
 );
 
 app.post(
+  '/api/fiscal/batch-return-dates',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_stock', 'manage_fiscal', 'manage_scrap']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      rgs?: unknown[];
+      update_sent_date?: boolean;
+      sent_date?: string;
+      update_collected_date?: boolean;
+      collected_date?: string;
+      sync_stage?: boolean;
+    };
+
+    const rgs = Array.isArray(body.rgs)
+      ? Array.from(new Set(body.rgs.map((r) => String(r || '').trim()).filter(Boolean))).slice(0, 500)
+      : [];
+    if (rgs.length === 0) {
+      res.status(400).json({ error: 'Nenhum equipamento selecionado.' });
+      return;
+    }
+
+    const updateSentDate = Boolean(body.update_sent_date);
+    const updateCollectedDate = Boolean(body.update_collected_date);
+    if (!updateSentDate && !updateCollectedDate) {
+      res.status(400).json({ error: 'Selecione ao menos uma data (Envio p/ MTF ou Recolha) para atualizar.' });
+      return;
+    }
+
+    const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+    const sentDate = String(body.sent_date || '').trim();
+    const collectedDate = String(body.collected_date || '').trim();
+    if (updateSentDate && sentDate !== '' && !isoDateRe.test(sentDate)) {
+      res.status(400).json({ error: 'Data de envio p/ MTF inválida. Use o formato AAAA-MM-DD.' });
+      return;
+    }
+    if (updateCollectedDate && collectedDate !== '' && !isoDateRe.test(collectedDate)) {
+      res.status(400).json({ error: 'Data de recolha inválida. Use o formato AAAA-MM-DD.' });
+      return;
+    }
+
+    const syncStage = body.sync_stage !== false;
+    const now = new Date().toISOString();
+    const db = getDb();
+
+    const checkEquip = db.prepare('SELECT rg FROM equipments WHERE rg = ?');
+    const findExisting = db.prepare(
+      `SELECT id, nf_number, issue_date, sent_date, collected_date, status
+       FROM fiscal_records
+       WHERE equipment_rg = ? AND nf_type = 'RETORNO'
+       ORDER BY id DESC LIMIT 1`
+    );
+    const updateFiscalDates = db.prepare(
+      `UPDATE fiscal_records
+       SET sent_date = ?, issue_date = ?, collected_date = ?, status = ?, updated_by = ?, updated_at = ?
+       WHERE id = ?`
+    );
+    const insertFiscalDates = db.prepare(
+      `INSERT INTO fiscal_records
+       (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at)
+       VALUES (?, 'RETORNO', '', '', ?, ?, ?, '', '', ?, '', NULL, NULL, ?, ?, ?)`
+    );
+    const insertLog = db.prepare(
+      `INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+       VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)`
+    );
+
+    let updatedCount = 0;
+    const missingRgs: string[] = [];
+
+    const tx = db.transaction(() => {
+      for (const rg of rgs) {
+        const eq = checkEquip.get(rg) as { rg: string } | undefined;
+        if (!eq) {
+          missingRgs.push(rg);
+          continue;
+        }
+
+        const existing = findExisting.get(rg) as
+          | {
+              id: number;
+              nf_number: string;
+              issue_date: string;
+              sent_date: string;
+              collected_date: string;
+              status: string;
+            }
+          | undefined;
+
+        const changeParts: string[] = [];
+        if (updateSentDate) {
+          changeParts.push(sentDate ? `Envio MTF: ${sentDate}` : 'Envio MTF: limpa');
+        }
+        if (updateCollectedDate) {
+          changeParts.push(collectedDate ? `Recolha: ${collectedDate}` : 'Recolha: limpa');
+        }
+
+        if (existing) {
+          const prevSent = String(existing.sent_date || '').trim();
+          const prevIssue = String(existing.issue_date || '').trim();
+          const nextSent = updateSentDate ? sentDate : prevSent;
+          let nextIssue = prevIssue;
+          if (updateSentDate) {
+            if (sentDate && !prevIssue) {
+              nextIssue = sentDate;
+            } else if (!sentDate && prevIssue === prevSent) {
+              nextIssue = '';
+            }
+          }
+          const nextCollected = updateCollectedDate ? collectedDate : String(existing.collected_date || '').trim();
+          let nextStatus = String(existing.status || '').trim() || 'Pendente';
+
+          if (syncStage) {
+            const stLow = nextStatus.toLowerCase();
+            if (nextCollected) {
+              nextStatus = 'Recolhido';
+            } else if (updateCollectedDate && !nextCollected && stLow.includes('recolh')) {
+              nextStatus = nextSent ? 'Enviada MTF' : 'Pendente';
+            } else if (updateSentDate && nextSent && (!nextStatus || stLow.includes('pendent'))) {
+              nextStatus = 'Enviada MTF';
+            } else if (updateSentDate && !nextSent && !nextCollected && stLow.includes('enviad')) {
+              nextStatus = 'Pendente';
+            }
+          }
+
+          updateFiscalDates.run(
+            nextSent,
+            nextIssue,
+            nextCollected,
+            nextStatus,
+            req.user!.full_name,
+            now,
+            existing.id
+          );
+          insertLog.run(
+            rg,
+            `Datas de NF de Retorno ajustadas em lote (${changeParts.join(' · ')})${
+              existing.nf_number ? ` [NF ${existing.nf_number}]` : ''
+            }`,
+            JSON.stringify({
+              action: 'BATCH_RETURN_DATES',
+              update_sent_date: updateSentDate,
+              sent_date: nextSent,
+              update_collected_date: updateCollectedDate,
+              collected_date: nextCollected,
+              status: nextStatus,
+            }),
+            req.user!.id,
+            req.user!.full_name,
+            now
+          );
+          updatedCount += 1;
+        } else if ((updateSentDate && sentDate) || (updateCollectedDate && collectedDate)) {
+          const nextSent = updateSentDate ? sentDate : '';
+          const nextCollected = updateCollectedDate ? collectedDate : '';
+          const nextStatus = nextCollected ? 'Recolhido' : nextSent ? 'Enviada MTF' : 'Pendente';
+          insertFiscalDates.run(
+            rg,
+            nextSent,
+            nextSent,
+            nextCollected,
+            nextStatus,
+            req.user!.full_name,
+            now,
+            now
+          );
+          insertLog.run(
+            rg,
+            `Datas de NF de Retorno definidas em lote (${changeParts.join(' · ')})`,
+            JSON.stringify({
+              action: 'BATCH_RETURN_DATES',
+              update_sent_date: updateSentDate,
+              sent_date: nextSent,
+              update_collected_date: updateCollectedDate,
+              collected_date: nextCollected,
+              status: nextStatus,
+            }),
+            req.user!.id,
+            req.user!.full_name,
+            now
+          );
+          updatedCount += 1;
+        }
+      }
+
+      if (updatedCount > 0) {
+        const summaryParts: string[] = [];
+        if (updateSentDate) summaryParts.push(sentDate ? `Envio MTF=${sentDate}` : 'Envio MTF limpa');
+        if (updateCollectedDate) summaryParts.push(collectedDate ? `Recolha=${collectedDate}` : 'Recolha limpa');
+        recordAuditLog(db, {
+          module: 'FISCAL',
+          action: 'NF_RETORNO_DATAS_LOTE',
+          summary: `Datas de NF de Retorno atualizadas em lote para ${updatedCount} equipamento(s) (${summaryParts.join(', ')})`,
+          userId: req.user!.id,
+          userName: req.user!.full_name,
+        });
+      }
+    });
+
+    tx();
+    if (updatedCount > 0) {
+      broadcastSync('fiscal', 'batch_dates', rgs[0], req.user!.full_name);
+      broadcastSync('equipments', 'batch_dates', rgs[0], req.user!.full_name);
+    }
+    res.json({ ok: true, updatedCount, missingRgs });
+  }
+);
+
+app.post(
   '/api/fiscal/download-batch',
   authenticateMiddleware,
   requireAnyPermission(['view_stock', 'manage_fiscal', 'export_reports']),

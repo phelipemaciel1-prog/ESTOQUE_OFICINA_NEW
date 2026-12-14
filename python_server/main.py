@@ -1917,6 +1917,156 @@ async def quick_nf_retorno(
     return {"ok": True, "count": len(rg_list), "stage": resolved_stage, "marked": resolved_stage != "PENDENTE"}
 
 
+@app.post("/api/fiscal/batch-return-dates")
+async def batch_update_return_dates(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_stock", "manage_fiscal", "manage_scrap"])),
+):
+    raw_rgs = payload.get("rgs")
+    rg_list: List[str] = []
+    seen_rgs: Set[str] = set()
+    if isinstance(raw_rgs, list):
+        for r in raw_rgs:
+            val = str(r or "").strip()
+            if val and val not in seen_rgs:
+                seen_rgs.add(val)
+                rg_list.append(val)
+                if len(rg_list) >= 500:
+                    break
+    if not rg_list:
+        raise HTTPException(status_code=400, detail="Nenhum equipamento selecionado.")
+
+    update_sent_date = bool(payload.get("update_sent_date"))
+    update_collected_date = bool(payload.get("update_collected_date"))
+    if not update_sent_date and not update_collected_date:
+        raise HTTPException(status_code=400, detail="Selecione ao menos uma data (Envio p/ MTF ou Recolha) para atualizar.")
+
+    iso_re = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+    sent_date = str(payload.get("sent_date") or "").strip()
+    collected_date = str(payload.get("collected_date") or "").strip()
+    if update_sent_date and sent_date and not iso_re.match(sent_date):
+        raise HTTPException(status_code=400, detail="Data de envio p/ MTF inválida. Use o formato AAAA-MM-DD.")
+    if update_collected_date and collected_date and not iso_re.match(collected_date):
+        raise HTTPException(status_code=400, detail="Data de recolha inválida. Use o formato AAAA-MM-DD.")
+
+    sync_stage = payload.get("sync_stage") is not False
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+
+    updated_count = 0
+    missing_rgs: List[str] = []
+    change_parts: List[str] = []
+    if update_sent_date:
+        change_parts.append(f"Envio MTF: {sent_date}" if sent_date else "Envio MTF: limpa")
+    if update_collected_date:
+        change_parts.append(f"Recolha: {collected_date}" if collected_date else "Recolha: limpa")
+    change_label = " · ".join(change_parts)
+
+    for rg in rg_list:
+        eq = conn.execute("SELECT rg FROM equipments WHERE rg = ?", (rg,)).fetchone()
+        if not eq:
+            missing_rgs.append(rg)
+            continue
+
+        existing = conn.execute(
+            "SELECT id, nf_number, issue_date, sent_date, collected_date, status FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
+            (rg,),
+        ).fetchone()
+
+        if existing:
+            prev_sent = str(existing["sent_date"] or "").strip()
+            prev_issue = str(existing["issue_date"] or "").strip()
+            next_sent = sent_date if update_sent_date else prev_sent
+            next_issue = prev_issue
+            if update_sent_date:
+                if sent_date and not prev_issue:
+                    next_issue = sent_date
+                elif not sent_date and prev_issue == prev_sent:
+                    next_issue = ""
+            next_col = collected_date if update_collected_date else str(existing["collected_date"] or "").strip()
+            next_status = str(existing["status"] or "").strip() or "Pendente"
+
+            if sync_stage:
+                st_low = next_status.lower()
+                if next_col:
+                    next_status = "Recolhido"
+                elif update_collected_date and not next_col and "recolh" in st_low:
+                    next_status = "Enviada MTF" if next_sent else "Pendente"
+                elif update_sent_date and next_sent and (not next_status or "pendent" in st_low):
+                    next_status = "Enviada MTF"
+                elif update_sent_date and not next_sent and not next_col and "enviad" in st_low:
+                    next_status = "Pendente"
+
+            conn.execute(
+                "UPDATE fiscal_records SET sent_date = ?, issue_date = ?, collected_date = ?, status = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                (next_sent, next_issue, next_col, next_status, user["full_name"], now, existing["id"]),
+            )
+            nf_suffix = f" [NF {existing['nf_number']}]" if existing["nf_number"] else ""
+            conn.execute(
+                "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
+                (
+                    rg,
+                    f"Datas de NF de Retorno ajustadas em lote ({change_label}){nf_suffix}",
+                    json.dumps({
+                        "action": "BATCH_RETURN_DATES",
+                        "update_sent_date": update_sent_date,
+                        "sent_date": next_sent,
+                        "update_collected_date": update_collected_date,
+                        "collected_date": next_col,
+                        "status": next_status,
+                    }),
+                    user["id"],
+                    user["full_name"],
+                    now,
+                ),
+            )
+            updated_count += 1
+        elif (update_sent_date and sent_date) or (update_collected_date and collected_date):
+            next_sent = sent_date if update_sent_date else ""
+            next_col = collected_date if update_collected_date else ""
+            next_status = "Recolhido" if next_col else ("Enviada MTF" if next_sent else "Pendente")
+            conn.execute(
+                "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', '', '', ?, ?, ?, '', '', ?, '', NULL, NULL, ?, ?, ?)",
+                (rg, next_sent, next_sent, next_col, next_status, user["full_name"], now, now),
+            )
+            conn.execute(
+                "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
+                (
+                    rg,
+                    f"Datas de NF de Retorno definidas em lote ({change_label})",
+                    json.dumps({
+                        "action": "BATCH_RETURN_DATES",
+                        "update_sent_date": update_sent_date,
+                        "sent_date": next_sent,
+                        "update_collected_date": update_collected_date,
+                        "collected_date": next_col,
+                        "status": next_status,
+                    }),
+                    user["id"],
+                    user["full_name"],
+                    now,
+                ),
+            )
+            updated_count += 1
+
+    if updated_count > 0:
+        record_audit_log(
+            conn,
+            "FISCAL",
+            "NF_RETORNO_DATAS_LOTE",
+            f"Datas de NF de Retorno atualizadas em lote para {updated_count} equipamento(s) ({change_label})",
+            user["full_name"],
+            user_id=user["id"],
+        )
+
+    conn.commit()
+    conn.close()
+    if updated_count > 0:
+        await ws_manager.broadcast("fiscal", "batch_dates", rg_list[0], user["full_name"])
+        await ws_manager.broadcast("equipments", "batch_dates", rg_list[0], user["full_name"])
+    return {"ok": True, "updatedCount": updated_count, "missingRgs": missing_rgs}
+
+
 @app.post("/api/fiscal/download-batch")
 async def download_fiscal_batch(
     payload: Dict[str, Any],

@@ -34,6 +34,7 @@ import { exportNfRetornoWorkbook } from '../lib/nfRetornoExcel';
 import { decodeNFeAccessKey } from '../lib/nfeXmlParser';
 import type { CompanySettings, Equipment } from '../types';
 import { BatchFiscalModal } from './BatchFiscalModal';
+import { BatchReturnDatesModal } from './BatchReturnDatesModal';
 import { XmlZipImportModal } from './XmlZipImportModal';
 
 function formatShortAccessKey(key: string): string {
@@ -98,6 +99,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
 
   // Selection
   const [selectedRgs, setSelectedRgs] = useState<string[]>([]);
+  const [batchDatesOpen, setBatchDatesOpen] = useState(false);
 
   // Stage update modal (single or batch)
   const [stageModalRgs, setStageModalRgs] = useState<string[] | null>(null);
@@ -1063,6 +1065,15 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setBatchDatesOpen(true)}
+                title="Alterar em lote a Data de Envio p/ MTF e/ou a Data de Recolha mantendo NF, chave e anexos intactos"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                Alterar Datas (Envio / Recolha)
+              </button>
+              <button
+                type="button"
                 onClick={() => openStageModal(visibleSelectedRgs, 'PENDENTE')}
                 className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/30"
               >
@@ -1856,6 +1867,21 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
               : '';
           setFeedback(
             `${xmlCount} XML(s) importado(s) e vinculado(s) com sucesso em ${linkedCount} equipamento(s) na ficha do estoque!${missingNote}`
+          );
+          loadItems();
+        }}
+      />
+      {/* Batch Return Dates Modal (Envio MTF / Recolha) */}
+      <BatchReturnDatesModal
+        open={batchDatesOpen}
+        selectedRgs={visibleSelectedRgs}
+        onClose={() => setBatchDatesOpen(false)}
+        onSuccess={({ updatedCount, sentDateLabel, collectedDateLabel }) => {
+          setBatchDatesOpen(false);
+          setSelectedRgs([]);
+          const parts = [sentDateLabel, collectedDateLabel].filter(Boolean).join(' · ');
+          setFeedback(
+            `Datas atualizadas em lote para ${updatedCount} equipamento(s)${parts ? ` (${parts})` : ''}!`
           );
           loadItems();
         }}

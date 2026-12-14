@@ -12,7 +12,6 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
-  ChevronDown,
   Copy,
   Download,
   Edit3,
@@ -2515,14 +2514,14 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
             <div className="overflow-x-auto">
               {tableMode === 'planilha' ? (
-                <table className="w-full text-left border-collapse text-xs">
+                <table className="min-w-max w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-blue-950 text-white text-[10px] uppercase tracking-wider">
-                      <th className="py-2.5 px-1.5 text-center w-8 border-r border-blue-900" title="Copiar Cliente + Cód. PDV">
+                      <th className="py-2.5 px-2 text-center w-9 border-r border-blue-900" title="Copiar Cliente + Cód. PDV">
                         <Copy className="w-3 h-3 mx-auto opacity-80" />
                       </th>
                       {canWrite && (
-                        <th className="py-2.5 px-2 text-center w-9 border-r border-blue-900">
+                        <th className="py-2.5 px-2 text-center w-10 border-r border-blue-900">
                           <input
                             type="checkbox"
                             checked={visibleRoutes.length > 0 && visibleRoutes.every((r) => selectedRouteIds.has(r.id))}
@@ -2531,14 +2530,14 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                           />
                         </th>
                       )}
-                      {canWrite && <th className="py-2.5 px-2 font-semibold text-center w-16 border-r border-blue-900">Ordem</th>}
+                      {canWrite && <th className="py-2.5 px-2 font-semibold text-center w-20 border-r border-blue-900">Ordem</th>}
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Previsão</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Nº Chamado</th>
-                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900 min-w-[78px]">Canal</th>
-                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900 min-w-[68px]">Mov.</th>
+                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Canal</th>
+                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Mov. (P / R)</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Cód. PDV</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Cliente</th>
-                      <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Setor</th>
+                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Setor</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Prod.</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Descrição</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Cidade/Bairro</th>
@@ -2569,7 +2568,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                           const normCC = normalizeCanalAndCdd(row.canal, row.solicitante);
                           const rowBgCls = getRowSurfaceClass(row.status, isNok, isBlue, rowColorMode);
                           const cellInputCls =
-                            'w-full bg-transparent px-1.5 py-1 text-xs rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-600 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:outline-none text-slate-900 dark:text-slate-100';
+                            'bg-transparent px-2 py-1.5 text-xs rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-600 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:outline-none text-slate-900 dark:text-slate-100';
 
                           return (
                             <tr
@@ -2598,7 +2597,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 draggingId === item.id ? 'opacity-50' : ''
                               }`}
                             >
-                              <td className="py-1 px-1 text-center border-r border-slate-200/80 dark:border-slate-800">
+                              <td className="py-1.5 px-1.5 text-center border-r border-slate-200/80 dark:border-slate-800">
                                 {(() => {
                                   const copyKey = `sheet-${item.id}`;
                                   const isCopied = copiedClientKey === copyKey;
@@ -2623,7 +2622,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 })()}
                               </td>
                               {canWrite && (
-                                <td className="py-1 px-1.5 text-center border-r border-slate-200/80 dark:border-slate-800">
+                                <td className="py-1.5 px-2 text-center border-r border-slate-200/80 dark:border-slate-800">
                                   <input
                                     type="checkbox"
                                     checked={isSelected}
@@ -2634,8 +2633,8 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 </td>
                               )}
                               {canWrite && (
-                                <td className="py-1 px-1 border-r border-slate-200/80 dark:border-slate-800 whitespace-nowrap">
-                                  <div className="flex items-center justify-center gap-0.5">
+                                <td className="py-1.5 px-1.5 border-r border-slate-200/80 dark:border-slate-800 whitespace-nowrap">
+                                  <div className="flex items-center justify-center gap-0.5 w-[66px] min-w-[66px]">
                                     <span
                                       className="cursor-grab active:cursor-grabbing text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-0.5"
                                       title="Arraste para mover a linha"
@@ -2664,18 +2663,18 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 </td>
                               )}
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 w-[112px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <input
                                   type="date"
                                   disabled={!canWrite}
                                   value={row.previsao || ''}
                                   onChange={(e) => setInlinePatch(item.id, { previsao: e.target.value })}
                                   onBlur={() => void commitInlineRow(item)}
-                                  className={`${cellInputCls} font-mono tabular-nums`}
+                                  className={`${cellInputCls} w-[132px] min-w-[132px] font-mono tabular-nums`}
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[100px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <input
                                   type="text"
                                   disabled={!canWrite}
@@ -2686,76 +2685,109 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                   }}
                                   placeholder="Nº"
-                                  className={`${cellInputCls} font-mono font-semibold`}
+                                  className={`${cellInputCls} w-[108px] min-w-[108px] font-mono font-semibold`}
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[78px] w-[78px]">
-                                <div className="relative">
-                                  <select
-                                    disabled={!canWrite}
-                                    value={normCC.canal}
-                                    onChange={(e) => {
-                                      const nextCanal = e.target.value;
-                                      const nextCdd = canalToCdd(nextCanal);
-                                      const patch = { canal: nextCanal, solicitante: nextCdd };
-                                      setInlinePatch(item.id, patch);
-                                      void commitInlineRow(item, patch);
-                                    }}
-                                    className="w-full appearance-none bg-transparent pl-2 pr-5 py-1 text-xs font-bold text-center rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-600 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:outline-none text-slate-900 dark:text-slate-100 cursor-pointer"
-                                  >
-                                    <option value="" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200">
-                                      —
-                                    </option>
-                                    {CANAL_OPTIONS.map((c) => (
-                                      <option key={c} value={c} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
-                                        {c}
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <ChevronDown className="w-3 h-3 text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
-                                </div>
-                              </td>
-
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[68px] w-[68px]">
-                                {(() => {
-                                  const movVal = normalizeMovValue(row.mov);
-                                  return (
-                                    <div className="relative">
-                                      <select
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800 text-center">
+                                <div
+                                  role="group"
+                                  aria-label="Canal ON ou OFF"
+                                  className="inline-flex items-center w-[84px] min-w-[84px] h-7 shrink-0 rounded-md border border-slate-300/90 dark:border-slate-600 bg-white/80 dark:bg-slate-900/80 p-0.5 gap-0.5"
+                                >
+                                  {CANAL_OPTIONS.map((c) => {
+                                    const active = normCC.canal === c;
+                                    return (
+                                      <button
+                                        key={c}
+                                        type="button"
                                         disabled={!canWrite}
-                                        value={movVal}
-                                        onChange={(e) => {
-                                          const patch = { mov: normalizeMovValue(e.target.value) };
+                                        onClick={() => {
+                                          const nextCanal = active ? '' : c;
+                                          const nextCdd = canalToCdd(nextCanal);
+                                          const patch = { canal: nextCanal, solicitante: nextCdd };
                                           setInlinePatch(item.id, patch);
                                           void commitInlineRow(item, patch);
                                         }}
-                                        aria-label="Movimentação P ou R"
-                                        className={`w-full appearance-none pl-2 pr-5 py-1 text-xs font-extrabold text-center rounded border cursor-pointer focus:outline-none focus:ring-1 focus:ring-blue-500 ${
-                                          movVal === 'R'
-                                            ? 'bg-amber-50/90 dark:bg-amber-950/50 border-amber-300/80 dark:border-amber-700 text-amber-800 dark:text-amber-300'
-                                            : movVal === 'P'
-                                            ? 'bg-emerald-50/90 dark:bg-emerald-950/50 border-emerald-300/80 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
-                                            : 'bg-transparent border-transparent hover:border-slate-300 dark:hover:border-slate-600 focus:bg-white dark:focus:bg-slate-900 text-slate-900 dark:text-slate-100'
+                                        title={
+                                          active
+                                            ? `Canal ${c} selecionado (clique para limpar)`
+                                            : `Definir canal ${c} (${canalToCdd(c)})`
+                                        }
+                                        className={`flex-1 h-full rounded text-[11px] font-bold leading-none transition-colors disabled:opacity-50 ${
+                                          active
+                                            ? c === 'ON'
+                                              ? 'bg-blue-600 text-white shadow-sm'
+                                              : 'bg-slate-700 dark:bg-slate-200 text-white dark:text-slate-900 shadow-sm'
+                                            : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
                                         }`}
                                       >
-                                        <option value="" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200">
-                                          —
-                                        </option>
-                                        <option value="P" className="bg-white dark:bg-slate-900 text-emerald-700 font-bold">
-                                          P
-                                        </option>
-                                        <option value="R" className="bg-white dark:bg-slate-900 text-amber-700 font-bold">
-                                          R
-                                        </option>
-                                      </select>
-                                      <ChevronDown className="w-3 h-3 text-slate-500/80 dark:text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
+                                        {c}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </td>
+
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800 text-center">
+                                {(() => {
+                                  const movVal = normalizeMovValue(row.mov);
+                                  return (
+                                    <div
+                                      role="group"
+                                      aria-label="Movimentação P ou R"
+                                      className="inline-flex items-center w-[76px] min-w-[76px] h-7 shrink-0 rounded-md border border-slate-300/90 dark:border-slate-600 bg-white/80 dark:bg-slate-900/80 p-0.5 gap-0.5"
+                                    >
+                                      <button
+                                        type="button"
+                                        disabled={!canWrite}
+                                        onClick={() => {
+                                          const nextMov = movVal === 'P' ? '' : 'P';
+                                          const patch = { mov: nextMov };
+                                          setInlinePatch(item.id, patch);
+                                          void commitInlineRow(item, patch);
+                                        }}
+                                        title={
+                                          movVal === 'P'
+                                            ? 'P — Positivação selecionado (clique para limpar)'
+                                            : 'Marcar P (Instalação / Positivação)'
+                                        }
+                                        className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors disabled:opacity-50 ${
+                                          movVal === 'P'
+                                            ? 'bg-emerald-600 text-white shadow-sm'
+                                            : 'text-slate-500 dark:text-slate-400 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/60 dark:hover:text-emerald-300'
+                                        }`}
+                                      >
+                                        P
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={!canWrite}
+                                        onClick={() => {
+                                          const nextMov = movVal === 'R' ? '' : 'R';
+                                          const patch = { mov: nextMov };
+                                          setInlinePatch(item.id, patch);
+                                          void commitInlineRow(item, patch);
+                                        }}
+                                        title={
+                                          movVal === 'R'
+                                            ? 'R — Recolha selecionado (clique para limpar)'
+                                            : 'Marcar R (Recolha)'
+                                        }
+                                        className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors disabled:opacity-50 ${
+                                          movVal === 'R'
+                                            ? 'bg-amber-500 text-white shadow-sm'
+                                            : 'text-slate-500 dark:text-slate-400 hover:bg-amber-50 hover:text-amber-700 dark:hover:bg-amber-950/60 dark:hover:text-amber-300'
+                                        }`}
+                                      >
+                                        R
+                                      </button>
                                     </div>
                                   );
                                 })()}
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[92px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <input
                                   type="text"
                                   list="logistics-pdv-codes"
@@ -2767,11 +2799,11 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                   }}
                                   placeholder="Cód. PDV"
-                                  className={`${cellInputCls} font-mono font-bold uppercase`}
+                                  className={`${cellInputCls} w-[104px] min-w-[104px] font-mono font-bold uppercase`}
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[185px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <input
                                   type="text"
                                   disabled={!canWrite}
@@ -2782,11 +2814,11 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                   }}
                                   placeholder="Nome do cliente"
-                                  className={`${cellInputCls} font-medium`}
+                                  className={`${cellInputCls} w-[220px] min-w-[220px] font-medium`}
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 w-[76px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <input
                                   type="text"
                                   disabled={!canWrite}
@@ -2797,11 +2829,11 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                   }}
                                   placeholder="Setor"
-                                  className={`${cellInputCls} font-mono text-center`}
+                                  className={`${cellInputCls} w-[78px] min-w-[78px] font-mono text-center`}
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[96px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <input
                                   type="text"
                                   list="logistics-prod-codes"
@@ -2813,11 +2845,11 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                   }}
                                   placeholder="Cód. Prod."
-                                  className={`${cellInputCls} font-mono`}
+                                  className={`${cellInputCls} w-[106px] min-w-[106px] font-mono`}
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[185px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 {(() => {
                                   const normCode = (row.prod || '').trim().toUpperCase();
                                   const codeDescs = prodDescriptionsMap.get(normCode) || [];
@@ -2826,7 +2858,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                       ? `logistics-prod-descs-${normCode}`
                                       : 'logistics-all-descs';
                                   return (
-                                    <div className="flex items-center gap-0.5">
+                                    <div className="flex items-center gap-0.5 w-[220px] min-w-[220px]">
                                       <input
                                         type="text"
                                         list={descListId}
@@ -2866,7 +2898,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 })()}
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[155px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <input
                                   type="text"
                                   disabled={!canWrite}
@@ -2877,12 +2909,12 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                   }}
                                   placeholder="Cidade / Bairro"
-                                  className={cellInputCls}
+                                  className={`${cellInputCls} w-[175px] min-w-[175px]`}
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[116px]">
-                                <div className="flex items-center gap-0.5">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
+                                <div className="flex items-center gap-0.5 w-[132px] min-w-[132px]">
                                   <input
                                     type="text"
                                     disabled={!canWrite}
@@ -2893,7 +2925,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                       if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                                     }}
                                     placeholder="RG"
-                                    className={`${cellInputCls} font-mono`}
+                                    className={`${cellInputCls} flex-1 min-w-0 font-mono`}
                                   />
                                   {canWrite && (
                                     <button
@@ -2913,7 +2945,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 </div>
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 w-[124px]">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
                                 <select
                                   disabled={!canWrite}
                                   value={normCC.solicitante}
@@ -2924,7 +2956,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     setInlinePatch(item.id, patch);
                                     void commitInlineRow(item, patch);
                                   }}
-                                  className={`${cellInputCls} text-[11px] font-medium cursor-pointer`}
+                                  className={`${cellInputCls} w-[138px] min-w-[138px] text-[11px] font-medium cursor-pointer`}
                                 >
                                   <option value="">—</option>
                                   {CDD_OPTIONS.map((cdd) => (
@@ -2935,7 +2967,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 </select>
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap">
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800 whitespace-nowrap">
                                 <select
                                   disabled={!canWrite}
                                   value={normalizeStatusKey(row.status)}
@@ -2944,7 +2976,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     setInlinePatch(item.id, patch);
                                     void commitInlineRow(item, patch);
                                   }}
-                                  className={`px-1.5 py-1 rounded border text-[11px] font-semibold focus:outline-none cursor-pointer ${statusBadgeStyle(
+                                  className={`w-[132px] min-w-[132px] px-2 py-1.5 rounded border text-[11px] font-semibold focus:outline-none cursor-pointer ${statusBadgeStyle(
                                     row.status
                                   )}`}
                                 >
@@ -2957,7 +2989,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                               </td>
 
                               {canWrite && (
-                                <td className="py-1 px-1.5 whitespace-nowrap text-right border-r border-slate-200 dark:border-slate-800">
+                                <td className="py-1.5 px-1.5 whitespace-nowrap text-right border-r border-slate-200 dark:border-slate-800">
                                   <div className="inline-flex items-center gap-0.5">
                                     {isSaving && <Loader2 className="w-3 h-3 animate-spin text-blue-600 mr-0.5" />}
                                     <button
@@ -2988,7 +3020,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 </td>
                               )}
 
-                              <td className="py-1 px-2 text-center whitespace-nowrap">
+                              <td className="py-1.5 px-2 text-center whitespace-nowrap">
                                 <label
                                   className="inline-flex items-center justify-center gap-1 cursor-pointer select-none"
                                   title="Marcar NOK (deixa toda a linha vermelha)"
@@ -3015,22 +3047,22 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 : 'bg-emerald-50/70 dark:bg-emerald-950/25 border-emerald-300 dark:border-emerald-800'
                             }`}
                           >
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900 text-center" />
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900 text-center text-[10px] text-emerald-700 dark:text-emerald-400">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center" />
+                            <td className="py-2 px-2 border-r border-emerald-200 dark:border-emerald-900 text-center text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
                               +
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900 text-center">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
                               <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 uppercase">Nova</span>
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
                                 type="date"
                                 value={newRowDraft.previsao}
                                 onChange={(e) => setNewRowDraft({ ...newRowDraft, previsao: e.target.value })}
-                                className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
+                                className="w-[132px] min-w-[132px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
                                 type="text"
                                 value={newRowDraft.num_chamado}
@@ -3039,52 +3071,92 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                   if (e.key === 'Enter') void handleCreateInlineRow();
                                 }}
                                 placeholder="Nº Chamado"
-                                className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
+                                className="w-[108px] min-w-[108px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900 min-w-[78px] w-[78px]">
-                              <div className="relative">
-                                <select
-                                  value={newRowDraft.canal}
-                                  onChange={(e) => {
-                                    const nextCanal = e.target.value;
-                                    setNewRowDraft({
-                                      ...newRowDraft,
-                                      canal: nextCanal,
-                                      solicitante: canalToCdd(nextCanal),
-                                    });
-                                  }}
-                                  className="w-full appearance-none bg-white dark:bg-slate-900 pl-2 pr-5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-bold text-center text-slate-900 dark:text-slate-100 cursor-pointer"
-                                >
-                                  <option value="">—</option>
-                                  <option value="ON">ON</option>
-                                  <option value="OFF">OFF</option>
-                                </select>
-                                <ChevronDown className="w-3 h-3 text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
+                              <div
+                                role="group"
+                                aria-label="Novo canal ON ou OFF"
+                                className="inline-flex items-center w-[84px] min-w-[84px] h-7 shrink-0 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 p-0.5 gap-0.5"
+                              >
+                                {CANAL_OPTIONS.map((c) => {
+                                  const active = (newRowDraft.canal || '').trim().toUpperCase() === c;
+                                  return (
+                                    <button
+                                      key={c}
+                                      type="button"
+                                      onClick={() => {
+                                        const nextCanal = active ? '' : c;
+                                        setNewRowDraft({
+                                          ...newRowDraft,
+                                          canal: nextCanal,
+                                          solicitante: canalToCdd(nextCanal),
+                                        });
+                                      }}
+                                      title={active ? `Canal ${c} selecionado (clique para limpar)` : `Definir canal ${c}`}
+                                      className={`flex-1 h-full rounded text-[11px] font-bold leading-none transition-colors ${
+                                        active
+                                          ? c === 'ON'
+                                            ? 'bg-blue-600 text-white shadow-sm'
+                                            : 'bg-slate-700 dark:bg-slate-200 text-white dark:text-slate-900 shadow-sm'
+                                          : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                      }`}
+                                    >
+                                      {c}
+                                    </button>
+                                  );
+                                })}
                               </div>
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900 min-w-[68px] w-[68px]">
-                              <div className="relative">
-                                <select
-                                  value={normalizeMovValue(newRowDraft.mov)}
-                                  onChange={(e) => setNewRowDraft({ ...newRowDraft, mov: normalizeMovValue(e.target.value) })}
-                                  aria-label="Nova movimentação P ou R"
-                                  className={`w-full appearance-none pl-2 pr-5 py-1 text-xs rounded border font-extrabold text-center cursor-pointer ${
-                                    normalizeMovValue(newRowDraft.mov) === 'R'
-                                      ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-400 dark:border-amber-700 text-amber-800 dark:text-amber-300'
-                                      : normalizeMovValue(newRowDraft.mov) === 'P'
-                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-400 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
-                                      : 'bg-white dark:bg-slate-900 border-emerald-300 dark:border-emerald-700 text-slate-900 dark:text-slate-100'
-                                  }`}
-                                >
-                                  <option value="">—</option>
-                                  <option value="P">P</option>
-                                  <option value="R">R</option>
-                                </select>
-                                <ChevronDown className="w-3 h-3 text-slate-500/80 dark:text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
-                              </div>
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
+                              {(() => {
+                                const newMovVal = normalizeMovValue(newRowDraft.mov);
+                                return (
+                                  <div
+                                    role="group"
+                                    aria-label="Nova movimentação P ou R"
+                                    className="inline-flex items-center w-[76px] min-w-[76px] h-7 shrink-0 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 p-0.5 gap-0.5"
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setNewRowDraft({
+                                          ...newRowDraft,
+                                          mov: newMovVal === 'P' ? '' : 'P',
+                                        })
+                                      }
+                                      title={newMovVal === 'P' ? 'P selecionado (clique para limpar)' : 'Marcar P (Positivação)'}
+                                      className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors ${
+                                        newMovVal === 'P'
+                                          ? 'bg-emerald-600 text-white shadow-sm'
+                                          : 'text-slate-500 dark:text-slate-400 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/60 dark:hover:text-emerald-300'
+                                      }`}
+                                    >
+                                      P
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setNewRowDraft({
+                                          ...newRowDraft,
+                                          mov: newMovVal === 'R' ? '' : 'R',
+                                        })
+                                      }
+                                      title={newMovVal === 'R' ? 'R selecionado (clique para limpar)' : 'Marcar R (Recolha)'}
+                                      className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors ${
+                                        newMovVal === 'R'
+                                          ? 'bg-amber-500 text-white shadow-sm'
+                                          : 'text-slate-500 dark:text-slate-400 hover:bg-amber-50 hover:text-amber-700 dark:hover:bg-amber-950/60 dark:hover:text-amber-300'
+                                      }`}
+                                    >
+                                      R
+                                    </button>
+                                  </div>
+                                );
+                              })()}
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
                                 type="text"
                                 list="logistics-pdv-codes"
@@ -3094,10 +3166,10 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                   if (e.key === 'Enter') void handleCreateInlineRow();
                                 }}
                                 placeholder="Cód. PDV"
-                                className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono uppercase"
+                                className="w-[104px] min-w-[104px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono uppercase"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
                                 type="text"
                                 value={newRowDraft.cliente}
@@ -3106,10 +3178,10 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                   if (e.key === 'Enter') void handleCreateInlineRow();
                                 }}
                                 placeholder="Cliente"
-                                className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700"
+                                className="w-[220px] min-w-[220px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
                                 type="text"
                                 value={newRowDraft.setor}
@@ -3118,10 +3190,10 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                   if (e.key === 'Enter') void handleCreateInlineRow();
                                 }}
                                 placeholder="Setor"
-                                className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono text-center"
+                                className="w-[78px] min-w-[78px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono text-center"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
                                 type="text"
                                 list="logistics-prod-codes"
@@ -3131,10 +3203,10 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                   if (e.key === 'Enter') void handleCreateInlineRow();
                                 }}
                                 placeholder="Cód. Prod."
-                                className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
+                                className="w-[106px] min-w-[106px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               {(() => {
                                 const normCode = (newRowDraft.prod || '').trim().toUpperCase();
                                 const codeDescs = prodDescriptionsMap.get(normCode) || [];
@@ -3143,7 +3215,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     ? `logistics-prod-descs-${normCode}`
                                     : 'logistics-all-descs';
                                 return (
-                                  <div className="flex items-center gap-0.5">
+                                  <div className="flex items-center gap-0.5 w-[220px] min-w-[220px]">
                                     <input
                                       type="text"
                                       list={descListId}
@@ -3153,7 +3225,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                         if (e.key === 'Enter') void handleCreateInlineRow();
                                       }}
                                       placeholder="Descrição"
-                                      className="flex-1 min-w-0 bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700"
+                                      className="flex-1 min-w-0 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700"
                                     />
                                     {codeDescs.length > 1 && (
                                       <select
@@ -3178,7 +3250,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 );
                               })()}
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
                                 type="text"
                                 value={newRowDraft.cidade_bairro}
@@ -3187,11 +3259,11 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                   if (e.key === 'Enter') void handleCreateInlineRow();
                                 }}
                                 placeholder="Cidade / Bairro"
-                                className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700"
+                                className="w-[175px] min-w-[175px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
-                              <div className="flex items-center gap-0.5">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
+                              <div className="flex items-center gap-0.5 w-[132px] min-w-[132px]">
                                 <input
                                   type="text"
                                   value={newRowDraft.rg}
@@ -3200,13 +3272,13 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     if (e.key === 'Enter') void handleInlineRgLookup('new');
                                   }}
                                   placeholder="RG"
-                                  className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
+                                  className="flex-1 min-w-0 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
                                 />
                                 <button
                                   type="button"
                                   disabled={inlineRgBusyId === 'new'}
                                   onClick={() => void handleInlineRgLookup('new')}
-                                  className="p-1 rounded bg-blue-600 hover:bg-blue-700 text-white shrink-0"
+                                  className="p-1.5 rounded bg-blue-600 hover:bg-blue-700 text-white shrink-0"
                                   title="Buscar RG no Estoque (opcional)"
                                 >
                                   {inlineRgBusyId === 'new' ? (
@@ -3217,7 +3289,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 </button>
                               </div>
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <select
                                 value={newRowDraft.solicitante}
                                 onChange={(e) => {
@@ -3228,18 +3300,18 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                     canal: cddToCanal(nextCdd),
                                   });
                                 }}
-                                className="w-full bg-white dark:bg-slate-900 px-1 py-1 text-[11px] rounded border border-emerald-300 dark:border-emerald-700 font-medium"
+                                className="w-[138px] min-w-[138px] bg-white dark:bg-slate-900 px-2 py-1.5 text-[11px] rounded border border-emerald-300 dark:border-emerald-700 font-medium"
                               >
                                 <option value="">—</option>
                                 <option value="CDD BRASILIA">CDD BRASILIA</option>
                                 <option value="CDD GAMA">CDD GAMA</option>
                               </select>
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <select
                                 value={newRowDraft.status}
                                 onChange={(e) => setNewRowDraft({ ...newRowDraft, status: e.target.value })}
-                                className="w-full bg-white dark:bg-slate-900 px-1 py-1 text-[11px] rounded border border-emerald-300 dark:border-emerald-700 font-semibold"
+                                className="w-[132px] min-w-[132px] bg-white dark:bg-slate-900 px-2 py-1.5 text-[11px] rounded border border-emerald-300 dark:border-emerald-700 font-semibold"
                               >
                                 {ROUTE_STATUS_OPTIONS.map((st) => (
                                   <option key={st} value={st}>
@@ -3248,19 +3320,19 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 ))}
                               </select>
                             </td>
-                            <td className="py-1.5 px-1.5 text-right whitespace-nowrap border-r border-emerald-200 dark:border-emerald-900">
+                            <td className="py-2 px-1.5 text-right whitespace-nowrap border-r border-emerald-200 dark:border-emerald-900">
                               <button
                                 type="button"
                                 disabled={savingNewRow}
                                 onClick={() => void handleCreateInlineRow()}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60"
                                 title="Salvar nova linha"
                               >
                                 {savingNewRow ? <Loader2 className="w-3 h-3 animate-spin" /> : <Plus className="w-3 h-3" />}
                                 Salvar
                               </button>
                             </td>
-                            <td className="py-1.5 px-2 text-center whitespace-nowrap">
+                            <td className="py-2 px-2 text-center whitespace-nowrap">
                               <input
                                 type="checkbox"
                                 checked={Boolean(newRowDraft.is_nok)}
