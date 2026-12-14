@@ -3379,8 +3379,8 @@ app.post(
       return;
     }
 
-    if (xmlEntries.length === 0) {
-      res.status(400).json({ error: 'Nenhum arquivo .xml válido foi encontrado nos arquivos enviados.' });
+    if (xmlEntries.length === 0 && pdfEntries.length === 0) {
+      res.status(400).json({ error: 'Nenhum arquivo .xml ou .pdf válido foi encontrado nos arquivos enviados.' });
       return;
     }
 
@@ -3485,6 +3485,48 @@ app.post(
       xml.autoMatchedRgs = Array.from(foundSet);
     }
 
+    const extractStandalonePdfHints = (fileName: string, accessKeyHint: string) => {
+      let nfHint = '';
+      if (accessKeyHint.length === 44) {
+        nfHint = accessKeyHint.slice(25, 34).replace(/^0+/, '') || '0';
+      } else {
+        const nfNamed = fileName.match(/(?:nf[e]?|danfe|nota)[\s._#-]*0*(\d{3,9})/i)?.[1];
+        if (nfNamed) {
+          nfHint = nfNamed;
+        }
+      }
+      const haystack = fileName.toUpperCase();
+      const tokens = haystack.match(/[A-Z0-9]{5,24}/g) || [];
+      const foundSet = new Set<string>();
+      for (const tok of tokens) {
+        if (tok.length === 44) continue;
+        const direct = tokenToRg.get(tok);
+        if (direct) {
+          foundSet.add(direct);
+          continue;
+        }
+        const strippedPrefix = tok.replace(/^RG/, '');
+        if (strippedPrefix.length >= 5 && tokenToRg.has(strippedPrefix)) {
+          foundSet.add(tokenToRg.get(strippedPrefix)!);
+        }
+      }
+      return { nfNumberHint: nfHint, autoMatchedRgs: Array.from(foundSet) };
+    };
+
+    const standalonePdfs = pdfEntries
+      .filter((p) => !p.used)
+      .map((p, idx) => {
+        const hints = extractStandalonePdfHints(p.fileName, p.accessKeyHint);
+        return {
+          id: `pdf_${idx + 1}_${Date.now()}`,
+          fileName: p.fileName,
+          pdfBase64: p.base64,
+          accessKeyHint: p.accessKeyHint,
+          nfNumberHint: hints.nfNumberHint,
+          autoMatchedRgs: hints.autoMatchedRgs,
+        };
+      });
+
     res.json({
       xmlFiles: xmlEntries.map((x) => ({
         id: x.id,
@@ -3494,7 +3536,8 @@ app.post(
         matchedPdfBase64: x.matchedPdfBase64,
         autoMatchedRgs: x.autoMatchedRgs,
       })),
-      unmatchedPdfCount: pdfEntries.filter((p) => !p.used).length,
+      standalonePdfFiles: standalonePdfs,
+      unmatchedPdfCount: standalonePdfs.length,
       stockEquipments: eqRows,
     });
   }
@@ -3553,7 +3596,7 @@ app.post(
 
     try {
       const tx = db.transaction(() => {
-        const checkEquip = db.prepare('SELECT rg FROM equipments WHERE rg = ?');
+        const checkEquip = db.prepare('SELECT rg FROM equipments WHERE UPPER(rg) = UPPER(?)');
         const findLatest = db.prepare(
           "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, notes, pdf_attachment_id, xml_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
         );
@@ -3585,25 +3628,30 @@ app.post(
           if (rgs.length === 0) return;
 
           const xmlText = String(item.xml_text || '');
-          if (!xmlText.trim()) return;
-          const xmlBuffer = Buffer.from(xmlText, 'utf8');
-          if (xmlBuffer.length > 5 * 1024 * 1024) {
-            throw new Error(`XML #${idx + 1} excede o limite de 5 MB.`);
+          const hasXml = xmlText.trim().length > 0;
+          let xmlBuffer: Buffer | null = null;
+          let safeXmlOriginal = '';
+          if (hasXml) {
+            xmlBuffer = Buffer.from(xmlText, 'utf8');
+            if (xmlBuffer.length > 5 * 1024 * 1024) {
+              throw new Error(`XML #${idx + 1} excede o limite de 5 MB.`);
+            }
+            const rawXmlName = path.basename(String(item.xml_filename || `NF_${idx + 1}.xml`).replace(/\\/g, '/'));
+            safeXmlOriginal = rawXmlName.toLowerCase().endsWith('.xml') ? rawXmlName : `${rawXmlName}.xml`;
           }
-
-          const rawXmlName = path.basename(String(item.xml_filename || `NF_${idx + 1}.xml`).replace(/\\/g, '/'));
-          const safeXmlOriginal = rawXmlName.toLowerCase().endsWith('.xml') ? rawXmlName : `${rawXmlName}.xml`;
 
           let pdfBuffer: Buffer | null = null;
           let safePdfOriginal = '';
-          if (item.pdf_base64 && typeof item.pdf_base64 === 'string') {
+          if (item.pdf_base64 && typeof item.pdf_base64 === 'string' && item.pdf_base64.trim()) {
             pdfBuffer = Buffer.from(item.pdf_base64, 'base64');
             if (pdfBuffer.length > 15 * 1024 * 1024) {
-              throw new Error(`PDF do XML #${idx + 1} excede o limite de 15 MB.`);
+              throw new Error(`PDF do item #${idx + 1} excede o limite de 15 MB.`);
             }
             const rawPdfName = path.basename(String(item.pdf_filename || `DANFE_${idx + 1}.pdf`).replace(/\\/g, '/'));
             safePdfOriginal = rawPdfName.toLowerCase().endsWith('.pdf') ? rawPdfName : `${rawPdfName}.pdf`;
           }
+
+          if (!xmlBuffer && (!pdfBuffer || pdfBuffer.length === 0)) return;
 
           const nfNumber = String(item.nf_number || '').trim();
           const accessKey = String(item.access_key || '').replace(/\D/g, '').slice(0, 44);
@@ -3615,12 +3663,13 @@ app.post(
 
           let itemLinkedAny = false;
 
-          for (const rg of rgs) {
-            const exists = checkEquip.get(rg);
-            if (!exists) {
-              missingRgs.add(rg);
+          for (const rawRg of rgs) {
+            const existsRow = checkEquip.get(rawRg) as { rg: string } | undefined;
+            if (!existsRow) {
+              missingRgs.add(rawRg);
               continue;
             }
+            const rg = existsRow.rg;
 
             const safeRg = rg.replace(/[^a-zA-Z0-9_-]/g, '_');
             const rgFolder = path.resolve(docsBaseDir, safeRg);
@@ -3629,26 +3678,29 @@ app.post(
             }
             fs.mkdirSync(rgFolder, { recursive: true });
 
-            // Save XML file
-            const xmlStoredName = `${stamp}_${idx}_${safeXmlOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-            const xmlAbsTarget = path.resolve(rgFolder, xmlStoredName);
-            if (!xmlAbsTarget.startsWith(rgFolder + path.sep)) {
-              throw new Error('Nome de arquivo XML inválido.');
+            // Save XML file if present
+            let xmlId: number | null = null;
+            if (xmlBuffer && xmlBuffer.length > 0) {
+              const xmlStoredName = `${stamp}_${idx}_${safeXmlOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+              const xmlAbsTarget = path.resolve(rgFolder, xmlStoredName);
+              if (!xmlAbsTarget.startsWith(rgFolder + path.sep)) {
+                throw new Error('Nome de arquivo XML inválido.');
+              }
+              fs.writeFileSync(xmlAbsTarget, xmlBuffer);
+              const xmlRelPath = `documentos/${safeRg}/${xmlStoredName}`;
+              const xmlInfo = insertAtt.run(
+                rg,
+                'NF_RETORNO_XML',
+                safeXmlOriginal,
+                xmlStoredName,
+                xmlRelPath,
+                'application/xml',
+                xmlBuffer.length,
+                req.user!.full_name,
+                now
+              );
+              xmlId = Number(xmlInfo.lastInsertRowid);
             }
-            fs.writeFileSync(xmlAbsTarget, xmlBuffer);
-            const xmlRelPath = `documentos/${safeRg}/${xmlStoredName}`;
-            const xmlInfo = insertAtt.run(
-              rg,
-              'NF_RETORNO_XML',
-              safeXmlOriginal,
-              xmlStoredName,
-              xmlRelPath,
-              'application/xml',
-              xmlBuffer.length,
-              req.user!.full_name,
-              now
-            );
-            const xmlId = Number(xmlInfo.lastInsertRowid);
 
             // Save PDF file if present
             let pdfId: number | null = null;
@@ -3695,6 +3747,7 @@ app.post(
                 ? String(existing?.collected_date || '').trim() || sentDate
                 : '';
             const finalPdfId = pdfId ?? existing?.pdf_attachment_id ?? null;
+            const finalXmlId = xmlId ?? existing?.xml_attachment_id ?? null;
 
             if (existing) {
               updateFiscal.run(
@@ -3706,7 +3759,7 @@ app.post(
                 finalStatus,
                 notes || String(existing.notes || ''),
                 finalPdfId,
-                xmlId,
+                finalXmlId,
                 req.user!.full_name,
                 now,
                 existing.id
@@ -3722,23 +3775,26 @@ app.post(
                 finalStatus,
                 notes,
                 finalPdfId,
-                xmlId,
+                finalXmlId,
                 req.user!.full_name,
                 now,
                 now
               );
             }
 
+            const docKindLabel = xmlId && pdfId ? 'XML + PDF' : xmlId ? 'XML' : 'PDF';
             insertLog.run(
               rg,
-              `NF Retorno #${nfNumber || 'S/N'} (${finalStatus}) vinculada via importação XML em lote${finalSent ? ` · Envio MTF: ${finalSent}` : ''}`,
+              `NF Retorno #${nfNumber || 'S/N'} (${finalStatus}) vinculada via ${docKindLabel} em lote${finalSent ? ` · Envio MTF: ${finalSent}` : ''}`,
               JSON.stringify({
                 nf_type: 'RETORNO',
                 nf_number: nfNumber,
                 access_key: accessKey,
                 sent_date: finalSent,
                 status: finalStatus,
-                xml_filename: safeXmlOriginal,
+                xml_filename: safeXmlOriginal || null,
+                pdf_filename: safePdfOriginal || null,
+                has_xml: Boolean(xmlId),
                 has_pdf: Boolean(pdfId),
               }),
               req.user!.id,

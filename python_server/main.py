@@ -2297,8 +2297,8 @@ async def extract_xml_package(
         else:
             raise HTTPException(status_code=400, detail=f'Arquivo "{orig_name}" não suportado. Envie .zip, .xml ou .pdf.')
 
-    if not xml_entries:
-        raise HTTPException(status_code=400, detail="Nenhum arquivo .xml válido foi encontrado nos arquivos enviados.")
+    if not xml_entries and not pdf_entries:
+        raise HTTPException(status_code=400, detail="Nenhum arquivo .xml ou .pdf válido foi encontrado nos arquivos enviados.")
 
     for xml in xml_entries:
         matched = None
@@ -2372,6 +2372,40 @@ async def extract_xml_package(
                 found.append(hit)
         xml["autoMatchedRgs"] = found
 
+    standalone_pdfs: List[Dict[str, Any]] = []
+    for idx_p, p in enumerate(pdf_entries):
+        if p["used"]:
+            continue
+        ak = p["accessKeyHint"]
+        nf_hint = ""
+        if len(ak) == 44:
+            nf_hint = ak[25:34].lstrip("0") or "0"
+        else:
+            m_nf = re.search(r"(?:nf[e]?|danfe|nota)[\s._#-]*0*(\d{3,9})", p["fileName"], re.I)
+            if m_nf:
+                nf_hint = m_nf.group(1)
+        found_p: List[str] = []
+        seen_p: Set[str] = set()
+        for tok in re.findall(r"[A-Z0-9]{5,24}", p["fileName"].upper()):
+            if len(tok) == 44:
+                continue
+            hit = token_to_rg.get(tok)
+            if not hit and tok.startswith("RG") and len(tok) >= 7:
+                hit = token_to_rg.get(tok[2:])
+            if hit and hit not in seen_p:
+                seen_p.add(hit)
+                found_p.append(hit)
+        standalone_pdfs.append(
+            {
+                "id": f"pdf_{idx_p + 1}_{int(time.time() * 1000)}",
+                "fileName": p["fileName"],
+                "pdfBase64": p["base64"],
+                "accessKeyHint": ak,
+                "nfNumberHint": nf_hint,
+                "autoMatchedRgs": found_p,
+            }
+        )
+
     return {
         "xmlFiles": [
             {
@@ -2384,7 +2418,8 @@ async def extract_xml_package(
             }
             for x in xml_entries
         ],
-        "unmatchedPdfCount": sum(1 for p in pdf_entries if not p["used"]),
+        "standalonePdfFiles": standalone_pdfs,
+        "unmatchedPdfCount": len(standalone_pdfs),
         "stockEquipments": eq_rows,
     }
 
@@ -2428,14 +2463,14 @@ async def commit_xml_batch(
                 continue
 
             xml_text = str(item.get("xml_text") or "")
-            if not xml_text.strip():
-                continue
-            xml_bytes = xml_text.encode("utf-8")
-            if len(xml_bytes) > 5 * 1024 * 1024:
-                raise HTTPException(status_code=400, detail=f"XML #{idx + 1} excede o limite de 5 MB.")
-
-            raw_xml_name = os.path.basename(str(item.get("xml_filename") or f"NF_{idx + 1}.xml").replace("\\", "/"))
-            safe_xml_orig = raw_xml_name if raw_xml_name.lower().endswith(".xml") else f"{raw_xml_name}.xml"
+            xml_bytes: Optional[bytes] = None
+            safe_xml_orig = ""
+            if xml_text.strip():
+                xml_bytes = xml_text.encode("utf-8")
+                if len(xml_bytes) > 5 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail=f"XML #{idx + 1} excede o limite de 5 MB.")
+                raw_xml_name = os.path.basename(str(item.get("xml_filename") or f"NF_{idx + 1}.xml").replace("\\", "/"))
+                safe_xml_orig = raw_xml_name if raw_xml_name.lower().endswith(".xml") else f"{raw_xml_name}.xml"
 
             pdf_bytes: Optional[bytes] = None
             safe_pdf_orig = ""
@@ -2443,9 +2478,12 @@ async def commit_xml_batch(
             if isinstance(raw_pdf_b64, str) and raw_pdf_b64.strip():
                 pdf_bytes = base64.b64decode(raw_pdf_b64)
                 if len(pdf_bytes) > 15 * 1024 * 1024:
-                    raise HTTPException(status_code=400, detail=f"PDF do XML #{idx + 1} excede o limite de 15 MB.")
+                    raise HTTPException(status_code=400, detail=f"PDF do item #{idx + 1} excede o limite de 15 MB.")
                 raw_pdf_name = os.path.basename(str(item.get("pdf_filename") or f"DANFE_{idx + 1}.pdf").replace("\\", "/"))
                 safe_pdf_orig = raw_pdf_name if raw_pdf_name.lower().endswith(".pdf") else f"{raw_pdf_name}.pdf"
+
+            if not xml_bytes and not pdf_bytes:
+                continue
 
             nf_number = str(item.get("nf_number") or "").strip()
             access_key = re.sub(r"\D", "", str(item.get("access_key") or ""))[:44]
@@ -2457,13 +2495,14 @@ async def commit_xml_batch(
 
             item_linked_any = False
 
-            for rg in rgs:
-                exists = conn.execute("SELECT rg FROM equipments WHERE rg = ?", (rg,)).fetchone()
+            for raw_rg in rgs:
+                exists = conn.execute("SELECT rg FROM equipments WHERE UPPER(rg) = UPPER(?)", (raw_rg,)).fetchone()
                 if not exists:
-                    if rg not in missing_set:
-                        missing_set.add(rg)
-                        missing_rgs.append(rg)
+                    if raw_rg not in missing_set:
+                        missing_set.add(raw_rg)
+                        missing_rgs.append(raw_rg)
                     continue
+                rg = exists["rg"]
 
                 safe_rg = re.sub(r"[^a-zA-Z0-9_-]", "_", rg)
                 rg_folder = (docs_base / safe_rg).resolve()
@@ -2471,17 +2510,19 @@ async def commit_xml_batch(
                     raise HTTPException(status_code=400, detail="Caminho de pasta inválido para o RG informado.")
                 rg_folder.mkdir(parents=True, exist_ok=True)
 
-                xml_stored = f"{stamp}_{idx}_{re.sub(r'[^a-zA-Z0-9._-]', '_', safe_xml_orig)}"
-                xml_target = (rg_folder / xml_stored).resolve()
-                if not str(xml_target).startswith(str(rg_folder) + os.sep):
-                    raise HTTPException(status_code=400, detail="Nome de arquivo XML inválido.")
-                xml_target.write_bytes(xml_bytes)
-                xml_rel = f"documentos/{safe_rg}/{xml_stored}"
-                cur = conn.execute(
-                    "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, 'NF_RETORNO_XML', ?, ?, ?, 'application/xml', ?, ?, ?)",
-                    (rg, safe_xml_orig, xml_stored, xml_rel, len(xml_bytes), user["full_name"], now),
-                )
-                xml_id = cur.lastrowid
+                xml_id = None
+                if xml_bytes:
+                    xml_stored = f"{stamp}_{idx}_{re.sub(r'[^a-zA-Z0-9._-]', '_', safe_xml_orig)}"
+                    xml_target = (rg_folder / xml_stored).resolve()
+                    if not str(xml_target).startswith(str(rg_folder) + os.sep):
+                        raise HTTPException(status_code=400, detail="Nome de arquivo XML inválido.")
+                    xml_target.write_bytes(xml_bytes)
+                    xml_rel = f"documentos/{safe_rg}/{xml_stored}"
+                    cur = conn.execute(
+                        "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, 'NF_RETORNO_XML', ?, ?, ?, 'application/xml', ?, ?, ?)",
+                        (rg, safe_xml_orig, xml_stored, xml_rel, len(xml_bytes), user["full_name"], now),
+                    )
+                    xml_id = cur.lastrowid
 
                 pdf_id = None
                 if pdf_bytes:
@@ -2498,7 +2539,7 @@ async def commit_xml_batch(
                     pdf_id = pcur.lastrowid
 
                 existing = conn.execute(
-                    "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, notes, pdf_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
+                    "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, notes, pdf_attachment_id, xml_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
                     (rg,),
                 ).fetchone()
 
@@ -2510,6 +2551,7 @@ async def commit_xml_batch(
                     else ""
                 )
                 final_pdf_id = pdf_id if pdf_id is not None else (existing["pdf_attachment_id"] if existing else None)
+                final_xml_id = xml_id if xml_id is not None else (existing["xml_attachment_id"] if existing else None)
 
                 if existing:
                     conn.execute(
@@ -2523,7 +2565,7 @@ async def commit_xml_batch(
                             final_status,
                             notes or str(existing["notes"] or ""),
                             final_pdf_id,
-                            xml_id,
+                            final_xml_id,
                             user["full_name"],
                             now,
                             existing["id"],
@@ -2542,19 +2584,20 @@ async def commit_xml_batch(
                             final_status,
                             notes,
                             final_pdf_id,
-                            xml_id,
+                            final_xml_id,
                             user["full_name"],
                             now,
                             now,
                         ),
                     )
 
+                doc_kind = "XML + PDF" if (xml_id and pdf_id) else ("XML" if xml_id else "PDF")
                 conn.execute(
                     "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_XML_LOTE', ?, ?, ?, ?, ?)",
                     (
                         rg,
-                        f"NF Retorno #{nf_number or 'S/N'} ({final_status}) vinculada via importação XML em lote{f' · Envio MTF: {final_sent}' if final_sent else ''}",
-                        json.dumps({"nf_type": "RETORNO", "nf_number": nf_number, "access_key": access_key, "sent_date": final_sent, "status": final_status, "xml_filename": safe_xml_orig, "has_pdf": bool(pdf_id)}),
+                        f"NF Retorno #{nf_number or 'S/N'} ({final_status}) vinculada via {doc_kind} em lote{f' · Envio MTF: {final_sent}' if final_sent else ''}",
+                        json.dumps({"nf_type": "RETORNO", "nf_number": nf_number, "access_key": access_key, "sent_date": final_sent, "status": final_status, "xml_filename": safe_xml_orig or None, "pdf_filename": safe_pdf_orig or None, "has_xml": bool(xml_id), "has_pdf": bool(pdf_id)}),
                         user["id"],
                         user["full_name"],
                         now,

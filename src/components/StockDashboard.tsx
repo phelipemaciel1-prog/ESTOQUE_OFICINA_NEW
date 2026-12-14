@@ -16,6 +16,7 @@ import {
   Cog,
   Edit3,
   Eye,
+  FileCode2,
   FolderLock,
   Package,
   Plus,
@@ -60,6 +61,7 @@ import type { ServiceOrder } from '../oficina/types';
 import { getWorkshopOrderRgs, normalizeOrderRgForLookup } from '../oficina/utils/orderIntegration';
 import { loadOrdersWithMigration, normalizeOrderRecord } from '../oficina/utils/storageMigration';
 import { BarcodeLabelModal } from './BarcodeLabelModal';
+import { BatchFiscalLinkerView } from './BatchFiscalLinkerView';
 import { BatchFiscalModal } from './BatchFiscalModal';
 import { ColumnConfiguratorModal } from './ColumnConfiguratorModal';
 import { ReturnNfManagerView } from './ReturnNfManagerView';
@@ -100,9 +102,13 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   onOpenEquipment,
   onQuickExportSelected,
 }) => {
-  const [stockSection, setStockSection] = useState<'PADRAO' | 'SEGREGADOS' | 'RETORNOS_NF'>('PADRAO');
+  const [stockSection, setStockSection] = useState<
+    'PADRAO' | 'SEGREGADOS' | 'RETORNOS_NF' | 'VINCULAR_XML'
+  >('PADRAO');
+  const [mountedXmlLinker, setMountedXmlLinker] = useState(false);
   const [segregatedCount, setSegregatedCount] = useState<number | null>(null);
   const [retornosCount, setRetornosCount] = useState<number | null>(null);
+  const [xmlQueueCount, setXmlQueueCount] = useState<number>(0);
   const [data, setData] = useState<EquipmentsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -900,7 +906,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           >
             <Truck className="w-3.5 h-3.5" />
             <span>Retornos de NF · Gerencial</span>
-            {retornosCount !== null && (
+              {retornosCount !== null && (
               <span
                 className={`font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded ${
                   stockSection === 'RETORNOS_NF'
@@ -912,6 +918,35 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
               </span>
             )}
           </button>
+
+          {user.permissions.includes('manage_fiscal') && (
+            <button
+              type="button"
+              onClick={() => {
+                setMountedXmlLinker(true);
+                setStockSection('VINCULAR_XML');
+              }}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                stockSection === 'VINCULAR_XML'
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-blue-50 dark:hover:bg-blue-950/30 hover:text-blue-700 dark:hover:text-blue-200'
+              }`}
+            >
+              <FileCode2 className="w-3.5 h-3.5" />
+              <span>Vincular XML / PDF</span>
+              {xmlQueueCount > 0 && (
+                <span
+                  className={`font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded ${
+                    stockSection === 'VINCULAR_XML'
+                      ? 'bg-white/20 text-white'
+                      : 'bg-blue-100/80 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                  }`}
+                >
+                  {xmlQueueCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         <div className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
@@ -919,11 +954,27 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             ? 'Área de apuração isolada · não soma nas contagens nem inventários do estoque padrão'
             : stockSection === 'RETORNOS_NF'
               ? 'Gestão de NFs de retorno, coletas da Metalfrio, romaneios para assinatura do motorista e relatórios'
-              : 'Equipamentos segregados ficam separados e não alteram as contagens abaixo'}
+              : stockSection === 'VINCULAR_XML'
+                ? 'Suba vários XMLs, PDFs ou ZIP, informe o RG na frente de cada arquivo e vincule automático na ficha'
+                : 'Equipamentos segregados ficam separados e não alteram as contagens abaixo'}
         </div>
       </div>
 
-      {stockSection === 'SEGREGADOS' ? (
+      {mountedXmlLinker && user.permissions.includes('manage_fiscal') && (
+        <div className={stockSection === 'VINCULAR_XML' ? 'block' : 'hidden'}>
+          <BatchFiscalLinkerView
+            user={user}
+            syncTrigger={syncTrigger}
+            onOpenEquipment={onOpenEquipment}
+            onQueueCountChange={setXmlQueueCount}
+            onDataChanged={() => {
+              loadEquipments();
+            }}
+          />
+        </div>
+      )}
+
+      {stockSection === 'VINCULAR_XML' ? null : stockSection === 'SEGREGADOS' ? (
         <SegregatedStockView
           user={user}
           catalogs={catalogs}
