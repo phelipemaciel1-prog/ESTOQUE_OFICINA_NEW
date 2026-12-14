@@ -9,6 +9,7 @@ import {
   FileSpreadsheet,
   Lock,
   Package,
+  Phone,
   Pin,
   Plus,
   RotateCcw,
@@ -17,6 +18,8 @@ import {
   StickyNote,
   Trash2,
   User,
+  UserPlus,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -27,6 +30,7 @@ import type {
   AdminDiariaEntry,
   AdminDiariaEntryType,
   AdminDiariaNote,
+  AdminDiariaPerson,
   AdminDiariasPayload,
   CompanySettings,
 } from '../types';
@@ -192,26 +196,38 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
   });
   const [entries, setEntries] = useState<AdminDiariaEntry[]>([]);
   const [notes, setNotes] = useState<AdminDiariaNote[]>([]);
+  const [people, setPeople] = useState<AdminDiariaPerson[]>([]);
   const [suggestedNames, setSuggestedNames] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
 
   // Active sub-view
-  const [activeSection, setActiveSection] = useState<'ACERTO' | 'ANOTACOES'>('ACERTO');
+  const [activeSection, setActiveSection] = useState<'ACERTO' | 'PESSOAL' | 'ANOTACOES'>('ACERTO');
 
   // Config bar state
   const [dailyRateInput, setDailyRateInput] = useState('');
   const [cargoRateInput, setCargoRateInput] = useState('');
   const [savingConfig, setSavingConfig] = useState(false);
 
-  // Quick-add entry form
+  // Quick-add entry form (supports 1 or multiple selected people at once)
   const [entryType, setEntryType] = useState<AdminDiariaEntryType>('DIARIA');
+  const [selectedPeople, setSelectedPeople] = useState<string[]>([]);
   const [personName, setPersonName] = useState('');
   const [entryDate, setEntryDate] = useState(getLocalTodayIso);
   const [amountInput, setAmountInput] = useState('');
   const [entryNotes, setEntryNotes] = useState('');
   const [submittingEntry, setSubmittingEntry] = useState(false);
+
+  // Pessoal registry form
+  const [editingPerson, setEditingPerson] = useState<AdminDiariaPerson | null>(null);
+  const [pFullName, setPFullName] = useState('');
+  const [pRoleLabel, setPRoleLabel] = useState('Motorista / Ajudante');
+  const [pPhone, setPPhone] = useState('');
+  const [pPixKey, setPPixKey] = useState('');
+  const [pNotes, setPNotes] = useState('');
+  const [savingPerson, setSavingPerson] = useState(false);
+  const [confirmDeletePersonId, setConfirmDeletePersonId] = useState<number | null>(null);
 
   // Filters
   const [periodPreset, setPeriodPreset] = useState<PeriodPreset>('MES_ATUAL');
@@ -237,10 +253,12 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
   const [confirmSettlePerson, setConfirmSettlePerson] = useState<string | null>(null);
   const [confirmDeleteNoteId, setConfirmDeleteNoteId] = useState<number | null>(null);
 
-  // Private admin notes form
+  // Private admin notes form (with optional person link)
   const [noteTitle, setNoteTitle] = useState('');
   const [noteContent, setNoteContent] = useState('');
+  const [notePersonName, setNotePersonName] = useState('');
   const [notePinned, setNotePinned] = useState(false);
+  const [notePersonFilter, setNotePersonFilter] = useState('TODOS');
   const [savingNote, setSavingNote] = useState(false);
   const [editingNote, setEditingNote] = useState<AdminDiariaNote | null>(null);
 
@@ -264,6 +282,7 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
       setCargoRateInput(formatInputMoney(data.config?.defaultCargoRate || 0));
       setEntries(data.entries || []);
       setNotes(data.notes || []);
+      setPeople(data.people || []);
       setSuggestedNames(data.suggestedNames || []);
       setAmountInput((prev) => {
         if (prev.trim()) return prev;
@@ -330,12 +349,28 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
     }
   };
 
+  const toggleSelectedPerson = (name: string) => {
+    setSelectedPeople((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
+    );
+  };
+
   const handleCreateEntry = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedName = personName.trim();
+    const typedName = personName.trim();
+    const targets: string[] = [];
+    const seen = new Set<string>();
+    for (const candidate of [...selectedPeople, ...(typedName ? [typedName] : [])]) {
+      const clean = candidate.trim();
+      const key = clean.toLowerCase();
+      if (clean && !seen.has(key)) {
+        seen.add(key);
+        targets.push(clean);
+      }
+    }
     const numericAmount = parseInputMoney(amountInput);
-    if (!trimmedName) {
-      setError('Informe o nome do motorista ou ajudante.');
+    if (targets.length === 0) {
+      setError('Selecione pelo menos uma pessoa ou digite o nome do motorista/ajudante.');
       return;
     }
     if (numericAmount <= 0) {
@@ -348,7 +383,8 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
       await apiFetch('/api/admin/diarias/entries', {
         method: 'POST',
         body: JSON.stringify({
-          person_name: trimmedName,
+          person_name: targets[0],
+          person_names: targets,
           entry_date: entryDate,
           entry_type: entryType,
           amount: numericAmount,
@@ -356,8 +392,13 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
         }),
       });
       const meta = ENTRY_TYPE_META[entryType];
-      setFeedback(`${meta.label} lançada para ${trimmedName} (${formatBrl(numericAmount)}).`);
+      setFeedback(
+        targets.length === 1
+          ? `${meta.label} lançada para ${targets[0]} (${formatBrl(numericAmount)}).`
+          : `${meta.label} lançada para ${targets.length} pessoas (${targets.join(', ')}) · ${formatBrl(numericAmount)} cada.`
+      );
       setPersonName('');
+      setSelectedPeople([]);
       setEntryNotes('');
       if (entryType === 'DIARIA' && config.defaultDailyRate > 0) {
         setAmountInput(formatInputMoney(config.defaultDailyRate));
@@ -371,6 +412,73 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
       setError(err instanceof Error ? err.message : 'Erro ao registrar lançamento.');
     } finally {
       setSubmittingEntry(false);
+    }
+  };
+
+  const resetPersonForm = () => {
+    setEditingPerson(null);
+    setPFullName('');
+    setPRoleLabel('Motorista / Ajudante');
+    setPPhone('');
+    setPPixKey('');
+    setPNotes('');
+  };
+
+  const handleSavePerson = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = pFullName.trim();
+    if (!cleanName) {
+      setError('Informe o nome completo da pessoa.');
+      return;
+    }
+    setSavingPerson(true);
+    setError('');
+    try {
+      if (editingPerson) {
+        await apiFetch(`/api/admin/diarias/people/${editingPerson.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            full_name: cleanName,
+            role_label: pRoleLabel.trim() || 'Motorista / Ajudante',
+            phone: pPhone.trim(),
+            pix_key: pPixKey.trim(),
+            notes: pNotes.trim(),
+          }),
+        });
+        setFeedback(`Cadastro de ${cleanName} atualizado.`);
+      } else {
+        await apiFetch('/api/admin/diarias/people', {
+          method: 'POST',
+          body: JSON.stringify({
+            full_name: cleanName,
+            role_label: pRoleLabel.trim() || 'Motorista / Ajudante',
+            phone: pPhone.trim(),
+            pix_key: pPixKey.trim(),
+            notes: pNotes.trim(),
+          }),
+        });
+        setFeedback(`${cleanName} cadastrado(a) no Pessoal.`);
+      }
+      resetPersonForm();
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao salvar cadastro de pessoal.');
+    } finally {
+      setSavingPerson(false);
+    }
+  };
+
+  const handleDeletePerson = async (person: AdminDiariaPerson) => {
+    setError('');
+    try {
+      await apiFetch(`/api/admin/diarias/people/${person.id}`, { method: 'DELETE' });
+      setConfirmDeletePersonId(null);
+      if (editingPerson?.id === person.id) resetPersonForm();
+      setSelectedPeople((prev) => prev.filter((n) => n !== person.full_name));
+      setFeedback(`${person.full_name} removido(a) do cadastro (lançamentos anteriores preservados).`);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao remover pessoa do cadastro.');
     }
   };
 
@@ -481,6 +589,7 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
           body: JSON.stringify({
             title: noteTitle.trim(),
             content: noteContent.trim(),
+            person_name: notePersonName.trim(),
             is_pinned: notePinned,
           }),
         });
@@ -491,14 +600,20 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
           body: JSON.stringify({
             title: noteTitle.trim(),
             content: noteContent.trim(),
+            person_name: notePersonName.trim(),
             is_pinned: notePinned,
           }),
         });
-        setFeedback('Anotação privada salva.');
+        setFeedback(
+          notePersonName.trim()
+            ? `Anotação privada vinculada a ${notePersonName.trim()}.`
+            : 'Anotação privada salva.'
+        );
       }
       setEditingNote(null);
       setNoteTitle('');
       setNoteContent('');
+      setNotePersonName('');
       setNotePinned(false);
       await loadData();
     } catch (err) {
@@ -528,6 +643,7 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
         setEditingNote(null);
         setNoteTitle('');
         setNoteContent('');
+        setNotePersonName('');
         setNotePinned(false);
       }
       setFeedback('Anotação removida.');
@@ -543,13 +659,80 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
     [periodPreset, customFrom, customTo]
   );
 
+  const personInfoByName = useMemo(() => {
+    const map = new Map<string, AdminDiariaPerson>();
+    for (const p of people) {
+      map.set(p.full_name.trim().toLowerCase(), p);
+    }
+    return map;
+  }, [people]);
+
   const personOptions = useMemo(() => {
-    const set = new Set<string>();
-    entries.forEach((e) => {
-      if (e.person_name.trim()) set.add(e.person_name.trim());
-    });
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  }, [entries]);
+    const byKey = new Map<string, string>();
+    for (const p of people) {
+      const clean = p.full_name.trim();
+      if (clean) byKey.set(clean.toLowerCase(), clean);
+    }
+    for (const e of entries) {
+      const clean = e.person_name.trim();
+      if (clean && !byKey.has(clean.toLowerCase())) byKey.set(clean.toLowerCase(), clean);
+    }
+    for (const n of notes) {
+      const clean = (n.person_name || '').trim();
+      if (clean && !byKey.has(clean.toLowerCase())) byKey.set(clean.toLowerCase(), clean);
+    }
+    return Array.from(byKey.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [people, entries, notes]);
+
+  // Open balance & counts per person across all unsettled entries (for Pessoal directory)
+  const personOpenStats = useMemo(() => {
+    const map = new Map<string, { openNet: number; openCount: number; totalCount: number; notesCount: number }>();
+    const ensure = (key: string) => {
+      let cur = map.get(key);
+      if (!cur) {
+        cur = { openNet: 0, openCount: 0, totalCount: 0, notesCount: 0 };
+        map.set(key, cur);
+      }
+      return cur;
+    };
+    for (const e of entries) {
+      const key = e.person_name.trim().toLowerCase();
+      if (!key) continue;
+      const st = ensure(key);
+      st.totalCount += 1;
+      if (e.is_settled !== 1) {
+        st.openCount += 1;
+        const val = Number(e.amount) || 0;
+        st.openNet += e.entry_type === 'ADIANTAMENTO' ? -val : val;
+      }
+    }
+    for (const n of notes) {
+      const key = (n.person_name || '').trim().toLowerCase();
+      if (!key) continue;
+      ensure(key).notesCount += 1;
+    }
+    return map;
+  }, [entries, notes]);
+
+  const unregisteredEntryNames = useMemo(() => {
+    const out: string[] = [];
+    for (const name of personOptions) {
+      if (!personInfoByName.has(name.toLowerCase())) {
+        out.push(name);
+      }
+    }
+    return out;
+  }, [personOptions, personInfoByName]);
+
+  const filteredNotes = useMemo(() => {
+    if (notePersonFilter === 'TODOS') return notes;
+    if (notePersonFilter === '__GERAL__') {
+      return notes.filter((n) => !(n.person_name || '').trim());
+    }
+    return notes.filter(
+      (n) => (n.person_name || '').trim().toLowerCase() === notePersonFilter.toLowerCase()
+    );
+  }, [notes, notePersonFilter]);
 
   const filteredEntries = useMemo(() => {
     const q = searchQ.trim().toLowerCase();
@@ -913,6 +1096,18 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
             </button>
             <button
               type="button"
+              onClick={() => setActiveSection('PESSOAL')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                activeSection === 'PESSOAL'
+                  ? 'bg-slate-900 text-white dark:bg-blue-600'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span className="tabular-nums">Pessoal ({people.length})</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveSection('ANOTACOES')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
                 activeSection === 'ANOTACOES'
@@ -1078,24 +1273,93 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
               </div>
             </div>
 
+            {/* Quick Pessoal Selector (click 1 or multiple people to link) */}
+            <div className="pt-1 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                  Vincular ao Pessoal (clique em 1 ou várias pessoas para lançar junto):
+                </span>
+                <div className="flex items-center gap-2">
+                  {selectedPeople.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPeople([])}
+                      className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline"
+                    >
+                      Limpar seleção ({selectedPeople.length})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveSection('PESSOAL')}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    <UserPlus className="w-3 h-3" />
+                    Gerenciar Pessoal
+                  </button>
+                </div>
+              </div>
+
+              {personOptions.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {personOptions.map((name) => {
+                    const isSelected = selectedPeople.includes(name);
+                    const info = personInfoByName.get(name.toLowerCase());
+                    return (
+                      <button
+                        key={name}
+                        type="button"
+                        onClick={() => toggleSelectedPerson(name)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium transition ${
+                          isSelected
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                            : 'bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-blue-400 dark:hover:border-blue-600'
+                        }`}
+                      >
+                        {isSelected ? <Check className="w-3 h-3 shrink-0" /> : <User className="w-3 h-3 shrink-0 opacity-60" />}
+                        <span>{name}</span>
+                        {info?.role_label && (
+                          <span
+                            className={`text-[10px] ${
+                              isSelected ? 'text-blue-100' : 'text-slate-400 dark:text-slate-400'
+                            }`}
+                          >
+                            · {info.role_label}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-400">
+                  Nenhuma pessoa cadastrada ainda — digite o nome abaixo ou cadastre na aba Pessoal.
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-end">
               <div className="lg:col-span-3">
                 <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
-                  Nome (Motorista / Ajudante)
+                  {selectedPeople.length > 0
+                    ? `Outro nome (opcional · ${selectedPeople.length} selecionado(s))`
+                    : 'Nome (Motorista / Ajudante)'}
                 </label>
                 <div className="relative">
                   <User className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
-                    required
+                    required={selectedPeople.length === 0}
                     list="admin-diarias-names"
                     value={personName}
                     onChange={(e) => setPersonName(e.target.value)}
-                    placeholder="Ex: João, Carlos..."
+                    placeholder={
+                      selectedPeople.length > 0 ? 'Adicionar mais alguém...' : 'Ex: João, Carlos...'
+                    }
                     className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                   />
                   <datalist id="admin-diarias-names">
-                    {suggestedNames.map((n) => (
+                    {Array.from(new Set([...personOptions, ...suggestedNames])).map((n) => (
                       <option key={n} value={n} />
                     ))}
                   </datalist>
@@ -1172,7 +1436,7 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                 <button
                   type="submit"
                   disabled={submittingEntry}
-                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg disabled:opacity-50 ${
+                  className={`w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold text-white rounded-lg disabled:opacity-50 whitespace-nowrap ${
                     entryType === 'ADIANTAMENTO'
                       ? 'bg-rose-600 hover:bg-rose-700'
                       : entryType === 'CARGA_DESCARGA'
@@ -1180,8 +1444,12 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                       : 'bg-blue-600 hover:bg-blue-700'
                   }`}
                 >
-                  <Plus className="w-4 h-4" />
-                  {submittingEntry ? 'Salvando...' : 'Lançar'}
+                  <Plus className="w-4 h-4 shrink-0" />
+                  {submittingEntry
+                    ? 'Salvando...'
+                    : selectedPeople.length + (personName.trim() ? 1 : 0) > 1
+                      ? `Lançar (${selectedPeople.length + (personName.trim() ? 1 : 0)})`
+                      : 'Lançar'}
                 </button>
               </div>
             </div>
@@ -1398,17 +1666,57 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {totals.people.map((p) => (
+                    {totals.people.map((p) => {
+                      const info = personInfoByName.get(p.name.toLowerCase());
+                      const pStats = personOpenStats.get(p.name.toLowerCase());
+                      return (
                       <tr key={p.name} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                         <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => setPersonFilter(personFilter === p.name ? 'TODOS' : p.name)}
-                            className="hover:text-blue-600 dark:hover:text-blue-400 hover:underline text-left"
-                            title="Filtrar lançamentos desta pessoa"
-                          >
-                            {p.name}
-                          </button>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setPersonFilter(personFilter === p.name ? 'TODOS' : p.name)}
+                              className="hover:text-blue-600 dark:hover:text-blue-400 hover:underline text-left"
+                              title="Filtrar lançamentos desta pessoa"
+                            >
+                              {p.name}
+                            </button>
+                            {info?.role_label && (
+                              <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                {info.role_label}
+                              </span>
+                            )}
+                            {info?.pix_key && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void triggerCopyFeedback(
+                                    info.pix_key,
+                                    `pix:${p.name}`,
+                                    `Chave PIX de ${p.name} copiada.`
+                                  )
+                                }
+                                className="text-[10px] font-mono text-blue-600 dark:text-blue-400 hover:underline"
+                                title={`Copiar PIX: ${info.pix_key}`}
+                              >
+                                {copiedTag === `pix:${p.name}` ? 'PIX copiado!' : 'PIX'}
+                              </button>
+                            )}
+                            {pStats && pStats.notesCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNotePersonFilter(p.name);
+                                  setActiveSection('ANOTACOES');
+                                }}
+                                className="inline-flex items-center gap-0.5 text-[10px] text-amber-700 dark:text-amber-400 hover:underline"
+                                title="Ver anotações vinculadas a esta pessoa"
+                              >
+                                <StickyNote className="w-3 h-3" />
+                                {pStats.notesCount}
+                              </button>
+                            )}
+                          </div>
                         </td>
                         <td className="px-3 py-2.5 text-center font-mono tabular-nums text-slate-700 dark:text-slate-300">
                           {p.diariasCount}
@@ -1484,7 +1792,8 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1626,6 +1935,320 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
             </div>
           </div>
         </>
+      ) : activeSection === 'PESSOAL' ? (
+        /* Pessoal (Team Registry) Section */
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <form
+            onSubmit={handleSavePerson}
+            className="lg:col-span-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 h-fit"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-display font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <UserPlus className="w-4 h-4 text-blue-600" />
+                {editingPerson ? 'Editar Pessoa' : 'Cadastrar Pessoa'}
+              </h3>
+              {editingPerson && (
+                <button
+                  type="button"
+                  onClick={resetPersonForm}
+                  className="text-xs text-slate-500 hover:text-slate-700"
+                >
+                  Cancelar edição
+                </button>
+              )}
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <div>
+                <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Nome Completo *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={pFullName}
+                  onChange={(e) => setPFullName(e.target.value)}
+                  placeholder="Ex: João Silva"
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Função
+                </label>
+                <input
+                  type="text"
+                  list="admin-diarias-roles"
+                  value={pRoleLabel}
+                  onChange={(e) => setPRoleLabel(e.target.value)}
+                  placeholder="Ex: Motorista, Ajudante, Chapa..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                />
+                <datalist id="admin-diarias-roles">
+                  <option value="Motorista" />
+                  <option value="Ajudante" />
+                  <option value="Motorista / Ajudante" />
+                  <option value="Chapa / Carga e Descarga" />
+                  <option value="Conferente" />
+                </datalist>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Telefone / WhatsApp
+                  </label>
+                  <input
+                    type="text"
+                    value={pPhone}
+                    onChange={(e) => setPPhone(e.target.value)}
+                    placeholder="(61) 99999-0000"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Chave PIX
+                  </label>
+                  <input
+                    type="text"
+                    value={pPixKey}
+                    onChange={(e) => setPPixKey(e.target.value)}
+                    placeholder="CPF, celular ou e-mail"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-600 dark:text-slate-300 mb-1">
+                  Observação (opcional)
+                </label>
+                <textarea
+                  rows={3}
+                  value={pNotes}
+                  onChange={(e) => setPNotes(e.target.value)}
+                  placeholder="Combinados, placa habitual, conta..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 resize-y"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingPerson}
+                className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {savingPerson ? 'Salvando...' : editingPerson ? 'Salvar Alterações' : 'Cadastrar Pessoa'}
+              </button>
+            </div>
+          </form>
+
+          <div className="lg:col-span-8 space-y-3">
+            {unregisteredEntryNames.length > 0 && (
+              <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl p-3.5 space-y-2 text-xs">
+                <div className="font-semibold text-amber-900 dark:text-amber-200">
+                  Nomes encontrados em lançamentos anteriores ainda sem ficha completa:
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {unregisteredEntryNames.map((name) => (
+                    <button
+                      key={name}
+                      type="button"
+                      onClick={() => {
+                        setEditingPerson(null);
+                        setPFullName(name);
+                        setPRoleLabel('Motorista / Ajudante');
+                        setPPhone('');
+                        setPPixKey('');
+                        setPNotes('');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 font-medium"
+                    >
+                      <UserPlus className="w-3 h-3" />
+                      Completar ficha: {name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                  Equipe Cadastrada ({people.length})
+                </h3>
+                <span className="text-[11px] text-slate-500">
+                  Clique em Lançar ou Extrato para gerenciar por pessoa
+                </span>
+              </div>
+
+              {people.length === 0 ? (
+                <div className="p-10 text-center text-xs text-slate-500">
+                  Nenhuma pessoa cadastrada ainda. Use o formulário ao lado para cadastrar seus motoristas, ajudantes e chapas.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {people.map((person) => {
+                    const st = personOpenStats.get(person.full_name.trim().toLowerCase()) || {
+                      openNet: 0,
+                      openCount: 0,
+                      totalCount: 0,
+                      notesCount: 0,
+                    };
+                    return (
+                      <div
+                        key={person.id}
+                        className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-800/30"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-sm text-slate-900 dark:text-white">
+                              {person.full_name}
+                            </span>
+                            {person.role_label && (
+                              <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] text-slate-600 dark:text-slate-300">
+                                {person.role_label}
+                              </span>
+                            )}
+                            {st.openCount > 0 && (
+                              <span
+                                className={`font-mono text-xs font-bold tabular-nums ${
+                                  st.openNet < 0
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                Em aberto: {formatBrl(st.openNet)} ({st.openCount})
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                            {person.phone && (
+                              <span className="inline-flex items-center gap-1">
+                                <Phone className="w-3 h-3" />
+                                {person.phone}
+                              </span>
+                            )}
+                            {person.pix_key && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void triggerCopyFeedback(
+                                    person.pix_key,
+                                    `dirpix:${person.id}`,
+                                    `Chave PIX de ${person.full_name} copiada.`
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 font-mono text-blue-600 dark:text-blue-400 hover:underline"
+                              >
+                                {copiedTag === `dirpix:${person.id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-600" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                PIX: {person.pix_key}
+                              </button>
+                            )}
+                            <span className="tabular-nums">
+                              {st.totalCount} lançamento(s) · {st.notesCount} anotação(ões)
+                            </span>
+                          </div>
+
+                          {person.notes && (
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                              {person.notes}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedPeople([person.full_name]);
+                              setPersonName('');
+                              setActiveSection('ACERTO');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Lançar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPersonFilter(person.full_name);
+                              setActiveSection('ACERTO');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+                          >
+                            Extrato
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNotePersonFilter(person.full_name);
+                              setNotePersonName(person.full_name);
+                              setActiveSection('ANOTACOES');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+                          >
+                            Notas
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPerson(person);
+                              setPFullName(person.full_name);
+                              setPRoleLabel(person.role_label || 'Motorista / Ajudante');
+                              setPPhone(person.phone || '');
+                              setPPixKey(person.pix_key || '');
+                              setPNotes(person.notes || '');
+                            }}
+                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                            title="Editar cadastro"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          {confirmDeletePersonId === person.id ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleDeletePerson(person)}
+                                className="px-2 py-1 rounded-md bg-rose-600 text-white text-[11px] font-semibold"
+                              >
+                                Excluir
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletePersonId(null)}
+                                className="p-1 rounded-md border border-slate-300 dark:border-slate-700 text-slate-500"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeletePersonId(person.id)}
+                              className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600"
+                              title="Remover pessoa"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       ) : (
         /* Private Admin Notes Section */
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -1645,6 +2268,7 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                     setEditingNote(null);
                     setNoteTitle('');
                     setNoteContent('');
+                    setNotePersonName('');
                     setNotePinned(false);
                   }}
                   className="text-xs text-slate-500 hover:text-slate-700"
@@ -1652,6 +2276,24 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                   Cancelar edição
                 </button>
               )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">
+                Vincular a Pessoa (opcional)
+              </label>
+              <select
+                value={notePersonName}
+                onChange={(e) => setNotePersonName(e.target.value)}
+                className="w-full px-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+              >
+                <option value="">Geral (sem vínculo individual)</option>
+                {personOptions.map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div>
@@ -1703,12 +2345,50 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
           </form>
 
           <div className="lg:col-span-7 space-y-3">
-            {notes.length === 0 ? (
+            {/* Notes filter by person */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">Filtrar anotações:</span>
+                <select
+                  value={notePersonFilter}
+                  onChange={(e) => setNotePersonFilter(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+                >
+                  <option value="TODOS">Todas ({notes.length})</option>
+                  <option value="__GERAL__">
+                    Geral ({notes.filter((n) => !(n.person_name || '').trim()).length})
+                  </option>
+                  {personOptions.map((name) => {
+                    const cnt = notes.filter(
+                      (n) => (n.person_name || '').trim().toLowerCase() === name.toLowerCase()
+                    ).length;
+                    return (
+                      <option key={name} value={name}>
+                        {name} ({cnt})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              {notePersonFilter !== 'TODOS' && (
+                <button
+                  type="button"
+                  onClick={() => setNotePersonFilter('TODOS')}
+                  className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  Mostrar todas
+                </button>
+              )}
+            </div>
+
+            {filteredNotes.length === 0 ? (
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-10 text-center text-xs text-slate-500">
-                Nenhuma anotação particular registrada ainda. Somente o Administrador consegue ver estas anotações.
+                {notes.length === 0
+                  ? 'Nenhuma anotação particular registrada ainda. Somente o Administrador consegue ver estas anotações.'
+                  : 'Nenhuma anotação encontrada para esta pessoa.'}
               </div>
             ) : (
-              notes.map((n) => (
+              filteredNotes.map((n) => (
                 <div
                   key={n.id}
                   className={`bg-white dark:bg-slate-900 border rounded-xl p-4 space-y-2 ${
@@ -1719,13 +2399,23 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-2">
                         {n.is_pinned === 1 && (
                           <Pin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                         )}
                         <h4 className="font-semibold text-sm text-slate-900 dark:text-white truncate">
                           {n.title || 'Anotação sem título'}
                         </h4>
+                        {n.person_name && (
+                          <button
+                            type="button"
+                            onClick={() => setNotePersonFilter(n.person_name || 'TODOS')}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-800 text-[11px] font-semibold text-blue-700 dark:text-blue-300"
+                          >
+                            <User className="w-3 h-3" />
+                            {n.person_name}
+                          </button>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-400 font-mono mt-0.5">
                         Atualizada em {new Date(n.updated_at || n.created_at).toLocaleString('pt-BR')}
@@ -1751,6 +2441,7 @@ export const AdminDiariasView: React.FC<AdminDiariasViewProps> = ({ company, syn
                           setEditingNote(n);
                           setNoteTitle(n.title || '');
                           setNoteContent(n.content || '');
+                          setNotePersonName(n.person_name || '');
                           setNotePinned(n.is_pinned === 1);
                         }}
                         title="Editar anotação"

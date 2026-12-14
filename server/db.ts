@@ -679,8 +679,23 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     CREATE INDEX IF NOT EXISTS idx_admin_diarias_person ON admin_diarias_entries(person_name);
     CREATE INDEX IF NOT EXISTS idx_admin_diarias_settled ON admin_diarias_entries(is_settled);
 
+    CREATE TABLE IF NOT EXISTS admin_diarias_people (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      full_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      role_label TEXT NOT NULL DEFAULT 'Motorista / Ajudante',
+      phone TEXT NOT NULL DEFAULT '',
+      pix_key TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      is_active INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_admin_diarias_people_name ON admin_diarias_people(full_name);
+
     CREATE TABLE IF NOT EXISTS admin_diarias_notes (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      person_name TEXT NOT NULL DEFAULT '',
       title TEXT NOT NULL DEFAULT '',
       content TEXT NOT NULL DEFAULT '',
       is_pinned INTEGER NOT NULL DEFAULT 0,
@@ -870,6 +885,14 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     db.exec(`ALTER TABLE logistics_routes ADD COLUMN is_nok INTEGER NOT NULL DEFAULT 0`);
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_logistics_routes_sort ON logistics_routes(sort_order)');
+
+  // Additive migration on admin_diarias_notes (person_name)
+  const diariaNoteCols = new Set(
+    (db.prepare('PRAGMA table_info(admin_diarias_notes)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!diariaNoteCols.has('person_name')) {
+    db.exec(`ALTER TABLE admin_diarias_notes ADD COLUMN person_name TEXT NOT NULL DEFAULT ''`);
+  }
 
   const prefRows = db
     .prepare("SELECT user_id, value_json FROM user_preferences WHERE pref_key = 'visible_columns'")

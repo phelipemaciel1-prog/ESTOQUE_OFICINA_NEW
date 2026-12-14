@@ -12,6 +12,7 @@ import {
   Check,
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
   Copy,
   Download,
   Edit3,
@@ -2533,8 +2534,8 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                       {canWrite && <th className="py-2.5 px-2 font-semibold text-center w-16 border-r border-blue-900">Ordem</th>}
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Previsão</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Nº Chamado</th>
-                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Canal</th>
-                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Mov.</th>
+                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900 min-w-[78px]">Canal</th>
+                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900 min-w-[68px]">Mov.</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Cód. PDV</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Cliente</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Setor</th>
@@ -2689,55 +2690,69 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 />
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 w-[72px]">
-                                <select
-                                  disabled={!canWrite}
-                                  value={normCC.canal}
-                                  onChange={(e) => {
-                                    const nextCanal = e.target.value;
-                                    const nextCdd = canalToCdd(nextCanal);
-                                    const patch = { canal: nextCanal, solicitante: nextCdd };
-                                    setInlinePatch(item.id, patch);
-                                    void commitInlineRow(item, patch);
-                                  }}
-                                  className={`${cellInputCls} font-bold text-center cursor-pointer`}
-                                >
-                                  <option value="">—</option>
-                                  {CANAL_OPTIONS.map((c) => (
-                                    <option key={c} value={c} className="bg-white dark:bg-slate-900">
-                                      {c}
+                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[78px] w-[78px]">
+                                <div className="relative">
+                                  <select
+                                    disabled={!canWrite}
+                                    value={normCC.canal}
+                                    onChange={(e) => {
+                                      const nextCanal = e.target.value;
+                                      const nextCdd = canalToCdd(nextCanal);
+                                      const patch = { canal: nextCanal, solicitante: nextCdd };
+                                      setInlinePatch(item.id, patch);
+                                      void commitInlineRow(item, patch);
+                                    }}
+                                    className="w-full appearance-none bg-transparent pl-2 pr-5 py-1 text-xs font-bold text-center rounded border border-transparent hover:border-slate-300 dark:hover:border-slate-600 focus:bg-white dark:focus:bg-slate-900 focus:border-blue-500 focus:outline-none text-slate-900 dark:text-slate-100 cursor-pointer"
+                                  >
+                                    <option value="" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200">
+                                      —
                                     </option>
-                                  ))}
-                                </select>
+                                    {CANAL_OPTIONS.map((c) => (
+                                      <option key={c} value={c} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                                        {c}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <ChevronDown className="w-3 h-3 text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
+                                </div>
                               </td>
 
-                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 w-[62px]">
-                                <select
-                                  disabled={!canWrite}
-                                  value={normalizeMovValue(row.mov)}
-                                  onChange={(e) => {
-                                    const patch = { mov: normalizeMovValue(e.target.value) };
-                                    setInlinePatch(item.id, patch);
-                                    void commitInlineRow(item, patch);
-                                  }}
-                                  className={`${cellInputCls} font-bold text-center cursor-pointer ${
-                                    normalizeMovValue(row.mov) === 'R'
-                                      ? 'text-amber-700 dark:text-amber-400'
-                                      : normalizeMovValue(row.mov) === 'P'
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : ''
-                                  }`}
-                                >
-                                  <option value="" className="bg-white dark:bg-slate-900">
-                                    —
-                                  </option>
-                                  <option value="P" className="bg-white dark:bg-slate-900 text-emerald-700">
-                                    P
-                                  </option>
-                                  <option value="R" className="bg-white dark:bg-slate-900 text-amber-700">
-                                    R
-                                  </option>
-                                </select>
+                              <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[68px] w-[68px]">
+                                {(() => {
+                                  const movVal = normalizeMovValue(row.mov);
+                                  return (
+                                    <div className="relative">
+                                      <select
+                                        disabled={!canWrite}
+                                        value={movVal}
+                                        onChange={(e) => {
+                                          const patch = { mov: normalizeMovValue(e.target.value) };
+                                          setInlinePatch(item.id, patch);
+                                          void commitInlineRow(item, patch);
+                                        }}
+                                        aria-label="Movimentação P ou R"
+                                        className={`w-full appearance-none pl-2 pr-5 py-1 text-xs font-extrabold text-center rounded border cursor-pointer focus:outline-none focus:ring-1 focus:ring-blue-500 ${
+                                          movVal === 'R'
+                                            ? 'bg-amber-50/90 dark:bg-amber-950/50 border-amber-300/80 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                                            : movVal === 'P'
+                                            ? 'bg-emerald-50/90 dark:bg-emerald-950/50 border-emerald-300/80 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
+                                            : 'bg-transparent border-transparent hover:border-slate-300 dark:hover:border-slate-600 focus:bg-white dark:focus:bg-slate-900 text-slate-900 dark:text-slate-100'
+                                        }`}
+                                      >
+                                        <option value="" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200">
+                                          —
+                                        </option>
+                                        <option value="P" className="bg-white dark:bg-slate-900 text-emerald-700 font-bold">
+                                          P
+                                        </option>
+                                        <option value="R" className="bg-white dark:bg-slate-900 text-amber-700 font-bold">
+                                          R
+                                        </option>
+                                      </select>
+                                      <ChevronDown className="w-3 h-3 text-slate-500/80 dark:text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
+                                    </div>
+                                  );
+                                })()}
                               </td>
 
                               <td className="py-1 px-1 border-r border-slate-200 dark:border-slate-800 min-w-[92px]">
@@ -3027,34 +3042,47 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 className="w-full bg-white dark:bg-slate-900 px-1.5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
                               />
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
-                              <select
-                                value={newRowDraft.canal}
-                                onChange={(e) => {
-                                  const nextCanal = e.target.value;
-                                  setNewRowDraft({
-                                    ...newRowDraft,
-                                    canal: nextCanal,
-                                    solicitante: canalToCdd(nextCanal),
-                                  });
-                                }}
-                                className="w-full bg-white dark:bg-slate-900 px-1 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-bold text-center"
-                              >
-                                <option value="">—</option>
-                                <option value="ON">ON</option>
-                                <option value="OFF">OFF</option>
-                              </select>
+                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900 min-w-[78px] w-[78px]">
+                              <div className="relative">
+                                <select
+                                  value={newRowDraft.canal}
+                                  onChange={(e) => {
+                                    const nextCanal = e.target.value;
+                                    setNewRowDraft({
+                                      ...newRowDraft,
+                                      canal: nextCanal,
+                                      solicitante: canalToCdd(nextCanal),
+                                    });
+                                  }}
+                                  className="w-full appearance-none bg-white dark:bg-slate-900 pl-2 pr-5 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-bold text-center text-slate-900 dark:text-slate-100 cursor-pointer"
+                                >
+                                  <option value="">—</option>
+                                  <option value="ON">ON</option>
+                                  <option value="OFF">OFF</option>
+                                </select>
+                                <ChevronDown className="w-3 h-3 text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
+                              </div>
                             </td>
-                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
-                              <select
-                                value={newRowDraft.mov}
-                                onChange={(e) => setNewRowDraft({ ...newRowDraft, mov: normalizeMovValue(e.target.value) })}
-                                className="w-full bg-white dark:bg-slate-900 px-1 py-1 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-bold text-center"
-                              >
-                                <option value="">—</option>
-                                <option value="P">P</option>
-                                <option value="R">R</option>
-                              </select>
+                            <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900 min-w-[68px] w-[68px]">
+                              <div className="relative">
+                                <select
+                                  value={normalizeMovValue(newRowDraft.mov)}
+                                  onChange={(e) => setNewRowDraft({ ...newRowDraft, mov: normalizeMovValue(e.target.value) })}
+                                  aria-label="Nova movimentação P ou R"
+                                  className={`w-full appearance-none pl-2 pr-5 py-1 text-xs rounded border font-extrabold text-center cursor-pointer ${
+                                    normalizeMovValue(newRowDraft.mov) === 'R'
+                                      ? 'bg-amber-50 dark:bg-amber-950/60 border-amber-400 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                                      : normalizeMovValue(newRowDraft.mov) === 'P'
+                                      ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-400 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
+                                      : 'bg-white dark:bg-slate-900 border-emerald-300 dark:border-emerald-700 text-slate-900 dark:text-slate-100'
+                                  }`}
+                                >
+                                  <option value="">—</option>
+                                  <option value="P">P</option>
+                                  <option value="R">R</option>
+                                </select>
+                                <ChevronDown className="w-3 h-3 text-slate-500/80 dark:text-slate-400 pointer-events-none absolute right-1 top-1/2 -translate-y-1/2" />
+                              </div>
                             </td>
                             <td className="py-1.5 px-1 border-r border-emerald-200 dark:border-emerald-900">
                               <input

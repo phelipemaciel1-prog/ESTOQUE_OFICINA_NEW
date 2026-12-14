@@ -761,8 +761,21 @@ export interface AdminDiariaEntry {
   updated_at: string;
 }
 
+export interface AdminDiariaPerson {
+  id: number;
+  full_name: string;
+  role_label: string;
+  phone: string;
+  pix_key: string;
+  notes: string;
+  is_active: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AdminDiariaNote {
   id: number;
+  person_name?: string;
   title: string;
   content: string;
   is_pinned: number;
@@ -775,6 +788,7 @@ export interface AdminDiariasPayload {
   config: AdminDiariaConfig;
   entries: AdminDiariaEntry[];
   notes: AdminDiariaNote[];
+  people?: AdminDiariaPerson[];
   suggestedNames: string[];
 }
 

@@ -92,6 +92,8 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
   const [dateTo, setDateTo] = useState(todayIso);
   const [cddFilter, setCddFilter] = useState('TODOS');
   const [stageFilter, setStageFilter] = useState<'TODOS' | NfRetornoStage>('TODOS');
+  const [mtfDateFrom, setMtfDateFrom] = useState('');
+  const [mtfDateTo, setMtfDateTo] = useState('');
   const [searchText, setSearchText] = useState('');
 
   // UI interactions
@@ -196,12 +198,32 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [catalogs, returnEquipments]);
 
-  // Base equipments filtered by CDD & search
+  const availableMtfDates = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const eq of returnEquipments) {
+      const d = String(eq.nf_retorno_date || '').slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+        counts.set(d, (counts.get(d) || 0) + 1);
+      }
+    }
+    return Array.from(counts.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([date, count]) => ({ date, count }));
+  }, [returnEquipments]);
+
+  // Base equipments filtered by CDD, Stage, MTF Send Date & search
   const filteredReturnEquipments = useMemo(() => {
     const q = searchText.trim().toLowerCase();
+    const effectiveTo = mtfDateTo || mtfDateFrom;
     return returnEquipments.filter((eq) => {
       if (cddFilter !== 'TODOS' && (eq.cdd || '').trim() !== cddFilter) return false;
       if (stageFilter !== 'TODOS' && getEquipmentNfRetornoStage(eq) !== stageFilter) return false;
+      if (mtfDateFrom || mtfDateTo) {
+        const sentIso = String(eq.nf_retorno_date || '').slice(0, 10);
+        if (!sentIso) return false;
+        if (mtfDateFrom && sentIso < mtfDateFrom) return false;
+        if (effectiveTo && sentIso > effectiveTo) return false;
+      }
       if (q) {
         const hay = [
           eq.rg,
@@ -223,7 +245,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
       }
       return true;
     });
-  }, [returnEquipments, cddFilter, stageFilter, searchText]);
+  }, [returnEquipments, cddFilter, stageFilter, mtfDateFrom, mtfDateTo, searchText]);
 
   // Manifests filtered by date range, CDD, and search
   const filteredManifests = useMemo(() => {
@@ -804,6 +826,81 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
               className="w-full pl-9 pr-3 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
             />
           </div>
+        </div>
+
+        {/* Filter by NF Retorno MTF Send Date */}
+        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-600 dark:text-slate-300 whitespace-nowrap">
+            <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+            Data Envio NF p/ MTF:
+          </span>
+
+          {availableMtfDates.length > 0 && (
+            <select
+              value={mtfDateFrom && !mtfDateTo ? mtfDateFrom : ''}
+              onChange={(e) => {
+                setMtfDateFrom(e.target.value);
+                setMtfDateTo('');
+                if (e.target.value && subTab !== 'BASE') {
+                  setStageFilter('ENVIADA_MTF');
+                  setSubTab('BASE');
+                }
+              }}
+              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+            >
+              <option value="">Todas as datas de envio...</option>
+              {availableMtfDates.map((d) => (
+                <option key={d.date} value={d.date}>
+                  {formatIsoDateBr(d.date)} ({d.count} {d.count === 1 ? 'item' : 'itens'})
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="inline-flex items-center gap-1.5">
+            <input
+              type="date"
+              value={mtfDateFrom}
+              onChange={(e) => {
+                setMtfDateFrom(e.target.value);
+                if (e.target.value && subTab !== 'BASE') setSubTab('BASE');
+              }}
+              title="Data exata de envio p/ MTF (ou início do período)"
+              className={`px-2.5 py-1.5 text-xs font-mono rounded-lg border bg-white dark:bg-slate-950 ${
+                mtfDateFrom
+                  ? 'border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+              }`}
+            />
+            <span className="text-[11px] text-slate-400">até</span>
+            <input
+              type="date"
+              value={mtfDateTo}
+              onChange={(e) => {
+                setMtfDateTo(e.target.value);
+                if (e.target.value && subTab !== 'BASE') setSubTab('BASE');
+              }}
+              title="Fim do período (opcional — deixe em branco para filtrar apenas o dia ao lado)"
+              className={`px-2.5 py-1.5 text-xs font-mono rounded-lg border bg-white dark:bg-slate-950 ${
+                mtfDateTo
+                  ? 'border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
+                  : 'border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+              }`}
+            />
+          </div>
+
+          {(mtfDateFrom || mtfDateTo) && (
+            <button
+              type="button"
+              onClick={() => {
+                setMtfDateFrom('');
+                setMtfDateTo('');
+              }}
+              className="px-2 py-1.5 rounded-lg text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/40 whitespace-nowrap"
+            >
+              Limpar data MTF
+            </button>
+          )}
         </div>
       </div>
 

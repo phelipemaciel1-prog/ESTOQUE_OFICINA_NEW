@@ -549,6 +549,10 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
     req.query.includeCollectedExits === '1' || req.query.includeCollectedExits === 'true';
   const pendingFiscalOnly = req.query.pendingFiscalOnly === '1' || req.query.pendingFiscalOnly === 'true';
   const nfRetornoFilter = String(req.query.nfRetornoFilter || 'TODOS').trim().toUpperCase();
+  const rawNfDateFrom = String(req.query.nfRetornoDateFrom || '').trim().slice(0, 10);
+  const rawNfDateTo = String(req.query.nfRetornoDateTo || '').trim().slice(0, 10);
+  const nfRetornoDateFrom = /^\d{4}-\d{2}-\d{2}$/.test(rawNfDateFrom) ? rawNfDateFrom : '';
+  const nfRetornoDateTo = /^\d{4}-\d{2}-\d{2}$/.test(rawNfDateTo) ? rawNfDateTo : '';
   const sortRaw = String(req.query.sort || 'rg');
   const sort = ALLOWED_SORT_COLUMNS.has(sortRaw) ? sortRaw : 'rg';
   const dir = String(req.query.dir || 'asc').toLowerCase() === 'desc' ? 'DESC' : 'ASC';
@@ -670,6 +674,16 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
   const nfFilterClause = nfRetornoFilterSql(nfRetornoFilter);
   if (nfFilterClause) {
     whereParts.push(nfFilterClause);
+  }
+  const latestRetornoDateExpr =
+    "SUBSTR(COALESCE((SELECT COALESCE(NULLIF(sent_date, ''), issue_date) FROM fiscal_records fr_dt WHERE fr_dt.equipment_rg = e.rg AND fr_dt.nf_type = 'RETORNO' ORDER BY fr_dt.id DESC LIMIT 1), ''), 1, 10)";
+  if (nfRetornoDateFrom) {
+    whereParts.push(`(${latestRetornoDateExpr} != '' AND ${latestRetornoDateExpr} >= ?)`);
+    params.push(nfRetornoDateFrom);
+  }
+  if (nfRetornoDateTo) {
+    whereParts.push(`(${latestRetornoDateExpr} != '' AND ${latestRetornoDateExpr} <= ?)`);
+    params.push(nfRetornoDateTo);
   }
 
   const whereSql = whereParts.join(' AND ');
@@ -3513,10 +3527,135 @@ app.post(
       return { nfNumberHint: nfHint, autoMatchedRgs: Array.from(foundSet) };
     };
 
+    // Query existing NF Retorno fiscal records to flag already-linked XML/PDF files
+    type AlreadyLinkedHit = {
+      rg: string;
+      nfNumber: string;
+      accessKey: string;
+      sentDate: string;
+      status: string;
+      hasXml: boolean;
+      hasPdf: boolean;
+      matchReason: 'CHAVE' | 'NF' | 'ARQUIVO';
+    };
+
+    const existingRetornoRows = db
+      .prepare(`
+        SELECT
+          fr.equipment_rg,
+          fr.nf_number,
+          fr.access_key,
+          COALESCE(NULLIF(fr.sent_date, ''), fr.issue_date, '') as sent_date,
+          fr.status,
+          fr.xml_attachment_id,
+          fr.pdf_attachment_id,
+          ax.original_name as xml_original_name,
+          ap.original_name as pdf_original_name
+        FROM fiscal_records fr
+        LEFT JOIN attachments ax ON ax.id = fr.xml_attachment_id
+        LEFT JOIN attachments ap ON ap.id = fr.pdf_attachment_id
+        WHERE fr.nf_type = 'RETORNO'
+        ORDER BY fr.id DESC
+      `)
+      .all() as Array<{
+        equipment_rg: string;
+        nf_number: string;
+        access_key: string;
+        sent_date: string;
+        status: string;
+        xml_attachment_id: number | null;
+        pdf_attachment_id: number | null;
+        xml_original_name: string | null;
+        pdf_original_name: string | null;
+      }>;
+
+    const latestRetornoByRg = new Map<string, (typeof existingRetornoRows)[number]>();
+    for (const r of existingRetornoRows) {
+      const rgKey = String(r.equipment_rg || '').trim().toUpperCase();
+      if (rgKey && !latestRetornoByRg.has(rgKey)) {
+        latestRetornoByRg.set(rgKey, r);
+      }
+    }
+
+    const linkedByKey = new Map<string, AlreadyLinkedHit[]>();
+    const linkedByNf = new Map<string, AlreadyLinkedHit[]>();
+    const linkedByFile = new Map<string, AlreadyLinkedHit[]>();
+
+    const pushHit = (map: Map<string, AlreadyLinkedHit[]>, k: string, hit: AlreadyLinkedHit) => {
+      if (!k) return;
+      const list = map.get(k) || [];
+      if (!list.some((x) => x.rg.toUpperCase() === hit.rg.toUpperCase())) {
+        list.push(hit);
+        map.set(k, list);
+      }
+    };
+
+    for (const r of latestRetornoByRg.values()) {
+      const baseHit = {
+        rg: String(r.equipment_rg || '').trim(),
+        nfNumber: String(r.nf_number || '').trim(),
+        accessKey: String(r.access_key || '').replace(/\D/g, ''),
+        sentDate: String(r.sent_date || '').slice(0, 10),
+        status: String(r.status || ''),
+        hasXml: r.xml_attachment_id !== null && r.xml_attachment_id !== undefined,
+        hasPdf: r.pdf_attachment_id !== null && r.pdf_attachment_id !== undefined,
+      };
+      if (baseHit.accessKey.length === 44) {
+        pushHit(linkedByKey, baseHit.accessKey, { ...baseHit, matchReason: 'CHAVE' });
+      }
+      const nfDigits = baseHit.nfNumber.replace(/\D/g, '').replace(/^0+/, '');
+      if (nfDigits.length >= 3) {
+        pushHit(linkedByNf, nfDigits, { ...baseHit, matchReason: 'NF' });
+      }
+      for (const fn of [r.xml_original_name, r.pdf_original_name]) {
+        const cleanFn = String(fn || '').trim().toLowerCase();
+        if (cleanFn) {
+          pushHit(linkedByFile, cleanFn, { ...baseHit, matchReason: 'ARQUIVO' });
+        }
+      }
+    }
+
+    const findAlreadyLinked = (
+      accessKeyHint: string,
+      nfNumberHint: string,
+      fileNames: Array<string | null | undefined>
+    ): AlreadyLinkedHit[] => {
+      const result: AlreadyLinkedHit[] = [];
+      const seenRg = new Set<string>();
+      const addAll = (hits?: AlreadyLinkedHit[]) => {
+        if (!hits) return;
+        for (const h of hits) {
+          const rk = h.rg.toUpperCase();
+          if (!seenRg.has(rk)) {
+            seenRg.add(rk);
+            result.push(h);
+          }
+        }
+      };
+      const cleanKey = (accessKeyHint || '').replace(/\D/g, '');
+      if (cleanKey.length === 44) {
+        addAll(linkedByKey.get(cleanKey));
+      }
+      if (result.length === 0) {
+        for (const fn of fileNames) {
+          const cleanFn = String(fn || '').trim().toLowerCase();
+          if (cleanFn) addAll(linkedByFile.get(cleanFn));
+        }
+      }
+      if (result.length === 0) {
+        const cleanNf = (nfNumberHint || '').replace(/\D/g, '').replace(/^0+/, '');
+        if (cleanNf.length >= 3) {
+          addAll(linkedByNf.get(cleanNf));
+        }
+      }
+      return result;
+    };
+
     const standalonePdfs = pdfEntries
       .filter((p) => !p.used)
       .map((p, idx) => {
         const hints = extractStandalonePdfHints(p.fileName, p.accessKeyHint);
+        const alreadyLinked = findAlreadyLinked(p.accessKeyHint, hints.nfNumberHint, [p.fileName]);
         return {
           id: `pdf_${idx + 1}_${Date.now()}`,
           fileName: p.fileName,
@@ -3524,6 +3663,7 @@ app.post(
           accessKeyHint: p.accessKeyHint,
           nfNumberHint: hints.nfNumberHint,
           autoMatchedRgs: hints.autoMatchedRgs,
+          alreadyLinked,
         };
       });
 
@@ -3535,6 +3675,7 @@ app.post(
         matchedPdfName: x.matchedPdfName,
         matchedPdfBase64: x.matchedPdfBase64,
         autoMatchedRgs: x.autoMatchedRgs,
+        alreadyLinked: findAlreadyLinked(x.accessKeyHint, x.nfNumberHint, [x.fileName, x.matchedPdfName]),
       })),
       standalonePdfFiles: standalonePdfs,
       unmatchedPdfCount: standalonePdfs.length,
@@ -9508,8 +9649,24 @@ app.get('/api/admin/diarias', authenticateMiddleware, requireAdmin, (_req: Authe
   const notes = db
     .prepare('SELECT * FROM admin_diarias_notes ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT 300')
     .all();
+  const people = db
+    .prepare('SELECT * FROM admin_diarias_people ORDER BY is_active DESC, full_name COLLATE NOCASE ASC')
+    .all() as Array<{
+      id: number;
+      full_name: string;
+      role_label: string;
+      phone: string;
+      pix_key: string;
+      notes: string;
+      is_active: number;
+      created_at: string;
+      updated_at: string;
+    }>;
 
   const nameSet = new Set<string>();
+  for (const p of people) {
+    if (p.full_name?.trim()) nameSet.add(p.full_name.trim());
+  }
   const entryNames = db
     .prepare("SELECT DISTINCT person_name FROM admin_diarias_entries WHERE TRIM(person_name) != '' ORDER BY person_name ASC")
     .all() as Array<{ person_name: string }>;
@@ -9531,7 +9688,157 @@ app.get('/api/admin/diarias', authenticateMiddleware, requireAdmin, (_req: Authe
   }
 
   const suggestedNames = Array.from(nameSet).sort((a, b) => a.localeCompare(b, 'pt-BR'));
-  res.json({ config, entries, notes, suggestedNames });
+  res.json({ config, entries, notes, people, suggestedNames });
+});
+
+app.post('/api/admin/diarias/people', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const fullName = String(body.full_name || '').trim().slice(0, 120);
+  const roleLabel = String(body.role_label || 'Motorista / Ajudante').trim().slice(0, 60) || 'Motorista / Ajudante';
+  const phone = String(body.phone || '').trim().slice(0, 40);
+  const pixKey = String(body.pix_key || '').trim().slice(0, 120);
+  const notes = String(body.notes || '').trim().slice(0, 400);
+
+  if (!fullName) {
+    res.status(400).json({ error: 'Informe o nome da pessoa.' });
+    return;
+  }
+
+  const db = getDb();
+  const dup = db
+    .prepare('SELECT id FROM admin_diarias_people WHERE LOWER(TRIM(full_name)) = LOWER(?)')
+    .get(fullName);
+  if (dup) {
+    res.status(409).json({ error: `Já existe um cadastro com o nome "${fullName}".` });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const result = db
+    .prepare(
+      `INSERT INTO admin_diarias_people (full_name, role_label, phone, pix_key, notes, is_active, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?)`
+    )
+    .run(fullName, roleLabel, phone, pixKey, notes, now, now);
+
+  const id = Number(result.lastInsertRowid);
+  const person = db.prepare('SELECT * FROM admin_diarias_people WHERE id = ?').get(id);
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: 'CRIAR_PESSOA',
+    entityId: String(id),
+    summary: `Pessoa cadastrada: ${fullName} (${roleLabel})`,
+    userId: req.user!.id,
+    userName: req.user!.full_name || req.user!.username,
+  });
+  res.status(201).json({ ok: true, person });
+});
+
+app.put('/api/admin/diarias/people/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM admin_diarias_people WHERE id = ?').get(id) as
+    | {
+        id: number;
+        full_name: string;
+        role_label: string;
+        phone: string;
+        pix_key: string;
+        notes: string;
+        is_active: number;
+      }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Cadastro de pessoa não encontrado.' });
+    return;
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const fullName =
+    body.full_name !== undefined ? String(body.full_name || '').trim().slice(0, 120) : existing.full_name;
+  const roleLabel =
+    body.role_label !== undefined
+      ? String(body.role_label || '').trim().slice(0, 60) || 'Motorista / Ajudante'
+      : existing.role_label;
+  const phone = body.phone !== undefined ? String(body.phone || '').trim().slice(0, 40) : existing.phone;
+  const pixKey = body.pix_key !== undefined ? String(body.pix_key || '').trim().slice(0, 120) : existing.pix_key;
+  const notes = body.notes !== undefined ? String(body.notes || '').trim().slice(0, 400) : existing.notes;
+  const isActive = body.is_active !== undefined ? (body.is_active ? 1 : 0) : existing.is_active;
+
+  if (!fullName) {
+    res.status(400).json({ error: 'Informe o nome da pessoa.' });
+    return;
+  }
+
+  const dup = db
+    .prepare('SELECT id FROM admin_diarias_people WHERE LOWER(TRIM(full_name)) = LOWER(?) AND id != ?')
+    .get(fullName, id);
+  if (dup) {
+    res.status(409).json({ error: `Já existe outro cadastro com o nome "${fullName}".` });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    db.prepare(
+      `UPDATE admin_diarias_people
+       SET full_name = ?, role_label = ?, phone = ?, pix_key = ?, notes = ?, is_active = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(fullName, roleLabel, phone, pixKey, notes, isActive, now, id);
+
+    if (fullName !== existing.full_name) {
+      db.prepare('UPDATE admin_diarias_entries SET person_name = ? WHERE LOWER(TRIM(person_name)) = LOWER(?)').run(
+        fullName,
+        existing.full_name
+      );
+      db.prepare('UPDATE admin_diarias_notes SET person_name = ? WHERE LOWER(TRIM(person_name)) = LOWER(?)').run(
+        fullName,
+        existing.full_name
+      );
+    }
+  });
+  tx();
+
+  const person = db.prepare('SELECT * FROM admin_diarias_people WHERE id = ?').get(id);
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: 'ATUALIZAR_PESSOA',
+    entityId: String(id),
+    summary: `Cadastro atualizado: ${fullName} (${roleLabel})`,
+    userId: req.user!.id,
+    userName: req.user!.full_name || req.user!.username,
+  });
+  res.json({ ok: true, person });
+});
+
+app.delete('/api/admin/diarias/people/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'ID inválido.' });
+    return;
+  }
+  const db = getDb();
+  const existing = db.prepare('SELECT id, full_name FROM admin_diarias_people WHERE id = ?').get(id) as
+    | { id: number; full_name: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Cadastro de pessoa não encontrado.' });
+    return;
+  }
+  db.prepare('DELETE FROM admin_diarias_people WHERE id = ?').run(id);
+  recordAuditLog(db, {
+    module: 'ADMIN_DIARIAS',
+    action: 'EXCLUIR_PESSOA',
+    entityId: String(id),
+    summary: `Removido do cadastro de pessoal: ${existing.full_name} (lançamentos mantidos)`,
+    userId: req.user!.id,
+    userName: req.user!.full_name || req.user!.username,
+  });
+  res.json({ ok: true });
 });
 
 app.put('/api/admin/diarias/config', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -9566,15 +9873,38 @@ app.put('/api/admin/diarias/config', authenticateMiddleware, requireAdmin, (req:
 
 app.post('/api/admin/diarias/entries', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
-  const personName = String(body.person_name || '').trim().slice(0, 120);
+  const rawNamesList: string[] = [];
+  if (Array.isArray(body.person_names)) {
+    for (const n of body.person_names) {
+      const cleaned = String(n || '').trim().slice(0, 120);
+      if (cleaned) rawNamesList.push(cleaned);
+    }
+  }
+  const singleName = String(body.person_name || '').trim().slice(0, 120);
+  if (singleName) rawNamesList.push(singleName);
+
+  const uniqueNames: string[] = [];
+  const seenLower = new Set<string>();
+  for (const n of rawNamesList) {
+    const low = n.toLowerCase();
+    if (!seenLower.has(low)) {
+      seenLower.add(low);
+      uniqueNames.push(n);
+    }
+  }
+
   const entryDate = String(body.entry_date || '').trim().slice(0, 10);
   const entryType = String(body.entry_type || 'DIARIA').trim().toUpperCase();
   const amount = normalizeDiariaAmount(body.amount);
   const notes = String(body.notes || '').trim().slice(0, 500);
   const isSettled = body.is_settled ? 1 : 0;
 
-  if (!personName) {
-    res.status(400).json({ error: 'Informe o nome do motorista ou ajudante.' });
+  if (uniqueNames.length === 0) {
+    res.status(400).json({ error: 'Informe ao menos um motorista ou ajudante.' });
+    return;
+  }
+  if (uniqueNames.length > 30) {
+    res.status(400).json({ error: 'Limite de 30 pessoas por lançamento em lote.' });
     return;
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(entryDate)) {
@@ -9593,25 +9923,56 @@ app.post('/api/admin/diarias/entries', authenticateMiddleware, requireAdmin, (re
   const db = getDb();
   const now = new Date().toISOString();
   const actor = req.user!.full_name || req.user!.username;
-  const result = db
-    .prepare(
-      `INSERT INTO admin_diarias_entries (
-        person_name, entry_date, entry_type, amount, notes, is_settled, settled_at, created_by, updated_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(personName, entryDate, entryType, amount, notes, isSettled, isSettled ? now : null, actor, actor, now, now);
+  const insertStmt = db.prepare(
+    `INSERT INTO admin_diarias_entries (
+      person_name, entry_date, entry_type, amount, notes, is_settled, settled_at, created_by, updated_by, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  const ensurePersonStmt = db.prepare(
+    `INSERT OR IGNORE INTO admin_diarias_people (full_name, role_label, phone, pix_key, notes, is_active, created_at, updated_at)
+     VALUES (?, 'Motorista / Ajudante', '', '', '', 1, ?, ?)`
+  );
+  const findCanonicalPerson = db.prepare(
+    'SELECT full_name FROM admin_diarias_people WHERE LOWER(TRIM(full_name)) = LOWER(?)'
+  );
 
-  const id = Number(result.lastInsertRowid);
-  const created = db.prepare('SELECT * FROM admin_diarias_entries WHERE id = ?').get(id);
-  recordAuditLog(db, {
-    module: 'ADMIN_DIARIAS',
-    action: 'CRIAR_LANCAMENTO',
-    entityId: String(id),
-    summary: `${entryType} · ${personName} · ${entryDate} · R$ ${amount.toFixed(2)}`,
-    userId: req.user!.id,
-    userName: actor,
+  const createdList: unknown[] = [];
+  const tx = db.transaction(() => {
+    for (const name of uniqueNames) {
+      const existingPerson = findCanonicalPerson.get(name) as { full_name: string } | undefined;
+      const canonicalName = existingPerson ? existingPerson.full_name : name;
+      if (!existingPerson) {
+        ensurePersonStmt.run(canonicalName, now, now);
+      }
+      const result = insertStmt.run(
+        canonicalName,
+        entryDate,
+        entryType,
+        amount,
+        notes,
+        isSettled,
+        isSettled ? now : null,
+        actor,
+        actor,
+        now,
+        now
+      );
+      const id = Number(result.lastInsertRowid);
+      const created = db.prepare('SELECT * FROM admin_diarias_entries WHERE id = ?').get(id);
+      createdList.push(created);
+      recordAuditLog(db, {
+        module: 'ADMIN_DIARIAS',
+        action: 'CRIAR_LANCAMENTO',
+        entityId: String(id),
+        summary: `${entryType} · ${canonicalName} · ${entryDate} · R$ ${amount.toFixed(2)}`,
+        userId: req.user!.id,
+        userName: actor,
+      });
+    }
   });
-  res.status(201).json({ ok: true, entry: created });
+  tx();
+
+  res.status(201).json({ ok: true, entry: createdList[0], entries: createdList, count: createdList.length });
 });
 
 app.put('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
@@ -9751,6 +10112,7 @@ app.delete('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmi
 
 app.post('/api/admin/diarias/notes', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
+  const personName = String(body.person_name || '').trim().slice(0, 120);
   const title = String(body.title || '').trim().slice(0, 140);
   const content = String(body.content || '').trim().slice(0, 4000);
   const isPinned = body.is_pinned ? 1 : 0;
@@ -9763,10 +10125,10 @@ app.post('/api/admin/diarias/notes', authenticateMiddleware, requireAdmin, (req:
   const actor = req.user!.full_name || req.user!.username;
   const result = db
     .prepare(
-      `INSERT INTO admin_diarias_notes (title, content, is_pinned, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
+      `INSERT INTO admin_diarias_notes (person_name, title, content, is_pinned, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(title, content, isPinned, actor, now, now);
+    .run(personName, title, content, isPinned, actor, now, now);
   const id = Number(result.lastInsertRowid);
   const note = db.prepare('SELECT * FROM admin_diarias_notes WHERE id = ?').get(id);
   res.status(201).json({ ok: true, note });
@@ -9780,13 +10142,15 @@ app.put('/api/admin/diarias/notes/:id', authenticateMiddleware, requireAdmin, (r
   }
   const db = getDb();
   const existing = db.prepare('SELECT * FROM admin_diarias_notes WHERE id = ?').get(id) as
-    | { id: number; title: string; content: string; is_pinned: number }
+    | { id: number; person_name: string; title: string; content: string; is_pinned: number }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Anotação não encontrada.' });
     return;
   }
   const body = (req.body || {}) as Record<string, unknown>;
+  const personName =
+    body.person_name !== undefined ? String(body.person_name || '').trim().slice(0, 120) : existing.person_name || '';
   const title = body.title !== undefined ? String(body.title || '').trim().slice(0, 140) : existing.title;
   const content = body.content !== undefined ? String(body.content || '').trim().slice(0, 4000) : existing.content;
   const isPinned = body.is_pinned !== undefined ? (body.is_pinned ? 1 : 0) : existing.is_pinned;
@@ -9796,8 +10160,8 @@ app.put('/api/admin/diarias/notes/:id', authenticateMiddleware, requireAdmin, (r
   }
   const now = new Date().toISOString();
   db.prepare(
-    'UPDATE admin_diarias_notes SET title = ?, content = ?, is_pinned = ?, updated_at = ? WHERE id = ?'
-  ).run(title, content, isPinned, now, id);
+    'UPDATE admin_diarias_notes SET person_name = ?, title = ?, content = ?, is_pinned = ?, updated_at = ? WHERE id = ?'
+  ).run(personName, title, content, isPinned, now, id);
   const note = db.prepare('SELECT * FROM admin_diarias_notes WHERE id = ?').get(id);
   res.json({ ok: true, note });
 });

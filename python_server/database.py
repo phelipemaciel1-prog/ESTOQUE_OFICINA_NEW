@@ -1008,8 +1008,23 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_admin_diarias_person ON admin_diarias_entries(person_name);
         CREATE INDEX IF NOT EXISTS idx_admin_diarias_settled ON admin_diarias_entries(is_settled);
 
+        CREATE TABLE IF NOT EXISTS admin_diarias_people (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          full_name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          role_label TEXT NOT NULL DEFAULT 'Motorista / Ajudante',
+          phone TEXT NOT NULL DEFAULT '',
+          pix_key TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          is_active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_admin_diarias_people_name ON admin_diarias_people(full_name);
+
         CREATE TABLE IF NOT EXISTS admin_diarias_notes (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
+          person_name TEXT NOT NULL DEFAULT '',
           title TEXT NOT NULL DEFAULT '',
           content TEXT NOT NULL DEFAULT '',
           is_pinned INTEGER NOT NULL DEFAULT 0,
@@ -1090,6 +1105,10 @@ def init_db() -> None:
         conn.execute("ALTER TABLE mural_posts ADD COLUMN recipient_ids_json TEXT NOT NULL DEFAULT '[]'")
     if "recipient_names_json" not in mural_cols:
         conn.execute("ALTER TABLE mural_posts ADD COLUMN recipient_names_json TEXT NOT NULL DEFAULT '[]'")
+
+    diaria_note_cols = {r["name"] for r in conn.execute("PRAGMA table_info(admin_diarias_notes)").fetchall()}
+    if "person_name" not in diaria_note_cols:
+        conn.execute("ALTER TABLE admin_diarias_notes ADD COLUMN person_name TEXT NOT NULL DEFAULT ''")
 
     eq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(equipments)").fetchall()}
     if "cliente_nacional" not in eq_cols:

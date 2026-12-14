@@ -436,6 +436,8 @@ def list_equipments(
     includeCollectedExits: str = "0",
     pendingFiscalOnly: str = "0",
     nfRetornoFilter: str = "TODOS",
+    nfRetornoDateFrom: str = "",
+    nfRetornoDateTo: str = "",
     sort: str = "rg",
     dir: str = "asc",
     all: str = "0",
@@ -525,6 +527,19 @@ def list_equipments(
         )
     if nf_filter_clause:
         where.append(nf_filter_clause)
+
+    nf_dt_from = nfRetornoDateFrom.strip()[:10]
+    nf_dt_to = nfRetornoDateTo.strip()[:10]
+    latest_ret_date_expr = (
+        "SUBSTR(COALESCE((SELECT COALESCE(NULLIF(sent_date, ''), issue_date) FROM fiscal_records fr_dt "
+        "WHERE fr_dt.equipment_rg = e.rg AND fr_dt.nf_type = 'RETORNO' ORDER BY fr_dt.id DESC LIMIT 1), ''), 1, 10)"
+    )
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", nf_dt_from):
+        where.append(f"({latest_ret_date_expr} != '' AND {latest_ret_date_expr} >= ?)")
+        params.append(nf_dt_from)
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", nf_dt_to):
+        where.append(f"({latest_ret_date_expr} != '' AND {latest_ret_date_expr} <= ?)")
+        params.append(nf_dt_to)
 
     where_sql = " AND ".join(where)
     conn = get_connection()
@@ -2332,7 +2347,93 @@ async def extract_xml_package(
             """
         ).fetchall()
     ]
+    existing_ret_rows = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT
+              fr.equipment_rg,
+              fr.nf_number,
+              fr.access_key,
+              COALESCE(NULLIF(fr.sent_date, ''), fr.issue_date, '') as sent_date,
+              fr.status,
+              fr.xml_attachment_id,
+              fr.pdf_attachment_id,
+              ax.original_name as xml_original_name,
+              ap.original_name as pdf_original_name
+            FROM fiscal_records fr
+            LEFT JOIN attachments ax ON ax.id = fr.xml_attachment_id
+            LEFT JOIN attachments ap ON ap.id = fr.pdf_attachment_id
+            WHERE fr.nf_type = 'RETORNO'
+            ORDER BY fr.id DESC
+            """
+        ).fetchall()
+    ]
     conn.close()
+
+    latest_ret_by_rg: Dict[str, Dict[str, Any]] = {}
+    for r in existing_ret_rows:
+        rk = str(r.get("equipment_rg") or "").strip().upper()
+        if rk and rk not in latest_ret_by_rg:
+            latest_ret_by_rg[rk] = r
+
+    linked_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    linked_by_nf: Dict[str, List[Dict[str, Any]]] = {}
+    linked_by_file: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _push_hit(bucket: Dict[str, List[Dict[str, Any]]], key_val: str, hit: Dict[str, Any]) -> None:
+        if not key_val:
+            return
+        lst = bucket.setdefault(key_val, [])
+        if not any(x["rg"].upper() == hit["rg"].upper() for x in lst):
+            lst.append(hit)
+
+    for r in latest_ret_by_rg.values():
+        base_hit = {
+            "rg": str(r.get("equipment_rg") or "").strip(),
+            "nfNumber": str(r.get("nf_number") or "").strip(),
+            "accessKey": re.sub(r"\D", "", str(r.get("access_key") or "")),
+            "sentDate": str(r.get("sent_date") or "")[:10],
+            "status": str(r.get("status") or ""),
+            "hasXml": r.get("xml_attachment_id") is not None,
+            "hasPdf": r.get("pdf_attachment_id") is not None,
+        }
+        if len(base_hit["accessKey"]) == 44:
+            _push_hit(linked_by_key, base_hit["accessKey"], {**base_hit, "matchReason": "CHAVE"})
+        nf_digits = re.sub(r"\D", "", base_hit["nfNumber"]).lstrip("0")
+        if len(nf_digits) >= 3:
+            _push_hit(linked_by_nf, nf_digits, {**base_hit, "matchReason": "NF"})
+        for fn in (r.get("xml_original_name"), r.get("pdf_original_name")):
+            clean_fn = str(fn or "").strip().lower()
+            if clean_fn:
+                _push_hit(linked_by_file, clean_fn, {**base_hit, "matchReason": "ARQUIVO"})
+
+    def _find_already_linked(acc_hint: str, nf_hint: str, file_names: List[Optional[str]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen_r: Set[str] = set()
+
+        def _add(hits: Optional[List[Dict[str, Any]]]) -> None:
+            if not hits:
+                return
+            for h in hits:
+                rk = h["rg"].upper()
+                if rk not in seen_r:
+                    seen_r.add(rk)
+                    out.append(h)
+
+        clean_k = re.sub(r"\D", "", acc_hint or "")
+        if len(clean_k) == 44:
+            _add(linked_by_key.get(clean_k))
+        if not out:
+            for fn in file_names:
+                cf = str(fn or "").strip().lower()
+                if cf:
+                    _add(linked_by_file.get(cf))
+        if not out:
+            clean_nf = re.sub(r"\D", "", nf_hint or "").lstrip("0")
+            if len(clean_nf) >= 3:
+                _add(linked_by_nf.get(clean_nf))
+        return out
 
     token_to_rg: Dict[str, str] = {}
     for eq in eq_rows:
@@ -2403,6 +2504,7 @@ async def extract_xml_package(
                 "accessKeyHint": ak,
                 "nfNumberHint": nf_hint,
                 "autoMatchedRgs": found_p,
+                "alreadyLinked": _find_already_linked(ak, nf_hint, [p["fileName"]]),
             }
         )
 
@@ -2415,6 +2517,9 @@ async def extract_xml_package(
                 "matchedPdfName": x["matchedPdfName"],
                 "matchedPdfBase64": x["matchedPdfBase64"],
                 "autoMatchedRgs": x["autoMatchedRgs"],
+                "alreadyLinked": _find_already_linked(
+                    x["accessKeyHint"], x["nfNumberHint"], [x["fileName"], x["matchedPdfName"]]
+                ),
             }
             for x in xml_entries
         ],
@@ -7724,7 +7829,17 @@ async def get_admin_diarias(_user: Dict[str, Any] = Depends(require_admin)):
             "SELECT * FROM admin_diarias_notes ORDER BY is_pinned DESC, updated_at DESC, id DESC LIMIT 300"
         ).fetchall()
     ]
+    people = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM admin_diarias_people ORDER BY is_active DESC, full_name COLLATE NOCASE ASC"
+        ).fetchall()
+    ]
     name_set: Set[str] = set()
+    for p in people:
+        fn = str(p.get("full_name") or "").strip()
+        if fn:
+            name_set.add(fn)
     for r in conn.execute(
         "SELECT DISTINCT person_name FROM admin_diarias_entries WHERE TRIM(person_name) != '' ORDER BY person_name ASC"
     ).fetchall():
@@ -7743,7 +7858,151 @@ async def get_admin_diarias(_user: Dict[str, Any] = Depends(require_admin)):
 
     conn.close()
     suggested_names = sorted(name_set, key=lambda x: x.lower())
-    return {"config": config, "entries": entries, "notes": notes, "suggestedNames": suggested_names}
+    return {
+        "config": config,
+        "entries": entries,
+        "notes": notes,
+        "people": people,
+        "suggestedNames": suggested_names,
+    }
+
+
+@app.post("/api/admin/diarias/people", status_code=201)
+async def create_admin_diaria_person(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    full_name = str(payload.get("full_name") or "").strip()[:120]
+    role_label = str(payload.get("role_label") or "Motorista / Ajudante").strip()[:60] or "Motorista / Ajudante"
+    phone = str(payload.get("phone") or "").strip()[:40]
+    pix_key = str(payload.get("pix_key") or "").strip()[:120]
+    notes = str(payload.get("notes") or "").strip()[:400]
+    if not full_name:
+        raise HTTPException(status_code=400, detail="Informe o nome da pessoa.")
+
+    conn = get_connection()
+    dup = conn.execute(
+        "SELECT id FROM admin_diarias_people WHERE LOWER(TRIM(full_name)) = LOWER(?)",
+        (full_name,),
+    ).fetchone()
+    if dup:
+        conn.close()
+        raise HTTPException(status_code=409, detail=f'Já existe um cadastro com o nome "{full_name}".')
+
+    now = datetime.now(timezone.utc).isoformat()
+    cur = conn.execute(
+        """
+        INSERT INTO admin_diarias_people (full_name, role_label, phone, pix_key, notes, is_active, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+        """,
+        (full_name, role_label, phone, pix_key, notes, now, now),
+    )
+    pid = cur.lastrowid
+    person = dict(conn.execute("SELECT * FROM admin_diarias_people WHERE id = ?", (pid,)).fetchone())
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "CRIAR_PESSOA",
+        f"Pessoa cadastrada: {full_name} ({role_label})",
+        user.get("full_name") or user.get("username") or "Administrador",
+        entity_id=str(pid),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "person": person}
+
+
+@app.put("/api/admin/diarias/people/{person_id}")
+async def update_admin_diaria_person(
+    person_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM admin_diarias_people WHERE id = ?", (person_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Cadastro de pessoa não encontrado.")
+
+    full_name = str(payload.get("full_name") or "").strip()[:120] if "full_name" in payload else str(existing["full_name"])
+    role_label = (
+        (str(payload.get("role_label") or "").strip()[:60] or "Motorista / Ajudante")
+        if "role_label" in payload
+        else str(existing["role_label"])
+    )
+    phone = str(payload.get("phone") or "").strip()[:40] if "phone" in payload else str(existing["phone"])
+    pix_key = str(payload.get("pix_key") or "").strip()[:120] if "pix_key" in payload else str(existing["pix_key"])
+    notes = str(payload.get("notes") or "").strip()[:400] if "notes" in payload else str(existing["notes"])
+    is_active = (1 if payload.get("is_active") else 0) if "is_active" in payload else int(existing["is_active"])
+    if not full_name:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe o nome da pessoa.")
+
+    dup = conn.execute(
+        "SELECT id FROM admin_diarias_people WHERE LOWER(TRIM(full_name)) = LOWER(?) AND id != ?",
+        (full_name, person_id),
+    ).fetchone()
+    if dup:
+        conn.close()
+        raise HTTPException(status_code=409, detail=f'Já existe outro cadastro com o nome "{full_name}".')
+
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        """
+        UPDATE admin_diarias_people
+        SET full_name = ?, role_label = ?, phone = ?, pix_key = ?, notes = ?, is_active = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (full_name, role_label, phone, pix_key, notes, is_active, now, person_id),
+    )
+    if full_name != str(existing["full_name"]):
+        conn.execute(
+            "UPDATE admin_diarias_entries SET person_name = ? WHERE LOWER(TRIM(person_name)) = LOWER(?)",
+            (full_name, str(existing["full_name"])),
+        )
+        conn.execute(
+            "UPDATE admin_diarias_notes SET person_name = ? WHERE LOWER(TRIM(person_name)) = LOWER(?)",
+            (full_name, str(existing["full_name"])),
+        )
+    person = dict(conn.execute("SELECT * FROM admin_diarias_people WHERE id = ?", (person_id,)).fetchone())
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "ATUALIZAR_PESSOA",
+        f"Cadastro atualizado: {full_name} ({role_label})",
+        user.get("full_name") or user.get("username") or "Administrador",
+        entity_id=str(person_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "person": person}
+
+
+@app.delete("/api/admin/diarias/people/{person_id}")
+async def delete_admin_diaria_person(
+    person_id: int,
+    user: Dict[str, Any] = Depends(require_admin),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT id, full_name FROM admin_diarias_people WHERE id = ?", (person_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Cadastro de pessoa não encontrado.")
+    conn.execute("DELETE FROM admin_diarias_people WHERE id = ?", (person_id,))
+    record_audit_log(
+        conn,
+        "ADMIN_DIARIAS",
+        "EXCLUIR_PESSOA",
+        f"Removido do cadastro de pessoal: {existing['full_name']} (lançamentos mantidos)",
+        user.get("full_name") or user.get("username") or "Administrador",
+        entity_id=str(person_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True}
 
 
 @app.put("/api/admin/diarias/config")
@@ -7786,15 +8045,34 @@ async def create_admin_diaria_entry(
     payload: Dict[str, Any],
     user: Dict[str, Any] = Depends(require_admin),
 ):
-    person_name = str(payload.get("person_name") or "").strip()[:120]
+    raw_names: List[str] = []
+    if isinstance(payload.get("person_names"), list):
+        for n in payload["person_names"]:
+            c = str(n or "").strip()[:120]
+            if c:
+                raw_names.append(c)
+    single_name = str(payload.get("person_name") or "").strip()[:120]
+    if single_name:
+        raw_names.append(single_name)
+
+    unique_names: List[str] = []
+    seen_low: Set[str] = set()
+    for n in raw_names:
+        low = n.lower()
+        if low not in seen_low:
+            seen_low.add(low)
+            unique_names.append(n)
+
     entry_date = str(payload.get("entry_date") or "").strip()[:10]
     entry_type = str(payload.get("entry_type") or "DIARIA").strip().upper()
     amount = _normalize_diaria_amount(payload.get("amount"))
     notes = str(payload.get("notes") or "").strip()[:500]
     is_settled = 1 if payload.get("is_settled") else 0
 
-    if not person_name:
-        raise HTTPException(status_code=400, detail="Informe o nome do motorista ou ajudante.")
+    if not unique_names:
+        raise HTTPException(status_code=400, detail="Informe ao menos um motorista ou ajudante.")
+    if len(unique_names) > 30:
+        raise HTTPException(status_code=400, detail="Limite de 30 pessoas por lançamento em lote.")
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", entry_date):
         raise HTTPException(status_code=400, detail="Informe uma data válida (AAAA-MM-DD).")
     if entry_type not in ALLOWED_DIARIA_TYPES:
@@ -7805,28 +8083,44 @@ async def create_admin_diaria_entry(
     conn = get_connection()
     now = datetime.now(timezone.utc).isoformat()
     actor = user.get("full_name") or user.get("username") or "Administrador"
-    cur = conn.execute(
-        """
-        INSERT INTO admin_diarias_entries (
-          person_name, entry_date, entry_type, amount, notes, is_settled, settled_at, created_by, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (person_name, entry_date, entry_type, amount, notes, is_settled, now if is_settled else None, actor, actor, now, now),
-    )
-    eid = cur.lastrowid
-    created = dict(conn.execute("SELECT * FROM admin_diarias_entries WHERE id = ?", (eid,)).fetchone())
-    record_audit_log(
-        conn,
-        "ADMIN_DIARIAS",
-        "CRIAR_LANCAMENTO",
-        f"{entry_type} · {person_name} · {entry_date} · R$ {amount:.2f}",
-        actor,
-        entity_id=str(eid),
-        user_id=user["id"],
-    )
+    created_list: List[Dict[str, Any]] = []
+    for name in unique_names:
+        ex_p = conn.execute(
+            "SELECT full_name FROM admin_diarias_people WHERE LOWER(TRIM(full_name)) = LOWER(?)",
+            (name,),
+        ).fetchone()
+        canonical_name = str(ex_p["full_name"]) if ex_p else name
+        if not ex_p:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO admin_diarias_people (full_name, role_label, phone, pix_key, notes, is_active, created_at, updated_at)
+                VALUES (?, 'Motorista / Ajudante', '', '', '', 1, ?, ?)
+                """,
+                (canonical_name, now, now),
+            )
+        cur = conn.execute(
+            """
+            INSERT INTO admin_diarias_entries (
+              person_name, entry_date, entry_type, amount, notes, is_settled, settled_at, created_by, updated_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (canonical_name, entry_date, entry_type, amount, notes, is_settled, now if is_settled else None, actor, actor, now, now),
+        )
+        eid = cur.lastrowid
+        created = dict(conn.execute("SELECT * FROM admin_diarias_entries WHERE id = ?", (eid,)).fetchone())
+        created_list.append(created)
+        record_audit_log(
+            conn,
+            "ADMIN_DIARIAS",
+            "CRIAR_LANCAMENTO",
+            f"{entry_type} · {canonical_name} · {entry_date} · R$ {amount:.2f}",
+            actor,
+            entity_id=str(eid),
+            user_id=user["id"],
+        )
     conn.commit()
     conn.close()
-    return {"ok": True, "entry": created}
+    return {"ok": True, "entry": created_list[0], "entries": created_list, "count": len(created_list)}
 
 
 @app.put("/api/admin/diarias/entries/{entry_id}")
@@ -7991,6 +8285,7 @@ async def create_admin_diaria_note(
     payload: Dict[str, Any],
     user: Dict[str, Any] = Depends(require_admin),
 ):
+    person_name = str(payload.get("person_name") or "").strip()[:120]
     title = str(payload.get("title") or "").strip()[:140]
     content = str(payload.get("content") or "").strip()[:4000]
     is_pinned = 1 if payload.get("is_pinned") else 0
@@ -8002,10 +8297,10 @@ async def create_admin_diaria_note(
     actor = user.get("full_name") or user.get("username") or "Administrador"
     cur = conn.execute(
         """
-        INSERT INTO admin_diarias_notes (title, content, is_pinned, created_by, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO admin_diarias_notes (person_name, title, content, is_pinned, created_by, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        (title, content, is_pinned, actor, now, now),
+        (person_name, title, content, is_pinned, actor, now, now),
     )
     nid = cur.lastrowid
     note = dict(conn.execute("SELECT * FROM admin_diarias_notes WHERE id = ?", (nid,)).fetchone())
@@ -8026,6 +8321,11 @@ async def update_admin_diaria_note(
         conn.close()
         raise HTTPException(status_code=404, detail="Anotação não encontrada.")
 
+    person_name = (
+        str(payload.get("person_name") or "").strip()[:120]
+        if "person_name" in payload
+        else str(existing["person_name"] or "")
+    )
     title = str(payload.get("title") or "").strip()[:140] if "title" in payload else str(existing["title"])
     content = str(payload.get("content") or "").strip()[:4000] if "content" in payload else str(existing["content"])
     is_pinned = (1 if payload.get("is_pinned") else 0) if "is_pinned" in payload else int(existing["is_pinned"])
@@ -8035,8 +8335,8 @@ async def update_admin_diaria_note(
 
     now = datetime.now(timezone.utc).isoformat()
     conn.execute(
-        "UPDATE admin_diarias_notes SET title = ?, content = ?, is_pinned = ?, updated_at = ? WHERE id = ?",
-        (title, content, is_pinned, now, note_id),
+        "UPDATE admin_diarias_notes SET person_name = ?, title = ?, content = ?, is_pinned = ?, updated_at = ? WHERE id = ?",
+        (person_name, title, content, is_pinned, now, note_id),
     )
     note = dict(conn.execute("SELECT * FROM admin_diarias_notes WHERE id = ?", (note_id,)).fetchone())
     conn.commit()

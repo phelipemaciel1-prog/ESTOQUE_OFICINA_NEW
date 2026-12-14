@@ -44,6 +44,17 @@ interface StockEquipmentOption {
   nf_retorno_num: string | null;
 }
 
+interface AlreadyLinkedHit {
+  rg: string;
+  nfNumber: string;
+  accessKey: string;
+  sentDate: string;
+  status: string;
+  hasXml: boolean;
+  hasPdf: boolean;
+  matchReason: 'CHAVE' | 'NF' | 'ARQUIVO';
+}
+
 interface ExtractedXmlResponseItem {
   id: string;
   fileName: string;
@@ -51,6 +62,7 @@ interface ExtractedXmlResponseItem {
   matchedPdfName: string | null;
   matchedPdfBase64: string | null;
   autoMatchedRgs: string[];
+  alreadyLinked?: AlreadyLinkedHit[];
 }
 
 interface ExtractedStandalonePdfItem {
@@ -60,6 +72,7 @@ interface ExtractedStandalonePdfItem {
   accessKeyHint: string;
   nfNumberHint: string;
   autoMatchedRgs: string[];
+  alreadyLinked?: AlreadyLinkedHit[];
 }
 
 interface ExtractPackageResponse {
@@ -81,6 +94,7 @@ interface BatchDocRow {
   issueDate: string;
   linkedRgs: string[];
   autoMatchedRgs: string[];
+  alreadyLinked: AlreadyLinkedHit[];
   committed: boolean;
   committedAt?: string;
   committing?: boolean;
@@ -145,7 +159,9 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
   const [instantLinkOnEnter, setInstantLinkOnEnter] = useState(false);
 
   // Filter & row interaction state
-  const [filterMode, setFilterMode] = useState<'TODOS' | 'SEM_RG' | 'PRONTOS' | 'VINCULADOS'>('TODOS');
+  const [filterMode, setFilterMode] = useState<
+    'TODOS' | 'SEM_RG' | 'PRONTOS' | 'JA_VINCULADAS' | 'VINCULADOS'
+  >('TODOS');
   const [rgInputs, setRgInputs] = useState<Record<string, string>>({});
   const [focusedRowId, setFocusedRowId] = useState<string | null>(null);
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
@@ -218,14 +234,22 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
   const stats = useMemo(() => {
     const total = rows.length;
     const linked = rows.filter((r) => r.committed).length;
+    const alreadyLinkedCount = rows.filter((r) => !r.committed && r.alreadyLinked.length > 0).length;
     const ready = rows.filter((r) => !r.committed && r.linkedRgs.length > 0).length;
-    const missing = rows.filter((r) => !r.committed && r.linkedRgs.length === 0).length;
-    return { total, linked, ready, missing };
+    const missing = rows.filter(
+      (r) => !r.committed && r.linkedRgs.length === 0 && r.alreadyLinked.length === 0
+    ).length;
+    return { total, linked, alreadyLinkedCount, ready, missing };
   }, [rows]);
 
   const visibleRows = useMemo(() => {
-    if (filterMode === 'SEM_RG') return rows.filter((r) => !r.committed && r.linkedRgs.length === 0);
+    if (filterMode === 'SEM_RG') {
+      return rows.filter((r) => !r.committed && r.linkedRgs.length === 0 && r.alreadyLinked.length === 0);
+    }
     if (filterMode === 'PRONTOS') return rows.filter((r) => !r.committed && r.linkedRgs.length > 0);
+    if (filterMode === 'JA_VINCULADAS') {
+      return rows.filter((r) => !r.committed && r.alreadyLinked.length > 0);
+    }
     if (filterMode === 'VINCULADOS') return rows.filter((r) => r.committed);
     return rows;
   }, [rows, filterMode]);
@@ -265,6 +289,7 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
         } catch {
           parsed = null;
         }
+        const existingHits = Array.isArray(x.alreadyLinked) ? x.alreadyLinked : [];
         newRows.push({
           id: `${x.id}_${Math.random().toString(36).slice(2, 6)}`,
           xmlFileName: x.fileName,
@@ -275,8 +300,9 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
           nfNumber: parsed?.nNF || '',
           accessKey: parsed?.chaveAcesso || '',
           issueDate: parsed?.issueDate || '',
-          linkedRgs: [...(x.autoMatchedRgs || [])],
+          linkedRgs: existingHits.length > 0 ? [] : [...(x.autoMatchedRgs || [])],
           autoMatchedRgs: [...(x.autoMatchedRgs || [])],
+          alreadyLinked: existingHits,
           committed: false,
         });
       }
@@ -287,6 +313,7 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
 
         for (const pdf of incomingPdfs) {
           const pdfStem = pdf.fileName.replace(/\.pdf$/i, '').toLowerCase();
+          const pdfHits = Array.isArray(pdf.alreadyLinked) ? pdf.alreadyLinked : [];
           const matchExisting = next.find((row) => {
             if (row.committed || row.pdfBase64 || !row.xmlFileName) return false;
             if (pdf.accessKeyHint && row.accessKey && pdf.accessKeyHint === row.accessKey) return true;
@@ -299,6 +326,9 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
           if (matchExisting) {
             matchExisting.pdfFileName = pdf.fileName;
             matchExisting.pdfBase64 = pdf.pdfBase64;
+            if (pdfHits.length > 0 && matchExisting.alreadyLinked.length === 0) {
+              matchExisting.alreadyLinked = pdfHits;
+            }
             pairedIntoExisting += 1;
           } else {
             newRows.push({
@@ -311,8 +341,9 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
               nfNumber: pdf.nfNumberHint || '',
               accessKey: pdf.accessKeyHint || '',
               issueDate: '',
-              linkedRgs: [...(pdf.autoMatchedRgs || [])],
+              linkedRgs: pdfHits.length > 0 ? [] : [...(pdf.autoMatchedRgs || [])],
               autoMatchedRgs: [...(pdf.autoMatchedRgs || [])],
+              alreadyLinked: pdfHits,
               committed: false,
             });
           }
@@ -321,11 +352,15 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
         return [...next, ...newRows];
       });
 
-      const autoDetected = newRows.filter((r) => r.autoMatchedRgs.length > 0).length;
+      const autoDetected = newRows.filter((r) => r.alreadyLinked.length === 0 && r.autoMatchedRgs.length > 0).length;
+      const alreadyLinkedFound = newRows.filter((r) => r.alreadyLinked.length > 0).length;
       const parts: string[] = [];
       if (newRows.length > 0) parts.push(`${newRows.length} documento(s) carregado(s)`);
       if (pairedIntoExisting > 0) parts.push(`${pairedIntoExisting} PDF(s) pareado(s) em XMLs já na fila`);
       if (autoDetected > 0) parts.push(`${autoDetected} com RG identificado automaticamente`);
+      if (alreadyLinkedFound > 0) {
+        parts.push(`${alreadyLinkedFound} nota(s) já vinculada(s) a RG no sistema`);
+      }
       setFeedback(parts.join(' · ') || 'Arquivos processados.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao ler arquivos XML/PDF/ZIP.');
@@ -604,6 +639,14 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
     setRows((prev) => prev.filter((r) => r.id !== rowId));
   };
 
+  const removeAllAlreadyLinked = () => {
+    const removedCount = rows.filter((r) => !r.committed && r.alreadyLinked.length > 0).length;
+    if (removedCount === 0) return;
+    setRows((prev) => prev.filter((r) => r.committed || r.alreadyLinked.length === 0));
+    if (filterMode === 'JA_VINCULADAS') setFilterMode('TODOS');
+    setFeedback(`${removedCount} nota(s) já vinculada(s) removida(s) da fila.`);
+  };
+
   const getSuggestionsForRow = (row: BatchDocRow): StockEquipmentOption[] => {
     const raw = (rgInputs[row.id] || '').trim().toLowerCase();
     const already = new Set(row.linkedRgs.map((r) => r.toUpperCase()));
@@ -855,12 +898,15 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
-                <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
+                <div className="inline-flex flex-wrap items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg text-xs">
                   {(
                     [
                       { id: 'TODOS', label: `Todos (${stats.total})` },
                       { id: 'SEM_RG', label: `Falta RG (${stats.missing})` },
                       { id: 'PRONTOS', label: `Prontos (${stats.ready})` },
+                      ...(stats.alreadyLinkedCount > 0
+                        ? [{ id: 'JA_VINCULADAS' as const, label: `Já vinculadas (${stats.alreadyLinkedCount})` }]
+                        : []),
                       { id: 'VINCULADOS', label: `Vinculados (${stats.linked})` },
                     ] as Array<{ id: typeof filterMode; label: string }>
                   ).map((t) => (
@@ -871,13 +917,26 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
                       className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap tabular-nums ${
                         filterMode === t.id
                           ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-sm'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                          : t.id === 'JA_VINCULADAS'
+                            ? 'text-amber-700 dark:text-amber-400 hover:text-amber-900 dark:hover:text-amber-300'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                       }`}
                     >
                       {t.label}
                     </button>
                   ))}
                 </div>
+
+                {stats.alreadyLinkedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={removeAllAlreadyLinked}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Excluir já vinculadas ({stats.alreadyLinkedCount})</span>
+                  </button>
+                )}
 
                 {stats.linked > 0 && (
                   <button
@@ -896,6 +955,7 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
                     setRgInputs({});
                     setFeedback('');
                     setError('');
+                    setFilterMode('TODOS');
                   }}
                   className="px-2.5 py-1.5 rounded-lg text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 whitespace-nowrap"
                 >
@@ -904,6 +964,42 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Already-Linked Duplicate Alert Banner */}
+          {stats.alreadyLinkedCount > 0 && (
+            <div className="rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold">
+                    {stats.alreadyLinkedCount} nota(s) importada(s) já está(ão) vinculada(s) a RG(s) no estoque.
+                  </span>{' '}
+                  <span className="text-amber-800/90 dark:text-amber-300/90">
+                    Elas foram destacadas na fila sem preenchimento automático para evitar duplicidade. Você pode excluir todas de uma vez ou conferir cada uma.
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFilterMode((prev) => (prev === 'JA_VINCULADAS' ? 'TODOS' : 'JA_VINCULADAS'))
+                  }
+                  className="px-2.5 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-800 dark:text-amber-300 text-xs font-medium hover:bg-amber-100/60 dark:hover:bg-amber-950/50 whitespace-nowrap"
+                >
+                  {filterMode === 'JA_VINCULADAS' ? 'Mostrar todas' : 'Ver já vinculadas'}
+                </button>
+                <button
+                  type="button"
+                  onClick={removeAllAlreadyLinked}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition-colors whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Excluir já vinculadas ({stats.alreadyLinkedCount})</span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Main Inline Linking Workbench Table */}
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-visible">
@@ -932,13 +1028,17 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
                       const hasXml = Boolean(row.xmlText);
                       const hasPdf = Boolean(row.pdfBase64);
 
+                      const isAlreadyLinked = !row.committed && row.alreadyLinked.length > 0;
+
                       return (
                         <tr
                           key={row.id}
                           className={`align-top transition-colors ${
                             row.committed
                               ? 'bg-emerald-50/40 dark:bg-emerald-950/15'
-                              : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
+                              : isAlreadyLinked
+                                ? 'bg-amber-50/55 dark:bg-amber-950/20'
+                                : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/30'
                           }`}
                         >
                           {/* Index */}
@@ -1077,6 +1177,61 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
 
                           {/* RG Input in front + Auto-pulled Stock Cards */}
                           <td className="px-3.5 py-3 space-y-2">
+                            {isAlreadyLinked && (
+                              <div className="rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 px-2.5 py-2 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                    <span>Já vinculada no estoque ({row.alreadyLinked.length} RG)</span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => removeRow(row.id)}
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-red-700 dark:text-red-400 hover:underline whitespace-nowrap"
+                                  >
+                                    <Trash2 className="w-3 h-3" />
+                                    <span>Excluir</span>
+                                  </button>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                                  {row.alreadyLinked.map((hit, hitIdx) => (
+                                    <span key={`${hit.rg}-${hitIdx}`} className="inline-flex items-center gap-1">
+                                      {onOpenEquipment ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenEquipment(hit.rg)}
+                                          className="font-mono font-bold text-blue-700 dark:text-blue-400 hover:underline"
+                                        >
+                                          RG {hit.rg}
+                                        </button>
+                                      ) : (
+                                        <strong className="font-mono">RG {hit.rg}</strong>
+                                      )}
+                                      {hit.nfNumber && <span className="font-mono">· NF {hit.nfNumber}</span>}
+                                      {hit.sentDate && (
+                                        <span className="font-mono">· MTF {formatIsoDateBr(hit.sentDate)}</span>
+                                      )}
+                                      <span className="text-[10px] text-amber-700 dark:text-amber-400">
+                                        (
+                                        {[
+                                          hit.hasXml ? 'XML' : '',
+                                          hit.hasPdf ? 'PDF' : '',
+                                          hit.matchReason === 'CHAVE'
+                                            ? 'mesma chave'
+                                            : hit.matchReason === 'ARQUIVO'
+                                              ? 'mesmo arquivo'
+                                              : 'mesma NF',
+                                        ]
+                                          .filter(Boolean)
+                                          .join(' · ')}
+                                        )
+                                      </span>
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
                             {!row.committed && (
                               <div className="relative">
                                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
