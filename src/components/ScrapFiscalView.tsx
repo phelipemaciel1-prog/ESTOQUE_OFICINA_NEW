@@ -33,6 +33,7 @@ import { exportNfRetornoWorkbook } from '../lib/nfRetornoExcel';
 import { decodeNFeAccessKey } from '../lib/nfeXmlParser';
 import type { CompanySettings, Equipment } from '../types';
 import { BatchFiscalModal } from './BatchFiscalModal';
+import { XmlZipImportModal } from './XmlZipImportModal';
 
 function formatShortAccessKey(key: string): string {
   const digits = key.replace(/\D/g, '');
@@ -121,6 +122,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
 
   // Batch XML/PDF modal & quick copy/ZIP states
   const [batchFiscalOpen, setBatchFiscalOpen] = useState(false);
+  const [xmlZipImportOpen, setXmlZipImportOpen] = useState(false);
   const [copiedTag, setCopiedTag] = useState<string | null>(null);
   const [downloadingBatchType, setDownloadingBatchType] = useState<'ALL' | 'XML' | 'PDF' | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -614,6 +616,15 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
+            onClick={() => setXmlZipImportOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+          >
+            <FileArchive className="w-4 h-4" />
+            Importar XMLs / ZIP
+          </button>
+
+          <button
+            type="button"
             onClick={() => {
               const today = new Date().toISOString().slice(0, 10);
               setAddRgStage('ENVIADA_MTF');
@@ -621,7 +632,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
               setAddRgCollectedDate(today);
               setAddRgModalOpen(true);
             }}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             Incluir RG avulso
@@ -1722,6 +1733,24 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
           setBatchFiscalOpen(false);
           setSelectedRgs([]);
           setFeedback(`${nfLabel} anexada com sucesso para ${count} equipamento(s)!`);
+          loadItems();
+        }}
+      />
+
+      {/* Batch ZIP/XML Reader & RG Linker Modal */}
+      <XmlZipImportModal
+        open={xmlZipImportOpen}
+        onClose={() => setXmlZipImportOpen(false)}
+        onSuccess={({ xmlCount, linkedCount, missingRgs }) => {
+          setXmlZipImportOpen(false);
+          setSelectedRgs([]);
+          const missingNote =
+            missingRgs.length > 0
+              ? ` (RGs não encontrados no estoque: ${missingRgs.slice(0, 5).join(', ')}${missingRgs.length > 5 ? '…' : ''})`
+              : '';
+          setFeedback(
+            `${xmlCount} XML(s) importado(s) e vinculado(s) com sucesso em ${linkedCount} equipamento(s) na ficha do estoque!${missingNote}`
+          );
           loadItems();
         }}
       />

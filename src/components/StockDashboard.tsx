@@ -38,6 +38,7 @@ import {
   isBlockedEquipment,
   MASTER_COLUMNS,
 } from '../lib/columns';
+import { computeSafePdfColumnStyles, type ReportColumn } from '../lib/reportExports';
 import {
   formatIsoDateBr,
   getEquipmentNfRetornoStage,
@@ -61,6 +62,7 @@ import { loadOrdersWithMigration, normalizeOrderRecord } from '../oficina/utils/
 import { BarcodeLabelModal } from './BarcodeLabelModal';
 import { BatchFiscalModal } from './BatchFiscalModal';
 import { ColumnConfiguratorModal } from './ColumnConfiguratorModal';
+import { ReturnNfManagerView } from './ReturnNfManagerView';
 import { SegregatedStockView } from './SegregatedStockView';
 
 interface StockDashboardProps {
@@ -98,8 +100,9 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   onOpenEquipment,
   onQuickExportSelected,
 }) => {
-  const [stockSection, setStockSection] = useState<'PADRAO' | 'SEGREGADOS'>('PADRAO');
+  const [stockSection, setStockSection] = useState<'PADRAO' | 'SEGREGADOS' | 'RETORNOS_NF'>('PADRAO');
   const [segregatedCount, setSegregatedCount] = useState<number | null>(null);
+  const [retornosCount, setRetornosCount] = useState<number | null>(null);
   const [data, setData] = useState<EquipmentsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -747,15 +750,34 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
         cellPadding = { top: 1.1, right: 0.9, bottom: 1.1, left: 0.9 };
       }
 
+      const padH = typeof cellPadding === 'number' ? cellPadding : cellPadding.right;
+      const pdfCols: ReportColumn[] = [
+        { key: '_idx', label: '#', noWrap: true, align: 'right' },
+        ...cols.map((c) => ({ key: c.key, label: c.label })),
+      ];
+      const pdfRowMaps = rowsToPrint.map((eq, idx) => {
+        const map: Record<string, string> = {
+          _idx: String(scope === 'page' ? (page - 1) * pageSize + idx + 1 : idx + 1),
+        };
+        for (const c of cols) map[c.key] = getEquipmentCellValue(eq, c.key) || '—';
+        return map;
+      });
+      const safeColumnStyles = computeSafePdfColumnStyles(
+        doc,
+        pdfCols,
+        pdfRowMaps,
+        printableW,
+        fontSize,
+        padH
+      );
+      safeColumnStyles[0] = { ...(safeColumnStyles[0] || {}), cellWidth: 9, halign: 'right' };
+
       autoTable(doc, {
         startY: 27,
         margin: { left: marginX, right: marginX, top: 8, bottom: 8 },
         tableWidth: printableW,
         head: [['#', ...cols.map((c) => c.label)]],
-        body: rowsToPrint.map((eq, idx) => [
-          String(scope === 'page' ? (page - 1) * pageSize + idx + 1 : idx + 1),
-          ...cols.map((c) => getEquipmentCellValue(eq, c.key) || '—'),
-        ]),
+        body: pdfRowMaps.map((m) => pdfCols.map((c) => m[c.key] ?? '—')),
         styles: {
           font: 'helvetica',
           fontSize,
@@ -773,9 +795,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           lineWidth: 0.12,
           lineColor: [148, 163, 184],
         },
-        columnStyles: {
-          0: { cellWidth: 8, halign: 'right', textColor: [100, 116, 139] },
-        },
+        columnStyles: safeColumnStyles,
       });
 
       const totalPages = doc.getNumberOfPages();
@@ -848,7 +868,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           <button
             type="button"
             onClick={() => setStockSection('SEGREGADOS')}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
               stockSection === 'SEGREGADOS'
                 ? 'bg-amber-600 text-white'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-amber-50 dark:hover:bg-amber-950/30 hover:text-amber-800 dark:hover:text-amber-200'
@@ -868,12 +888,38 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setStockSection('RETORNOS_NF')}
+            className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              stockSection === 'RETORNOS_NF'
+                ? 'bg-emerald-600 text-white'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 hover:text-emerald-800 dark:hover:text-emerald-200'
+            }`}
+          >
+            <Truck className="w-3.5 h-3.5" />
+            <span>Retornos de NF · Gerencial</span>
+            {retornosCount !== null && (
+              <span
+                className={`font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded ${
+                  stockSection === 'RETORNOS_NF'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-emerald-100/80 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300'
+                }`}
+              >
+                {retornosCount}
+              </span>
+            )}
+          </button>
         </div>
 
         <div className="text-[11px] text-slate-500 dark:text-slate-400 px-1">
           {stockSection === 'SEGREGADOS'
             ? 'Área de apuração isolada · não soma nas contagens nem inventários do estoque padrão'
-            : 'Equipamentos segregados ficam separados e não alteram as contagens abaixo'}
+            : stockSection === 'RETORNOS_NF'
+              ? 'Gestão de NFs de retorno, coletas da Metalfrio, romaneios para assinatura do motorista e relatórios'
+              : 'Equipamentos segregados ficam separados e não alteram as contagens abaixo'}
         </div>
       </div>
 
@@ -884,6 +930,18 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           syncTrigger={syncTrigger}
           onCountChange={setSegregatedCount}
           onPromotedToStock={() => {
+            loadEquipments();
+          }}
+        />
+      ) : stockSection === 'RETORNOS_NF' ? (
+        <ReturnNfManagerView
+          user={user}
+          catalogs={catalogs}
+          company={company}
+          syncTrigger={syncTrigger}
+          onOpenEquipment={onOpenEquipment}
+          onCountChange={setRetornosCount}
+          onDataChanged={() => {
             loadEquipments();
           }}
         />

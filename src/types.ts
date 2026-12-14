@@ -85,6 +85,9 @@ export interface Equipment {
   nf_retorno_collected_date?: string | null;
   nf_retorno_collected_by?: string | null;
   nf_retorno_collected_notes?: string | null;
+  nf_retorno_driver_cpf?: string | null;
+  nf_retorno_truck_plate?: string | null;
+  nf_retorno_collection_id?: number | null;
   nf_retorno_notes?: string | null;
   nf_retorno_access_key?: string | null;
   nf_retorno_has_pdf?: number;
@@ -186,6 +189,9 @@ export interface FiscalRecord {
   collected_date?: string;
   collected_by?: string;
   collected_notes?: string;
+  collected_driver_cpf?: string;
+  collected_truck_plate?: string;
+  collection_id?: number | null;
   status:
     | 'Pendente'
     | 'Emitida'
@@ -200,6 +206,55 @@ export interface FiscalRecord {
   updated_by: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface ReturnCollectionItem {
+  id: number;
+  collection_id: number;
+  equipment_rg: string;
+  etiqueta: string;
+  modelo: string;
+  logomarca: string;
+  cdd: string;
+  status_snapshot: string;
+  nf_retorno_num: string;
+  nf_retorno_access_key: string;
+  nf_retorno_sent_date: string;
+  item_notes: string;
+  created_at: string;
+}
+
+export interface ReturnCollectionManifest {
+  id: number;
+  manifest_code: string;
+  collection_date: string;
+  driver_name: string;
+  driver_cpf: string;
+  driver_rg_doc: string;
+  driver_phone: string;
+  truck_plate: string;
+  trailer_plate: string;
+  carrier_name: string;
+  checker_name: string;
+  departure_time: string;
+  notes: string;
+  created_by: string;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+  item_count: number;
+  items: ReturnCollectionItem[];
+}
+
+export interface ReturnCollectionDriverPreset {
+  driver_name: string;
+  driver_cpf: string;
+  driver_rg_doc: string;
+  driver_phone: string;
+  truck_plate: string;
+  trailer_plate: string;
+  carrier_name: string;
+  uses: number;
 }
 
 export type CatalogType =

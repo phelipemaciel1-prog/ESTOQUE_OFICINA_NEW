@@ -690,6 +690,50 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     );
 
     CREATE INDEX IF NOT EXISTS idx_admin_diarias_notes_pin ON admin_diarias_notes(is_pinned DESC, updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS nf_return_collections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      manifest_code TEXT NOT NULL UNIQUE,
+      collection_date TEXT NOT NULL,
+      driver_name TEXT NOT NULL,
+      driver_cpf TEXT NOT NULL DEFAULT '',
+      driver_rg_doc TEXT NOT NULL DEFAULT '',
+      driver_phone TEXT NOT NULL DEFAULT '',
+      truck_plate TEXT NOT NULL DEFAULT '',
+      trailer_plate TEXT NOT NULL DEFAULT '',
+      carrier_name TEXT NOT NULL DEFAULT '',
+      checker_name TEXT NOT NULL DEFAULT '',
+      departure_time TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT '',
+      updated_by TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_nf_ret_col_date ON nf_return_collections(collection_date DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_nf_ret_col_driver ON nf_return_collections(driver_name);
+    CREATE INDEX IF NOT EXISTS idx_nf_ret_col_plate ON nf_return_collections(truck_plate);
+
+    CREATE TABLE IF NOT EXISTS nf_return_collection_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      collection_id INTEGER NOT NULL,
+      equipment_rg TEXT NOT NULL,
+      etiqueta TEXT NOT NULL DEFAULT '',
+      modelo TEXT NOT NULL DEFAULT '',
+      logomarca TEXT NOT NULL DEFAULT '',
+      cdd TEXT NOT NULL DEFAULT '',
+      status_snapshot TEXT NOT NULL DEFAULT '',
+      nf_retorno_num TEXT NOT NULL DEFAULT '',
+      nf_retorno_access_key TEXT NOT NULL DEFAULT '',
+      nf_retorno_sent_date TEXT NOT NULL DEFAULT '',
+      item_notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (collection_id) REFERENCES nf_return_collections(id) ON DELETE CASCADE
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_nf_ret_col_items_uniq ON nf_return_collection_items(collection_id, equipment_rg);
+    CREATE INDEX IF NOT EXISTS idx_nf_ret_col_items_rg ON nf_return_collection_items(equipment_rg);
   `);
 
   // Additive migrations on equipments
@@ -741,6 +785,15 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
   }
   if (!fiscalColNames.has('collected_notes')) {
     db.exec(`ALTER TABLE fiscal_records ADD COLUMN collected_notes TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!fiscalColNames.has('collected_driver_cpf')) {
+    db.exec(`ALTER TABLE fiscal_records ADD COLUMN collected_driver_cpf TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!fiscalColNames.has('collected_truck_plate')) {
+    db.exec(`ALTER TABLE fiscal_records ADD COLUMN collected_truck_plate TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!fiscalColNames.has('collection_id')) {
+    db.exec(`ALTER TABLE fiscal_records ADD COLUMN collection_id INTEGER`);
   }
 
   // Additive migrations on mural_posts (direct user messaging support)

@@ -107,3 +107,10 @@ export function formatIsoDateBr(raw?: string | null): string {
   if (m) return `${m[3]}/${m[2]}/${m[1]}`;
   return val;
 }
+
+export function getNfRetornoStageLabel(stage: NfRetornoStage): string {
+  if (stage === 'RECOLHIDO') return 'Recolhido';
+  if (stage === 'ENVIADA_MTF') return 'NF Enviada · P/ Coleta';
+  return 'Aguardando NF';
+}
+

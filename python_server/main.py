@@ -540,6 +540,9 @@ def list_equipments(
           (SELECT collected_date FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_date,
           (SELECT collected_by FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_by,
           (SELECT collected_notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_notes,
+          (SELECT collected_driver_cpf FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_driver_cpf,
+          (SELECT collected_truck_plate FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_truck_plate,
+          (SELECT collection_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collection_id,
           (SELECT notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_notes,
           (SELECT access_key FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_access_key,
           (SELECT CASE WHEN pdf_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_has_pdf,
@@ -2177,6 +2180,905 @@ async def download_fiscal_batch(
             "Access-Control-Expose-Headers": "Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count",
         },
     )
+
+
+@app.post("/api/fiscal/extract-xml-package")
+async def extract_xml_package(
+    files: List[UploadFile] = File(...),
+    user: Dict[str, Any] = Depends(require_perm("manage_fiscal")),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="Envie ao menos um arquivo .zip ou .xml.")
+
+    MAX_ENTRIES = 200
+    MAX_TOTAL_UNCOMPRESSED = 50 * 1024 * 1024
+    MAX_XML_BYTES = 5 * 1024 * 1024
+    MAX_PDF_BYTES = 15 * 1024 * 1024
+
+    total_uncompressed = 0
+    total_entries = 0
+    xml_entries: List[Dict[str, Any]] = []
+    pdf_entries: List[Dict[str, Any]] = []
+
+    def decode_xml_bytes(raw: bytes) -> str:
+        text = raw.decode("utf-8", errors="replace")
+        if re.search(r'encoding=["\']iso-8859-1["\']', text[:220], re.I) or "\ufffd" in text:
+            text = raw.decode("latin-1", errors="replace")
+        return text
+
+    def sanitize_entry_name(raw_name: str) -> str:
+        norm = str(raw_name or "").replace("\\", "/")
+        if ".." in norm or "__MACOSX/" in norm:
+            return ""
+        base = os.path.basename(norm).strip()
+        if not base or base.startswith("._"):
+            return ""
+        return base
+
+    def extract_quick_hints(xml_text: str, fname: str):
+        ch_prot = re.search(r"<chNFe>\s*(\d{44})\s*</chNFe>", xml_text, re.I)
+        id_attr = re.search(r'<infNFe[^>]*\bId=["\']NFe(\d{44})["\']', xml_text, re.I)
+        fn_key = re.search(r"(\d{44})", fname)
+        access_key = (ch_prot.group(1) if ch_prot else "") or (id_attr.group(1) if id_attr else "") or (fn_key.group(1) if fn_key else "")
+        nnf_m = re.search(r"<nNF>\s*(\d+)\s*</nNF>", xml_text, re.I)
+        if nnf_m:
+            nf_num = nnf_m.group(1).lstrip("0") or "0"
+        elif len(access_key) == 44:
+            nf_num = access_key[25:34].lstrip("0") or "0"
+        else:
+            nf_num = ""
+        return access_key, nf_num
+
+    def register_buffer(raw_name: str, data: bytes):
+        nonlocal total_uncompressed, total_entries
+        base = sanitize_entry_name(raw_name)
+        if not base:
+            return
+        ext = Path(base).suffix.lower()
+        if ext not in (".xml", ".pdf"):
+            return
+        total_entries += 1
+        if total_entries > MAX_ENTRIES:
+            raise HTTPException(status_code=400, detail=f"Limite máximo de {MAX_ENTRIES} arquivos XML/PDF por pacote excedido.")
+        total_uncompressed += len(data)
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED:
+            raise HTTPException(status_code=400, detail="O tamanho total descompactado excede o limite de 50 MB.")
+        stem = base[: -len(ext)].lower()
+        if ext == ".xml":
+            if len(data) > MAX_XML_BYTES:
+                raise HTTPException(status_code=400, detail=f'O XML "{base}" excede o limite de 5 MB.')
+            xml_text = decode_xml_bytes(data)
+            acc_hint, nf_hint = extract_quick_hints(xml_text, base)
+            xml_entries.append({
+                "id": f"xml_{len(xml_entries) + 1}_{int(time.time() * 1000)}",
+                "fileName": base,
+                "xmlText": xml_text,
+                "accessKeyHint": acc_hint,
+                "nfNumberHint": nf_hint,
+                "stem": stem,
+                "matchedPdfName": None,
+                "matchedPdfBase64": None,
+                "autoMatchedRgs": [],
+            })
+        elif ext == ".pdf":
+            if len(data) > MAX_PDF_BYTES:
+                raise HTTPException(status_code=400, detail=f'O PDF "{base}" excede o limite de 15 MB.')
+            fn_key = re.search(r"(\d{44})", base)
+            pdf_entries.append({
+                "fileName": base,
+                "stem": stem,
+                "base64": base64.b64encode(data).decode("ascii"),
+                "accessKeyHint": fn_key.group(1) if fn_key else "",
+                "used": False,
+            })
+
+    for up in files:
+        orig_name = up.filename or ""
+        ext = Path(orig_name).suffix.lower()
+        raw_bytes = await up.read()
+        if ext == ".zip":
+            try:
+                with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        if ".." in info.filename or "__MACOSX/" in info.filename:
+                            continue
+                        e_ext = Path(info.filename).suffix.lower()
+                        if e_ext not in (".xml", ".pdf"):
+                            continue
+                        register_buffer(info.filename, zf.read(info))
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Não foi possível ler o arquivo ZIP: {exc}")
+        elif ext in (".xml", ".pdf"):
+            register_buffer(orig_name, raw_bytes)
+        else:
+            raise HTTPException(status_code=400, detail=f'Arquivo "{orig_name}" não suportado. Envie .zip, .xml ou .pdf.')
+
+    if not xml_entries:
+        raise HTTPException(status_code=400, detail="Nenhum arquivo .xml válido foi encontrado nos arquivos enviados.")
+
+    for xml in xml_entries:
+        matched = None
+        if xml["accessKeyHint"]:
+            matched = next((p for p in pdf_entries if not p["used"] and p["accessKeyHint"] == xml["accessKeyHint"]), None)
+        if not matched:
+            matched = next((p for p in pdf_entries if not p["used"] and p["stem"] == xml["stem"]), None)
+        if not matched and xml["nfNumberHint"] and len(xml["nfNumberHint"]) >= 3:
+            nf_pat = re.compile(rf"(^|[^0-9])0*{re.escape(xml['nfNumberHint'])}([^0-9]|$)")
+            cands = [p for p in pdf_entries if not p["used"] and nf_pat.search(p["fileName"])]
+            if len(cands) == 1:
+                matched = cands[0]
+        if matched:
+            matched["used"] = True
+            xml["matchedPdfName"] = matched["fileName"]
+            xml["matchedPdfBase64"] = matched["base64"]
+
+    conn = get_connection()
+    eq_rows = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT
+              e.rg, e.cdd, e.logomarca, e.modelo, e.etiqueta, e.status, e.condicao, e.is_active, e.tag_type, e.legenda,
+              (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_status,
+              (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_num
+            FROM equipments e
+            WHERE e.is_active = 1
+               OR EXISTS (SELECT 1 FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO')
+            ORDER BY e.is_active DESC, e.updated_at DESC
+            """
+        ).fetchall()
+    ]
+    conn.close()
+
+    token_to_rg: Dict[str, str] = {}
+    for eq in eq_rows:
+        rg_clean = str(eq.get("rg") or "").strip()
+        rg_norm = rg_clean.upper()
+        if len(rg_norm) >= 5:
+            token_to_rg[rg_norm] = rg_clean
+            rg_digits = re.sub(r"\D", "", rg_norm)
+            if len(rg_digits) >= 6 and rg_digits not in token_to_rg:
+                token_to_rg[rg_digits] = rg_clean
+        etq = str(eq.get("etiqueta") or "").strip().upper()
+        if len(etq) >= 5 and etq not in token_to_rg:
+            token_to_rg[etq] = rg_clean
+
+    tag_patterns = [
+        re.compile(r"<infCpl>([\s\S]*?)</infCpl>", re.I),
+        re.compile(r"<xProd>([\s\S]*?)</xProd>", re.I),
+        re.compile(r"<infAdProd>([\s\S]*?)</infAdProd>", re.I),
+        re.compile(r"<cProd>([\s\S]*?)</cProd>", re.I),
+    ]
+
+    for xml in xml_entries:
+        parts = [xml["fileName"]]
+        for pat in tag_patterns:
+            parts.extend(pat.findall(xml["xmlText"]))
+        haystack = " ".join(parts).upper()
+        found: List[str] = []
+        seen_found: Set[str] = set()
+        for tok in re.findall(r"[A-Z0-9]{5,24}", haystack):
+            if len(tok) == 44:
+                continue
+            hit = token_to_rg.get(tok)
+            if not hit and tok.startswith("RG") and len(tok) >= 7:
+                hit = token_to_rg.get(tok[2:])
+            if hit and hit not in seen_found:
+                seen_found.add(hit)
+                found.append(hit)
+        xml["autoMatchedRgs"] = found
+
+    return {
+        "xmlFiles": [
+            {
+                "id": x["id"],
+                "fileName": x["fileName"],
+                "xmlText": x["xmlText"],
+                "matchedPdfName": x["matchedPdfName"],
+                "matchedPdfBase64": x["matchedPdfBase64"],
+                "autoMatchedRgs": x["autoMatchedRgs"],
+            }
+            for x in xml_entries
+        ],
+        "unmatchedPdfCount": sum(1 for p in pdf_entries if not p["used"]),
+        "stockEquipments": eq_rows,
+    }
+
+
+@app.post("/api/fiscal/commit-xml-batch", status_code=201)
+async def commit_xml_batch(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_perm("manage_fiscal")),
+):
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise HTTPException(status_code=400, detail="Nenhum XML vinculado foi enviado.")
+    if len(raw_items) > 150:
+        raise HTTPException(status_code=400, detail="Limite máximo de 150 XMLs por envio em lote.")
+
+    ALLOWED_STATUSES = {"Enviada MTF", "Documento anexado", "Emitida", "Conferida", "Recolhido", "Pendente"}
+    paths = ensure_tec_directories()
+    docs_base = Path(paths["documentos"]).resolve()
+    now = datetime.now(timezone.utc).isoformat()
+    today_iso = now[:10]
+    stamp = int(time.time() * 1000)
+
+    conn = get_connection()
+    linked_count = 0
+    xml_processed = 0
+    missing_rgs: List[str] = []
+    missing_set: Set[str] = set()
+
+    try:
+        for idx, item in enumerate(raw_items):
+            raw_rgs = item.get("rgs") if isinstance(item, dict) else []
+            rgs: List[str] = []
+            seen_r: Set[str] = set()
+            if isinstance(raw_rgs, list):
+                for r in raw_rgs:
+                    val = str(r or "").strip()
+                    if val and val not in seen_r:
+                        seen_r.add(val)
+                        rgs.append(val)
+            if not rgs:
+                continue
+
+            xml_text = str(item.get("xml_text") or "")
+            if not xml_text.strip():
+                continue
+            xml_bytes = xml_text.encode("utf-8")
+            if len(xml_bytes) > 5 * 1024 * 1024:
+                raise HTTPException(status_code=400, detail=f"XML #{idx + 1} excede o limite de 5 MB.")
+
+            raw_xml_name = os.path.basename(str(item.get("xml_filename") or f"NF_{idx + 1}.xml").replace("\\", "/"))
+            safe_xml_orig = raw_xml_name if raw_xml_name.lower().endswith(".xml") else f"{raw_xml_name}.xml"
+
+            pdf_bytes: Optional[bytes] = None
+            safe_pdf_orig = ""
+            raw_pdf_b64 = item.get("pdf_base64")
+            if isinstance(raw_pdf_b64, str) and raw_pdf_b64.strip():
+                pdf_bytes = base64.b64decode(raw_pdf_b64)
+                if len(pdf_bytes) > 15 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail=f"PDF do XML #{idx + 1} excede o limite de 15 MB.")
+                raw_pdf_name = os.path.basename(str(item.get("pdf_filename") or f"DANFE_{idx + 1}.pdf").replace("\\", "/"))
+                safe_pdf_orig = raw_pdf_name if raw_pdf_name.lower().endswith(".pdf") else f"{raw_pdf_name}.pdf"
+
+            nf_number = str(item.get("nf_number") or "").strip()
+            access_key = re.sub(r"\D", "", str(item.get("access_key") or ""))[:44]
+            issue_date = str(item.get("issue_date") or "").strip()
+            sent_date = str(item.get("sent_date") or "").strip() or today_iso
+            raw_status = str(item.get("status") or "Enviada MTF").strip()
+            final_status = raw_status if raw_status in ALLOWED_STATUSES else "Enviada MTF"
+            notes = str(item.get("notes") or "").strip()
+
+            item_linked_any = False
+
+            for rg in rgs:
+                exists = conn.execute("SELECT rg FROM equipments WHERE rg = ?", (rg,)).fetchone()
+                if not exists:
+                    if rg not in missing_set:
+                        missing_set.add(rg)
+                        missing_rgs.append(rg)
+                    continue
+
+                safe_rg = re.sub(r"[^a-zA-Z0-9_-]", "_", rg)
+                rg_folder = (docs_base / safe_rg).resolve()
+                if not str(rg_folder).startswith(str(docs_base) + os.sep):
+                    raise HTTPException(status_code=400, detail="Caminho de pasta inválido para o RG informado.")
+                rg_folder.mkdir(parents=True, exist_ok=True)
+
+                xml_stored = f"{stamp}_{idx}_{re.sub(r'[^a-zA-Z0-9._-]', '_', safe_xml_orig)}"
+                xml_target = (rg_folder / xml_stored).resolve()
+                if not str(xml_target).startswith(str(rg_folder) + os.sep):
+                    raise HTTPException(status_code=400, detail="Nome de arquivo XML inválido.")
+                xml_target.write_bytes(xml_bytes)
+                xml_rel = f"documentos/{safe_rg}/{xml_stored}"
+                cur = conn.execute(
+                    "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, 'NF_RETORNO_XML', ?, ?, ?, 'application/xml', ?, ?, ?)",
+                    (rg, safe_xml_orig, xml_stored, xml_rel, len(xml_bytes), user["full_name"], now),
+                )
+                xml_id = cur.lastrowid
+
+                pdf_id = None
+                if pdf_bytes:
+                    pdf_stored = f"{stamp}_{idx}_{re.sub(r'[^a-zA-Z0-9._-]', '_', safe_pdf_orig)}"
+                    pdf_target = (rg_folder / pdf_stored).resolve()
+                    if not str(pdf_target).startswith(str(rg_folder) + os.sep):
+                        raise HTTPException(status_code=400, detail="Nome de arquivo PDF inválido.")
+                    pdf_target.write_bytes(pdf_bytes)
+                    pdf_rel = f"documentos/{safe_rg}/{pdf_stored}"
+                    pcur = conn.execute(
+                        "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, 'NF_RETORNO_PDF', ?, ?, ?, 'application/pdf', ?, ?, ?)",
+                        (rg, safe_pdf_orig, pdf_stored, pdf_rel, len(pdf_bytes), user["full_name"], now),
+                    )
+                    pdf_id = pcur.lastrowid
+
+                existing = conn.execute(
+                    "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, notes, pdf_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
+                    (rg,),
+                ).fetchone()
+
+                final_issue = issue_date or (str(existing["issue_date"] or "").strip() if existing else "") or sent_date
+                final_sent = "" if final_status == "Pendente" else sent_date
+                final_collected = (
+                    (str(existing["collected_date"] or "").strip() if existing else "") or sent_date
+                    if final_status == "Recolhido"
+                    else ""
+                )
+                final_pdf_id = pdf_id if pdf_id is not None else (existing["pdf_attachment_id"] if existing else None)
+
+                if existing:
+                    conn.execute(
+                        "UPDATE fiscal_records SET nf_number = ?, access_key = ?, issue_date = ?, sent_date = ?, collected_date = ?, status = ?, notes = ?, pdf_attachment_id = ?, xml_attachment_id = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                        (
+                            nf_number or str(existing["nf_number"] or ""),
+                            access_key or str(existing["access_key"] or ""),
+                            final_issue,
+                            final_sent,
+                            final_collected,
+                            final_status,
+                            notes or str(existing["notes"] or ""),
+                            final_pdf_id,
+                            xml_id,
+                            user["full_name"],
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            rg,
+                            nf_number,
+                            access_key,
+                            final_issue,
+                            final_sent,
+                            final_collected,
+                            final_status,
+                            notes,
+                            final_pdf_id,
+                            xml_id,
+                            user["full_name"],
+                            now,
+                            now,
+                        ),
+                    )
+
+                conn.execute(
+                    "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_XML_LOTE', ?, ?, ?, ?, ?)",
+                    (
+                        rg,
+                        f"NF Retorno #{nf_number or 'S/N'} ({final_status}) vinculada via importação XML em lote{f' · Envio MTF: {final_sent}' if final_sent else ''}",
+                        json.dumps({"nf_type": "RETORNO", "nf_number": nf_number, "access_key": access_key, "sent_date": final_sent, "status": final_status, "xml_filename": safe_xml_orig, "has_pdf": bool(pdf_id)}),
+                        user["id"],
+                        user["full_name"],
+                        now,
+                    ),
+                )
+
+                linked_count += 1
+                item_linked_any = True
+
+            if item_linked_any:
+                xml_processed += 1
+
+        if linked_count == 0:
+            conn.rollback()
+            conn.close()
+            if missing_rgs:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Nenhum equipamento encontrado no estoque para os RGs informados: {', '.join(missing_rgs[:10])}.",
+                )
+            raise HTTPException(status_code=400, detail="Nenhum XML com RG vinculado foi processado.")
+
+        record_audit_log(
+            conn,
+            "ESTOQUE",
+            "NF_XML_LOTE",
+            f"Importação XML em lote: {xml_processed} nota(s) vinculada(s) em {linked_count} equipamento(s)",
+            user["full_name"],
+            user_id=user["id"],
+        )
+        conn.commit()
+    except HTTPException:
+        conn.rollback()
+        conn.close()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        raise HTTPException(status_code=400, detail=f"Erro ao gravar vínculos dos XMLs: {exc}")
+    conn.close()
+
+    await ws_manager.broadcast("fiscal", "xml_batch_commit", str(xml_processed), user["full_name"])
+    await ws_manager.broadcast("equipments", "xml_batch_commit", str(linked_count), user["full_name"])
+    return {"ok": True, "xmlCount": xml_processed, "linkedCount": linked_count, "missingRgs": missing_rgs}
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _norm_plate(raw: Any) -> str:
+    clean = re.sub(r"[^A-Z0-9]", "", str(raw or "").upper())[:7]
+    if len(clean) == 7 and re.match(r"^[A-Z]{3}\d{4}$", clean):
+        return f"{clean[:3]}-{clean[3:]}"
+    return clean
+
+
+def _norm_cpf(raw: Any) -> str:
+    digits = re.sub(r"\D", "", str(raw or ""))[:11]
+    if len(digits) == 11:
+        return f"{digits[:3]}.{digits[3:6]}.{digits[6:9]}-{digits[9:]}"
+    return str(raw or "").strip()[:20]
+
+
+def _gen_manifest_code(conn, collection_date: str) -> str:
+    prefix = f"COL-{collection_date.replace('-', '')}-"
+    rows = conn.execute(
+        "SELECT manifest_code FROM nf_return_collections WHERE manifest_code LIKE ? ORDER BY id DESC",
+        (f"{prefix}%",),
+    ).fetchall()
+    max_seq = 0
+    for r in rows:
+        try:
+            n = int(str(r["manifest_code"])[len(prefix):])
+            if n > max_seq:
+                max_seq = n
+        except Exception:
+            pass
+    return f"{prefix}{max_seq + 1:03d}"
+
+
+def _hydrate_return_collections(conn, manifests: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not manifests:
+        return []
+    ids = [int(m["id"]) for m in manifests]
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"SELECT * FROM nf_return_collection_items WHERE collection_id IN ({placeholders}) ORDER BY id ASC",
+        ids,
+    ).fetchall()
+    by_col: Dict[int, List[Dict[str, Any]]] = {}
+    for r in rows:
+        d = dict(r)
+        by_col.setdefault(int(d["collection_id"]), []).append(d)
+    out = []
+    for m in manifests:
+        items = by_col.get(int(m["id"]), [])
+        out.append({**m, "item_count": len(items), "items": items})
+    return out
+
+
+@app.get("/api/fiscal/return-collections")
+def list_return_collections(
+    date: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    q: str = "",
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    perms = set(user.get("permissions") or [])
+    if not (perms & {"view_stock", "manage_fiscal", "manage_scrap", "export_reports"}):
+        raise HTTPException(status_code=403, detail="Permissão insuficiente.")
+    conn = get_connection()
+    where = ["1=1"]
+    params: List[Any] = []
+    d_exact = date.strip()
+    d_from = date_from.strip()
+    d_to = date_to.strip()
+    if d_exact and _ISO_DATE_RE.match(d_exact):
+        where.append("c.collection_date = ?")
+        params.append(d_exact)
+    else:
+        if d_from and _ISO_DATE_RE.match(d_from):
+            where.append("c.collection_date >= ?")
+            params.append(d_from)
+        if d_to and _ISO_DATE_RE.match(d_to):
+            where.append("c.collection_date <= ?")
+            params.append(d_to)
+
+    q_clean = q.strip().lower()
+    if q_clean:
+        like = f"%{q_clean}%"
+        where.append(
+            """(
+              LOWER(c.manifest_code) LIKE ? OR LOWER(c.driver_name) LIKE ? OR
+              LOWER(c.driver_cpf) LIKE ? OR LOWER(c.truck_plate) LIKE ? OR
+              LOWER(c.trailer_plate) LIKE ? OR LOWER(c.carrier_name) LIKE ? OR
+              LOWER(c.checker_name) LIKE ? OR LOWER(c.notes) LIKE ? OR
+              EXISTS (
+                SELECT 1 FROM nf_return_collection_items i
+                WHERE i.collection_id = c.id AND (
+                  LOWER(i.equipment_rg) LIKE ? OR LOWER(i.etiqueta) LIKE ? OR
+                  LOWER(i.modelo) LIKE ? OR LOWER(i.logomarca) LIKE ? OR LOWER(i.nf_retorno_num) LIKE ?
+                )
+              )
+            )"""
+        )
+        params.extend([like] * 13)
+
+    manifests = [
+        dict(r)
+        for r in conn.execute(
+            f"SELECT c.* FROM nf_return_collections c WHERE {' AND '.join(where)} ORDER BY c.collection_date DESC, c.id DESC LIMIT 500",
+            params,
+        ).fetchall()
+    ]
+    recent_drivers = [
+        dict(r)
+        for r in conn.execute(
+            """SELECT
+                 driver_name,
+                 MAX(driver_cpf) as driver_cpf,
+                 MAX(driver_rg_doc) as driver_rg_doc,
+                 MAX(driver_phone) as driver_phone,
+                 MAX(truck_plate) as truck_plate,
+                 MAX(trailer_plate) as trailer_plate,
+                 MAX(carrier_name) as carrier_name,
+                 COUNT(*) as uses
+               FROM nf_return_collections
+               WHERE TRIM(driver_name) != ''
+               GROUP BY LOWER(TRIM(driver_name))
+               ORDER BY MAX(id) DESC
+               LIMIT 30"""
+        ).fetchall()
+    ]
+    hydrated = _hydrate_return_collections(conn, manifests)
+    conn.close()
+    return {"items": hydrated, "recentDrivers": recent_drivers}
+
+
+@app.post("/api/fiscal/return-collections", status_code=201)
+async def create_return_collection(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    perms = set(user.get("permissions") or [])
+    if not (perms & {"manage_fiscal", "manage_scrap"}):
+        raise HTTPException(status_code=403, detail="Permissão insuficiente para registrar romaneios.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    today_iso = now[:10]
+    collection_date = str(payload.get("collection_date") or today_iso).strip()[:10]
+    if not _ISO_DATE_RE.match(collection_date):
+        raise HTTPException(status_code=400, detail="Data de recolhimento inválida (use AAAA-MM-DD).")
+
+    driver_name = str(payload.get("driver_name") or "").strip()[:140]
+    if not driver_name:
+        raise HTTPException(status_code=400, detail="Informe o nome do motorista responsável pela coleta.")
+
+    raw_items = payload.get("items") if isinstance(payload.get("items"), list) else []
+    if not raw_items or len(raw_items) > 500:
+        raise HTTPException(status_code=400, detail="Informe entre 1 e 500 equipamentos no romaneio.")
+
+    driver_cpf = _norm_cpf(payload.get("driver_cpf"))
+    driver_rg_doc = str(payload.get("driver_rg_doc") or "").strip()[:40]
+    driver_phone = str(payload.get("driver_phone") or "").strip()[:40]
+    truck_plate = _norm_plate(payload.get("truck_plate"))
+    trailer_plate = _norm_plate(payload.get("trailer_plate"))
+    carrier_name = str(payload.get("carrier_name") or "").strip()[:120]
+    checker_name = str(payload.get("checker_name") or user["full_name"] or "").strip()[:120]
+    departure_time = str(payload.get("departure_time") or "").strip()[:16]
+    notes = str(payload.get("notes") or "").strip()[:1200]
+    mark_collected = payload.get("mark_equipments_collected") is not False
+    plates_combined = " / ".join([p for p in [truck_plate, trailer_plate] if p])
+    actor = user["full_name"]
+
+    dedup: Dict[str, Dict[str, Any]] = {}
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        rg_u = str(it.get("equipment_rg") or "").strip().upper()[:60]
+        if rg_u and rg_u not in dedup:
+            dedup[rg_u] = it
+    if not dedup:
+        raise HTTPException(status_code=400, detail="Nenhum RG válido informado.")
+
+    conn = get_connection()
+    try:
+        manifest_code = _gen_manifest_code(conn, collection_date)
+        cur = conn.execute(
+            """INSERT INTO nf_return_collections (
+                 manifest_code, collection_date, driver_name, driver_cpf, driver_rg_doc, driver_phone,
+                 truck_plate, trailer_plate, carrier_name, checker_name, departure_time, notes,
+                 created_by, updated_by, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                manifest_code, collection_date, driver_name, driver_cpf, driver_rg_doc, driver_phone,
+                truck_plate, trailer_plate, carrier_name, checker_name, departure_time, notes,
+                actor, actor, now, now,
+            ),
+        )
+        created_id = int(cur.lastrowid)
+
+        for rg_u, raw in dedup.items():
+            eq = conn.execute(
+                "SELECT rg, etiqueta, modelo, logomarca, cdd, status FROM equipments WHERE UPPER(rg) = ?",
+                (rg_u,),
+            ).fetchone()
+            canonical_rg = eq["rg"] if eq else rg_u
+            latest_f = (
+                conn.execute(
+                    "SELECT id, nf_number, access_key, issue_date, sent_date FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
+                    (canonical_rg,),
+                ).fetchone()
+                if eq
+                else None
+            )
+            nf_num = str(raw.get("nf_retorno_num") or (latest_f["nf_number"] if latest_f else "") or "").strip()[:60]
+            access_key = re.sub(r"\D", "", str(raw.get("nf_retorno_access_key") or (latest_f["access_key"] if latest_f else "") or ""))[:44]
+            sent_date = str((latest_f["sent_date"] or latest_f["issue_date"]) if latest_f else "").strip()[:10]
+            etiqueta = str(raw.get("etiqueta") or (eq["etiqueta"] if eq else "") or "").strip()[:60]
+            modelo = str(raw.get("modelo") or (eq["modelo"] if eq else "") or "").strip()[:120]
+            logomarca = str(raw.get("logomarca") or (eq["logomarca"] if eq else "") or "").strip()[:100]
+            cdd = str(raw.get("cdd") or (eq["cdd"] if eq else "") or "").strip()[:80]
+            status_snap = str(eq["status"] if eq else "").strip()[:60]
+            item_notes = str(raw.get("item_notes") or "").strip()[:300]
+
+            conn.execute(
+                """INSERT INTO nf_return_collection_items (
+                     collection_id, equipment_rg, etiqueta, modelo, logomarca, cdd, status_snapshot,
+                     nf_retorno_num, nf_retorno_access_key, nf_retorno_sent_date, item_notes, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    created_id, canonical_rg, etiqueta, modelo, logomarca, cdd, status_snap,
+                    nf_num, access_key, sent_date, item_notes, now,
+                ),
+            )
+
+            if mark_collected and eq:
+                col_note = " · ".join(
+                    [p for p in [f"Romaneio {manifest_code}", f"CPF {driver_cpf}" if driver_cpf else "", f"Placa {plates_combined}" if plates_combined else "", notes or item_notes] if p]
+                )
+                if latest_f:
+                    conn.execute(
+                        """UPDATE fiscal_records
+                           SET status = 'Recolhido',
+                               nf_number = CASE WHEN ? != '' THEN ? ELSE nf_number END,
+                               access_key = CASE WHEN ? != '' THEN ? ELSE access_key END,
+                               collected_date = ?, collected_by = ?, collected_driver_cpf = ?,
+                               collected_truck_plate = ?, collection_id = ?, collected_notes = ?,
+                               updated_by = ?, updated_at = ?
+                           WHERE id = ?""",
+                        (
+                            nf_num, nf_num, access_key, access_key,
+                            collection_date, driver_name, driver_cpf,
+                            plates_combined, created_id, col_note,
+                            actor, now, latest_f["id"],
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO fiscal_records (
+                             equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date,
+                             collected_date, collected_by, collected_notes, collected_driver_cpf, collected_truck_plate, collection_id,
+                             status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
+                           ) VALUES (?, 'RETORNO', ?, ?, '', '', ?, ?, ?, ?, ?, ?, 'Recolhido', ?, NULL, NULL, ?, ?, ?)""",
+                        (
+                            canonical_rg, nf_num, access_key,
+                            collection_date, driver_name, col_note, driver_cpf, plates_combined, created_id,
+                            col_note, actor, now, now,
+                        ),
+                    )
+                conn.execute(
+                    """INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+                       VALUES (?, 'NF_RETORNO_COLETA', ?, ?, ?, ?, ?)""",
+                    (
+                        canonical_rg,
+                        f"Recolhido em {collection_date} ({manifest_code}) · Motorista: {driver_name}" + (f" · Placa: {plates_combined}" if plates_combined else ""),
+                        json.dumps({"manifest_code": manifest_code, "collection_id": created_id, "collection_date": collection_date, "driver_name": driver_name, "driver_cpf": driver_cpf, "truck_plate": truck_plate, "trailer_plate": trailer_plate, "nf_number": nf_num}, ensure_ascii=False),
+                        user["id"],
+                        actor,
+                        now,
+                    ),
+                )
+
+        conn.commit()
+        created_row = dict(conn.execute("SELECT * FROM nf_return_collections WHERE id = ?", (created_id,)).fetchone())
+        hydrated = _hydrate_return_collections(conn, [created_row])[0]
+    except HTTPException:
+        conn.rollback()
+        conn.close()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        raise HTTPException(status_code=400, detail=f"Erro ao salvar romaneio: {exc}")
+    conn.close()
+
+    await ws_manager.broadcast("fiscal", "return_collection_create", manifest_code, actor)
+    await ws_manager.broadcast("equipments", "return_collection_create", manifest_code, actor)
+    return hydrated
+
+
+@app.put("/api/fiscal/return-collections/{cid}")
+async def update_return_collection(
+    cid: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    perms = set(user.get("permissions") or [])
+    if not (perms & {"manage_fiscal", "manage_scrap"}):
+        raise HTTPException(status_code=403, detail="Permissão insuficiente.")
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM nf_return_collections WHERE id = ?", (cid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Romaneio não encontrado.")
+
+    collection_date = str(payload.get("collection_date", existing["collection_date"]) or "").strip()[:10]
+    if not _ISO_DATE_RE.match(collection_date):
+        conn.close()
+        raise HTTPException(status_code=400, detail="Data de recolhimento inválida.")
+    driver_name = str(payload.get("driver_name", existing["driver_name"]) or "").strip()[:140]
+    if not driver_name:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe o nome do motorista.")
+
+    driver_cpf = _norm_cpf(payload.get("driver_cpf", existing["driver_cpf"]))
+    driver_rg_doc = str(payload.get("driver_rg_doc", existing["driver_rg_doc"]) or "").strip()[:40]
+    driver_phone = str(payload.get("driver_phone", existing["driver_phone"]) or "").strip()[:40]
+    truck_plate = _norm_plate(payload.get("truck_plate", existing["truck_plate"]))
+    trailer_plate = _norm_plate(payload.get("trailer_plate", existing["trailer_plate"]))
+    carrier_name = str(payload.get("carrier_name", existing["carrier_name"]) or "").strip()[:120]
+    checker_name = str(payload.get("checker_name", existing["checker_name"]) or "").strip()[:120]
+    departure_time = str(payload.get("departure_time", existing["departure_time"]) or "").strip()[:16]
+    notes = str(payload.get("notes", existing["notes"]) or "").strip()[:1200]
+    plates_combined = " / ".join([p for p in [truck_plate, trailer_plate] if p])
+    mark_collected = payload.get("mark_equipments_collected") is not False
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    manifest_code = existing["manifest_code"]
+
+    try:
+        conn.execute(
+            """UPDATE nf_return_collections
+               SET collection_date = ?, driver_name = ?, driver_cpf = ?, driver_rg_doc = ?, driver_phone = ?,
+                   truck_plate = ?, trailer_plate = ?, carrier_name = ?, checker_name = ?, departure_time = ?,
+                   notes = ?, updated_by = ?, updated_at = ?
+               WHERE id = ?""",
+            (
+                collection_date, driver_name, driver_cpf, driver_rg_doc, driver_phone,
+                truck_plate, trailer_plate, carrier_name, checker_name, departure_time,
+                notes, actor, now, cid,
+            ),
+        )
+        if isinstance(payload.get("items"), list):
+            raw_items = payload["items"]
+            if not raw_items or len(raw_items) > 500:
+                raise HTTPException(status_code=400, detail="Informe entre 1 e 500 equipamentos.")
+            dedup: Dict[str, Dict[str, Any]] = {}
+            for it in raw_items:
+                if isinstance(it, dict):
+                    rg_u = str(it.get("equipment_rg") or "").strip().upper()[:60]
+                    if rg_u and rg_u not in dedup:
+                        dedup[rg_u] = it
+            conn.execute("DELETE FROM nf_return_collection_items WHERE collection_id = ?", (cid,))
+            conn.execute("UPDATE fiscal_records SET collection_id = NULL WHERE collection_id = ?", (cid,))
+            for rg_u, raw in dedup.items():
+                eq = conn.execute(
+                    "SELECT rg, etiqueta, modelo, logomarca, cdd, status FROM equipments WHERE UPPER(rg) = ?",
+                    (rg_u,),
+                ).fetchone()
+                canonical_rg = eq["rg"] if eq else rg_u
+                latest_f = (
+                    conn.execute(
+                        "SELECT id, nf_number, access_key, issue_date, sent_date FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
+                        (canonical_rg,),
+                    ).fetchone()
+                    if eq
+                    else None
+                )
+                nf_num = str(raw.get("nf_retorno_num") or (latest_f["nf_number"] if latest_f else "") or "").strip()[:60]
+                access_key = re.sub(r"\D", "", str(raw.get("nf_retorno_access_key") or (latest_f["access_key"] if latest_f else "") or ""))[:44]
+                sent_date = str((latest_f["sent_date"] or latest_f["issue_date"]) if latest_f else "").strip()[:10]
+                conn.execute(
+                    """INSERT INTO nf_return_collection_items (
+                         collection_id, equipment_rg, etiqueta, modelo, logomarca, cdd, status_snapshot,
+                         nf_retorno_num, nf_retorno_access_key, nf_retorno_sent_date, item_notes, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        cid, canonical_rg,
+                        str(raw.get("etiqueta") or (eq["etiqueta"] if eq else "") or "").strip()[:60],
+                        str(raw.get("modelo") or (eq["modelo"] if eq else "") or "").strip()[:120],
+                        str(raw.get("logomarca") or (eq["logomarca"] if eq else "") or "").strip()[:100],
+                        str(raw.get("cdd") or (eq["cdd"] if eq else "") or "").strip()[:80],
+                        str(eq["status"] if eq else "").strip()[:60],
+                        nf_num, access_key, sent_date,
+                        str(raw.get("item_notes") or "").strip()[:300],
+                        now,
+                    ),
+                )
+                if mark_collected and eq:
+                    col_note = " · ".join(
+                        [p for p in [f"Romaneio {manifest_code}", f"CPF {driver_cpf}" if driver_cpf else "", f"Placa {plates_combined}" if plates_combined else "", notes] if p]
+                    )
+                    if latest_f:
+                        conn.execute(
+                            """UPDATE fiscal_records
+                               SET status = 'Recolhido',
+                                   nf_number = CASE WHEN ? != '' THEN ? ELSE nf_number END,
+                                   access_key = CASE WHEN ? != '' THEN ? ELSE access_key END,
+                                   collected_date = ?, collected_by = ?, collected_driver_cpf = ?,
+                                   collected_truck_plate = ?, collection_id = ?, collected_notes = ?,
+                                   updated_by = ?, updated_at = ?
+                               WHERE id = ?""",
+                            (nf_num, nf_num, access_key, access_key, collection_date, driver_name, driver_cpf, plates_combined, cid, col_note, actor, now, latest_f["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            """INSERT INTO fiscal_records (
+                                 equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date,
+                                 collected_date, collected_by, collected_notes, collected_driver_cpf, collected_truck_plate, collection_id,
+                                 status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
+                               ) VALUES (?, 'RETORNO', ?, ?, '', '', ?, ?, ?, ?, ?, ?, 'Recolhido', ?, NULL, NULL, ?, ?, ?)""",
+                            (canonical_rg, nf_num, access_key, collection_date, driver_name, col_note, driver_cpf, plates_combined, cid, col_note, actor, now, now),
+                        )
+        elif mark_collected:
+            conn.execute(
+                """UPDATE fiscal_records
+                   SET collected_date = ?, collected_by = ?, collected_driver_cpf = ?, collected_truck_plate = ?, updated_by = ?, updated_at = ?
+                   WHERE collection_id = ?""",
+                (collection_date, driver_name, driver_cpf, plates_combined, actor, now, cid),
+            )
+        conn.commit()
+        updated_row = dict(conn.execute("SELECT * FROM nf_return_collections WHERE id = ?", (cid,)).fetchone())
+        hydrated = _hydrate_return_collections(conn, [updated_row])[0]
+    except HTTPException:
+        conn.rollback()
+        conn.close()
+        raise
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        raise HTTPException(status_code=400, detail=f"Erro ao atualizar romaneio: {exc}")
+    conn.close()
+
+    await ws_manager.broadcast("fiscal", "return_collection_update", manifest_code, actor)
+    await ws_manager.broadcast("equipments", "return_collection_update", manifest_code, actor)
+    return hydrated
+
+
+@app.delete("/api/fiscal/return-collections/{cid}")
+async def delete_return_collection(
+    cid: int,
+    revert_collected: str = "0",
+    user: Dict[str, Any] = Depends(get_current_user),
+):
+    perms = set(user.get("permissions") or [])
+    if not (perms & {"manage_fiscal", "manage_scrap"}):
+        raise HTTPException(status_code=403, detail="Permissão insuficiente.")
+    conn = get_connection()
+    existing = conn.execute("SELECT id, manifest_code FROM nf_return_collections WHERE id = ?", (cid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Romaneio não encontrado.")
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    if revert_collected == "1":
+        conn.execute(
+            """UPDATE fiscal_records
+               SET status = CASE WHEN TRIM(COALESCE(nf_number, '')) != '' THEN 'Enviada MTF' ELSE 'Pendente' END,
+                   collected_date = '', collected_by = '', collected_driver_cpf = '', collected_truck_plate = '',
+                   collection_id = NULL, updated_by = ?, updated_at = ?
+               WHERE collection_id = ?""",
+            (actor, now, cid),
+        )
+    else:
+        conn.execute("UPDATE fiscal_records SET collection_id = NULL WHERE collection_id = ?", (cid,))
+    conn.execute("DELETE FROM nf_return_collection_items WHERE collection_id = ?", (cid,))
+    conn.execute("DELETE FROM nf_return_collections WHERE id = ?", (cid,))
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("fiscal", "return_collection_delete", existing["manifest_code"], actor)
+    await ws_manager.broadcast("equipments", "return_collection_delete", existing["manifest_code"], actor)
+    return {"ok": True}
 
 
 @app.put("/api/fiscal/{fid}")

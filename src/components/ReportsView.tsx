@@ -1,18 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
 import {
+  AlertCircle,
+  Bookmark,
+  Check,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Copy,
   Download,
   Eye,
   FileSpreadsheet,
   FileText,
+  Layers,
+  RotateCcw,
+  Save,
   Table,
+  Trash2,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import { apiFetch } from '../lib/api';
 import {
   DEFAULT_VISIBLE_COLUMNS,
@@ -20,95 +25,123 @@ import {
   MASTER_COLUMNS,
   getEquipmentCellValue,
 } from '../lib/columns';
+import {
+  formatIsoDateBr,
+  getEquipmentNfRetornoStage,
+  getReturnCategoryLabel,
+  hasExplicitNfRetornoRecord,
+  isEligibleForNfRetorno,
+  type NfRetornoStage,
+} from '../lib/nfRetorno';
+import { exportNfRetornoWorkbook } from '../lib/nfRetornoExcel';
+import {
+  buildBreakdownFromRows,
+  buildWhatsappSummaryText,
+  exportStyledReportExcel,
+  exportStyledReportPdf,
+  isNoWrapColumn,
+  type BreakdownSection,
+  type ReportColumn,
+  type ReportExportPayload,
+  type ReportSummaryMetric,
+} from '../lib/reportExports';
 import { fetchServerSyncState } from '../oficina/utils/networkSync';
 import { isOrderCompleted, type ServiceOrder } from '../oficina/types';
-import type {
-  CatalogItem,
-  CompanySettings,
-  Equipment,
-  ExitRecord,
-  ImportDiff,
-  ImportVersion,
-  InventorySession,
-  StockColumnsAdminConfig,
+import {
+  EQUIPMENT_TAG_OPTIONS,
+  SEGREGATED_INVESTIGATION_STATUSES,
+  type AdminDiariasPayload,
+  type AuthUser,
+  type CatalogItem,
+  type CompanySettings,
+  type Equipment,
+  type ExitRecord,
+  type ImportDiff,
+  type ImportVersion,
+  type InventorySession,
+  type LogisticsRoute,
+  type SegregatedEquipment,
+  type StockColumnsAdminConfig,
 } from '../types';
 
 type ReportMode =
-  | 'COMPLETO'
+  | 'ESTOQUE'
   | 'SELECIONADOS'
-  | 'FILTRADO'
-  | 'POR_MARCA'
-  | 'POR_CDD'
+  | 'OFICINA_CUSTOM'
+  | 'NF_RETORNO'
+  | 'SEGREGADOS'
+  | 'ROTAS'
+  | 'SAIDAS'
   | 'INVENTARIO'
   | 'DIVERGENCIAS'
-  | 'SAIDAS'
-  | 'FISCAL_SUCATAS'
-  | 'OFICINA_CUSTOM';
+  | 'DIARIAS_ADMIN';
+
+interface SavedReportPreset {
+  id: string;
+  name: string;
+  mode: ReportMode;
+  filters: {
+    cdd: string;
+    status: string;
+    condicao: string;
+    logomarca: string;
+    tagFilter: string;
+    nfRetornoFilter: string;
+    ruaFilter: string;
+    searchQuery: string;
+    oficinaSituacao: string;
+    oficinaComOs: 'TODOS' | 'COM_OS' | 'SEM_OS';
+    oficinaComFotos: 'TODOS' | 'COM_FOTOS' | 'SEM_FOTOS';
+    dateFrom: string;
+    dateTo: string;
+    nfStageFilter: 'TODOS' | NfRetornoStage;
+    nfIncludeInactive: boolean;
+    segStatusFilter: string;
+    rotaStatusFilter: string;
+    rotaMovFilter: string;
+    rotaNokOnly: boolean;
+    diariaPerson: string;
+    diariaType: 'TODOS' | 'DIARIA' | 'CARGA_DESCARGA' | 'ADIANTAMENTO';
+    diariaSettled: 'TODOS' | 'ABERTO' | 'ACERTADO';
+  };
+  columnOrder: 'CARGA' | 'PAINEL';
+  selectedCols: string[];
+  selectedOficinaCols: string[];
+  includeLetterhead: boolean;
+  includeSummaryBlock: boolean;
+  paperFormat: 'a4' | 'a3';
+}
 
 interface ReportsViewProps {
+  user?: AuthUser;
   company: CompanySettings;
   catalogs: CatalogItem[];
   preselectedRgs: string[];
   stockColumnsConfig?: StockColumnsAdminConfig;
 }
 
-const PDF_COLUMN_WEIGHTS: Record<string, number> = {
-  sta: 13.5,
-  cdd: 9.5,
-  data_estoque: 7.5,
-  hu: 6.8,
-  contrato: 10.5,
-  rg: 11.5,
-  nf: 9.0,
-  os: 8.5,
-  modelo: 15.5,
-  descricao: 21.0,
-  endereco: 11.5,
-  quantidade: 6.8,
-  reservado: 6.6,
-  saldo: 5.2,
-  status: 13.5,
-  condicao: 9.5,
-  data_fabricacao: 8.5,
-  logomarca: 11.5,
-  etiqueta: 11.0,
-  patrimonio: 8.5,
-  voltagem: 6.2,
-  legenda: 9.0,
-  cliente_nacional: 8.5,
-  canal: 5.5,
-  conectividade: 8.2,
-  nf_retorno_num: 9.0,
-  nf_armazenagem_num: 9.5,
-};
+const PRESETS_STORAGE_KEY = 'tec_reports_saved_presets_v1';
 
-const EQUIPMENT_MODES: ReportMode[] = [
-  'COMPLETO',
-  'SELECIONADOS',
-  'FILTRADO',
-  'POR_MARCA',
-  'POR_CDD',
-  'FISCAL_SUCATAS',
-];
+const EQUIPMENT_MODES: ReportMode[] = ['ESTOQUE', 'SELECIONADOS'];
 
-const OFICINA_REPORT_COLUMNS: Array<{ key: string; label: string }> = [
-  { key: 'rg', label: 'RG' },
-  { key: 'osOrcamento', label: 'OS Orçamento' },
-  { key: 'osReprocesso', label: 'OS Reprocesso' },
+const OFICINA_REPORT_COLUMNS: ReportColumn[] = [
+  { key: 'rg', label: 'RG', noWrap: true },
+  { key: 'osOrcamento', label: 'OS Orçamento', noWrap: true },
+  { key: 'osReprocesso', label: 'OS Reprocesso', noWrap: true },
   { key: 'cdd', label: 'CDD' },
   { key: 'marca', label: 'Logomarca' },
   { key: 'modelo', label: 'Modelo' },
-  { key: 'referenciaAmbev', label: 'Etiqueta' },
+  { key: 'referenciaAmbev', label: 'Etiqueta', noWrap: true },
   { key: 'stockStatus', label: 'Status Estoque' },
   { key: 'stockCondicao', label: 'Condição Estoque' },
   { key: 'situacaoAtual', label: 'Situação Oficina' },
   { key: 'statusOS', label: 'Status OS' },
   { key: 'parecerTecnico', label: 'Parecer Técnico' },
   { key: 'tecnicoResponsavel', label: 'Técnico Resp.' },
-  { key: 'anexosCount', label: 'Qtd Fotos' },
-  { key: 'temperaturaFinal', label: 'Temp. Final' },
-  { key: 'dataAvaliacao', label: 'Data Avaliação' },
-  { key: 'dataFinalizacao', label: 'Data Finalização' },
+  { key: 'anexosCount', label: 'Qtd Fotos', noWrap: true, align: 'right' },
+  { key: 'temperaturaFinal', label: 'Temp. Final', noWrap: true, align: 'center' },
+  { key: 'dataAvaliacao', label: 'Data Avaliação', noWrap: true, align: 'center' },
+  { key: 'dataFinalizacao', label: 'Data Finalização', noWrap: true, align: 'center' },
   { key: 'observacoes', label: 'Observações' },
 ];
 
@@ -125,7 +158,25 @@ const DEFAULT_OFICINA_REPORT_COLS = [
   'dataAvaliacao',
 ];
 
-function parseDateBrOrIso(val: string): number {
+const REPORT_BASE_CARDS: Array<{
+  id: ReportMode;
+  label: string;
+  shortDesc: string;
+  adminOnly?: boolean;
+}> = [
+  { id: 'ESTOQUE', label: 'Estoque', shortDesc: 'Completo ou filtrado (CDD, marcação, NF, rua)' },
+  { id: 'SELECIONADOS', label: 'Selecionados', shortDesc: 'Itens marcados no Painel Inicial' },
+  { id: 'OFICINA_CUSTOM', label: 'Oficina & OS', shortDesc: 'Cruza OS, estoque, parecer e fotos' },
+  { id: 'NF_RETORNO', label: 'NF Retorno MTF', shortDesc: 'Etapas, chaves de acesso e coleta' },
+  { id: 'SEGREGADOS', label: 'Segregados', shortDesc: 'Equipamentos em apuração fora do estoque' },
+  { id: 'ROTAS', label: 'Rotas & Logística', shortDesc: 'Chamados por período, status e NOK' },
+  { id: 'SAIDAS', label: 'Saídas / Baixas', shortDesc: 'Histórico com filtro de datas e motivo' },
+  { id: 'INVENTARIO', label: 'Inventário', shortDesc: 'Encontrados e pendentes por sessão' },
+  { id: 'DIVERGENCIAS', label: 'Divergências', shortDesc: 'Conferência por importação Log Smart' },
+  { id: 'DIARIAS_ADMIN', label: 'Diárias (Admin)', shortDesc: 'Diárias, carga/descarga e adiantamentos', adminOnly: true },
+];
+
+function parseDateBrOrIso(val?: string | null): number {
   const s = String(val || '').trim();
   if (!s) return 0;
   const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
@@ -135,46 +186,104 @@ function parseDateBrOrIso(val: string): number {
   return 0;
 }
 
+function formatCurrencyBrl(value: number): string {
+  return new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value || 0);
+}
+
+function loadSavedPresets(): SavedReportPreset[] {
+  try {
+    const raw = localStorage.getItem(PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export const ReportsView: React.FC<ReportsViewProps> = ({
+  user,
   company,
   catalogs,
   preselectedRgs,
   stockColumnsConfig,
 }) => {
-  const [mode, setMode] = useState<ReportMode>(preselectedRgs.length > 0 ? 'SELECIONADOS' : 'COMPLETO');
+  const isAdmin = user?.role === 'ADMINISTRADOR';
+  const [mode, setMode] = useState<ReportMode>(preselectedRgs.length > 0 ? 'SELECIONADOS' : 'ESTOQUE');
+
+  // Common combinable filters
   const [cdd, setCdd] = useState('TODOS');
   const [status, setStatus] = useState('TODOS');
   const [condicao, setCondicao] = useState('TODOS');
   const [logomarca, setLogomarca] = useState('TODOS');
+  const [tagFilter, setTagFilter] = useState('TODOS');
+  const [nfRetornoFilter, setNfRetornoFilter] = useState('TODOS');
+  const [ruaFilter, setRuaFilter] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
 
+  // Oficina specific filters
   const [oficinaSituacao, setOficinaSituacao] = useState('TODOS');
   const [oficinaComOs, setOficinaComOs] = useState<'TODOS' | 'COM_OS' | 'SEM_OS'>('TODOS');
   const [oficinaComFotos, setOficinaComFotos] = useState<'TODOS' | 'COM_FOTOS' | 'SEM_FOTOS'>('TODOS');
-  const [oficinaParecerSearch, setOficinaParecerSearch] = useState('');
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
   const [selectedOficinaCols, setSelectedOficinaCols] = useState<string[]>(DEFAULT_OFICINA_REPORT_COLS);
 
-  const [columnOrder, setColumnOrder] = useState<'CARGA' | 'PAINEL'>('CARGA');
-  const [selectedCols, setSelectedCols] = useState<string[]>(LOGSMART_CARGA_COLUMNS);
-  const [includeLetterhead, setIncludeLetterhead] = useState(false);
+  // NF Retorno specific filters
+  const [nfStageFilter, setNfStageFilter] = useState<'TODOS' | NfRetornoStage>('TODOS');
+  const [nfIncludeInactive, setNfIncludeInactive] = useState(true);
 
+  // Segregados specific filters
+  const [segStatusFilter, setSegStatusFilter] = useState('TODOS');
+
+  // Rotas specific filters
+  const [rotaStatusFilter, setRotaStatusFilter] = useState('TODOS');
+  const [rotaMovFilter, setRotaMovFilter] = useState('TODOS');
+  const [rotaNokOnly, setRotaNokOnly] = useState(false);
+
+  // Admin Diárias specific filters
+  const [diariaPerson, setDiariaPerson] = useState('');
+  const [diariaType, setDiariaType] = useState<'TODOS' | 'DIARIA' | 'CARGA_DESCARGA' | 'ADIANTAMENTO'>('TODOS');
+  const [diariaSettled, setDiariaSettled] = useState<'TODOS' | 'ABERTO' | 'ACERTADO'>('TODOS');
+
+  // Columns & Output Options
+  const [columnOrder, setColumnOrder] = useState<'CARGA' | 'PAINEL'>('CARGA');
+  const [selectedCols, setSelectedCols] = useState<string[]>(DEFAULT_VISIBLE_COLUMNS);
+  const [includeLetterhead, setIncludeLetterhead] = useState(true);
+  const [includeSummaryBlock, setIncludeSummaryBlock] = useState(true);
+  const [paperFormat, setPaperFormat] = useState<'a4' | 'a3'>('a4');
+
+  // Saved presets
+  const [savedPresets, setSavedPresets] = useState<SavedReportPreset[]>(() => loadSavedPresets());
+  const [presetNameInput, setPresetNameInput] = useState('');
+  const [showSavePresetForm, setShowSavePresetForm] = useState(false);
+
+  // Auxiliary lists
   const [inventories, setInventories] = useState<InventorySession[]>([]);
   const [selectedInvId, setSelectedInvId] = useState<number | ''>('');
   const [versions, setVersions] = useState<ImportVersion[]>([]);
   const [selectedVerId, setSelectedVerId] = useState<number | ''>('');
 
+  // Preview state
   const [rawEquipments, setRawEquipments] = useState<Equipment[] | null>(null);
-  const [previewRows, setPreviewRows] = useState<Array<Record<string, string>>>([]);
-  const [previewHeaders, setPreviewHeaders] = useState<Array<{ key: string; label: string }>>([]);
+  const [previewPayload, setPreviewPayload] = useState<ReportExportPayload | null>(null);
   const [previewPageSize, setPreviewPageSize] = useState<number>(200);
   const [previewPage, setPreviewPage] = useState<number>(1);
   const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
 
   const cddList = useMemo(() => catalogs.filter((c) => c.catalog_type === 'CDD'), [catalogs]);
   const statusList = useMemo(() => catalogs.filter((c) => c.catalog_type === 'STATUS'), [catalogs]);
   const condList = useMemo(() => catalogs.filter((c) => c.catalog_type === 'CONDICAO'), [catalogs]);
   const marcaList = useMemo(() => catalogs.filter((c) => c.catalog_type === 'MARCA'), [catalogs]);
+  const customTagsList = useMemo(() => {
+    const dynamic = catalogs
+      .filter((c) => c.catalog_type === 'MARCACAO_ESTOQUE' && c.is_active)
+      .map((c) => c.name);
+    const defaults = EQUIPMENT_TAG_OPTIONS.map((t) => t.value);
+    return Array.from(new Set([...dynamic, ...defaults]));
+  }, [catalogs]);
 
   const orderedMasterColumns = useMemo(() => {
     const labelOverrides = stockColumnsConfig?.labels || {};
@@ -182,9 +291,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       ...c,
       label: labelOverrides[c.key] || c.label,
     }));
-    if (columnOrder === 'PAINEL') return withLabels;
+    const extended = [
+      ...withLabels,
+      { key: 'tag_type', label: 'Marcação', defaultVisible: false },
+      { key: 'tag_comment', label: 'Obs. Marcação', defaultVisible: false },
+      { key: 'nf_retorno_status', label: 'Etapa NF Retorno', defaultVisible: false },
+      { key: 'nf_retorno_date', label: 'Data NF Retorno', defaultVisible: false },
+    ];
+    if (columnOrder === 'PAINEL') return extended;
     const rank = new Map(LOGSMART_CARGA_COLUMNS.map((k, idx) => [k, idx]));
-    return [...withLabels].sort((a, b) => {
+    return [...extended].sort((a, b) => {
       const ra = rank.has(a.key) ? (rank.get(a.key) as number) : 999;
       const rb = rank.has(b.key) ? (rank.get(b.key) as number) : 999;
       return ra - rb;
@@ -192,112 +308,688 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   }, [columnOrder, stockColumnsConfig]);
 
   useEffect(() => {
-    apiFetch<{ inventories: InventorySession[] }>('/api/inventories').then((r) => {
-      setInventories(r.inventories);
-      if (r.inventories.length > 0) setSelectedInvId(r.inventories[0].id);
-    });
-    apiFetch<{ versions: ImportVersion[] }>('/api/imports').then((r) => {
-      setVersions(r.versions);
-      if (r.versions.length > 0) setSelectedVerId(r.versions[0].id);
-    });
+    apiFetch<{ inventories: InventorySession[] }>('/api/inventories')
+      .then((r) => {
+        setInventories(r.inventories || []);
+        if (r.inventories?.length > 0) setSelectedInvId(r.inventories[0].id);
+      })
+      .catch(() => {
+        // ignore if user has no inventory access
+      });
+    apiFetch<{ versions: ImportVersion[] }>('/api/imports')
+      .then((r) => {
+        setVersions(r.versions || []);
+        if (r.versions?.length > 0) setSelectedVerId(r.versions[0].id);
+      })
+      .catch(() => {
+        // ignore
+      });
   }, []);
 
-  // Dynamically sync preview columns if user toggles columns while a stock preview is open
+  // Dynamically sync preview columns when user toggles columns on an open stock preview
   useEffect(() => {
-    if (!rawEquipments || !EQUIPMENT_MODES.includes(mode)) return;
+    if (!rawEquipments || !EQUIPMENT_MODES.includes(mode) || !previewPayload) return;
     const activeDefs = orderedMasterColumns.filter((c) => selectedCols.includes(c.key));
-    const headers = activeDefs.map((c) => ({ key: c.key, label: c.label }));
+    const headers: ReportColumn[] = activeDefs.map((c) => ({ key: c.key, label: c.label }));
     const rows = rawEquipments.map((eq) => {
       const r: Record<string, string> = {};
       for (const h of headers) {
-        r[h.key] = getEquipmentCellValue(eq, h.key);
+        r[h.key] = h.key === 'nf_retorno_date'
+          ? formatIsoDateBr(eq.nf_retorno_date)
+          : getEquipmentCellValue(eq, h.key);
       }
       return r;
     });
-    setPreviewHeaders(headers);
-    setPreviewRows(rows);
+    setPreviewPayload((prev) => (prev ? { ...prev, headers, rows } : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rawEquipments, orderedMasterColumns, selectedCols, mode]);
 
+  const showTempFeedback = (msg: string) => {
+    setFeedbackMsg(msg);
+    setTimeout(() => setFeedbackMsg((cur) => (cur === msg ? null : cur)), 3500);
+  };
+
+  const resetFilters = () => {
+    setCdd('TODOS');
+    setStatus('TODOS');
+    setCondicao('TODOS');
+    setLogomarca('TODOS');
+    setTagFilter('TODOS');
+    setNfRetornoFilter('TODOS');
+    setRuaFilter('');
+    setSearchQuery('');
+    setDateFrom('');
+    setDateTo('');
+    setOficinaSituacao('TODOS');
+    setOficinaComOs('TODOS');
+    setOficinaComFotos('TODOS');
+    setNfStageFilter('TODOS');
+    setNfIncludeInactive(true);
+    setSegStatusFilter('TODOS');
+    setRotaStatusFilter('TODOS');
+    setRotaMovFilter('TODOS');
+    setRotaNokOnly(false);
+    setDiariaPerson('');
+    setDiariaType('TODOS');
+    setDiariaSettled('TODOS');
+  };
+
+  const handleSavePreset = () => {
+    const cleanName = presetNameInput.trim();
+    if (!cleanName) return;
+    const next: SavedReportPreset = {
+      id: `${Date.now()}`,
+      name: cleanName,
+      mode,
+      filters: {
+        cdd,
+        status,
+        condicao,
+        logomarca,
+        tagFilter,
+        nfRetornoFilter,
+        ruaFilter,
+        searchQuery,
+        oficinaSituacao,
+        oficinaComOs,
+        oficinaComFotos,
+        dateFrom,
+        dateTo,
+        nfStageFilter,
+        nfIncludeInactive,
+        segStatusFilter,
+        rotaStatusFilter,
+        rotaMovFilter,
+        rotaNokOnly,
+        diariaPerson,
+        diariaType,
+        diariaSettled,
+      },
+      columnOrder,
+      selectedCols,
+      selectedOficinaCols,
+      includeLetterhead,
+      includeSummaryBlock,
+      paperFormat,
+    };
+    const updated = [next, ...savedPresets].slice(0, 20);
+    setSavedPresets(updated);
+    localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(updated));
+    setPresetNameInput('');
+    setShowSavePresetForm(false);
+    showTempFeedback(`Modelo "${cleanName}" salvo com sucesso!`);
+  };
+
+  const handleApplyPreset = (preset: SavedReportPreset) => {
+    if (preset.mode === 'DIARIAS_ADMIN' && !isAdmin) return;
+    setMode(preset.mode);
+    setCdd(preset.filters.cdd);
+    setStatus(preset.filters.status);
+    setCondicao(preset.filters.condicao);
+    setLogomarca(preset.filters.logomarca);
+    setTagFilter(preset.filters.tagFilter);
+    setNfRetornoFilter(preset.filters.nfRetornoFilter);
+    setRuaFilter(preset.filters.ruaFilter);
+    setSearchQuery(preset.filters.searchQuery);
+    setOficinaSituacao(preset.filters.oficinaSituacao);
+    setOficinaComOs(preset.filters.oficinaComOs);
+    setOficinaComFotos(preset.filters.oficinaComFotos);
+    setDateFrom(preset.filters.dateFrom);
+    setDateTo(preset.filters.dateTo);
+    setNfStageFilter(preset.filters.nfStageFilter);
+    setNfIncludeInactive(preset.filters.nfIncludeInactive);
+    setSegStatusFilter(preset.filters.segStatusFilter);
+    setRotaStatusFilter(preset.filters.rotaStatusFilter);
+    setRotaMovFilter(preset.filters.rotaMovFilter);
+    setRotaNokOnly(preset.filters.rotaNokOnly);
+    setDiariaPerson(preset.filters.diariaPerson);
+    setDiariaType(preset.filters.diariaType);
+    setDiariaSettled(preset.filters.diariaSettled);
+    setColumnOrder(preset.columnOrder);
+    setSelectedCols(preset.selectedCols);
+    setSelectedOficinaCols(preset.selectedOficinaCols);
+    setIncludeLetterhead(preset.includeLetterhead);
+    setIncludeSummaryBlock(preset.includeSummaryBlock);
+    setPaperFormat(preset.paperFormat);
+    setPreviewPayload(null);
+    setRawEquipments(null);
+    showTempFeedback(`Modelo "${preset.name}" carregado.`);
+  };
+
+  const handleDeletePreset = (id: string) => {
+    const updated = savedPresets.filter((p) => p.id !== id);
+    setSavedPresets(updated);
+    localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(updated));
+  };
+
   const buildDataset = async (): Promise<{
-    headers: Array<{ key: string; label: string }>;
-    rows: Array<Record<string, string>>;
-    subtitle: string;
+    payload: ReportExportPayload;
     equipments?: Equipment[];
+    nfRetornoRaw?: Equipment[];
   }> => {
+    const fromTs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : 0;
+    const toTs = dateTo ? new Date(`${dateTo}T23:59:59`).getTime() : 0;
+    const needle = searchQuery.trim().toLowerCase();
+
+    // 1. HISTÓRICO DE SAÍDAS (com filtro de data, CDD, marca e busca!)
     if (mode === 'SAIDAS') {
       const res = await apiFetch<{ exits: ExitRecord[] }>('/api/exits');
-      const headers = [
-        { key: 'exit_date', label: 'Data Saída' },
-        { key: 'equipment_rg', label: 'RG' },
+      const filtered = (res.exits || []).filter((e) => {
+        if (cdd !== 'TODOS' && (e.cdd || '').toUpperCase() !== cdd.toUpperCase()) return false;
+        if (logomarca !== 'TODOS' && (e.logomarca || '').toUpperCase() !== logomarca.toUpperCase()) return false;
+        if (fromTs || toTs) {
+          const ts = parseDateBrOrIso(e.exit_date);
+          if (fromTs && (!ts || ts < fromTs)) return false;
+          if (toTs && (!ts || ts > toTs)) return false;
+        }
+        if (needle) {
+          const hay = `${e.equipment_rg} ${e.etiqueta} ${e.modelo} ${e.responsible} ${e.reason} ${e.observations}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      });
+
+      const headers: ReportColumn[] = [
+        { key: 'exit_date', label: 'Data Saída', noWrap: true, align: 'center' },
+        { key: 'equipment_rg', label: 'RG', noWrap: true },
         { key: 'cdd', label: 'CDD' },
         { key: 'logomarca', label: 'Logomarca' },
         { key: 'modelo', label: 'Modelo' },
-        { key: 'etiqueta', label: 'Etiqueta' },
+        { key: 'etiqueta', label: 'Etiqueta', noWrap: true },
         { key: 'responsible', label: 'Responsável' },
         { key: 'reason', label: 'Motivo' },
         { key: 'observations', label: 'Observações' },
       ];
-      const rows = res.exits.map((e) => ({
-        exit_date: e.exit_date,
-        equipment_rg: e.equipment_rg,
-        cdd: e.cdd,
-        logomarca: e.logomarca,
-        modelo: e.modelo,
-        etiqueta: e.etiqueta,
-        responsible: e.responsible,
-        reason: e.reason,
-        observations: e.observations,
+      const rows = filtered.map((e) => ({
+        exit_date: formatIsoDateBr(e.exit_date) || e.exit_date || '—',
+        equipment_rg: e.equipment_rg || '',
+        cdd: e.cdd || '',
+        logomarca: e.logomarca || '',
+        modelo: e.modelo || '',
+        etiqueta: e.etiqueta || '',
+        responsible: e.responsible || '',
+        reason: e.reason || '',
+        observations: e.observations || '',
       }));
-      return { headers, rows, subtitle: 'Relatório de Histórico de Saídas' };
+
+      const filterParts = [
+        dateFrom ? `De: ${formatIsoDateBr(dateFrom)}` : '',
+        dateTo ? `Até: ${formatIsoDateBr(dateTo)}` : '',
+        cdd !== 'TODOS' ? `CDD: ${cdd}` : '',
+        logomarca !== 'TODOS' ? `Marca: ${logomarca}` : '',
+        needle ? `Busca: "${searchQuery.trim()}"` : '',
+      ].filter(Boolean);
+
+      const breakdowns = [
+        buildBreakdownFromRows(rows, 'cdd', 'Saídas por CDD', 'CDD'),
+        buildBreakdownFromRows(rows, 'reason', 'Saídas por Motivo', 'Motivo'),
+        buildBreakdownFromRows(rows, 'logomarca', 'Saídas por Logomarca', 'Logomarca'),
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        payload: {
+          title: 'Relatório de Histórico de Saídas',
+          subtitle: `Registros: ${rows.length}`,
+          filterSummary: filterParts.length > 0 ? filterParts.join(' · ') : 'Todas as saídas registradas',
+          filePrefix: 'TEC_Relatorio_Saidas',
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Total de Saídas', value: String(rows.length) },
+            { label: 'CDDs Distintos', value: String(new Set(rows.map((r) => r.cdd).filter(Boolean)).size) },
+            { label: 'Motivos Distintos', value: String(new Set(rows.map((r) => r.reason).filter(Boolean)).size) },
+          ],
+          breakdowns,
+        },
+      };
     }
 
-    if (mode === 'DIVERGENCIAS' && selectedVerId) {
+    // 2. DIVERGÊNCIAS DE IMPORTAÇÃO
+    if (mode === 'DIVERGENCIAS') {
+      if (!selectedVerId) throw new Error('Selecione uma versão de importação.');
       const res = await apiFetch<{ diffs: ImportDiff[] }>(
         `/api/imports/${selectedVerId}/diffs?diffType=TODOS&resolution=TODOS`
       );
-      const headers = [
-        { key: 'rg', label: 'RG' },
-        { key: 'diff_type', label: 'Tipo Divergência' },
+      const headers: ReportColumn[] = [
+        { key: 'rg', label: 'RG', noWrap: true },
+        { key: 'diff_type', label: 'Tipo Divergência', noWrap: true },
         { key: 'resolution', label: 'Decisão' },
         { key: 'resolved_by', label: 'Conferido Por' },
-        { key: 'resolved_at', label: 'Data Conferência' },
+        { key: 'resolved_at', label: 'Data Conferência', noWrap: true, align: 'center' },
       ];
-      const rows = res.diffs.map((d) => ({
+      const rows = (res.diffs || []).map((d) => ({
         rg: d.rg,
         diff_type: d.diff_type,
         resolution: d.resolution,
         resolved_by: d.resolved_by || '—',
         resolved_at: d.resolved_at ? new Date(d.resolved_at).toLocaleString('pt-BR') : '—',
       }));
-      return { headers, rows, subtitle: `Relatório de Divergências (Importação #${selectedVerId})` };
+      const breakdowns = [
+        buildBreakdownFromRows(rows, 'diff_type', 'Por Tipo de Divergência', 'Tipo'),
+        buildBreakdownFromRows(rows, 'resolution', 'Por Decisão', 'Decisão'),
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        payload: {
+          title: `Divergências de Importação (#${selectedVerId})`,
+          subtitle: `Registros: ${rows.length}`,
+          filterSummary: `Versão #${selectedVerId}`,
+          filePrefix: `TEC_Divergencias_v${selectedVerId}`,
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Total Divergências', value: String(rows.length) },
+            { label: 'Pendentes', value: String(rows.filter((r) => r.resolution === 'PENDENTE').length) },
+          ],
+          breakdowns,
+        },
+      };
     }
 
-    if (mode === 'INVENTARIO' && selectedInvId) {
+    // 3. INVENTÁRIO
+    if (mode === 'INVENTARIO') {
+      if (!selectedInvId) throw new Error('Selecione uma sessão de inventário.');
       const res = await apiFetch<{
         inventory: InventorySession;
         foundEquipments: Array<Record<string, string>>;
         missingEquipments: Array<Record<string, string>>;
       }>(`/api/inventories/${selectedInvId}`);
-      const headers = [
-        { key: 'situacao', label: 'Situação Contagem' },
-        { key: 'rg', label: 'RG' },
+      const headers: ReportColumn[] = [
+        { key: 'situacao', label: 'Situação Contagem', noWrap: true },
+        { key: 'rg', label: 'RG', noWrap: true },
         { key: 'cdd', label: 'CDD' },
         { key: 'logomarca', label: 'Logomarca' },
         { key: 'modelo', label: 'Modelo' },
-        { key: 'etiqueta', label: 'Etiqueta' },
+        { key: 'etiqueta', label: 'Etiqueta', noWrap: true },
         { key: 'status', label: 'Status' },
       ];
       const rows = [
-        ...res.foundEquipments.map((f) => ({ situacao: 'ENCONTRADO', ...f })),
-        ...res.missingEquipments.map((m) => ({ situacao: 'PENDENTE / AUSENTE', ...m })),
+        ...(res.foundEquipments || []).map((f) => ({ situacao: 'ENCONTRADO', ...f })),
+        ...(res.missingEquipments || []).map((m) => ({ situacao: 'PENDENTE / AUSENTE', ...m })),
       ];
+      const foundCount = res.foundEquipments?.length || 0;
+      const missCount = res.missingEquipments?.length || 0;
+      const pct = rows.length > 0 ? `${((foundCount / rows.length) * 100).toFixed(1)}%` : '0%';
+      const breakdowns = [
+        buildBreakdownFromRows(rows, 'situacao', 'Resumo da Contagem', 'Situação'),
+        buildBreakdownFromRows(rows, 'cdd', 'Distribuição por CDD', 'CDD'),
+      ].filter(Boolean) as BreakdownSection[];
+
       return {
-        headers,
-        rows,
-        subtitle: `Relatório de Inventário (${res.inventory.code} - ${res.inventory.title})`,
+        payload: {
+          title: `Inventário · ${res.inventory.code} - ${res.inventory.title}`,
+          subtitle: `Encontrados: ${foundCount} · Ausentes: ${missCount}`,
+          filterSummary: `Sessão ${res.inventory.code} (${res.inventory.status}) · Responsável: ${res.inventory.responsible_name}`,
+          filePrefix: `TEC_Inventario_${res.inventory.code}`,
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Total Esperado', value: String(rows.length) },
+            { label: 'Encontrados', value: String(foundCount) },
+            { label: 'Pendentes / Ausentes', value: String(missCount) },
+            { label: 'Acuracidade', value: pct },
+          ],
+          breakdowns,
+        },
       };
     }
 
+    // 4. NF DE RETORNO · METALFRIO (POR ETAPAS)
+    if (mode === 'NF_RETORNO') {
+      const params = new URLSearchParams({ all: '1', scrapOnly: '1' });
+      if (nfIncludeInactive) params.set('includeInactive', '1');
+      if (cdd !== 'TODOS') params.set('cdd', cdd);
+
+      const res = await apiFetch<{ items: Equipment[] }>(`/api/equipments?${params.toString()}`);
+      const eligible = (res.items || []).filter((eq) => isEligibleForNfRetorno(eq));
+      const filtered = eligible.filter((eq) => {
+        const stage = getEquipmentNfRetornoStage(eq);
+        if (nfStageFilter !== 'TODOS' && stage !== nfStageFilter) return false;
+        if (needle) {
+          const hay = `${eq.rg} ${eq.etiqueta} ${eq.modelo} ${eq.nf_retorno_num || ''} ${eq.nf_retorno_access_key || ''} ${eq.nf_retorno_notes || ''} ${eq.tag_comment || ''}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      });
+
+      const stageLabel = (s: NfRetornoStage) =>
+        s === 'RECOLHIDO' ? '3. Recolhido MTF' : s === 'ENVIADA_MTF' ? '2. NF Enviada MTF' : '1. Aguardando NF';
+
+      const headers: ReportColumn[] = [
+        { key: 'etapa', label: 'Etapa', noWrap: true },
+        { key: 'cdd', label: 'CDD' },
+        { key: 'rg', label: 'RG', noWrap: true },
+        { key: 'etiqueta', label: 'Etiqueta', noWrap: true },
+        { key: 'logomarca', label: 'Logomarca' },
+        { key: 'modelo', label: 'Modelo' },
+        { key: 'categoria', label: 'Motivo / Cat.' },
+        { key: 'nf_retorno_num', label: 'Nº NF Retorno', noWrap: true },
+        { key: 'nf_retorno_date', label: 'Envio MTF', noWrap: true, align: 'center' },
+        { key: 'nf_retorno_collected_date', label: 'Recolhimento', noWrap: true, align: 'center' },
+        { key: 'nf_retorno_access_key', label: 'Chave de Acesso (44 díg.)', noWrap: true },
+        { key: 'nf_retorno_notes', label: 'Observações' },
+      ];
+
+      const rows = filtered.map((eq) => ({
+        etapa: stageLabel(getEquipmentNfRetornoStage(eq)),
+        cdd: eq.cdd || '',
+        rg: eq.rg || '',
+        etiqueta: eq.etiqueta || '',
+        logomarca: eq.logomarca || '',
+        modelo: eq.modelo || '',
+        categoria: getReturnCategoryLabel(eq),
+        nf_retorno_num: eq.nf_retorno_num || '',
+        nf_retorno_date: formatIsoDateBr(eq.nf_retorno_date) || '',
+        nf_retorno_collected_date: formatIsoDateBr(eq.nf_retorno_collected_date) || '',
+        nf_retorno_access_key: eq.nf_retorno_access_key || '',
+        nf_retorno_notes: eq.nf_retorno_collected_notes || eq.nf_retorno_notes || eq.tag_comment || '',
+      }));
+
+      const pendCount = filtered.filter((e) => getEquipmentNfRetornoStage(e) === 'PENDENTE').length;
+      const envCount = filtered.filter((e) => getEquipmentNfRetornoStage(e) === 'ENVIADA_MTF').length;
+      const recCount = filtered.filter((e) => getEquipmentNfRetornoStage(e) === 'RECOLHIDO').length;
+
+      const breakdowns = [
+        buildBreakdownFromRows(rows, 'etapa', 'Equipamentos por Etapa', 'Etapa'),
+        buildBreakdownFromRows(rows, 'cdd', 'Equipamentos por CDD', 'CDD'),
+        buildBreakdownFromRows(rows, 'categoria', 'Equipamentos por Motivo', 'Motivo'),
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        nfRetornoRaw: filtered,
+        payload: {
+          title: 'Relatório de NF de Retorno · Metalfrio',
+          subtitle: `Total: ${rows.length} · Aguardando: ${pendCount} · Enviada: ${envCount} · Recolhidos: ${recCount}`,
+          filterSummary: [
+            nfStageFilter !== 'TODOS' ? `Etapa: ${stageLabel(nfStageFilter)}` : 'Todas as etapas',
+            cdd !== 'TODOS' ? `CDD: ${cdd}` : '',
+            nfIncludeInactive ? 'Inclui baixados' : 'Somente ativos',
+            needle ? `Busca: "${searchQuery.trim()}"` : '',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          filePrefix: 'TEC_NF_Retorno_Metalfrio',
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Total no Fluxo', value: String(rows.length) },
+            { label: 'Aguardando NF', value: String(pendCount) },
+            { label: 'NF Enviada MTF', value: String(envCount) },
+            { label: 'Recolhidos MTF', value: String(recCount) },
+          ],
+          breakdowns,
+        },
+      };
+    }
+
+    // 5. EQUIPAMENTOS SEGREGADOS
+    if (mode === 'SEGREGADOS') {
+      const res = await apiFetch<{ items: SegregatedEquipment[] }>('/api/segregated');
+      const filtered = (res.items || []).filter((eq) => {
+        if (cdd !== 'TODOS' && (eq.cdd || '').toUpperCase() !== cdd.toUpperCase()) return false;
+        if (segStatusFilter !== 'TODOS' && (eq.investigation_status || '') !== segStatusFilter) return false;
+        if (tagFilter !== 'TODOS') {
+          if (tagFilter === '__COM_MARCACAO__' && !(eq.tag_type || '').trim()) return false;
+          if (tagFilter === '__SEM_MARCACAO__' && (eq.tag_type || '').trim()) return false;
+          if (tagFilter !== '__COM_MARCACAO__' && tagFilter !== '__SEM_MARCACAO__' && (eq.tag_type || '') !== tagFilter) {
+            return false;
+          }
+        }
+        if (needle) {
+          const hay = `${eq.rg} ${eq.etiqueta} ${eq.modelo} ${eq.logomarca} ${eq.segregation_reason} ${eq.tag_comment || ''}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      });
+
+      const headers: ReportColumn[] = [
+        { key: 'rg', label: 'RG', noWrap: true },
+        { key: 'cdd', label: 'CDD' },
+        { key: 'logomarca', label: 'Logomarca' },
+        { key: 'modelo', label: 'Modelo' },
+        { key: 'etiqueta', label: 'Etiqueta', noWrap: true },
+        { key: 'rua', label: 'Rua', noWrap: true },
+        { key: 'investigation_status', label: 'Situação Análise' },
+        { key: 'tag_type', label: 'Marcação' },
+        { key: 'segregation_reason', label: 'Motivo da Segregação' },
+        { key: 'tag_comment', label: 'Obs. / Apuração' },
+        { key: 'created_at', label: 'Registrado em', noWrap: true, align: 'center' },
+      ];
+      const rows = filtered.map((eq) => ({
+        rg: eq.rg || '',
+        cdd: eq.cdd || '',
+        logomarca: eq.logomarca || '',
+        modelo: eq.modelo || '',
+        etiqueta: eq.etiqueta || '',
+        rua: eq.rua || '',
+        investigation_status: eq.investigation_status || 'Em análise',
+        tag_type: eq.tag_type || '',
+        segregation_reason: eq.segregation_reason || '',
+        tag_comment: eq.tag_comment || '',
+        created_at: eq.created_at ? new Date(eq.created_at).toLocaleDateString('pt-BR') : '',
+      }));
+
+      const breakdowns = [
+        buildBreakdownFromRows(rows, 'investigation_status', 'Por Situação da Análise', 'Situação'),
+        buildBreakdownFromRows(rows, 'cdd', 'Por CDD', 'CDD'),
+        buildBreakdownFromRows(rows, 'tag_type', 'Por Marcação', 'Marcação', 'Sem marcação'),
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        payload: {
+          title: 'Relatório de Equipamentos Segregados',
+          subtitle: `Registros: ${rows.length}`,
+          filterSummary: [
+            segStatusFilter !== 'TODOS' ? `Análise: ${segStatusFilter}` : 'Todas as situações',
+            cdd !== 'TODOS' ? `CDD: ${cdd}` : '',
+            needle ? `Busca: "${searchQuery.trim()}"` : '',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          filePrefix: 'TEC_Equipamentos_Segregados',
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Total Segregados', value: String(rows.length) },
+            { label: 'Em Análise', value: String(rows.filter((r) => r.investigation_status === 'Em análise').length) },
+            { label: 'Aguardando Retorno', value: String(rows.filter((r) => r.investigation_status === 'Aguardando retorno').length) },
+            { label: 'Regularizados', value: String(rows.filter((r) => r.investigation_status === 'Regularizado').length) },
+          ],
+          breakdowns,
+        },
+      };
+    }
+
+    // 6. ROTAS & LOGÍSTICA
+    if (mode === 'ROTAS') {
+      const res = await apiFetch<{ routes: LogisticsRoute[] }>('/api/routes');
+      const filtered = (res.routes || []).filter((r) => {
+        if (rotaStatusFilter !== 'TODOS' && (r.status || '').toUpperCase() !== rotaStatusFilter.toUpperCase()) return false;
+        if (rotaMovFilter !== 'TODOS' && (r.mov || '').toUpperCase() !== rotaMovFilter.toUpperCase()) return false;
+        if (rotaNokOnly && !r.is_nok) return false;
+        if (fromTs || toTs) {
+          const ts = parseDateBrOrIso(r.previsao);
+          if (fromTs && (!ts || ts < fromTs)) return false;
+          if (toTs && (!ts || ts > toTs)) return false;
+        }
+        if (needle) {
+          const hay = `${r.num_chamado} ${r.cliente} ${r.cod_pdv} ${r.cidade_bairro} ${r.rg} ${r.solicitante} ${r.obs_plus}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      });
+
+      const headers: ReportColumn[] = [
+        { key: 'previsao', label: 'Previsão', noWrap: true, align: 'center' },
+        { key: 'num_chamado', label: 'Chamado', noWrap: true },
+        { key: 'mov', label: 'Mov.', noWrap: true },
+        { key: 'cod_pdv', label: 'PDV', noWrap: true },
+        { key: 'cliente', label: 'Cliente' },
+        { key: 'cidade_bairro', label: 'Cidade / Bairro' },
+        { key: 'rg', label: 'RG', noWrap: true },
+        { key: 'descricao', label: 'Equipamento' },
+        { key: 'solicitante', label: 'Solicitante' },
+        { key: 'status', label: 'Status' },
+        { key: 'nok_label', label: 'NOK', noWrap: true, align: 'center' },
+        { key: 'obs_plus', label: 'Observações' },
+      ];
+      const rows = filtered.map((r) => ({
+        previsao: formatIsoDateBr(r.previsao) || r.previsao || '',
+        num_chamado: r.num_chamado || '',
+        mov: r.mov || '',
+        cod_pdv: r.cod_pdv || '',
+        cliente: r.cliente || '',
+        cidade_bairro: r.cidade_bairro || '',
+        rg: r.rg || '',
+        descricao: r.descricao || r.prod || '',
+        solicitante: r.solicitante || '',
+        status: r.status || '',
+        nok_label: r.is_nok ? 'SIM' : 'Não',
+        obs_plus: r.obs_plus || '',
+      }));
+
+      const breakdowns = [
+        buildBreakdownFromRows(rows, 'status', 'Rotas por Status', 'Status'),
+        buildBreakdownFromRows(rows, 'mov', 'Rotas por Movimentação', 'Movimentação'),
+        buildBreakdownFromRows(rows, 'solicitante', 'Rotas por Solicitante', 'Solicitante'),
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        payload: {
+          title: 'Relatório de Rotas & Logística',
+          subtitle: `Chamados: ${rows.length}`,
+          filterSummary: [
+            dateFrom ? `De: ${formatIsoDateBr(dateFrom)}` : '',
+            dateTo ? `Até: ${formatIsoDateBr(dateTo)}` : '',
+            rotaStatusFilter !== 'TODOS' ? `Status: ${rotaStatusFilter}` : '',
+            rotaMovFilter !== 'TODOS' ? `Mov: ${rotaMovFilter}` : '',
+            rotaNokOnly ? 'Somente NOK' : '',
+            needle ? `Busca: "${searchQuery.trim()}"` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ') || 'Todas as rotas cadastradas',
+          filePrefix: 'TEC_Relatorio_Rotas',
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Total Chamados', value: String(rows.length) },
+            { label: 'PDVs Únicos', value: String(new Set(rows.map((r) => r.cod_pdv || r.cliente).filter(Boolean)).size) },
+            { label: 'Com Ocorrência (NOK)', value: String(filtered.filter((r) => r.is_nok).length) },
+          ],
+          breakdowns,
+        },
+      };
+    }
+
+    // 7. DIÁRIAS & ADIANTAMENTOS (EXCLUSIVO ADMIN)
+    if (mode === 'DIARIAS_ADMIN') {
+      if (!isAdmin) throw new Error('Relatório exclusivo do Administrador.');
+      const res = await apiFetch<AdminDiariasPayload>('/api/admin/diarias');
+      const filtered = (res.entries || []).filter((e) => {
+        if (diariaType !== 'TODOS' && e.entry_type !== diariaType) return false;
+        if (diariaSettled === 'ABERTO' && e.is_settled) return false;
+        if (diariaSettled === 'ACERTADO' && !e.is_settled) return false;
+        if (diariaPerson.trim() && !e.person_name.toLowerCase().includes(diariaPerson.trim().toLowerCase())) {
+          return false;
+        }
+        if (fromTs || toTs) {
+          const ts = parseDateBrOrIso(e.entry_date);
+          if (fromTs && (!ts || ts < fromTs)) return false;
+          if (toTs && (!ts || ts > toTs)) return false;
+        }
+        if (needle) {
+          const hay = `${e.person_name} ${e.notes} ${e.entry_type}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      });
+
+      const typeLabel = (t: string) =>
+        t === 'DIARIA' ? 'Diária (+)' : t === 'CARGA_DESCARGA' ? 'Carga / Descarga (+)' : 'Adiantamento (-)';
+
+      let totalDiarias = 0;
+      let totalCarga = 0;
+      let totalAdiant = 0;
+      for (const e of filtered) {
+        if (e.entry_type === 'DIARIA') totalDiarias += Number(e.amount || 0);
+        else if (e.entry_type === 'CARGA_DESCARGA') totalCarga += Number(e.amount || 0);
+        else totalAdiant += Number(e.amount || 0);
+      }
+      const saldoLiquido = totalDiarias + totalCarga - totalAdiant;
+
+      const headers: ReportColumn[] = [
+        { key: 'entry_date', label: 'Data', noWrap: true, align: 'center' },
+        { key: 'person_name', label: 'Nome (Motorista / Ajudante)' },
+        { key: 'entry_type_label', label: 'Tipo', noWrap: true },
+        { key: 'amount_fmt', label: 'Valor (R$)', noWrap: true, align: 'right' },
+        { key: 'is_settled_label', label: 'Situação', noWrap: true, align: 'center' },
+        { key: 'notes', label: 'Observação' },
+      ];
+      const rows = filtered.map((e) => ({
+        entry_date: formatIsoDateBr(e.entry_date) || e.entry_date,
+        person_name: e.person_name,
+        entry_type_label: typeLabel(e.entry_type),
+        amount_fmt: `${e.entry_type === 'ADIANTAMENTO' ? '- ' : '+ '}${formatCurrencyBrl(e.amount)}`,
+        is_settled_label: e.is_settled ? 'Acertado' : 'Em aberto',
+        notes: e.notes || '',
+      }));
+
+      // Per-person financial breakdown
+      const byPerson = new Map<string, { count: number; saldo: number }>();
+      for (const e of filtered) {
+        const cur = byPerson.get(e.person_name) || { count: 0, saldo: 0 };
+        cur.count += 1;
+        cur.saldo += e.entry_type === 'ADIANTAMENTO' ? -Number(e.amount || 0) : Number(e.amount || 0);
+        byPerson.set(e.person_name, cur);
+      }
+      const personBreakdown: BreakdownSection = {
+        title: 'Resumo Financeiro por Pessoa',
+        labelHeader: 'Pessoa',
+        rows: Array.from(byPerson.entries())
+          .sort((a, b) => b[1].saldo - a[1].saldo)
+          .map(([label, info]) => ({
+            label,
+            count: info.count,
+            extra: `Saldo: ${formatCurrencyBrl(info.saldo)}`,
+          })),
+      };
+
+      return {
+        payload: {
+          title: 'Relatório de Diárias, Carga/Descarga & Adiantamentos (Admin)',
+          subtitle: `Lançamentos: ${rows.length} · Saldo Líquido: ${formatCurrencyBrl(saldoLiquido)}`,
+          filterSummary: [
+            dateFrom ? `De: ${formatIsoDateBr(dateFrom)}` : '',
+            dateTo ? `Até: ${formatIsoDateBr(dateTo)}` : '',
+            diariaPerson.trim() ? `Pessoa: ${diariaPerson.trim()}` : '',
+            diariaType !== 'TODOS' ? `Tipo: ${typeLabel(diariaType)}` : '',
+            diariaSettled !== 'TODOS' ? `Situação: ${diariaSettled}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ') || 'Todos os lançamentos',
+          filePrefix: 'TEC_Admin_Diarias',
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Lançamentos', value: String(rows.length) },
+            { label: 'Diárias (+)', value: formatCurrencyBrl(totalDiarias) },
+            { label: 'Carga/Descarga (+)', value: formatCurrencyBrl(totalCarga) },
+            { label: 'Adiantamentos (-)', value: formatCurrencyBrl(totalAdiant) },
+            { label: 'Saldo Líquido', value: formatCurrencyBrl(saldoLiquido) },
+          ],
+          breakdowns: [personBreakdown],
+        },
+      };
+    }
+
+    // 8. OFICINA & ESTOQUE PERSONALIZÁVEL
     if (mode === 'OFICINA_CUSTOM') {
       const [oficinaRes, eqRes] = await Promise.all([
         fetchServerSyncState(),
@@ -305,7 +997,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       ]);
 
       const eqByRg = new Map<string, Equipment>();
-      for (const eq of eqRes.items) {
+      for (const eq of eqRes.items || []) {
         const key = String(eq.rg || '').trim().toUpperCase();
         if (key) eqByRg.set(key, eq);
       }
@@ -362,7 +1054,6 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         };
       });
 
-      // Inclui equipamentos em manutenção no Estoque ainda sem ordem aberta na Oficina
       for (const eq of oficinaRes?.stockMaintenanceEquipments || []) {
         const key = String(eq.rg || '').trim().toUpperCase();
         if (!key || openOrderRgSet.has(key)) continue;
@@ -389,10 +1080,6 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         });
       }
 
-      const fromTs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : 0;
-      const toTs = dateTo ? new Date(`${dateTo}T23:59:59`).getTime() : 0;
-      const parecerNeedle = oficinaParecerSearch.trim().toLowerCase();
-
       const filtered = mergedRows.filter((r) => {
         if (cdd !== 'TODOS' && r.cdd.toUpperCase() !== cdd.toUpperCase()) return false;
         if (logomarca !== 'TODOS' && r.marca.toUpperCase() !== logomarca.toUpperCase()) return false;
@@ -417,13 +1104,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         if (oficinaComFotos === 'COM_FOTOS' && r.anexosCount === 0) return false;
         if (oficinaComFotos === 'SEM_FOTOS' && r.anexosCount > 0) return false;
 
-        if (
-          parecerNeedle &&
-          !r.parecerTecnico.toLowerCase().includes(parecerNeedle) &&
-          !r.observacoes.toLowerCase().includes(parecerNeedle) &&
-          !r.tecnicoResponsavel.toLowerCase().includes(parecerNeedle)
-        ) {
-          return false;
+        if (needle) {
+          const hay = `${r.rg} ${r.osOrcamento} ${r.osReprocesso} ${r.modelo} ${r.parecerTecnico} ${r.observacoes} ${r.tecnicoResponsavel}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
         }
 
         if (fromTs || toTs) {
@@ -435,7 +1118,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       });
 
       const activeCols = OFICINA_REPORT_COLUMNS.filter((c) => selectedOficinaCols.includes(c.key));
-      const headers = activeCols.length > 0 ? activeCols : [{ key: 'rg', label: 'RG' }];
+      const headers: ReportColumn[] = activeCols.length > 0 ? activeCols : [OFICINA_REPORT_COLUMNS[0]];
       const rows = filtered.map((item) => {
         const out: Record<string, string> = {};
         for (const h of headers) {
@@ -445,57 +1128,169 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         return out;
       });
 
+      const fullRowsForBreakdown = filtered.map((r) => ({
+        situacaoAtual: r.situacaoAtual,
+        cdd: r.cdd,
+        tecnicoResponsavel: r.tecnicoResponsavel,
+      }));
+      const breakdowns = [
+        buildBreakdownFromRows(fullRowsForBreakdown, 'situacaoAtual', 'Por Situação na Oficina', 'Situação'),
+        buildBreakdownFromRows(fullRowsForBreakdown, 'cdd', 'Por CDD', 'CDD'),
+        buildBreakdownFromRows(fullRowsForBreakdown, 'tecnicoResponsavel', 'Por Técnico Responsável', 'Técnico', 'Sem técnico'),
+      ].filter(Boolean) as BreakdownSection[];
+
       return {
-        headers,
-        rows,
-        subtitle: `Oficina & Estoque Personalizável · Situação: ${oficinaSituacao} · CDD: ${cdd} · Registros: ${rows.length}`,
+        payload: {
+          title: 'Relatório Oficina & Estoque Personalizável',
+          subtitle: `Registros: ${rows.length}`,
+          filterSummary: [
+            oficinaSituacao !== 'TODOS' ? `Situação: ${oficinaSituacao}` : 'Todas as situações',
+            cdd !== 'TODOS' ? `CDD: ${cdd}` : '',
+            logomarca !== 'TODOS' ? `Marca: ${logomarca}` : '',
+            oficinaComOs !== 'TODOS' ? `OS: ${oficinaComOs}` : '',
+            oficinaComFotos !== 'TODOS' ? `Fotos: ${oficinaComFotos}` : '',
+            dateFrom ? `De: ${formatIsoDateBr(dateFrom)}` : '',
+            dateTo ? `Até: ${formatIsoDateBr(dateTo)}` : '',
+            needle ? `Busca: "${searchQuery.trim()}"` : '',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          filePrefix: 'TEC_Relatorio_Oficina',
+          headers,
+          rows,
+          company,
+          metrics: [
+            { label: 'Total de Ordens', value: String(rows.length) },
+            { label: 'Em Aberto', value: String(filtered.filter((r) => !r.completed).length) },
+            { label: 'Concluídas', value: String(filtered.filter((r) => r.completed).length) },
+            { label: 'Com Fotos', value: String(filtered.filter((r) => r.anexosCount > 0).length) },
+          ],
+          breakdowns,
+        },
       };
     }
 
+    // 9. ESTOQUE (COMPLETO / FILTRADO) OU SELECIONADOS NO PAINEL
     const params = new URLSearchParams({ all: '1' });
-    if (mode === 'FILTRADO' || mode === 'POR_CDD') {
+    if (mode === 'ESTOQUE') {
       if (cdd !== 'TODOS') params.set('cdd', cdd);
-    }
-    if (mode === 'FILTRADO') {
       if (status !== 'TODOS') params.set('status', status);
       if (condicao !== 'TODOS') params.set('condicao', condicao);
-    }
-    if (mode === 'FILTRADO' || mode === 'POR_MARCA') {
       if (logomarca !== 'TODOS') params.set('logomarca', logomarca);
-    }
-    if (mode === 'FISCAL_SUCATAS') {
-      params.set('scrapOnly', '1');
     }
 
     const res = await apiFetch<{ items: Equipment[] }>(`/api/equipments?${params.toString()}`);
-    let list = res.items;
-    if (mode === 'SELECIONADOS' && preselectedRgs.length > 0) {
+    let list = res.items || [];
+
+    if (mode === 'SELECIONADOS') {
       const set = new Set(preselectedRgs);
       list = list.filter((i) => set.has(i.rg));
+    } else {
+      const ruaNeedle = ruaFilter.trim().toLowerCase();
+      list = list.filter((eq) => {
+        if (tagFilter === '__COM_MARCACAO__' && !(eq.tag_type || '').trim()) return false;
+        if (tagFilter === '__SEM_MARCACAO__' && (eq.tag_type || '').trim()) return false;
+        if (
+          tagFilter !== 'TODOS' &&
+          tagFilter !== '__COM_MARCACAO__' &&
+          tagFilter !== '__SEM_MARCACAO__' &&
+          (eq.tag_type || '').trim() !== tagFilter
+        ) {
+          return false;
+        }
+
+        if (nfRetornoFilter !== 'TODOS') {
+          const stage = getEquipmentNfRetornoStage(eq);
+          if (nfRetornoFilter === 'COM_NF' && !hasExplicitNfRetornoRecord(eq)) return false;
+          if (nfRetornoFilter === 'PENDENTE' && !(isEligibleForNfRetorno(eq) && stage === 'PENDENTE')) return false;
+          if (nfRetornoFilter === 'ENVIADA_MTF' && stage !== 'ENVIADA_MTF') return false;
+          if (nfRetornoFilter === 'RECOLHIDO' && stage !== 'RECOLHIDO') return false;
+        }
+
+        if (ruaNeedle && !(eq.rua || '').toLowerCase().includes(ruaNeedle)) return false;
+
+        if (needle) {
+          const hay = `${eq.rg} ${eq.etiqueta} ${eq.modelo} ${eq.descricao} ${eq.os} ${eq.nf} ${eq.nf_retorno_num || ''} ${eq.tag_comment || ''}`.toLowerCase();
+          if (!hay.includes(needle)) return false;
+        }
+        return true;
+      });
     }
 
     const activeDefs = orderedMasterColumns.filter((c) => selectedCols.includes(c.key));
-    const headers = activeDefs.map((c) => ({ key: c.key, label: c.label }));
+    const headers: ReportColumn[] = (activeDefs.length > 0 ? activeDefs : orderedMasterColumns.slice(0, 1)).map((c) => ({
+      key: c.key,
+      label: c.label,
+    }));
     const rows = list.map((eq) => {
       const r: Record<string, string> = {};
       for (const h of headers) {
-        r[h.key] = getEquipmentCellValue(eq, h.key);
+        r[h.key] = h.key === 'nf_retorno_date'
+          ? formatIsoDateBr(eq.nf_retorno_date)
+          : getEquipmentCellValue(eq, h.key);
       }
       return r;
     });
 
-    const subtitle = `Tipo: ${mode} · CDD: ${cdd} · Status: ${status} · Marca: ${logomarca} · Registros: ${rows.length}`;
-    return { headers, rows, subtitle, equipments: list };
+    const summarySource = list.map((eq) => ({
+      cdd: eq.cdd || '',
+      status: eq.status || '',
+      condicao: eq.condicao || '',
+      logomarca: eq.logomarca || '',
+    }));
+
+    const breakdowns = [
+      buildBreakdownFromRows(summarySource, 'cdd', 'Distribuição por CDD', 'CDD'),
+      buildBreakdownFromRows(summarySource, 'status', 'Distribuição por Status', 'Status'),
+      buildBreakdownFromRows(summarySource, 'condicao', 'Distribuição por Condição', 'Condição'),
+      buildBreakdownFromRows(summarySource, 'logomarca', 'Distribuição por Logomarca', 'Logomarca'),
+    ].filter(Boolean) as BreakdownSection[];
+
+    const filterParts =
+      mode === 'SELECIONADOS'
+        ? [`Selecionados manualmente no Painel (${preselectedRgs.length} RGs)`]
+        : [
+            cdd !== 'TODOS' ? `CDD: ${cdd}` : '',
+            status !== 'TODOS' ? `Status: ${status}` : '',
+            condicao !== 'TODOS' ? `Condição: ${condicao}` : '',
+            logomarca !== 'TODOS' ? `Marca: ${logomarca}` : '',
+            tagFilter !== 'TODOS' ? `Marcação: ${tagFilter}` : '',
+            nfRetornoFilter !== 'TODOS' ? `NF Retorno: ${nfRetornoFilter}` : '',
+            ruaFilter.trim() ? `Rua: ${ruaFilter.trim()}` : '',
+            needle ? `Busca: "${searchQuery.trim()}"` : '',
+          ].filter(Boolean);
+
+    return {
+      equipments: list,
+      payload: {
+        title: mode === 'SELECIONADOS' ? 'Relatório de Equipamentos Selecionados' : 'Relatório de Estoque',
+        subtitle: `Equipamentos: ${rows.length}`,
+        filterSummary: filterParts.length > 0 ? filterParts.join(' · ') : 'Estoque completo (todos os equipamentos ativos)',
+        filePrefix: mode === 'SELECIONADOS' ? 'TEC_Estoque_Selecionados' : 'TEC_Relatorio_Estoque',
+        headers,
+        rows,
+        company,
+        metrics: [
+          { label: 'Total Equipamentos', value: String(rows.length) },
+          { label: 'CDDs', value: String(new Set(list.map((e) => e.cdd).filter(Boolean)).size) },
+          { label: 'Com Marcação', value: String(list.filter((e) => Boolean((e.tag_type || '').trim())).length) },
+          { label: 'Com NF Retorno', value: String(list.filter((e) => hasExplicitNfRetornoRecord(e)).length) },
+        ],
+        breakdowns,
+      },
+    };
   };
 
   const handlePreview = async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const ds = await buildDataset();
       setRawEquipments(ds.equipments ?? null);
-      setPreviewHeaders(ds.headers);
-      setPreviewRows(ds.rows);
+      setPreviewPayload(ds.payload);
       setPreviewPage(1);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao carregar pré-visualização.');
     } finally {
       setLoading(false);
     }
@@ -503,17 +1298,31 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const handleExportExcel = async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const ds = await buildDataset();
-      const sheetData = ds.rows.map((r) => {
-        const obj: Record<string, string> = {};
-        for (const h of ds.headers) obj[h.label] = r[h.key] ?? '';
-        return obj;
+      const fname = exportStyledReportExcel(ds.payload);
+      showTempFeedback(`Excel estilizado baixado: ${fname}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar Excel.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleExportNfRetorno4Sheets = async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const ds = await buildDataset();
+      const items = ds.nfRetornoRaw || [];
+      const fname = exportNfRetornoWorkbook(items, {
+        companyName: company.name,
+        filterDescription: ds.payload.filterSummary,
       });
-      const ws = XLSX.utils.json_to_sheet(sheetData);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'TEC_Relatorio');
-      XLSX.writeFile(wb, `TEC_Relatorio_${mode}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      showTempFeedback(`Planilha por etapas (4 abas) baixada: ${fname}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar planilha por etapas.');
     } finally {
       setLoading(false);
     }
@@ -521,20 +1330,25 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const handleExportCsv = async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const ds = await buildDataset();
+      const { headers, rows, filePrefix } = ds.payload;
       const esc = (v: string) => `"${String(v ?? '').replace(/"/g, '""')}"`;
       const lines = [
-        ds.headers.map((h) => esc(h.label)).join(';'),
-        ...ds.rows.map((r) => ds.headers.map((h) => esc(r[h.key] ?? '')).join(';')),
+        headers.map((h) => esc(h.label)).join(';'),
+        ...rows.map((r) => headers.map((h) => esc(r[h.key] ?? '')).join(';')),
       ];
       const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `TEC_Relatorio_${mode}_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.download = `${filePrefix}_${new Date().toISOString().slice(0, 10)}.csv`;
       a.click();
       URL.revokeObjectURL(url);
+      showTempFeedback('Arquivo CSV baixado.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao exportar CSV.');
     } finally {
       setLoading(false);
     }
@@ -542,380 +1356,603 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const handleExportPdf = async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
       const ds = await buildDataset();
-      const colCount = ds.headers.length;
-      const useLandscape = !includeLetterhead || colCount > 5;
-      const doc = new jsPDF({
-        orientation: useLandscape ? 'landscape' : 'portrait',
-        unit: 'mm',
-        format: 'a4',
+      const fname = exportStyledReportPdf(ds.payload, {
+        includeLetterhead,
+        includeSummaryBlock,
+        paperFormat,
       });
-
-      const pageWidth = doc.internal.pageSize.getWidth();
-      const pageHeight = doc.internal.pageSize.getHeight();
-      const nowStr = new Date().toLocaleString('pt-BR');
-
-      let startY = 6;
-      const marginX = includeLetterhead ? 10 : 4;
-      const printableW = pageWidth - marginX * 2;
-
-      if (includeLetterhead) {
-        if (company.logoDataUrl) {
-          try {
-            doc.addImage(company.logoDataUrl, 'PNG', 10, 8, 16, 16);
-          } catch {
-            // ignore invalid image
-          }
-        }
-        const textLeft = company.logoDataUrl ? 30 : 10;
-        doc.setFontSize(13);
-        doc.setFont('helvetica', 'bold');
-        doc.text(company.name || 'ESTOQUE TEC. MOVIMENTAÇÃO', textLeft, 13);
-
-        doc.setFontSize(8.5);
-        doc.setFont('helvetica', 'normal');
-        const cleanAddress =
-          company.address && company.address.trim() !== 'Brasília / Gama - DF' ? company.address.trim() : '';
-        const companyLine = [
-          company.cnpj ? `CNPJ: ${company.cnpj}` : '',
-          cleanAddress,
-          company.phone ? `Tel: ${company.phone}` : '',
-        ]
-          .filter(Boolean)
-          .join(' · ');
-        if (companyLine) doc.text(companyLine, textLeft, 18);
-
-        doc.text(`ESTOQUE TEC. MOVIMENTAÇÃO · Emitido em ${nowStr}`, textLeft, companyLine ? 23 : 19);
-        doc.text(ds.subtitle, 10, 29);
-        startY = 33;
-      }
-
-      // Compute clean spreadsheet sizing so ALL selected columns fit cleanly like Planilha de Carga
-      let fontSize = 7.8;
-      let cellPadding: number | { top: number; right: number; bottom: number; left: number } = 1.4;
-      if (colCount > 16) {
-        fontSize = 3.85;
-        cellPadding = { top: 0.55, right: 0.35, bottom: 0.55, left: 0.35 };
-      } else if (colCount > 11) {
-        fontSize = 5.0;
-        cellPadding = { top: 0.85, right: 0.6, bottom: 0.85, left: 0.6 };
-      } else if (colCount > 7) {
-        fontSize = 6.5;
-        cellPadding = { top: 1.1, right: 0.9, bottom: 1.1, left: 0.9 };
-      }
-
-      const columnStyles: Record<number, { cellWidth: number }> = {};
-      if (colCount >= 8) {
-        const weights = ds.headers.map((h) => PDF_COLUMN_WEIGHTS[h.key] ?? 9.0);
-        const totalWeight = weights.reduce((sum, w) => sum + w, 0) || 1;
-        weights.forEach((w, idx) => {
-          columnStyles[idx] = { cellWidth: (w / totalWeight) * printableW };
-        });
-      }
-
-      autoTable(doc, {
-        startY,
-        margin: { left: marginX, right: marginX, top: 6, bottom: 7 },
-        tableWidth: printableW,
-        head: [ds.headers.map((h) => h.label)],
-        body: ds.rows.map((r) => ds.headers.map((h) => r[h.key] ?? '')),
-        styles: {
-          font: 'helvetica',
-          fontSize,
-          cellPadding,
-          textColor: [15, 23, 42],
-          lineWidth: 0.08,
-          lineColor: [226, 232, 240],
-          valign: 'middle',
-          overflow: 'linebreak',
-        },
-        headStyles: includeLetterhead
-          ? {
-              fillColor: [30, 64, 175],
-              textColor: 255,
-              fontStyle: 'bold',
-            }
-          : {
-              fillColor: [248, 250, 252],
-              textColor: [15, 23, 42],
-              fontStyle: 'bold',
-              lineWidth: 0.12,
-              lineColor: [148, 163, 184],
-            },
-        alternateRowStyles: includeLetterhead ? { fillColor: [248, 250, 252] } : undefined,
-        columnStyles,
-        didDrawPage: (data) => {
-          doc.setFontSize(6.5);
-          doc.setTextColor(100, 116, 139);
-          doc.text(
-            `Página ${data.pageNumber}`,
-            pageWidth - marginX - 14,
-            pageHeight - 3
-          );
-        },
-      });
-
-      const prefix = includeLetterhead ? 'TEC_Relatorio_Timbrado' : 'TEC_Planilha_Carga';
-      doc.save(`${prefix}_${mode}_${new Date().toISOString().slice(0, 10)}.pdf`);
+      showTempFeedback(`PDF gerado: ${fname}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar PDF.');
     } finally {
       setLoading(false);
     }
   };
 
-  // Pagination calculations for table preview
+  const handleCopyWhatsappSummary = async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const ds = previewPayload ? { payload: previewPayload } : await buildDataset();
+      const text = buildWhatsappSummaryText(ds.payload);
+      await navigator.clipboard.writeText(text);
+      showTempFeedback('Resumo copiado para colar no WhatsApp!');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível copiar o resumo.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const visibleBaseCards = REPORT_BASE_CARDS.filter((c) => !c.adminOnly || isAdmin);
+  const activeColumnCount = EQUIPMENT_MODES.includes(mode)
+    ? selectedCols.length
+    : mode === 'OFICINA_CUSTOM'
+    ? selectedOficinaCols.length
+    : previewPayload?.headers.length || 0;
+
+  const previewRows = previewPayload?.rows || [];
+  const previewHeaders = previewPayload?.headers || [];
   const effectivePageSize = previewPageSize === 0 ? Math.max(1, previewRows.length) : previewPageSize;
   const totalPreviewPages = Math.max(1, Math.ceil(previewRows.length / effectivePageSize));
   const safePreviewPage = Math.min(previewPage, totalPreviewPages);
   const startIndex = previewRows.length === 0 ? 0 : (safePreviewPage - 1) * effectivePageSize;
-  const endIndex = previewPageSize === 0 ? previewRows.length : Math.min(previewRows.length, startIndex + effectivePageSize);
-  const visiblePreviewRows =
-    previewPageSize === 0 ? previewRows : previewRows.slice(startIndex, endIndex);
+  const endIndex =
+    previewPageSize === 0 ? previewRows.length : Math.min(previewRows.length, startIndex + effectivePageSize);
+  const visiblePreviewRows = previewPageSize === 0 ? previewRows : previewRows.slice(startIndex, endIndex);
 
   return (
-    <div className="space-y-4">
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
-        <div>
-          <h2 className="font-display font-semibold text-base flex items-center gap-2">
-            <FileText className="w-5 h-5 text-blue-600" />
-            Relatórios e Exportações (PDF Planilha de Carga, Excel .xlsx e CSV)
-          </h2>
-          <p className="text-xs text-slate-500 mt-1">
-            Visualize todos os registros (paginados de 200 em 200 ou todos na tela), escolha exatamente quais colunas incluir e exporte o PDF limpo no padrão da Planilha de Carga do Log Smart.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+    <div className="space-y-5">
+      {/* Main Configuration Card */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <label className="block font-medium mb-1">Tipo de Relatório</label>
-            <select
-              value={mode}
-              onChange={(e) => {
-                setMode(e.target.value as ReportMode);
-                setRawEquipments(null);
-                setPreviewRows([]);
-              }}
-              className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-            >
-              <option value="COMPLETO">1. Estoque Completo</option>
-              <option value="SELECIONADOS">2. Selecionados no Painel ({preselectedRgs.length})</option>
-              <option value="FILTRADO">3. Estoque Filtrado</option>
-              <option value="POR_MARCA">4. Por Marca (Logomarca)</option>
-              <option value="POR_CDD">5. Por CDD</option>
-              <option value="INVENTARIO">6. Inventário</option>
-              <option value="DIVERGENCIAS">7. Divergências de Importação</option>
-              <option value="SAIDAS">8. Histórico de Saídas</option>
-              <option value="FISCAL_SUCATAS">9. Controle Fiscal &amp; Sucatas</option>
-              <option value="OFICINA_CUSTOM">10. Oficina &amp; Estoque Personalizável</option>
-            </select>
+            <h2 className="font-display font-semibold text-base text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <FileText className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+              Central de Relatórios &amp; Exportações
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Excel estilizado com aba de Resumo + Detalhado, PDF com larguras seguras (sem quebra de dígitos) e resumo pronto para WhatsApp.
+            </p>
           </div>
 
-          {(mode === 'FILTRADO' || mode === 'POR_CDD' || mode === 'OFICINA_CUSTOM') && (
-            <div>
-              <label className="block font-medium mb-1">CDD</label>
-              <select
-                value={cdd}
-                onChange={(e) => setCdd(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-              >
-                <option value="TODOS">Todos</option>
-                {cddList.map((c) => (
-                  <option key={c.id} value={c.name}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Limpar filtros
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSavePresetForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-950/50 whitespace-nowrap shrink-0"
+            >
+              <Save className="w-3.5 h-3.5" />
+              Salvar modelo
+            </button>
+          </div>
+        </div>
 
-          {(mode === 'FILTRADO' || mode === 'OFICINA_CUSTOM') && (
-            <>
-              <div>
-                <label className="block font-medium mb-1">Status no Estoque</label>
-                <select
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+        {/* Save Preset Inline Bar */}
+        {showSavePresetForm && (
+          <div className="flex flex-wrap items-center gap-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs">
+            <Bookmark className="w-4 h-4 text-blue-600 shrink-0" />
+            <input
+              type="text"
+              value={presetNameInput}
+              onChange={(e) => setPresetNameInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleSavePreset();
+              }}
+              placeholder="Nome do modelo (ex: Ambev CDD Gama — Semanal)"
+              className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+            />
+            <button
+              type="button"
+              onClick={handleSavePreset}
+              disabled={!presetNameInput.trim()}
+              className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-medium whitespace-nowrap"
+            >
+              Confirmar
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSavePresetForm(false)}
+              className="px-2.5 py-1.5 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+            >
+              Cancelar
+            </button>
+          </div>
+        )}
+
+        {/* Saved Presets Quick Bar */}
+        {savedPresets.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="text-slate-500 dark:text-slate-400 font-medium flex items-center gap-1">
+              <Bookmark className="w-3.5 h-3.5" />
+              Modelos salvos:
+            </span>
+            {savedPresets.map((preset) => (
+              <div
+                key={preset.id}
+                className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 overflow-hidden"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleApplyPreset(preset)}
+                  className="px-2.5 py-1 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/40 hover:text-blue-700 dark:hover:text-blue-300 font-medium transition-colors"
                 >
-                  <option value="TODOS">Todos</option>
-                  {statusList.map((s) => (
-                    <option key={s.id} value={s.name}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
+                  {preset.name}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDeletePreset(preset.id)}
+                  title="Excluir modelo"
+                  className="px-1.5 py-1 text-slate-400 hover:text-red-600 border-l border-slate-200 dark:border-slate-700"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
               </div>
-              <div>
-                <label className="block font-medium mb-1">Condição no Estoque</label>
-                <select
-                  value={condicao}
-                  onChange={(e) => setCondicao(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+            ))}
+          </div>
+        )}
+
+        {/* Base Selector Grid */}
+        <div className="space-y-2">
+          <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
+            1. Escolha a base do relatório
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+            {visibleBaseCards.map((card) => {
+              const active = mode === card.id;
+              const label =
+                card.id === 'SELECIONADOS'
+                  ? `${card.label} (${preselectedRgs.length})`
+                  : card.label;
+              return (
+                <button
+                  key={card.id}
+                  type="button"
+                  onClick={() => {
+                    setMode(card.id);
+                    setRawEquipments(null);
+                    setPreviewPayload(null);
+                    setErrorMsg(null);
+                  }}
+                  className={`text-left px-3 py-2.5 rounded-lg border transition-colors ${
+                    active
+                      ? 'border-blue-600 bg-blue-50/90 dark:bg-blue-950/40 text-blue-900 dark:text-blue-100'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                  }`}
                 >
-                  <option value="TODOS">Todas</option>
-                  {condList.map((c) => (
+                  <div className="text-xs font-semibold truncate">{label}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1">
+                    {card.shortDesc}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Dynamic Combinable Filters */}
+        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
+            2. Filtros combináveis
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            {/* CDD filter for Stock, Oficina, NF Retorno, Segregados, Saidas */}
+            {(mode === 'ESTOQUE' ||
+              mode === 'OFICINA_CUSTOM' ||
+              mode === 'NF_RETORNO' ||
+              mode === 'SEGREGADOS' ||
+              mode === 'SAIDAS') && (
+              <div>
+                <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">CDD</label>
+                <select
+                  value={cdd}
+                  onChange={(e) => setCdd(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                >
+                  <option value="TODOS">Todos os CDDs</option>
+                  {cddList.map((c) => (
                     <option key={c.id} value={c.name}>
                       {c.name}
                     </option>
                   ))}
                 </select>
               </div>
-            </>
-          )}
+            )}
 
-          {(mode === 'FILTRADO' || mode === 'POR_MARCA' || mode === 'OFICINA_CUSTOM') && (
-            <div>
-              <label className="block font-medium mb-1">Logomarca</label>
-              <select
-                value={logomarca}
-                onChange={(e) => setLogomarca(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-              >
-                <option value="TODOS">Todas</option>
-                {marcaList.map((m) => (
-                  <option key={m.id} value={m.name}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+            {/* Status & Condição for Stock & Oficina */}
+            {(mode === 'ESTOQUE' || mode === 'OFICINA_CUSTOM') && (
+              <>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Status no Estoque</label>
+                  <select
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todos</option>
+                    {statusList.map((s) => (
+                      <option key={s.id} value={s.name}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Condição no Estoque</label>
+                  <select
+                    value={condicao}
+                    onChange={(e) => setCondicao(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todas</option>
+                    {condList.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </>
+            )}
 
-          {mode === 'OFICINA_CUSTOM' && (
-            <>
+            {/* Logomarca for Stock, Oficina, Saídas */}
+            {(mode === 'ESTOQUE' || mode === 'OFICINA_CUSTOM' || mode === 'SAIDAS') && (
               <div>
-                <label className="block font-medium mb-1">Situação na Oficina</label>
+                <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Logomarca</label>
                 <select
-                  value={oficinaSituacao}
-                  onChange={(e) => setOficinaSituacao(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  value={logomarca}
+                  onChange={(e) => setLogomarca(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                 >
-                  <option value="TODOS">Todas (Abertas + Concluídas)</option>
-                  <option value="ABERTAS">Somente Em Aberto</option>
-                  <option value="CONCLUIDAS">Somente Concluídas</option>
-                  <option value="EM MANUTENÇÃO (SEM OS)">Estoque em Manut. sem OS</option>
-                  <option value="AGUARDANDO PEÇA">Aguardando Peça</option>
-                  <option value="EM ANDAMENTO">Em Andamento</option>
-                  <option value="PRONTO PARA RETIRADA">Pronto para Retirada</option>
+                  <option value="TODOS">Todas</option>
+                  {marcaList.map((m) => (
+                    <option key={m.id} value={m.name}>
+                      {m.name}
+                    </option>
+                  ))}
                 </select>
               </div>
+            )}
+
+            {/* Marcação for Stock & Segregados */}
+            {(mode === 'ESTOQUE' || mode === 'SEGREGADOS') && (
               <div>
-                <label className="block font-medium mb-1">Vínculo de OS</label>
+                <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Marcação</label>
                 <select
-                  value={oficinaComOs}
-                  onChange={(e) => setOficinaComOs(e.target.value as 'TODOS' | 'COM_OS' | 'SEM_OS')}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  value={tagFilter}
+                  onChange={(e) => setTagFilter(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                 >
-                  <option value="TODOS">Com OS e Sem OS</option>
-                  <option value="COM_OS">Somente Com Nº de OS</option>
-                  <option value="SEM_OS">Somente Sem Nº de OS</option>
+                  <option value="TODOS">Todas</option>
+                  <option value="__COM_MARCACAO__">Somente Com Marcação</option>
+                  <option value="__SEM_MARCACAO__">Somente Sem Marcação</option>
+                  {customTagsList.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
                 </select>
               </div>
+            )}
+
+            {/* NF Retorno & Rua for Stock */}
+            {mode === 'ESTOQUE' && (
+              <>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">NF de Retorno (MTF)</label>
+                  <select
+                    value={nfRetornoFilter}
+                    onChange={(e) => setNfRetornoFilter(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todos</option>
+                    <option value="COM_NF">Já possui NF Retorno</option>
+                    <option value="PENDENTE">Sucata/Retido Aguardando NF</option>
+                    <option value="ENVIADA_MTF">NF Enviada p/ Metalfrio</option>
+                    <option value="RECOLHIDO">Recolhido pela Metalfrio</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Rua / Localização</label>
+                  <input
+                    type="text"
+                    value={ruaFilter}
+                    onChange={(e) => setRuaFilter(e.target.value)}
+                    placeholder="Ex: Rua A, Doca 2..."
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </>
+            )}
+
+            {/* NF Retorno Dedicated Filters */}
+            {mode === 'NF_RETORNO' && (
+              <>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Etapa do Fluxo</label>
+                  <select
+                    value={nfStageFilter}
+                    onChange={(e) => setNfStageFilter(e.target.value as 'TODOS' | NfRetornoStage)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todas as Etapas</option>
+                    <option value="PENDENTE">1. Aguardando NF</option>
+                    <option value="ENVIADA_MTF">2. NF Enviada p/ Metalfrio</option>
+                    <option value="RECOLHIDO">3. Equipamentos Recolhidos</option>
+                  </select>
+                </div>
+                <div className="flex items-end pb-2">
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={nfIncludeInactive}
+                      onChange={(e) => setNfIncludeInactive(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-700"
+                    />
+                    Incluir já baixados do estoque
+                  </label>
+                </div>
+              </>
+            )}
+
+            {/* Segregados Filters */}
+            {mode === 'SEGREGADOS' && (
               <div>
-                <label className="block font-medium mb-1">Anexos / Fotos</label>
+                <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Situação da Análise</label>
                 <select
-                  value={oficinaComFotos}
-                  onChange={(e) =>
-                    setOficinaComFotos(e.target.value as 'TODOS' | 'COM_FOTOS' | 'SEM_FOTOS')
-                  }
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  value={segStatusFilter}
+                  onChange={(e) => setSegStatusFilter(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                 >
-                  <option value="TODOS">Todos</option>
-                  <option value="COM_FOTOS">Somente Com Fotos</option>
-                  <option value="SEM_FOTOS">Somente Sem Fotos</option>
+                  <option value="TODOS">Todas</option>
+                  {SEGREGATED_INVESTIGATION_STATUSES.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
                 </select>
               </div>
+            )}
+
+            {/* Rotas Filters */}
+            {mode === 'ROTAS' && (
+              <>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Status da Rota</label>
+                  <select
+                    value={rotaStatusFilter}
+                    onChange={(e) => setRotaStatusFilter(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todos</option>
+                    <option value="PROGRAMADO">Programado</option>
+                    <option value="EM ROTA">Em Rota</option>
+                    <option value="ATENDIDO">Atendido / Concluído</option>
+                    <option value="REAGENDADO">Reagendado</option>
+                    <option value="CANCELADO">Cancelado</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Movimentação</label>
+                  <select
+                    value={rotaMovFilter}
+                    onChange={(e) => setRotaMovFilter(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todas</option>
+                    <option value="POSICAO">Posição / Entrega</option>
+                    <option value="RETIRADA">Retirada</option>
+                    <option value="TROCA">Troca</option>
+                  </select>
+                </div>
+                <div className="flex items-end pb-2">
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={rotaNokOnly}
+                      onChange={(e) => setRotaNokOnly(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-700"
+                    />
+                    Somente ocorrências (NOK)
+                  </label>
+                </div>
+              </>
+            )}
+
+            {/* Oficina Specific Filters */}
+            {mode === 'OFICINA_CUSTOM' && (
+              <>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Situação na Oficina</label>
+                  <select
+                    value={oficinaSituacao}
+                    onChange={(e) => setOficinaSituacao(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todas (Abertas + Concluídas)</option>
+                    <option value="ABERTAS">Somente Em Aberto</option>
+                    <option value="CONCLUIDAS">Somente Concluídas</option>
+                    <option value="EM MANUTENÇÃO (SEM OS)">Estoque em Manut. sem OS</option>
+                    <option value="AGUARDANDO PEÇA">Aguardando Peça</option>
+                    <option value="EM ANDAMENTO">Em Andamento</option>
+                    <option value="PRONTO PARA RETIRADA">Pronto para Retirada</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Vínculo de OS</label>
+                  <select
+                    value={oficinaComOs}
+                    onChange={(e) => setOficinaComOs(e.target.value as 'TODOS' | 'COM_OS' | 'SEM_OS')}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Com OS e Sem OS</option>
+                    <option value="COM_OS">Somente Com Nº de OS</option>
+                    <option value="SEM_OS">Somente Sem Nº de OS</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Anexos / Fotos</label>
+                  <select
+                    value={oficinaComFotos}
+                    onChange={(e) => setOficinaComFotos(e.target.value as 'TODOS' | 'COM_FOTOS' | 'SEM_FOTOS')}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todos</option>
+                    <option value="COM_FOTOS">Somente Com Fotos</option>
+                    <option value="SEM_FOTOS">Somente Sem Fotos</option>
+                  </select>
+                </div>
+              </>
+            )}
+
+            {/* Admin Diárias Filters */}
+            {mode === 'DIARIAS_ADMIN' && isAdmin && (
+              <>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Pessoa (Motorista / Ajudante)</label>
+                  <input
+                    type="text"
+                    value={diariaPerson}
+                    onChange={(e) => setDiariaPerson(e.target.value)}
+                    placeholder="Filtrar por nome..."
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Tipo de Lançamento</label>
+                  <select
+                    value={diariaType}
+                    onChange={(e) =>
+                      setDiariaType(e.target.value as 'TODOS' | 'DIARIA' | 'CARGA_DESCARGA' | 'ADIANTAMENTO')
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todos</option>
+                    <option value="DIARIA">Diária (+)</option>
+                    <option value="CARGA_DESCARGA">Carga / Descarga (+)</option>
+                    <option value="ADIANTAMENTO">Adiantamento (-)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Acerto</label>
+                  <select
+                    value={diariaSettled}
+                    onChange={(e) => setDiariaSettled(e.target.value as 'TODOS' | 'ABERTO' | 'ACERTADO')}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  >
+                    <option value="TODOS">Todos</option>
+                    <option value="ABERTO">Somente Em Aberto</option>
+                    <option value="ACERTADO">Somente Acertados</option>
+                  </select>
+                </div>
+              </>
+            )}
+
+            {/* Date range for Oficina, Saídas, Rotas, Diárias */}
+            {(mode === 'OFICINA_CUSTOM' || mode === 'SAIDAS' || mode === 'ROTAS' || mode === 'DIARIAS_ADMIN') && (
+              <>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Data Inicial</label>
+                  <input
+                    type="date"
+                    value={dateFrom}
+                    onChange={(e) => setDateFrom(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Data Final</label>
+                  <input
+                    type="date"
+                    value={dateTo}
+                    onChange={(e) => setDateTo(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </>
+            )}
+
+            {/* Free text search */}
+            {mode !== 'SELECIONADOS' && mode !== 'INVENTARIO' && mode !== 'DIVERGENCIAS' && (
               <div>
-                <label className="block font-medium mb-1">Parecer / Técnico / Obs.</label>
+                <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Busca Livre</label>
                 <input
                   type="text"
-                  value={oficinaParecerSearch}
-                  onChange={(e) => setOficinaParecerSearch(e.target.value)}
-                  placeholder="Filtrar texto do parecer..."
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="RG, etiqueta, modelo, NF, OS, texto..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                 />
               </div>
-              <div>
-                <label className="block font-medium mb-1">Data Inicial</label>
-                <input
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                />
-              </div>
-              <div>
-                <label className="block font-medium mb-1">Data Final</label>
-                <input
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                />
-              </div>
-            </>
-          )}
+            )}
 
-          {mode === 'INVENTARIO' && (
-            <div>
-              <label className="block font-medium mb-1">Sessão de Inventário</label>
-              <select
-                value={selectedInvId}
-                onChange={(e) => setSelectedInvId(Number(e.target.value))}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-              >
-                {inventories.map((i) => (
-                  <option key={i.id} value={i.id}>
-                    {i.code} · {i.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+            {/* Inventário selector */}
+            {mode === 'INVENTARIO' && (
+              <div className="sm:col-span-2">
+                <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Sessão de Inventário</label>
+                <select
+                  value={selectedInvId}
+                  onChange={(e) => setSelectedInvId(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                >
+                  {inventories.length === 0 && <option value="">Nenhuma sessão encontrada</option>}
+                  {inventories.map((i) => (
+                    <option key={i.id} value={i.id}>
+                      {i.code} · {i.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
-          {mode === 'DIVERGENCIAS' && (
-            <div>
-              <label className="block font-medium mb-1">Versão de Importação</label>
-              <select
-                value={selectedVerId}
-                onChange={(e) => setSelectedVerId(Number(e.target.value))}
-                className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-              >
-                {versions.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    v{v.version_number} · {v.filename}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+            {/* Divergências selector */}
+            {mode === 'DIVERGENCIAS' && (
+              <div className="sm:col-span-2">
+                <label className="block font-medium mb-1 text-slate-700 dark:text-slate-300">Versão de Importação</label>
+                <select
+                  value={selectedVerId}
+                  onChange={(e) => setSelectedVerId(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
+                >
+                  {versions.length === 0 && <option value="">Nenhuma importação encontrada</option>}
+                  {versions.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      v{v.version_number} · {v.filename}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* Column Picker */}
+        {/* Column Picker for Stock */}
         {EQUIPMENT_MODES.includes(mode) && (
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-medium text-slate-700 dark:text-slate-300">
-                Colunas incluídas na visualização e exportação ({selectedCols.length}):
+                3. Colunas incluídas ({selectedCols.length}):
               </span>
               <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setColumnOrder('CARGA');
-                    setSelectedCols(LOGSMART_CARGA_COLUMNS);
-                  }}
-                  className="text-blue-600 hover:underline font-medium"
-                >
-                  Padrão Planilha de Carga (25)
-                </button>
                 <button
                   type="button"
                   onClick={() => {
                     setColumnOrder('PAINEL');
                     setSelectedCols(DEFAULT_VISIBLE_COLUMNS);
                   }}
-                  className="text-blue-600 hover:underline"
+                  className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
                 >
                   Principais do Painel (8)
                 </button>
@@ -923,11 +1960,21 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   type="button"
                   onClick={() => {
                     setColumnOrder('CARGA');
-                    setSelectedCols(MASTER_COLUMNS.map((c) => c.key));
+                    setSelectedCols(LOGSMART_CARGA_COLUMNS);
                   }}
-                  className="text-blue-600 hover:underline"
+                  className="text-blue-600 dark:text-blue-400 hover:underline"
                 >
-                  Todas (28 colunas)
+                  Planilha de Carga (25)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setColumnOrder('PAINEL');
+                    setSelectedCols(orderedMasterColumns.map((c) => c.key));
+                  }}
+                  className="text-blue-600 dark:text-blue-400 hover:underline"
+                >
+                  Todas ({orderedMasterColumns.length})
                 </button>
                 <button
                   type="button"
@@ -957,7 +2004,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     className={`px-2 py-1 text-[11px] rounded border transition-colors ${
                       active
                         ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-medium'
-                        : 'border-slate-200 dark:border-slate-800 text-slate-500'
+                        : 'border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:border-slate-300'
                     }`}
                   >
                     {col.label}
@@ -973,20 +2020,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="font-medium text-slate-700 dark:text-slate-300">
-                Colunas do Relatório Personalizável da Oficina ({selectedOficinaCols.length}):
+                3. Colunas da Oficina ({selectedOficinaCols.length}):
               </span>
               <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   onClick={() => setSelectedOficinaCols(DEFAULT_OFICINA_REPORT_COLS)}
-                  className="text-blue-600 hover:underline font-medium"
+                  className="text-blue-600 dark:text-blue-400 hover:underline font-medium"
                 >
                   Padrão Oficina (10)
                 </button>
                 <button
                   type="button"
                   onClick={() => setSelectedOficinaCols(OFICINA_REPORT_COLUMNS.map((c) => c.key))}
-                  className="text-blue-600 hover:underline"
+                  className="text-blue-600 dark:text-blue-400 hover:underline"
                 >
                   Todas ({OFICINA_REPORT_COLUMNS.length})
                 </button>
@@ -1011,7 +2058,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     className={`px-2 py-1 text-[11px] rounded border transition-colors ${
                       active
                         ? 'border-blue-600 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-medium'
-                        : 'border-slate-200 dark:border-slate-800 text-slate-500'
+                        : 'border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 hover:border-slate-300'
                     }`}
                   >
                     {col.label}
@@ -1022,173 +2069,309 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handlePreview}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
-            >
-              <Eye className="w-4 h-4" />
-              Visualizar na Tela
-            </button>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handleExportExcel}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"
-            >
-              <FileSpreadsheet className="w-4 h-4" />
-              Baixar Excel (.xlsx)
-            </button>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handleExportCsv}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
-            >
-              <Table className="w-4 h-4" />
-              Baixar CSV
-            </button>
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handleExportPdf}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg"
-              style={{ backgroundColor: 'var(--tec-button-bg)' }}
-            >
-              <Download className="w-4 h-4" />
-              {includeLetterhead ? 'Gerar PDF Timbrado' : 'Gerar PDF (Planilha de Carga)'}
-            </button>
+        {/* PDF Layout Options & Legibility Hint */}
+        <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeLetterhead}
+                onChange={(e) => setIncludeLetterhead(e.target.checked)}
+                className="rounded border-slate-300 dark:border-slate-700"
+              />
+              Cabeçalho timbrado com logo
+            </label>
+            <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeSummaryBlock}
+                onChange={(e) => setIncludeSummaryBlock(e.target.checked)}
+                className="rounded border-slate-300 dark:border-slate-700"
+              />
+              Faixa de resumo no topo do PDF
+            </label>
+            <div className="inline-flex items-center gap-1.5">
+              <span className="text-slate-500 dark:text-slate-400">Papel PDF:</span>
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
+                {(['a4', 'a3'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setPaperFormat(fmt)}
+                    className={`px-2.5 py-1 text-[11px] font-medium uppercase transition-colors ${
+                      paperFormat === fmt
+                        ? 'bg-slate-900 dark:bg-blue-600 text-white'
+                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
 
-          <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={includeLetterhead}
-              onChange={(e) => setIncludeLetterhead(e.target.checked)}
-              className="rounded border-slate-300 dark:border-slate-700"
-            />
-            Incluir cabeçalho timbrado da empresa
-          </label>
+          {activeColumnCount > 14 && paperFormat === 'a4' && (
+            <div className="text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Com {activeColumnCount} colunas, use papel <strong>A3</strong> ou reduza colunas para leitura ideal no PDF.
+              </span>
+            </div>
+          )}
         </div>
+
+        {/* Action Buttons */}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handlePreview}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <Eye className="w-4 h-4" />
+            {loading ? 'Carregando...' : 'Visualizar na Tela'}
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleExportExcel}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            Excel Estilizado (.xlsx)
+          </button>
+
+          {mode === 'NF_RETORNO' && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={handleExportNfRetorno4Sheets}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Layers className="w-4 h-4" />
+              Planilha por Etapas (4 abas)
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleExportPdf}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+            style={{ backgroundColor: 'var(--tec-button-bg)' }}
+          >
+            <Download className="w-4 h-4" />
+            Gerar PDF ({paperFormat.toUpperCase()})
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleExportCsv}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <Table className="w-4 h-4" />
+            CSV
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={handleCopyWhatsappSummary}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <Copy className="w-4 h-4" />
+            Copiar Resumo (WhatsApp)
+          </button>
+        </div>
+
+        {/* Feedback / Error banners */}
+        {errorMsg && (
+          <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800 text-xs text-red-800 dark:text-red-200 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {feedbackMsg && (
+          <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+            <Check className="w-4 h-4 shrink-0" />
+            <span>{feedbackMsg}</span>
+          </div>
+        )}
       </div>
 
-      {previewRows.length > 0 && (
+      {/* Executive Summary + Preview Table */}
+      {previewPayload && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          {/* KPI Summary Strip */}
+          {previewPayload.metrics && previewPayload.metrics.length > 0 && (
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-3">
+              {previewPayload.metrics.map((m) => (
+                <div key={m.label}>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">{m.label}</div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                    {m.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Breakdown Inline Summary */}
+          {previewPayload.breakdowns && previewPayload.breakdowns.length > 0 && (
+            <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-5 gap-y-1.5">
+              {previewPayload.breakdowns.slice(0, 2).map((b) => (
+                <div key={b.title} className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">{b.title}:</span>
+                  {b.rows.slice(0, 5).map((r, i) => (
+                    <span key={r.label} className="tabular-nums">
+                      {i > 0 && <span className="text-slate-400 mr-1.5">·</span>}
+                      {r.label}: <strong className="text-slate-900 dark:text-slate-100">{r.count}</strong>
+                      {r.extra ? ` (${r.extra})` : ''}
+                    </span>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Preview Header & Pagination Bar */}
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
-              <span className="font-semibold">
-                Pré-visualização em Planilha ({previewRows.length} registros)
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                {previewPayload.title} ({previewRows.length} registros)
               </span>
-              <span className="text-slate-500 tabular-nums">
-                {previewPageSize === 0
+              <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                {previewRows.length === 0
+                  ? 'Nenhum registro encontrado'
+                  : previewPageSize === 0
                   ? `Exibindo todos os ${previewRows.length} registros`
                   : `Exibindo ${startIndex + 1} a ${endIndex} de ${previewRows.length}`}
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
-                {[
-                  { size: 200, label: '200 / pág' },
-                  { size: 500, label: '500 / pág' },
-                  { size: 0, label: `Ver Todos (${previewRows.length})` },
-                ].map((opt) => (
-                  <button
-                    key={opt.size}
-                    type="button"
-                    onClick={() => {
-                      setPreviewPageSize(opt.size);
-                      setPreviewPage(1);
-                    }}
-                    className={`px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      previewPageSize === opt.size
-                        ? 'bg-blue-600 text-white'
-                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-
-              {previewPageSize > 0 && totalPreviewPages > 1 && (
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={safePreviewPage <= 1}
-                    onClick={() => setPreviewPage(1)}
-                    className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
-                    title="Primeira página"
-                  >
-                    <ChevronsLeft className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={safePreviewPage <= 1}
-                    onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
-                    className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
-                    title="Página anterior"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="px-2 font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-                    {safePreviewPage} / {totalPreviewPages}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={safePreviewPage >= totalPreviewPages}
-                    onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))}
-                    className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
-                    title="Próxima página"
-                  >
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={safePreviewPage >= totalPreviewPages}
-                    onClick={() => setPreviewPage(totalPreviewPages)}
-                    className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
-                    title="Última página"
-                  >
-                    <ChevronsRight className="w-3.5 h-3.5" />
-                  </button>
+            {previewRows.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden">
+                  {[
+                    { size: 200, label: '200 / pág' },
+                    { size: 500, label: '500 / pág' },
+                    { size: 0, label: `Ver Todos (${previewRows.length})` },
+                  ].map((opt) => (
+                    <button
+                      key={opt.size}
+                      type="button"
+                      onClick={() => {
+                        setPreviewPageSize(opt.size);
+                        setPreviewPage(1);
+                      }}
+                      className={`px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        previewPageSize === opt.size
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
-              )}
-            </div>
+
+                {previewPageSize > 0 && totalPreviewPages > 1 && (
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={safePreviewPage <= 1}
+                      onClick={() => setPreviewPage(1)}
+                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      title="Primeira página"
+                    >
+                      <ChevronsLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safePreviewPage <= 1}
+                      onClick={() => setPreviewPage((p) => Math.max(1, p - 1))}
+                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      title="Página anterior"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="px-2 font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                      {safePreviewPage} / {totalPreviewPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePreviewPage >= totalPreviewPages}
+                      onClick={() => setPreviewPage((p) => Math.min(totalPreviewPages, p + 1))}
+                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      title="Próxima página"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={safePreviewPage >= totalPreviewPages}
+                      onClick={() => setPreviewPage(totalPreviewPages)}
+                      className="p-1.5 rounded border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      title="Última página"
+                    >
+                      <ChevronsRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="overflow-x-auto max-h-[540px]">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead className="sticky top-0 bg-slate-50 dark:bg-slate-800 z-10">
-                <tr className="border-b border-slate-200 dark:border-slate-700">
-                  <th className="px-2.5 py-2 font-semibold whitespace-nowrap text-slate-400 w-10">#</th>
-                  {previewHeaders.map((h) => (
-                    <th key={h.key} className="px-3 py-2 font-semibold whitespace-nowrap">
-                      {h.label}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {visiblePreviewRows.map((row, idx) => (
-                  <tr key={startIndex + idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="px-2.5 py-1.5 whitespace-nowrap font-mono text-[11px] text-slate-400 tabular-nums">
-                      {startIndex + idx + 1}
-                    </td>
+          {previewRows.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              Nenhum registro encontrado com os filtros selecionados. Ajuste os filtros acima e clique em <strong>Visualizar na Tela</strong>.
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-[60vh]">
+              <table className="w-full text-xs text-left border-collapse">
+                <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700">
+                  <tr>
+                    <th className="px-2.5 py-2 text-right font-medium text-slate-400 tabular-nums">#</th>
                     {previewHeaders.map((h) => (
-                      <td key={h.key} className="px-3 py-1.5 whitespace-nowrap">
-                        {row[h.key] || '—'}
-                      </td>
+                      <th key={h.key} className="px-3 py-2 font-semibold whitespace-nowrap">
+                        {h.label}
+                      </th>
                     ))}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                  {visiblePreviewRows.map((row, idx) => (
+                    <tr
+                      key={startIndex + idx}
+                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="px-2.5 py-2 text-right font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
+                        {startIndex + idx + 1}
+                      </td>
+                      {previewHeaders.map((h) => {
+                        const noWrap = isNoWrapColumn(h);
+                        return (
+                          <td
+                            key={h.key}
+                            className={`px-3 py-2 text-slate-800 dark:text-slate-200 ${
+                              noWrap ? 'whitespace-nowrap font-mono tabular-nums text-[11.5px]' : 'max-w-[280px] truncate'
+                            }`}
+                            title={row[h.key] || ''}
+                          >
+                            {row[h.key] || '—'}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </div>

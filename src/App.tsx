@@ -894,6 +894,7 @@ export default function App() {
 
           {activeTab === 'relatorios' && !isAuditor && (hasPerm('export_reports') || hasPerm('print_reports')) && (
             <ReportsView
+              user={user}
               company={company}
               catalogs={catalogs}
               preselectedRgs={preselectedExportRgs}

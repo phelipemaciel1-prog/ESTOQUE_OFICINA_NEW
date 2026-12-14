@@ -688,6 +688,9 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       (SELECT collected_date FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_date,
       (SELECT collected_by FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_by,
       (SELECT collected_notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collected_notes,
+      (SELECT collected_driver_cpf FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_driver_cpf,
+      (SELECT collected_truck_plate FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_truck_plate,
+      (SELECT collection_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_collection_id,
       (SELECT notes FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_notes,
       (SELECT access_key FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_access_key,
       (SELECT CASE WHEN pdf_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_has_pdf,
@@ -3226,6 +3229,1334 @@ app.post(
     res.setHeader('X-Pdf-Count', String(pdfCount));
     res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count');
     res.send(zipBuffer);
+  }
+);
+
+app.post(
+  '/api/fiscal/extract-xml-package',
+  authenticateMiddleware,
+  requirePermission('manage_fiscal'),
+  uploadMemory.array('files', 60),
+  (req: AuthenticatedRequest, res) => {
+    const uploadedFiles = (req.files as Express.Multer.File[]) || [];
+    if (uploadedFiles.length === 0) {
+      res.status(400).json({ error: 'Envie ao menos um arquivo .zip ou .xml.' });
+      return;
+    }
+
+    const MAX_ENTRIES = 200;
+    const MAX_TOTAL_UNCOMPRESSED = 50 * 1024 * 1024; // 50 MB
+    const MAX_XML_BYTES = 5 * 1024 * 1024;
+    const MAX_PDF_BYTES = 15 * 1024 * 1024;
+
+    let totalUncompressed = 0;
+    let totalEntries = 0;
+
+    interface ExtractedXml {
+      id: string;
+      fileName: string;
+      xmlText: string;
+      accessKeyHint: string;
+      nfNumberHint: string;
+      stem: string;
+      matchedPdfName: string | null;
+      matchedPdfBase64: string | null;
+      autoMatchedRgs: string[];
+    }
+    interface ExtractedPdf {
+      fileName: string;
+      stem: string;
+      base64: string;
+      accessKeyHint: string;
+      used: boolean;
+    }
+
+    const xmlEntries: ExtractedXml[] = [];
+    const pdfEntries: ExtractedPdf[] = [];
+
+    const decodeXmlBuffer = (buf: Buffer): string => {
+      let text = buf.toString('utf8');
+      if (/encoding=["']iso-8859-1["']/i.test(text.slice(0, 220)) || text.includes('\uFFFD')) {
+        text = buf.toString('latin1');
+      }
+      return text;
+    };
+
+    const sanitizeEntryBaseName = (rawName: string): string => {
+      const normalized = rawName.replace(/\\/g, '/');
+      if (normalized.includes('..')) return '';
+      const base = path.posix.basename(normalized).trim();
+      if (!base || base.startsWith('._') || normalized.includes('__MACOSX/')) return '';
+      return base;
+    };
+
+    const extractQuickXmlHints = (xmlText: string, fileName: string) => {
+      const chProt = xmlText.match(/<chNFe>\s*(\d{44})\s*<\/chNFe>/i)?.[1] || '';
+      const idAttr = xmlText.match(/<infNFe[^>]*\bId=["']NFe(\d{44})["']/i)?.[1] || '';
+      const fnKey = fileName.match(/(\d{44})/)?.[1] || '';
+      const accessKeyHint = chProt || idAttr || fnKey;
+      const nNfMatch = xmlText.match(/<nNF>\s*(\d+)\s*<\/nNF>/i)?.[1] || '';
+      const nfNumberHint = nNfMatch ? nNfMatch.replace(/^0+/, '') || '0' : (accessKeyHint.length === 44 ? accessKeyHint.slice(25, 34).replace(/^0+/, '') || '0' : '');
+      return { accessKeyHint, nfNumberHint };
+    };
+
+    const registerBuffer = (rawName: string, buf: Buffer) => {
+      const base = sanitizeEntryBaseName(rawName);
+      if (!base) return;
+      const ext = path.extname(base).toLowerCase();
+      if (ext !== '.xml' && ext !== '.pdf') return;
+
+      totalEntries += 1;
+      if (totalEntries > MAX_ENTRIES) {
+        throw new Error(`Limite máximo de ${MAX_ENTRIES} arquivos XML/PDF por pacote excedido.`);
+      }
+      totalUncompressed += buf.length;
+      if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED) {
+        throw new Error('O tamanho total descompactado excede o limite de 50 MB.');
+      }
+
+      const stem = base.slice(0, -ext.length).toLowerCase();
+      if (ext === '.xml') {
+        if (buf.length > MAX_XML_BYTES) {
+          throw new Error(`O XML "${base}" excede o limite de 5 MB.`);
+        }
+        const xmlText = decodeXmlBuffer(buf);
+        const { accessKeyHint, nfNumberHint } = extractQuickXmlHints(xmlText, base);
+        xmlEntries.push({
+          id: `xml_${xmlEntries.length + 1}_${Date.now()}`,
+          fileName: base,
+          xmlText,
+          accessKeyHint,
+          nfNumberHint,
+          stem,
+          matchedPdfName: null,
+          matchedPdfBase64: null,
+          autoMatchedRgs: [],
+        });
+      } else if (ext === '.pdf') {
+        if (buf.length > MAX_PDF_BYTES) {
+          throw new Error(`O PDF "${base}" excede o limite de 15 MB.`);
+        }
+        const fnKey = base.match(/(\d{44})/)?.[1] || '';
+        pdfEntries.push({
+          fileName: base,
+          stem,
+          base64: buf.toString('base64'),
+          accessKeyHint: fnKey,
+          used: false,
+        });
+      }
+    };
+
+    try {
+      for (const file of uploadedFiles) {
+        const ext = path.extname(file.originalname || '').toLowerCase();
+        if (ext === '.zip') {
+          const zip = new AdmZip(file.buffer);
+          const entries = zip.getEntries();
+          for (const entry of entries) {
+            if (entry.isDirectory) continue;
+            const entryName = entry.entryName || '';
+            if (entryName.includes('..') || entryName.includes('__MACOSX/')) continue;
+            const entryExt = path.extname(entryName).toLowerCase();
+            if (entryExt !== '.xml' && entryExt !== '.pdf') continue;
+            const data = entry.getData();
+            registerBuffer(entryName, data);
+          }
+        } else if (ext === '.xml' || ext === '.pdf') {
+          registerBuffer(file.originalname, file.buffer);
+        } else {
+          res.status(400).json({
+            error: `Arquivo "${file.originalname}" não suportado. Envie arquivos .zip, .xml ou .pdf.`,
+          });
+          return;
+        }
+      }
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Não foi possível ler o pacote ZIP/XML.',
+      });
+      return;
+    }
+
+    if (xmlEntries.length === 0) {
+      res.status(400).json({ error: 'Nenhum arquivo .xml válido foi encontrado nos arquivos enviados.' });
+      return;
+    }
+
+    // Pair PDFs with XMLs by 44-digit access key, exact stem, or unique NF number
+    for (const xml of xmlEntries) {
+      let matched: ExtractedPdf | undefined;
+      if (xml.accessKeyHint) {
+        matched = pdfEntries.find((p) => !p.used && p.accessKeyHint === xml.accessKeyHint);
+      }
+      if (!matched) {
+        matched = pdfEntries.find((p) => !p.used && p.stem === xml.stem);
+      }
+      if (!matched && xml.nfNumberHint && xml.nfNumberHint.length >= 3) {
+        const nfRegex = new RegExp(`(^|[^0-9])0*${xml.nfNumberHint}([^0-9]|$)`);
+        const candidates = pdfEntries.filter((p) => !p.used && nfRegex.test(p.fileName));
+        if (candidates.length === 1) matched = candidates[0];
+      }
+      if (matched) {
+        matched.used = true;
+        xml.matchedPdfName = matched.fileName;
+        xml.matchedPdfBase64 = matched.base64;
+      }
+    }
+
+    // Query equipments for smart auto-matching & autocomplete
+    const db = getDb();
+    const eqRows = db
+      .prepare(`
+        SELECT
+          e.rg, e.cdd, e.logomarca, e.modelo, e.etiqueta, e.status, e.condicao, e.is_active, e.tag_type, e.legenda,
+          (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_status,
+          (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_num
+        FROM equipments e
+        WHERE e.is_active = 1
+           OR EXISTS (SELECT 1 FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO')
+        ORDER BY e.is_active DESC, e.updated_at DESC
+      `)
+      .all() as Array<{
+        rg: string;
+        cdd: string;
+        logomarca: string;
+        modelo: string;
+        etiqueta: string;
+        status: string;
+        condicao: string;
+        is_active: number;
+        tag_type: string;
+        legenda: string;
+        nf_retorno_status: string | null;
+        nf_retorno_num: string | null;
+      }>;
+
+    // Build lookup map of RG & Etiqueta -> canonical RG (tokens >= 5 chars to avoid noise)
+    const tokenToRg = new Map<string, string>();
+    for (const eq of eqRows) {
+      const rgClean = String(eq.rg || '').trim();
+      const rgNorm = rgClean.toUpperCase();
+      if (rgNorm.length >= 5) {
+        tokenToRg.set(rgNorm, rgClean);
+        const rgDigits = rgNorm.replace(/\D/g, '');
+        if (rgDigits.length >= 6 && !tokenToRg.has(rgDigits)) {
+          tokenToRg.set(rgDigits, rgClean);
+        }
+      }
+      const etqClean = String(eq.etiqueta || '').trim().toUpperCase();
+      if (etqClean.length >= 5 && !tokenToRg.has(etqClean)) {
+        tokenToRg.set(etqClean, rgClean);
+      }
+    }
+
+    // Extract searchable text regions from each XML (infCpl, xProd, infAdProd, cProd, filename)
+    const extractSearchableText = (xmlText: string, fileName: string): string => {
+      const parts: string[] = [fileName];
+      const tagPatterns = [/<infCpl>([\s\S]*?)<\/infCpl>/gi, /<xProd>([\s\S]*?)<\/xProd>/gi, /<infAdProd>([\s\S]*?)<\/infAdProd>/gi, /<cProd>([\s\S]*?)<\/cProd>/gi];
+      for (const re of tagPatterns) {
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(xmlText)) !== null) {
+          parts.push(m[1]);
+        }
+      }
+      return parts.join(' ').toUpperCase();
+    };
+
+    for (const xml of xmlEntries) {
+      const haystack = extractSearchableText(xml.xmlText, xml.fileName);
+      // Tokenize alphanumeric chunks of length >= 5
+      const tokens = haystack.match(/[A-Z0-9]{5,24}/g) || [];
+      const foundSet = new Set<string>();
+      for (const tok of tokens) {
+        if (tok.length === 44) continue; // ignore 44-digit NF-e key
+        const direct = tokenToRg.get(tok);
+        if (direct) {
+          foundSet.add(direct);
+          continue;
+        }
+        // Also try stripping leading zeros or prefix like RG123456
+        const strippedPrefix = tok.replace(/^RG/, '');
+        if (strippedPrefix.length >= 5 && tokenToRg.has(strippedPrefix)) {
+          foundSet.add(tokenToRg.get(strippedPrefix)!);
+        }
+      }
+      xml.autoMatchedRgs = Array.from(foundSet);
+    }
+
+    res.json({
+      xmlFiles: xmlEntries.map((x) => ({
+        id: x.id,
+        fileName: x.fileName,
+        xmlText: x.xmlText,
+        matchedPdfName: x.matchedPdfName,
+        matchedPdfBase64: x.matchedPdfBase64,
+        autoMatchedRgs: x.autoMatchedRgs,
+      })),
+      unmatchedPdfCount: pdfEntries.filter((p) => !p.used).length,
+      stockEquipments: eqRows,
+    });
+  }
+);
+
+app.post(
+  '/api/fiscal/commit-xml-batch',
+  authenticateMiddleware,
+  requirePermission('manage_fiscal'),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      items?: Array<{
+        rgs?: unknown;
+        nf_number?: string;
+        access_key?: string;
+        issue_date?: string;
+        sent_date?: string;
+        status?: string;
+        notes?: string;
+        xml_filename?: string;
+        xml_text?: string;
+        pdf_filename?: string | null;
+        pdf_base64?: string | null;
+      }>;
+    };
+
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Nenhum XML vinculado foi enviado.' });
+      return;
+    }
+    if (rawItems.length > 150) {
+      res.status(400).json({ error: 'Limite máximo de 150 XMLs por envio em lote.' });
+      return;
+    }
+
+    const ALLOWED_STATUSES = new Set([
+      'Enviada MTF',
+      'Documento anexado',
+      'Emitida',
+      'Conferida',
+      'Recolhido',
+      'Pendente',
+    ]);
+
+    const paths = ensureTecDirectories();
+    const docsBaseDir = path.resolve(paths.documentos);
+    const db = getDb();
+    const now = new Date().toISOString();
+    const todayIso = now.slice(0, 10);
+    const stamp = Date.now();
+
+    let linkedCount = 0;
+    let xmlProcessed = 0;
+    const missingRgs = new Set<string>();
+
+    try {
+      const tx = db.transaction(() => {
+        const checkEquip = db.prepare('SELECT rg FROM equipments WHERE rg = ?');
+        const findLatest = db.prepare(
+          "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, notes, pdf_attachment_id, xml_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
+        );
+        const insertAtt = db.prepare(`
+          INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const updateFiscal = db.prepare(`
+          UPDATE fiscal_records
+          SET nf_number = ?, access_key = ?, issue_date = ?, sent_date = ?, collected_date = ?, status = ?, notes = ?,
+              pdf_attachment_id = ?, xml_attachment_id = ?, updated_by = ?, updated_at = ?
+          WHERE id = ?
+        `);
+        const insertFiscal = db.prepare(`
+          INSERT INTO fiscal_records (
+            equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes,
+            status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
+          ) VALUES (?, 'RETORNO', ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const insertLog = db.prepare(`
+          INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+          VALUES (?, 'FISCAL_XML_LOTE', ?, ?, ?, ?, ?)
+        `);
+
+        rawItems.forEach((item, idx) => {
+          const rgs = Array.isArray(item.rgs)
+            ? Array.from(new Set(item.rgs.map((r) => String(r || '').trim()).filter(Boolean)))
+            : [];
+          if (rgs.length === 0) return;
+
+          const xmlText = String(item.xml_text || '');
+          if (!xmlText.trim()) return;
+          const xmlBuffer = Buffer.from(xmlText, 'utf8');
+          if (xmlBuffer.length > 5 * 1024 * 1024) {
+            throw new Error(`XML #${idx + 1} excede o limite de 5 MB.`);
+          }
+
+          const rawXmlName = path.basename(String(item.xml_filename || `NF_${idx + 1}.xml`).replace(/\\/g, '/'));
+          const safeXmlOriginal = rawXmlName.toLowerCase().endsWith('.xml') ? rawXmlName : `${rawXmlName}.xml`;
+
+          let pdfBuffer: Buffer | null = null;
+          let safePdfOriginal = '';
+          if (item.pdf_base64 && typeof item.pdf_base64 === 'string') {
+            pdfBuffer = Buffer.from(item.pdf_base64, 'base64');
+            if (pdfBuffer.length > 15 * 1024 * 1024) {
+              throw new Error(`PDF do XML #${idx + 1} excede o limite de 15 MB.`);
+            }
+            const rawPdfName = path.basename(String(item.pdf_filename || `DANFE_${idx + 1}.pdf`).replace(/\\/g, '/'));
+            safePdfOriginal = rawPdfName.toLowerCase().endsWith('.pdf') ? rawPdfName : `${rawPdfName}.pdf`;
+          }
+
+          const nfNumber = String(item.nf_number || '').trim();
+          const accessKey = String(item.access_key || '').replace(/\D/g, '').slice(0, 44);
+          const issueDate = String(item.issue_date || '').trim();
+          const sentDate = String(item.sent_date || '').trim() || todayIso;
+          const rawStatus = String(item.status || 'Enviada MTF').trim();
+          const finalStatus = ALLOWED_STATUSES.has(rawStatus) ? rawStatus : 'Enviada MTF';
+          const notes = String(item.notes || '').trim();
+
+          let itemLinkedAny = false;
+
+          for (const rg of rgs) {
+            const exists = checkEquip.get(rg);
+            if (!exists) {
+              missingRgs.add(rg);
+              continue;
+            }
+
+            const safeRg = rg.replace(/[^a-zA-Z0-9_-]/g, '_');
+            const rgFolder = path.resolve(docsBaseDir, safeRg);
+            if (!rgFolder.startsWith(docsBaseDir + path.sep)) {
+              throw new Error('Caminho de pasta inválido para o RG informado.');
+            }
+            fs.mkdirSync(rgFolder, { recursive: true });
+
+            // Save XML file
+            const xmlStoredName = `${stamp}_${idx}_${safeXmlOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+            const xmlAbsTarget = path.resolve(rgFolder, xmlStoredName);
+            if (!xmlAbsTarget.startsWith(rgFolder + path.sep)) {
+              throw new Error('Nome de arquivo XML inválido.');
+            }
+            fs.writeFileSync(xmlAbsTarget, xmlBuffer);
+            const xmlRelPath = `documentos/${safeRg}/${xmlStoredName}`;
+            const xmlInfo = insertAtt.run(
+              rg,
+              'NF_RETORNO_XML',
+              safeXmlOriginal,
+              xmlStoredName,
+              xmlRelPath,
+              'application/xml',
+              xmlBuffer.length,
+              req.user!.full_name,
+              now
+            );
+            const xmlId = Number(xmlInfo.lastInsertRowid);
+
+            // Save PDF file if present
+            let pdfId: number | null = null;
+            if (pdfBuffer && pdfBuffer.length > 0) {
+              const pdfStoredName = `${stamp}_${idx}_${safePdfOriginal.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+              const pdfAbsTarget = path.resolve(rgFolder, pdfStoredName);
+              if (!pdfAbsTarget.startsWith(rgFolder + path.sep)) {
+                throw new Error('Nome de arquivo PDF inválido.');
+              }
+              fs.writeFileSync(pdfAbsTarget, pdfBuffer);
+              const pdfRelPath = `documentos/${safeRg}/${pdfStoredName}`;
+              const pdfInfo = insertAtt.run(
+                rg,
+                'NF_RETORNO_PDF',
+                safePdfOriginal,
+                pdfStoredName,
+                pdfRelPath,
+                'application/pdf',
+                pdfBuffer.length,
+                req.user!.full_name,
+                now
+              );
+              pdfId = Number(pdfInfo.lastInsertRowid);
+            }
+
+            const existing = findLatest.get(rg) as
+              | {
+                  id: number;
+                  nf_number?: string;
+                  access_key?: string;
+                  issue_date?: string;
+                  sent_date?: string;
+                  collected_date?: string;
+                  notes?: string;
+                  pdf_attachment_id?: number | null;
+                  xml_attachment_id?: number | null;
+                }
+              | undefined;
+
+            const finalIssue = issueDate || String(existing?.issue_date || '').trim() || sentDate;
+            const finalSent = finalStatus === 'Pendente' ? '' : sentDate;
+            const finalCollected =
+              finalStatus === 'Recolhido'
+                ? String(existing?.collected_date || '').trim() || sentDate
+                : '';
+            const finalPdfId = pdfId ?? existing?.pdf_attachment_id ?? null;
+
+            if (existing) {
+              updateFiscal.run(
+                nfNumber || String(existing.nf_number || ''),
+                accessKey || String(existing.access_key || ''),
+                finalIssue,
+                finalSent,
+                finalCollected,
+                finalStatus,
+                notes || String(existing.notes || ''),
+                finalPdfId,
+                xmlId,
+                req.user!.full_name,
+                now,
+                existing.id
+              );
+            } else {
+              insertFiscal.run(
+                rg,
+                nfNumber,
+                accessKey,
+                finalIssue,
+                finalSent,
+                finalCollected,
+                finalStatus,
+                notes,
+                finalPdfId,
+                xmlId,
+                req.user!.full_name,
+                now,
+                now
+              );
+            }
+
+            insertLog.run(
+              rg,
+              `NF Retorno #${nfNumber || 'S/N'} (${finalStatus}) vinculada via importação XML em lote${finalSent ? ` · Envio MTF: ${finalSent}` : ''}`,
+              JSON.stringify({
+                nf_type: 'RETORNO',
+                nf_number: nfNumber,
+                access_key: accessKey,
+                sent_date: finalSent,
+                status: finalStatus,
+                xml_filename: safeXmlOriginal,
+                has_pdf: Boolean(pdfId),
+              }),
+              req.user!.id,
+              req.user!.full_name,
+              now
+            );
+
+            linkedCount += 1;
+            itemLinkedAny = true;
+          }
+
+          if (itemLinkedAny) xmlProcessed += 1;
+        });
+
+        if (linkedCount > 0) {
+          recordAuditLog(db, {
+            module: 'ESTOQUE',
+            action: 'NF_XML_LOTE',
+            summary: `Importação XML em lote: ${xmlProcessed} nota(s) vinculada(s) em ${linkedCount} equipamento(s)`,
+            userId: req.user!.id,
+            userName: req.user!.full_name,
+          });
+        }
+      });
+
+      tx();
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Erro ao gravar vínculos dos XMLs.',
+      });
+      return;
+    }
+
+    if (linkedCount === 0) {
+      res.status(400).json({
+        error:
+          missingRgs.size > 0
+            ? `Nenhum equipamento encontrado no estoque para os RGs informados: ${Array.from(missingRgs).slice(0, 10).join(', ')}.`
+            : 'Nenhum XML com RG vinculado foi processado.',
+      });
+      return;
+    }
+
+    broadcastSync('fiscal', 'xml_batch_commit', String(xmlProcessed), req.user!.full_name);
+    broadcastSync('equipments', 'xml_batch_commit', String(linkedCount), req.user!.full_name);
+    res.status(201).json({
+      ok: true,
+      xmlCount: xmlProcessed,
+      linkedCount,
+      missingRgs: Array.from(missingRgs),
+    });
+  }
+);
+
+// =========================================================================
+// ROMANEIOS DE COLETA / RECOLHIMENTO DE NF DE RETORNO (MOTORISTA / PLACAS)
+// =========================================================================
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function formatPlateNormalized(raw: unknown): string {
+  const clean = String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 7);
+  if (clean.length === 7 && /^[A-Z]{3}\d{4}$/.test(clean)) {
+    return `${clean.slice(0, 3)}-${clean.slice(3)}`;
+  }
+  return clean;
+}
+
+function formatCpfNormalized(raw: unknown): string {
+  const digits = String(raw || '').replace(/\D/g, '').slice(0, 11);
+  if (digits.length === 11) {
+    return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
+  }
+  return String(raw || '').trim().slice(0, 20);
+}
+
+function generateManifestCode(db: ReturnType<typeof getDb>, collectionDate: string): string {
+  const compact = collectionDate.replace(/-/g, '');
+  const prefix = `COL-${compact}-`;
+  const existing = db
+    .prepare('SELECT manifest_code FROM nf_return_collections WHERE manifest_code LIKE ? ORDER BY id DESC')
+    .all(`${prefix}%`) as Array<{ manifest_code: string }>;
+  let maxSeq = 0;
+  for (const row of existing) {
+    const suffix = row.manifest_code.slice(prefix.length);
+    const n = Number.parseInt(suffix, 10);
+    if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+  }
+  return `${prefix}${String(maxSeq + 1).padStart(3, '0')}`;
+}
+
+function hydrateReturnCollections(
+  db: ReturnType<typeof getDb>,
+  manifests: Array<Record<string, unknown>>
+) {
+  if (manifests.length === 0) return [];
+  const ids = manifests.map((m) => Number(m.id));
+  const placeholders = ids.map(() => '?').join(',');
+  const allItems = db
+    .prepare(
+      `SELECT * FROM nf_return_collection_items WHERE collection_id IN (${placeholders}) ORDER BY id ASC`
+    )
+    .all(...ids) as Array<Record<string, unknown>>;
+  const byCollection = new Map<number, Array<Record<string, unknown>>>();
+  for (const item of allItems) {
+    const cid = Number(item.collection_id);
+    const list = byCollection.get(cid) || [];
+    list.push(item);
+    byCollection.set(cid, list);
+  }
+  return manifests.map((m) => {
+    const list = byCollection.get(Number(m.id)) || [];
+    return {
+      ...m,
+      item_count: list.length,
+      items: list,
+    };
+  });
+}
+
+app.get(
+  '/api/fiscal/return-collections',
+  authenticateMiddleware,
+  requireAnyPermission(['view_stock', 'manage_fiscal', 'manage_scrap', 'export_reports']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const dateExact = String(req.query.date || '').trim();
+    const dateFrom = String(req.query.date_from || '').trim();
+    const dateTo = String(req.query.date_to || '').trim();
+    const q = String(req.query.q || '').trim().toLowerCase();
+
+    const where: string[] = ['1=1'];
+    const params: unknown[] = [];
+
+    if (dateExact && ISO_DATE_RE.test(dateExact)) {
+      where.push('c.collection_date = ?');
+      params.push(dateExact);
+    } else {
+      if (dateFrom && ISO_DATE_RE.test(dateFrom)) {
+        where.push('c.collection_date >= ?');
+        params.push(dateFrom);
+      }
+      if (dateTo && ISO_DATE_RE.test(dateTo)) {
+        where.push('c.collection_date <= ?');
+        params.push(dateTo);
+      }
+    }
+
+    if (q) {
+      const like = `%${q}%`;
+      where.push(`(
+        LOWER(c.manifest_code) LIKE ? OR
+        LOWER(c.driver_name) LIKE ? OR
+        LOWER(c.driver_cpf) LIKE ? OR
+        LOWER(c.truck_plate) LIKE ? OR
+        LOWER(c.trailer_plate) LIKE ? OR
+        LOWER(c.carrier_name) LIKE ? OR
+        LOWER(c.checker_name) LIKE ? OR
+        LOWER(c.notes) LIKE ? OR
+        EXISTS (
+          SELECT 1 FROM nf_return_collection_items i
+          WHERE i.collection_id = c.id AND (
+            LOWER(i.equipment_rg) LIKE ? OR
+            LOWER(i.etiqueta) LIKE ? OR
+            LOWER(i.modelo) LIKE ? OR
+            LOWER(i.logomarca) LIKE ? OR
+            LOWER(i.nf_retorno_num) LIKE ?
+          )
+        )
+      )`);
+      params.push(like, like, like, like, like, like, like, like, like, like, like, like, like);
+    }
+
+    const manifests = db
+      .prepare(
+        `SELECT c.* FROM nf_return_collections c
+         WHERE ${where.join(' AND ')}
+         ORDER BY c.collection_date DESC, c.id DESC
+         LIMIT 500`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const recentDrivers = db
+      .prepare(
+        `SELECT
+          driver_name,
+          MAX(driver_cpf) as driver_cpf,
+          MAX(driver_rg_doc) as driver_rg_doc,
+          MAX(driver_phone) as driver_phone,
+          MAX(truck_plate) as truck_plate,
+          MAX(trailer_plate) as trailer_plate,
+          MAX(carrier_name) as carrier_name,
+          COUNT(*) as uses
+         FROM nf_return_collections
+         WHERE TRIM(driver_name) != ''
+         GROUP BY LOWER(TRIM(driver_name))
+         ORDER BY MAX(id) DESC
+         LIMIT 30`
+      )
+      .all();
+
+    res.json({
+      items: hydrateReturnCollections(db, manifests),
+      recentDrivers,
+    });
+  }
+);
+
+app.post(
+  '/api/fiscal/return-collections',
+  authenticateMiddleware,
+  requireAnyPermission(['manage_fiscal', 'manage_scrap']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      collection_date?: string;
+      driver_name?: string;
+      driver_cpf?: string;
+      driver_rg_doc?: string;
+      driver_phone?: string;
+      truck_plate?: string;
+      trailer_plate?: string;
+      carrier_name?: string;
+      checker_name?: string;
+      departure_time?: string;
+      notes?: string;
+      mark_equipments_collected?: boolean;
+      items?: Array<{
+        equipment_rg?: string;
+        etiqueta?: string;
+        modelo?: string;
+        logomarca?: string;
+        cdd?: string;
+        nf_retorno_num?: string;
+        nf_retorno_access_key?: string;
+        item_notes?: string;
+      }>;
+    };
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const collectionDate = String(body.collection_date || todayIso).trim().slice(0, 10);
+    if (!ISO_DATE_RE.test(collectionDate)) {
+      res.status(400).json({ error: 'Data de recolhimento inválida (use AAAA-MM-DD).' });
+      return;
+    }
+
+    const driverName = String(body.driver_name || '').trim().slice(0, 140);
+    if (!driverName) {
+      res.status(400).json({ error: 'Informe o nome do motorista responsável pela coleta.' });
+      return;
+    }
+
+    const rawItems = Array.isArray(body.items) ? body.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Selecione ao menos 1 equipamento (RG) para gerar o romaneio de coleta.' });
+      return;
+    }
+    if (rawItems.length > 500) {
+      res.status(400).json({ error: 'Limite máximo de 500 equipamentos por romaneio.' });
+      return;
+    }
+
+    const driverCpf = formatCpfNormalized(body.driver_cpf);
+    const driverRgDoc = String(body.driver_rg_doc || '').trim().slice(0, 40);
+    const driverPhone = String(body.driver_phone || '').trim().slice(0, 40);
+    const truckPlate = formatPlateNormalized(body.truck_plate);
+    const trailerPlate = formatPlateNormalized(body.trailer_plate);
+    const carrierName = String(body.carrier_name || '').trim().slice(0, 120);
+    const checkerName = String(body.checker_name || req.user!.full_name || '').trim().slice(0, 120);
+    const departureTime = String(body.departure_time || '').trim().slice(0, 16);
+    const notes = String(body.notes || '').trim().slice(0, 1200);
+    const markCollected = body.mark_equipments_collected !== false;
+    const platesCombined = [truckPlate, trailerPlate].filter(Boolean).join(' / ');
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+
+    // Deduplicate RGs preserving order
+    const dedupMap = new Map<string, (typeof rawItems)[number]>();
+    for (const item of rawItems) {
+      const rg = String(item?.equipment_rg || '').trim().toUpperCase().slice(0, 60);
+      if (!rg) continue;
+      if (!dedupMap.has(rg)) {
+        dedupMap.set(rg, item);
+      }
+    }
+    if (dedupMap.size === 0) {
+      res.status(400).json({ error: 'Nenhum RG válido informado para o romaneio.' });
+      return;
+    }
+
+    let createdId = 0;
+    let manifestCode = '';
+
+    const tx = db.transaction(() => {
+      manifestCode = generateManifestCode(db, collectionDate);
+      const info = db
+        .prepare(
+          `INSERT INTO nf_return_collections (
+            manifest_code, collection_date, driver_name, driver_cpf, driver_rg_doc, driver_phone,
+            truck_plate, trailer_plate, carrier_name, checker_name, departure_time, notes,
+            created_by, updated_by, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          manifestCode,
+          collectionDate,
+          driverName,
+          driverCpf,
+          driverRgDoc,
+          driverPhone,
+          truckPlate,
+          trailerPlate,
+          carrierName,
+          checkerName,
+          departureTime,
+          notes,
+          actor,
+          actor,
+          now,
+          now
+        );
+      createdId = Number(info.lastInsertRowid);
+
+      const findEq = db.prepare(
+        'SELECT rg, etiqueta, modelo, logomarca, cdd, status FROM equipments WHERE UPPER(rg) = ?'
+      );
+      const findLatestFiscal = db.prepare(
+        "SELECT id, nf_number, access_key, issue_date, sent_date, notes FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
+      );
+      const insertItem = db.prepare(
+        `INSERT INTO nf_return_collection_items (
+          collection_id, equipment_rg, etiqueta, modelo, logomarca, cdd, status_snapshot,
+          nf_retorno_num, nf_retorno_access_key, nf_retorno_sent_date, item_notes, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const updateFiscalCollected = db.prepare(
+        `UPDATE fiscal_records
+         SET status = 'Recolhido',
+             nf_number = CASE WHEN ? != '' THEN ? ELSE nf_number END,
+             access_key = CASE WHEN ? != '' THEN ? ELSE access_key END,
+             collected_date = ?,
+             collected_by = ?,
+             collected_driver_cpf = ?,
+             collected_truck_plate = ?,
+             collection_id = ?,
+             collected_notes = ?,
+             updated_by = ?,
+             updated_at = ?
+         WHERE id = ?`
+      );
+      const insertFiscalCollected = db.prepare(
+        `INSERT INTO fiscal_records (
+          equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date,
+          collected_date, collected_by, collected_notes, collected_driver_cpf, collected_truck_plate, collection_id,
+          status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
+        ) VALUES (?, 'RETORNO', ?, ?, '', '', ?, ?, ?, ?, ?, ?, 'Recolhido', ?, NULL, NULL, ?, ?, ?)`
+      );
+      const insertMoveLog = db.prepare(
+        `INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
+         VALUES (?, 'NF_RETORNO_COLETA', ?, ?, ?, ?, ?)`
+      );
+
+      for (const [rgUpper, raw] of dedupMap.entries()) {
+        const eq = findEq.get(rgUpper) as
+          | { rg: string; etiqueta: string; modelo: string; logomarca: string; cdd: string; status: string }
+          | undefined;
+        const canonicalRg = eq?.rg || rgUpper;
+        const latestFiscal = eq
+          ? (findLatestFiscal.get(canonicalRg) as
+              | { id: number; nf_number: string; access_key: string; issue_date: string; sent_date: string; notes: string }
+              | undefined)
+          : undefined;
+
+        const nfNum = String(raw.nf_retorno_num || latestFiscal?.nf_number || '').trim().slice(0, 60);
+        const accessKey = String(raw.nf_retorno_access_key || latestFiscal?.access_key || '')
+          .replace(/\D/g, '')
+          .slice(0, 44);
+        const sentDate = String(latestFiscal?.sent_date || latestFiscal?.issue_date || '').trim().slice(0, 10);
+        const etiqueta = String(raw.etiqueta || eq?.etiqueta || '').trim().slice(0, 60);
+        const modelo = String(raw.modelo || eq?.modelo || '').trim().slice(0, 120);
+        const logomarca = String(raw.logomarca || eq?.logomarca || '').trim().slice(0, 100);
+        const cdd = String(raw.cdd || eq?.cdd || '').trim().slice(0, 80);
+        const statusSnap = String(eq?.status || '').trim().slice(0, 60);
+        const itemNotes = String(raw.item_notes || '').trim().slice(0, 300);
+
+        insertItem.run(
+          createdId,
+          canonicalRg,
+          etiqueta,
+          modelo,
+          logomarca,
+          cdd,
+          statusSnap,
+          nfNum,
+          accessKey,
+          sentDate,
+          itemNotes,
+          now
+        );
+
+        if (markCollected && eq) {
+          const collectedSummaryNote = [
+            `Romaneio ${manifestCode}`,
+            driverCpf ? `CPF ${driverCpf}` : '',
+            platesCombined ? `Placa ${platesCombined}` : '',
+            notes || itemNotes,
+          ]
+            .filter(Boolean)
+            .join(' · ');
+
+          if (latestFiscal) {
+            updateFiscalCollected.run(
+              nfNum,
+              nfNum,
+              accessKey,
+              accessKey,
+              collectionDate,
+              driverName,
+              driverCpf,
+              platesCombined,
+              createdId,
+              collectedSummaryNote,
+              actor,
+              now,
+              latestFiscal.id
+            );
+          } else {
+            insertFiscalCollected.run(
+              canonicalRg,
+              nfNum,
+              accessKey,
+              collectionDate,
+              driverName,
+              collectedSummaryNote,
+              driverCpf,
+              platesCombined,
+              createdId,
+              collectedSummaryNote,
+              actor,
+              now,
+              now
+            );
+          }
+
+          insertMoveLog.run(
+            canonicalRg,
+            `Recolhido em ${collectionDate} (${manifestCode}) · Motorista: ${driverName}${platesCombined ? ` · Placa: ${platesCombined}` : ''}`,
+            JSON.stringify({
+              manifest_code: manifestCode,
+              collection_id: createdId,
+              collection_date: collectionDate,
+              driver_name: driverName,
+              driver_cpf: driverCpf,
+              truck_plate: truckPlate,
+              trailer_plate: trailerPlate,
+              nf_number: nfNum,
+            }),
+            req.user!.id,
+            actor,
+            now
+          );
+        }
+      }
+    });
+
+    tx();
+
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'NF_RETORNO_ROMANEIO',
+      entityRg: manifestCode,
+      summary: `Romaneio ${manifestCode} registrado em ${collectionDate} com ${dedupMap.size} equipamento(s) · Motorista ${driverName}${platesCombined ? ` (${platesCombined})` : ''}`,
+      details: {
+        collection_id: createdId,
+        manifest_code: manifestCode,
+        collection_date: collectionDate,
+        driver_name: driverName,
+        driver_cpf: driverCpf,
+        truck_plate: truckPlate,
+        trailer_plate: trailerPlate,
+        item_count: dedupMap.size,
+      },
+      userId: req.user!.id,
+      userName: actor,
+    });
+
+    broadcastSync('fiscal', 'return_collection_create', manifestCode, actor);
+    broadcastSync('equipments', 'return_collection_create', manifestCode, actor);
+
+    const createdRow = db
+      .prepare('SELECT * FROM nf_return_collections WHERE id = ?')
+      .get(createdId) as Record<string, unknown>;
+    const hydrated = hydrateReturnCollections(db, [createdRow])[0];
+    res.status(201).json(hydrated);
+  }
+);
+
+app.put(
+  '/api/fiscal/return-collections/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['manage_fiscal', 'manage_scrap']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID de romaneio inválido.' });
+      return;
+    }
+
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT * FROM nf_return_collections WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Romaneio de coleta não encontrado.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      collection_date?: string;
+      driver_name?: string;
+      driver_cpf?: string;
+      driver_rg_doc?: string;
+      driver_phone?: string;
+      truck_plate?: string;
+      trailer_plate?: string;
+      carrier_name?: string;
+      checker_name?: string;
+      departure_time?: string;
+      notes?: string;
+      mark_equipments_collected?: boolean;
+      items?: Array<{
+        equipment_rg?: string;
+        etiqueta?: string;
+        modelo?: string;
+        logomarca?: string;
+        cdd?: string;
+        nf_retorno_num?: string;
+        nf_retorno_access_key?: string;
+        item_notes?: string;
+      }>;
+    };
+
+    const collectionDate = String(body.collection_date ?? existing.collection_date ?? '').trim().slice(0, 10);
+    if (!ISO_DATE_RE.test(collectionDate)) {
+      res.status(400).json({ error: 'Data de recolhimento inválida (use AAAA-MM-DD).' });
+      return;
+    }
+    const driverName = String(body.driver_name ?? existing.driver_name ?? '').trim().slice(0, 140);
+    if (!driverName) {
+      res.status(400).json({ error: 'Informe o nome do motorista.' });
+      return;
+    }
+
+    const driverCpf = formatCpfNormalized(body.driver_cpf ?? existing.driver_cpf);
+    const driverRgDoc = String(body.driver_rg_doc ?? existing.driver_rg_doc ?? '').trim().slice(0, 40);
+    const driverPhone = String(body.driver_phone ?? existing.driver_phone ?? '').trim().slice(0, 40);
+    const truckPlate = formatPlateNormalized(body.truck_plate ?? existing.truck_plate);
+    const trailerPlate = formatPlateNormalized(body.trailer_plate ?? existing.trailer_plate);
+    const carrierName = String(body.carrier_name ?? existing.carrier_name ?? '').trim().slice(0, 120);
+    const checkerName = String(body.checker_name ?? existing.checker_name ?? '').trim().slice(0, 120);
+    const departureTime = String(body.departure_time ?? existing.departure_time ?? '').trim().slice(0, 16);
+    const notes = String(body.notes ?? existing.notes ?? '').trim().slice(0, 1200);
+    const platesCombined = [truckPlate, trailerPlate].filter(Boolean).join(' / ');
+    const markCollected = body.mark_equipments_collected !== false;
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+    const manifestCode = String(existing.manifest_code);
+
+    const hasItemsPayload = Array.isArray(body.items);
+    if (hasItemsPayload && (body.items!.length === 0 || body.items!.length > 500)) {
+      res.status(400).json({ error: 'Informe entre 1 e 500 equipamentos no romaneio.' });
+      return;
+    }
+
+    const tx = db.transaction(() => {
+      db.prepare(
+        `UPDATE nf_return_collections
+         SET collection_date = ?, driver_name = ?, driver_cpf = ?, driver_rg_doc = ?, driver_phone = ?,
+             truck_plate = ?, trailer_plate = ?, carrier_name = ?, checker_name = ?, departure_time = ?,
+             notes = ?, updated_by = ?, updated_at = ?
+         WHERE id = ?`
+      ).run(
+        collectionDate,
+        driverName,
+        driverCpf,
+        driverRgDoc,
+        driverPhone,
+        truckPlate,
+        trailerPlate,
+        carrierName,
+        checkerName,
+        departureTime,
+        notes,
+        actor,
+        now,
+        id
+      );
+
+      if (hasItemsPayload) {
+        const dedupMap = new Map<string, NonNullable<typeof body.items>[number]>();
+        for (const item of body.items!) {
+          const rg = String(item?.equipment_rg || '').trim().toUpperCase().slice(0, 60);
+          if (!rg) continue;
+          if (!dedupMap.has(rg)) dedupMap.set(rg, item);
+        }
+
+        db.prepare('DELETE FROM nf_return_collection_items WHERE collection_id = ?').run(id);
+        db.prepare('UPDATE fiscal_records SET collection_id = NULL WHERE collection_id = ?').run(id);
+
+        const findEq = db.prepare(
+          'SELECT rg, etiqueta, modelo, logomarca, cdd, status FROM equipments WHERE UPPER(rg) = ?'
+        );
+        const findLatestFiscal = db.prepare(
+          "SELECT id, nf_number, access_key, issue_date, sent_date FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
+        );
+        const insertItem = db.prepare(
+          `INSERT INTO nf_return_collection_items (
+            collection_id, equipment_rg, etiqueta, modelo, logomarca, cdd, status_snapshot,
+            nf_retorno_num, nf_retorno_access_key, nf_retorno_sent_date, item_notes, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+        const updateFiscalCollected = db.prepare(
+          `UPDATE fiscal_records
+           SET status = 'Recolhido',
+               nf_number = CASE WHEN ? != '' THEN ? ELSE nf_number END,
+               access_key = CASE WHEN ? != '' THEN ? ELSE access_key END,
+               collected_date = ?,
+               collected_by = ?,
+               collected_driver_cpf = ?,
+               collected_truck_plate = ?,
+               collection_id = ?,
+               collected_notes = ?,
+               updated_by = ?,
+               updated_at = ?
+           WHERE id = ?`
+        );
+        const insertFiscalCollected = db.prepare(
+          `INSERT INTO fiscal_records (
+            equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date,
+            collected_date, collected_by, collected_notes, collected_driver_cpf, collected_truck_plate, collection_id,
+            status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
+          ) VALUES (?, 'RETORNO', ?, ?, '', '', ?, ?, ?, ?, ?, ?, 'Recolhido', ?, NULL, NULL, ?, ?, ?)`
+        );
+
+        for (const [rgUpper, raw] of dedupMap.entries()) {
+          const eq = findEq.get(rgUpper) as
+            | { rg: string; etiqueta: string; modelo: string; logomarca: string; cdd: string; status: string }
+            | undefined;
+          const canonicalRg = eq?.rg || rgUpper;
+          const latestFiscal = eq
+            ? (findLatestFiscal.get(canonicalRg) as
+                | { id: number; nf_number: string; access_key: string; issue_date: string; sent_date: string }
+                | undefined)
+            : undefined;
+
+          const nfNum = String(raw.nf_retorno_num || latestFiscal?.nf_number || '').trim().slice(0, 60);
+          const accessKey = String(raw.nf_retorno_access_key || latestFiscal?.access_key || '')
+            .replace(/\D/g, '')
+            .slice(0, 44);
+          const sentDate = String(latestFiscal?.sent_date || latestFiscal?.issue_date || '').trim().slice(0, 10);
+          const etiqueta = String(raw.etiqueta || eq?.etiqueta || '').trim().slice(0, 60);
+          const modelo = String(raw.modelo || eq?.modelo || '').trim().slice(0, 120);
+          const logomarca = String(raw.logomarca || eq?.logomarca || '').trim().slice(0, 100);
+          const cdd = String(raw.cdd || eq?.cdd || '').trim().slice(0, 80);
+          const statusSnap = String(eq?.status || '').trim().slice(0, 60);
+          const itemNotes = String(raw.item_notes || '').trim().slice(0, 300);
+
+          insertItem.run(
+            id,
+            canonicalRg,
+            etiqueta,
+            modelo,
+            logomarca,
+            cdd,
+            statusSnap,
+            nfNum,
+            accessKey,
+            sentDate,
+            itemNotes,
+            now
+          );
+
+          if (markCollected && eq) {
+            const collectedSummaryNote = [
+              `Romaneio ${manifestCode}`,
+              driverCpf ? `CPF ${driverCpf}` : '',
+              platesCombined ? `Placa ${platesCombined}` : '',
+              notes || itemNotes,
+            ]
+              .filter(Boolean)
+              .join(' · ');
+
+            if (latestFiscal) {
+              updateFiscalCollected.run(
+                nfNum,
+                nfNum,
+                accessKey,
+                accessKey,
+                collectionDate,
+                driverName,
+                driverCpf,
+                platesCombined,
+                id,
+                collectedSummaryNote,
+                actor,
+                now,
+                latestFiscal.id
+              );
+            } else {
+              insertFiscalCollected.run(
+                canonicalRg,
+                nfNum,
+                accessKey,
+                collectionDate,
+                driverName,
+                collectedSummaryNote,
+                driverCpf,
+                platesCombined,
+                id,
+                collectedSummaryNote,
+                actor,
+                now,
+                now
+              );
+            }
+          }
+        }
+      } else if (markCollected) {
+        db.prepare(
+          `UPDATE fiscal_records
+           SET collected_date = ?, collected_by = ?, collected_driver_cpf = ?, collected_truck_plate = ?, updated_by = ?, updated_at = ?
+           WHERE collection_id = ?`
+        ).run(collectionDate, driverName, driverCpf, platesCombined, actor, now, id);
+      }
+    });
+
+    tx();
+
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'NF_RETORNO_ROMANEIO_EDIT',
+      entityRg: manifestCode,
+      summary: `Romaneio ${manifestCode} atualizado · Motorista ${driverName} (${collectionDate})`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+
+    broadcastSync('fiscal', 'return_collection_update', manifestCode, actor);
+    broadcastSync('equipments', 'return_collection_update', manifestCode, actor);
+
+    const updatedRow = db
+      .prepare('SELECT * FROM nf_return_collections WHERE id = ?')
+      .get(id) as Record<string, unknown>;
+    res.json(hydrateReturnCollections(db, [updatedRow])[0]);
+  }
+);
+
+app.delete(
+  '/api/fiscal/return-collections/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['manage_fiscal', 'manage_scrap']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'ID de romaneio inválido.' });
+      return;
+    }
+
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, manifest_code, driver_name, collection_date FROM nf_return_collections WHERE id = ?')
+      .get(id) as { id: number; manifest_code: string; driver_name: string; collection_date: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Romaneio de coleta não encontrado.' });
+      return;
+    }
+
+    const revertCollected = String(req.query.revert_collected || '') === '1';
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+
+    const tx = db.transaction(() => {
+      if (revertCollected) {
+        db.prepare(
+          `UPDATE fiscal_records
+           SET status = CASE WHEN TRIM(COALESCE(nf_number, '')) != '' THEN 'Enviada MTF' ELSE 'Pendente' END,
+               collected_date = '',
+               collected_by = '',
+               collected_driver_cpf = '',
+               collected_truck_plate = '',
+               collection_id = NULL,
+               updated_by = ?,
+               updated_at = ?
+           WHERE collection_id = ?`
+        ).run(actor, now, id);
+      } else {
+        db.prepare('UPDATE fiscal_records SET collection_id = NULL WHERE collection_id = ?').run(id);
+      }
+      db.prepare('DELETE FROM nf_return_collection_items WHERE collection_id = ?').run(id);
+      db.prepare('DELETE FROM nf_return_collections WHERE id = ?').run(id);
+    });
+    tx();
+
+    recordAuditLog(db, {
+      module: 'ESTOQUE',
+      action: 'NF_RETORNO_ROMANEIO_DELETE',
+      entityRg: existing.manifest_code,
+      summary: `Romaneio ${existing.manifest_code} excluído (${existing.driver_name} · ${existing.collection_date})`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+
+    broadcastSync('fiscal', 'return_collection_delete', existing.manifest_code, actor);
+    broadcastSync('equipments', 'return_collection_delete', existing.manifest_code, actor);
+    res.json({ ok: true });
   }
 );
 
