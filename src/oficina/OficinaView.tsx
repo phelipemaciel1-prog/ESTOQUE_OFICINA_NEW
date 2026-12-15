@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileCheck2,
   FileSpreadsheet,
+  Flame,
   FolderOpen,
   MoreHorizontal,
   Package,
@@ -29,9 +30,11 @@ import {
   type AttachmentSlotKey,
   type ChecklistPdfData,
   DEFAULT_CONFIG,
+  TECH_PRIORITY_SEALS,
   canRoleEvaluateOrder,
   getNowTimestampPtBr,
   getOrderOpenDays,
+  getTechPrioritySealMeta,
   getTodayFormatted,
   getWeeklyWorkshopSummary,
   hasOrderBeenTouched,
@@ -44,7 +47,10 @@ import {
   isPlaceholderParecer,
   situationRequiresPauseReason,
   type OrderAttachmentMeta,
+  type OrderPriority,
   type ServiceOrder,
+  type TechPrioritySeal,
+  type TechnicianUserOption,
 } from './types';
 import {
   buildAttachmentFileName,
@@ -58,6 +64,7 @@ import {
 import {
   concludeOficinaOrder,
   deleteSingleOficinaOrder,
+  fetchOficinaTechnicianUsers,
   fetchServerSyncState,
   type OrderVersionConflict,
   pushServerSyncState,
@@ -276,10 +283,25 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
   );
   const [toastMsg, setToastMsg] = useState('');
+  const [technicianUsers, setTechnicianUsers] = useState<TechnicianUserOption[]>([]);
+  const [priorityDispatchOrders, setPriorityDispatchOrders] = useState<ServiceOrder[] | null>(null);
+  const [priorityDispatchUserId, setPriorityDispatchUserId] = useState<string>('');
+  const [priorityDispatchSeal, setPriorityDispatchSeal] = useState<TechPrioritySeal>('PRIORIDADE');
+  const [priorityDispatchObs, setPriorityDispatchObs] = useState<string>('');
   const [stockConcludePrompt, setStockConcludePrompt] = useState<{
     rg: string;
     isScrap: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void fetchOficinaTechnicianUsers().then((list) => {
+      if (active) setTechnicianUsers(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, [syncTrigger]);
 
   const isApplyingRemoteRef = useRef(false);
   const initialSyncStartedRef = useRef(false);
@@ -1387,8 +1409,19 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           }
         : {}),
     };
+    const sealLabel =
+      updates.prioridadeTecnico === true
+        ? getTechPrioritySealMeta({
+            prioridadeTecnicoSelo: updates.prioridadeTecnicoSelo,
+            prioridade: updates.prioridade,
+          }).label
+        : '';
     const actionLabel =
-      updates.prioridade !== undefined
+      updates.prioridadeTecnico === true
+        ? `Selo "${sealLabel}" enviado para ${updates.prioridadeTecnicoNome || 'Técnico'} por ${user.full_name}`
+        : updates.prioridadeTecnico === false
+        ? `Prioridade do técnico removida (${user.full_name})`
+        : updates.prioridade !== undefined
         ? `Prioridade alterada em massa para ${updates.prioridade} (${user.full_name})`
         : updates.avaliacaoAntiga === true
         ? `Marcada como Avaliação Antiga / Outro Técnico (${user.full_name})`
@@ -1418,13 +1451,90 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     setOrders(updatedOrders);
     if (updatedConfig !== config) setConfig(updatedConfig);
 
-    if (updates.prioridade !== undefined) {
+    if (updates.prioridadeTecnico === true) {
+      setToastMsg(
+        `${ids.length} OS enviada(s) com selo "${sealLabel}" para ${updates.prioridadeTecnicoNome || 'Técnico'}.`
+      );
+    } else if (updates.prioridadeTecnico === false) {
+      setToastMsg(`Prioridade removida de ${ids.length} OS.`);
+    } else if (updates.prioridade !== undefined) {
       setToastMsg(`Prioridade de ${ids.length} OS alterada para ${updates.prioridade}.`);
     } else if (updates.avaliacaoAntiga === true) {
       setToastMsg(`${ids.length} OS movida(s) para "Antigas / Outro Téc.".`);
     } else if (updates.avaliacaoAntiga === false) {
       setToastMsg(`${ids.length} OS restaurada(s) para a fila ativa.`);
     }
+  };
+
+  const handleOpenPriorityDispatch = (selected: ServiceOrder[]) => {
+    const valid = selected.filter((o) => !o.id.startsWith('stock-virtual-'));
+    if (valid.length === 0) {
+      setToastMsg('Selecione ao menos uma OS cadastrada para enviar como prioridade.');
+      return;
+    }
+    const first = valid[0];
+    const matchedTech =
+      (first.prioridadeTecnicoUserId
+        ? technicianUsers.find((u) => u.id === first.prioridadeTecnicoUserId)
+        : undefined) ||
+      (first.prioridadeTecnicoUsername
+        ? technicianUsers.find(
+            (u) => u.username.toLowerCase() === first.prioridadeTecnicoUsername!.toLowerCase()
+          )
+        : undefined) ||
+      (technicianUsers.length === 1 ? technicianUsers[0] : undefined);
+
+    setPriorityDispatchUserId(matchedTech ? String(matchedTech.id) : '');
+    setPriorityDispatchSeal(
+      first.prioridadeTecnico
+        ? getTechPrioritySealMeta(first).value
+        : first.avaliacaoAntiga
+        ? 'ANALISE_ANTIGOS'
+        : 'PRIORIDADE'
+    );
+    setPriorityDispatchObs(valid.length === 1 ? first.prioridadeTecnicoObs || '' : '');
+    setPriorityDispatchOrders(valid);
+  };
+
+  const handleConfirmPriorityDispatch = (remove = false) => {
+    if (!priorityDispatchOrders || priorityDispatchOrders.length === 0) return;
+    const ids = priorityDispatchOrders.map((o) => o.id);
+    if (remove) {
+      handleBulkUpdate(ids, {
+        prioridadeTecnico: false,
+        prioridadeTecnicoSelo: '',
+        prioridadeTecnicoUserId: null,
+        prioridadeTecnicoUsername: '',
+        prioridadeTecnicoNome: '',
+        prioridadeTecnicoObs: '',
+        prioridadeTecnicoPor: '',
+        prioridadeTecnicoEm: '',
+      });
+      setPriorityDispatchOrders(null);
+      return;
+    }
+
+    const chosenUser = technicianUsers.find((u) => String(u.id) === priorityDispatchUserId);
+    if (!chosenUser) {
+      setToastMsg('Selecione qual usuário técnico receberá essa prioridade.');
+      return;
+    }
+
+    const sealMeta = getTechPrioritySealMeta({ prioridadeTecnicoSelo: priorityDispatchSeal });
+    const stamp = getNowTimestampPtBr();
+    handleBulkUpdate(ids, {
+      prioridade: sealMeta.defaultOrderPriority as OrderPriority,
+      prioridadeTecnico: true,
+      prioridadeTecnicoSelo: sealMeta.value,
+      prioridadeTecnicoUserId: chosenUser.id,
+      prioridadeTecnicoUsername: chosenUser.username,
+      prioridadeTecnicoNome: chosenUser.full_name,
+      prioridadeTecnicoObs: priorityDispatchObs.trim(),
+      prioridadeTecnicoPor: user.full_name,
+      prioridadeTecnicoEm: stamp,
+      tecnicoResponsavel: chosenUser.full_name,
+    });
+    setPriorityDispatchOrders(null);
   };
 
   const handleBulkConclude = (ids: string[]) => {
@@ -2552,6 +2662,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
               onInlineUpdate={handleInlineUpdate}
               onBulkUpdate={handleBulkUpdate}
+              onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected) => setPrintOrders(selected)}
@@ -2600,6 +2711,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
               onInlineUpdate={handleInlineUpdate}
               onBulkUpdate={handleBulkUpdate}
+              onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected) => setPrintOrders(selected)}
@@ -2648,6 +2760,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
               onInlineUpdate={handleInlineUpdate}
               onBulkUpdate={handleBulkUpdate}
+              onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected) => setPrintOrders(selected)}
@@ -2696,6 +2809,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
               onInlineUpdate={handleInlineUpdate}
               onBulkUpdate={handleBulkUpdate}
+              onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected) => setPrintOrders(selected)}
@@ -2804,6 +2918,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         canConclude={canConcludeOs}
         userRole={user.role}
         currentUserName={user.full_name}
+        technicianUsers={technicianUsers}
         onOpenAttachment={(orderId, meta) => {
           const matched = hydratedOrders.find((o) => o.id === orderId) || resolvedEditingOrder;
           const altIds = (matched?.integratedSources || []).map((s) => s.id).filter(Boolean);
@@ -3063,6 +3178,148 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         orders={hydratedOrders}
         onApplyReconciliation={handleApplyColdReconciliation}
       />
+
+      {priorityDispatchOrders && (
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="bg-rose-600 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center space-x-2.5">
+                <Flame className="w-5 h-5 text-white" />
+                <div>
+                  <h3 className="text-base font-bold leading-tight">
+                    Marcar Prioridade para Técnico
+                  </h3>
+                  <p className="text-[11px] text-rose-100">
+                    Aparece na aba Prioridades do painel do técnico escolhido
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPriorityDispatchOrders(null)}
+                className="text-white/80 hover:text-white p-1 rounded-lg hover:bg-white/10"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-1.5">
+                <div className="font-bold text-slate-700 dark:text-slate-200">
+                  {priorityDispatchOrders.length === 1
+                    ? '1 OS selecionada:'
+                    : `${priorityDispatchOrders.length} OS selecionadas:`}
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                  {priorityDispatchOrders.map((ord) => (
+                    <span
+                      key={ord.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-[11px] text-slate-700 dark:text-slate-200"
+                    >
+                      RG {ord.rg || '-'}
+                      {ord.osOrcamento ? ` · OS ${ord.osOrcamento}` : ''}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Selo de Destaque *
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {TECH_PRIORITY_SEALS.map((seal) => {
+                      const active = priorityDispatchSeal === seal.value;
+                      return (
+                        <button
+                          key={seal.value}
+                          type="button"
+                          onClick={() => setPriorityDispatchSeal(seal.value)}
+                          className={`px-2.5 py-2.5 rounded-xl border text-[11px] font-black uppercase tracking-wide transition text-center ${
+                            active ? seal.buttonActiveClass : seal.buttonIdleClass
+                          }`}
+                        >
+                          {seal.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                    Usuário Técnico *
+                  </label>
+                  {technicianUsers.length === 0 ? (
+                    <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-[11px] text-amber-900 dark:text-amber-200">
+                      Nenhum usuário ativo com perfil <strong>Técnico</strong> encontrado. Cadastre um usuário com perfil Técnico em Usuários.
+                    </div>
+                  ) : (
+                    <select
+                      value={priorityDispatchUserId}
+                      onChange={(e) => setPriorityDispatchUserId(e.target.value)}
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                    >
+                      <option value="">Selecione o técnico...</option>
+                      {technicianUsers.map((t) => (
+                        <option key={t.id} value={String(t.id)}>
+                          {t.full_name} (@{t.username})
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  Observação / Recado para o Técnico
+                </label>
+                <textarea
+                  rows={3}
+                  value={priorityDispatchObs}
+                  onChange={(e) => setPriorityDispatchObs(e.target.value)}
+                  placeholder="Ex.: BO antigo — cliente cobrando retorno, priorizar diagnóstico e trocar peça hoje..."
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                {priorityDispatchOrders.some((o) => o.prioridadeTecnico) ? (
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmPriorityDispatch(true)}
+                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Remover prioridade
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPriorityDispatchOrders(null)}
+                    className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!priorityDispatchUserId || technicianUsers.length === 0}
+                    onClick={() => handleConfirmPriorityDispatch(false)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-xs font-bold shadow-sm"
+                  >
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>Enviar p/ Prioridades</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {returnTechTarget && (
         <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">

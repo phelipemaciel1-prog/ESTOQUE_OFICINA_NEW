@@ -510,3 +510,15 @@ export async function returnOrderToTech(
   }
 }
 
+export async function fetchOficinaTechnicianUsers(): Promise<
+  Array<{ id: number; username: string; full_name: string; role: string }>
+> {
+  try {
+    const res = await apiFetch<{
+      users?: Array<{ id: number; username: string; full_name: string; role: string }>;
+    }>('/api/oficina/technician-users');
+    return Array.isArray(res?.users) ? res.users : [];
+  } catch {
+    return [];
+  }
+}

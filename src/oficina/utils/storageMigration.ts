@@ -15,6 +15,7 @@ import {
   DEFAULT_TECHNICIAN_PERMISSIONS,
   OficinaColumnConfig,
   isLegacyOrderCompleted,
+  normalizeTechPrioritySeal,
 } from '../types';
 
 export const ORDERS_STORAGE_KEY = 'c_oficina_orders_v9';
@@ -191,6 +192,17 @@ export function normalizeOrderRecord(
     avaliacaoAntigaPor: text('avaliacaoAntigaPor'),
     avaliacaoAntigaEm: text('avaliacaoAntigaEm'),
     avaliacaoAntigaNota: text('avaliacaoAntigaNota'),
+    prioridadeTecnico: Boolean(value('prioridadeTecnico')),
+    prioridadeTecnicoSelo: normalizeTechPrioritySeal(text('prioridadeTecnicoSelo')),
+    prioridadeTecnicoUserId:
+      typeof value('prioridadeTecnicoUserId') === 'number' && Number.isFinite(value('prioridadeTecnicoUserId') as number)
+        ? Number(value('prioridadeTecnicoUserId'))
+        : null,
+    prioridadeTecnicoUsername: text('prioridadeTecnicoUsername'),
+    prioridadeTecnicoNome: text('prioridadeTecnicoNome'),
+    prioridadeTecnicoObs: text('prioridadeTecnicoObs'),
+    prioridadeTecnicoPor: text('prioridadeTecnicoPor'),
+    prioridadeTecnicoEm: text('prioridadeTecnicoEm'),
     checklistPdfData:
       value('checklistPdfData') && typeof value('checklistPdfData') === 'object'
         ? (value('checklistPdfData') as ChecklistPdfData)

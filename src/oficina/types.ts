@@ -138,6 +138,108 @@ export const ORDER_PRIORITIES: { value: OrderPriority; label: string; rank: numb
   { value: 'BAIXA', label: 'Baixa', rank: 3 },
 ];
 
+export interface TechnicianUserOption {
+  id: number;
+  username: string;
+  full_name: string;
+  role: string;
+}
+
+export type TechPrioritySeal = 'PRIORIDADE' | 'URGENTE' | 'ANALISE_ANTIGOS';
+
+export interface TechPrioritySealMeta {
+  value: TechPrioritySeal;
+  label: string;
+  shortLabel: string;
+  defaultOrderPriority: OrderPriority;
+  badgeClass: string;
+  bannerClass: string;
+  titleClass: string;
+  cardBorderClass: string;
+  buttonActiveClass: string;
+  buttonIdleClass: string;
+  obsBoxClass: string;
+  metaTextClass: string;
+  iconClass: string;
+}
+
+export const TECH_PRIORITY_SEALS: TechPrioritySealMeta[] = [
+  {
+    value: 'PRIORIDADE',
+    label: 'PRIORIDADE',
+    shortLabel: 'PRIORIDADE',
+    defaultOrderPriority: 'ALTA',
+    badgeClass: 'bg-amber-600 text-white',
+    bannerClass:
+      'bg-amber-50 dark:bg-amber-950/60 border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100',
+    titleClass: 'text-amber-800 dark:text-amber-200',
+    cardBorderClass:
+      'border-amber-400 dark:border-amber-700 bg-amber-50/40 dark:bg-amber-950/20 ring-1 ring-amber-200 dark:ring-amber-900',
+    buttonActiveClass:
+      'bg-amber-600 text-white border-amber-700 shadow-sm ring-2 ring-amber-300 dark:ring-amber-800',
+    buttonIdleClass:
+      'bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-800 hover:bg-amber-100 dark:hover:bg-amber-950/60',
+    obsBoxClass: 'bg-white/80 dark:bg-slate-900/60 border-amber-200 dark:border-amber-800/80',
+    metaTextClass: 'text-amber-800/85 dark:text-amber-300/85',
+    iconClass: 'text-amber-600',
+  },
+  {
+    value: 'URGENTE',
+    label: 'URGENTE',
+    shortLabel: 'URGENTE',
+    defaultOrderPriority: 'URGENTE',
+    badgeClass: 'bg-rose-600 text-white',
+    bannerClass:
+      'bg-rose-50 dark:bg-rose-950/60 border-rose-400 dark:border-rose-700 text-rose-950 dark:text-rose-100',
+    titleClass: 'text-rose-700 dark:text-rose-300',
+    cardBorderClass:
+      'border-rose-400 dark:border-rose-700 bg-rose-50/35 dark:bg-rose-950/20 ring-1 ring-rose-200 dark:ring-rose-900',
+    buttonActiveClass:
+      'bg-rose-600 text-white border-rose-700 shadow-sm ring-2 ring-rose-300 dark:ring-rose-800',
+    buttonIdleClass:
+      'bg-rose-50/70 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200 border-rose-300 dark:border-rose-800 hover:bg-rose-100 dark:hover:bg-rose-950/60',
+    obsBoxClass: 'bg-white/80 dark:bg-slate-900/60 border-rose-200 dark:border-rose-800/80',
+    metaTextClass: 'text-rose-700/85 dark:text-rose-300/85',
+    iconClass: 'text-rose-600',
+  },
+  {
+    value: 'ANALISE_ANTIGOS',
+    label: 'ANÁLISE ANTIGOS',
+    shortLabel: 'ANÁLISE ANTIGOS',
+    defaultOrderPriority: 'URGENTE',
+    badgeClass: 'bg-violet-700 text-white',
+    bannerClass:
+      'bg-violet-50 dark:bg-violet-950/60 border-violet-400 dark:border-violet-700 text-violet-950 dark:text-violet-100',
+    titleClass: 'text-violet-800 dark:text-violet-200',
+    cardBorderClass:
+      'border-violet-400 dark:border-violet-700 bg-violet-50/40 dark:bg-violet-950/20 ring-1 ring-violet-200 dark:ring-violet-900',
+    buttonActiveClass:
+      'bg-violet-700 text-white border-violet-800 shadow-sm ring-2 ring-violet-300 dark:ring-violet-800',
+    buttonIdleClass:
+      'bg-violet-50/70 dark:bg-violet-950/30 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-800 hover:bg-violet-100 dark:hover:bg-violet-950/60',
+    obsBoxClass: 'bg-white/80 dark:bg-slate-900/60 border-violet-200 dark:border-violet-800/80',
+    metaTextClass: 'text-violet-800/85 dark:text-violet-300/85',
+    iconClass: 'text-violet-600',
+  },
+];
+
+export function normalizeTechPrioritySeal(val?: string | null): TechPrioritySeal | '' {
+  const raw = String(val || '').trim().toUpperCase();
+  if (raw === 'PRIORIDADE' || raw === 'URGENTE' || raw === 'ANALISE_ANTIGOS') {
+    return raw as TechPrioritySeal;
+  }
+  return '';
+}
+
+export function getTechPrioritySealMeta(
+  order?: Pick<ServiceOrder, 'prioridadeTecnicoSelo' | 'prioridade'> | null
+): TechPrioritySealMeta {
+  const explicit = normalizeTechPrioritySeal(order?.prioridadeTecnicoSelo);
+  const resolved: TechPrioritySeal =
+    explicit || (order?.prioridade === 'URGENTE' ? 'URGENTE' : 'PRIORIDADE');
+  return TECH_PRIORITY_SEALS.find((s) => s.value === resolved) || TECH_PRIORITY_SEALS[0];
+}
+
 export type OrderPauseReason = 'PECA' | 'TECNICO' | 'METALFRIO' | 'OUTRO';
 
 export const ORDER_PAUSE_REASONS: { value: OrderPauseReason; label: string }[] = [
@@ -228,6 +330,14 @@ export interface ServiceOrder {
   avaliacaoAntigaPor?: string;
   avaliacaoAntigaEm?: string;
   avaliacaoAntigaNota?: string;
+  prioridadeTecnico?: boolean;
+  prioridadeTecnicoSelo?: TechPrioritySeal | '';
+  prioridadeTecnicoUserId?: number | null;
+  prioridadeTecnicoUsername?: string;
+  prioridadeTecnicoNome?: string;
+  prioridadeTecnicoObs?: string;
+  prioridadeTecnicoPor?: string;
+  prioridadeTecnicoEm?: string;
   checklistPdfData?: ChecklistPdfData;
 }
 
@@ -408,6 +518,35 @@ export function isBudgetClosedInCold(order: ServiceOrder): boolean {
 
 export function isLegacyEvaluationOrder(order: ServiceOrder): boolean {
   return Boolean(order.avaliacaoAntiga) && !isOrderCompleted(order);
+}
+
+export function isTechPriorityOrder(order: ServiceOrder): boolean {
+  return Boolean(order.prioridadeTecnico) && !isOrderCompleted(order);
+}
+
+export function isTechPriorityAssignedToUser(
+  order: ServiceOrder,
+  user: { id?: number | null; username?: string | null; full_name?: string | null }
+): boolean {
+  if (!isTechPriorityOrder(order)) return false;
+  const targetId = order.prioridadeTecnicoUserId;
+  const targetUser = normOficinaText(order.prioridadeTecnicoUsername);
+  const targetName = normOficinaText(order.prioridadeTecnicoNome || order.tecnicoResponsavel);
+
+  // Se foi marcada como prioridade sem usuário específico, aparece para o técnico não perder
+  if (!targetId && !targetUser && !targetName) return true;
+
+  if (targetId && user.id && Number(targetId) === Number(user.id)) return true;
+  const meUser = normOficinaText(user.username);
+  const meName = normOficinaText(user.full_name);
+  if (targetUser && meUser && targetUser === meUser) return true;
+  if (targetName && meName) {
+    if (targetName === meName) return true;
+    if (meName.length >= 3 && targetName.includes(meName)) return true;
+    if (targetName.length >= 3 && meName.includes(targetName)) return true;
+  }
+  if (targetName && meUser && targetName === meUser) return true;
+  return false;
 }
 
 export function getOrderUnifiedStatus(

@@ -6105,6 +6105,20 @@ app.get('/api/users', authenticateMiddleware, requireAnyPermission(['manage_user
   });
 });
 
+app.get(
+  '/api/oficina/technician-users',
+  authenticateMiddleware,
+  requireAnyPermission(['view_oficina', 'edit_os', 'create_os']),
+  (_req, res) => {
+    const rows = getDb()
+      .prepare(
+        "SELECT id, username, full_name, role FROM users WHERE is_active = 1 AND UPPER(role) = 'TECNICO' ORDER BY full_name ASC, username ASC"
+      )
+      .all() as Array<{ id: number; username: string; full_name: string; role: string }>;
+    res.json({ users: rows });
+  }
+);
+
 app.post('/api/users', authenticateMiddleware, requirePermission('manage_users'), (req: AuthenticatedRequest, res) => {
   const { username, full_name, password, role, permissions } = req.body as {
     username?: string;
@@ -7868,6 +7882,22 @@ app.post(
     }
     if (!current) {
       res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+
+    const parecerNorm = String(current.parecerTecnico || '')
+      .trim()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase();
+    const isMissingParecer =
+      !parecerNorm ||
+      parecerNorm.startsWith('AGUARDANDO') ||
+      parecerNorm === 'PENDENTE' ||
+      parecerNorm === 'EM MANUTENCAO' ||
+      parecerNorm === 'ABERTA / ENTRADA';
+    if (isMissingParecer) {
+      res.status(400).json({ error: 'Obrigatório: informe o Parecer Técnico antes de salvar ou finalizar.' });
       return;
     }
 

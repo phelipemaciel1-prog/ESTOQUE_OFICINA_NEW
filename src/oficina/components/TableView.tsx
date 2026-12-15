@@ -15,6 +15,7 @@ import {
   isOrderCompleted,
   isBudgetClosedInCold,
   isLegacyEvaluationOrder,
+  isTechPriorityOrder,
   isChecklistDone,
   isOrderAwaitingConference,
   isOrderOverdueEffective,
@@ -28,6 +29,7 @@ import {
   getOrderOpenDays,
   getOrderOverdueDays,
   getPauseReasonLabel,
+  getTechPrioritySealMeta,
   compareOrdersByPriorityAndAge,
 } from '../types';
 import { getStockOrderFields } from '../utils/stockOrderFields';
@@ -68,6 +70,7 @@ import {
   Columns3,
   Archive,
   RotateCcw,
+  Flame,
 } from 'lucide-react';
 import type { StockMaintenanceEquipment } from '../utils/networkSync';
 
@@ -96,6 +99,7 @@ interface TableViewProps {
     ids: string[],
     updates: Partial<ServiceOrder>
   ) => void;
+  onOpenPriorityDispatch?: (selectedOrders: ServiceOrder[]) => void;
   onBulkConclude: (ids: string[]) => void;
   onBulkDelete: (ids: string[]) => void;
   onPrintSelected: (selectedOrders: ServiceOrder[]) => void;
@@ -229,6 +233,7 @@ export const TableView: React.FC<TableViewProps> = ({
   onOpenChecklistPdf,
   onInlineUpdate,
   onBulkUpdate,
+  onOpenPriorityDispatch,
   onBulkConclude,
   onBulkDelete,
   onPrintSelected,
@@ -561,6 +566,9 @@ export const TableView: React.FC<TableViewProps> = ({
         (o.parecerTecnico || '').toLowerCase().includes(q) ||
         (o.statusOS || '').toLowerCase().includes(q) ||
         (o.tecnicoResponsavel || '').toLowerCase().includes(q) ||
+        (o.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
+        (o.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
+        (isTechPriorityOrder(o) ? getTechPrioritySealMeta(o).label.toLowerCase().includes(q) : false) ||
         (o.resumoPecas || '').toLowerCase().includes(q) ||
         (o.observacoes || '').toLowerCase().includes(q);
 
@@ -1441,6 +1449,18 @@ export const TableView: React.FC<TableViewProps> = ({
               </>
             )}
 
+            {canEdit && onOpenPriorityDispatch && (
+              <button
+                type="button"
+                onClick={() => onOpenPriorityDispatch(selectedOrders)}
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm"
+                title="Escolher um usuário técnico e enviar as OS selecionadas para a aba Prioridades dele, com observação"
+              >
+                <Flame className="w-3.5 h-3.5" />
+                <span>Prioridade p/ Técnico</span>
+              </button>
+            )}
+
             {canEdit && (
               tableMode === 'legacy_eval' ? (
                 <button
@@ -1642,6 +1662,21 @@ export const TableView: React.FC<TableViewProps> = ({
                     />
                     <div>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {isTechPriorityOrder(order) && (() => {
+                          const seal = getTechPrioritySealMeta(order);
+                          return (
+                            <span
+                              title={
+                                `${seal.label} p/ ${order.prioridadeTecnicoNome || 'Técnico'}` +
+                                (order.prioridadeTecnicoObs ? ` — Obs: ${order.prioridadeTecnicoObs}` : '')
+                              }
+                              className={`inline-flex items-center gap-0.5 text-[10px] font-black px-1.5 py-0.5 rounded ${seal.badgeClass}`}
+                            >
+                              <Flame className="w-2.5 h-2.5" />
+                              {seal.label} · {order.prioridadeTecnicoNome || 'Técnico'}
+                            </span>
+                          );
+                        })()}
                         {order.avaliacaoAntiga && (
                           <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-800 text-amber-50">
                             {order.avaliacaoAntigaNota?.trim() || 'Antiga / Outro Téc.'}
@@ -2170,6 +2205,21 @@ export const TableView: React.FC<TableViewProps> = ({
                         </span>
                       )}
                     </div>
+                    {isTechPriorityOrder(order) && (() => {
+                      const seal = getTechPrioritySealMeta(order);
+                      return (
+                        <span
+                          title={
+                            `${seal.label} p/ ${order.prioridadeTecnicoNome || 'Técnico'}` +
+                            (order.prioridadeTecnicoObs ? ` — Obs: ${order.prioridadeTecnicoObs}` : '')
+                          }
+                          className={`inline-flex items-center gap-0.5 text-[9px] font-black px-1.5 py-0.5 rounded w-fit ${seal.badgeClass}`}
+                        >
+                          <Flame className="w-2.5 h-2.5" />
+                          {seal.label} · {order.prioridadeTecnicoNome || 'Técnico'}
+                        </span>
+                      );
+                    })()}
                     {order.avaliacaoAntiga && (
                       <span
                         title={order.avaliacaoAntigaPor ? `Marcada por ${order.avaliacaoAntigaPor}${order.avaliacaoAntigaEm ? ` em ${order.avaliacaoAntigaEm}` : ''}` : 'Avaliação antiga / outro técnico'}
@@ -2599,6 +2649,23 @@ export const TableView: React.FC<TableViewProps> = ({
                   <div className="text-[11px] font-semibold text-slate-600">
                     {renderInlineInput(order, 'dataAvaliacao', <span>{order.dataAvaliacao || '-'}</span>, 'w-20')}
                   </div>
+                  {isTechPriorityOrder(order) && (() => {
+                    const seal = getTechPrioritySealMeta(order);
+                    return (
+                      <span
+                        title={
+                          `${seal.label} p/ ${order.prioridadeTecnicoNome || 'Técnico'}` +
+                          (order.prioridadeTecnicoObs ? ` — Obs: ${order.prioridadeTecnicoObs}` : '')
+                        }
+                        className={`inline-flex items-center gap-0.5 text-[9px] font-black px-1.5 py-0.5 rounded w-fit leading-tight ${seal.badgeClass}`}
+                      >
+                        <Flame className="w-2.5 h-2.5 shrink-0" />
+                        <span className="truncate max-w-[145px]">
+                          {seal.label} · {order.prioridadeTecnicoNome || 'Técnico'}
+                        </span>
+                      </span>
+                    );
+                  })()}
                   {order.avaliacaoAntiga && (
                     <span
                       title={order.avaliacaoAntigaPor ? `Marcada por ${order.avaliacaoAntigaPor}${order.avaliacaoAntigaEm ? ` em ${order.avaliacaoAntigaEm}` : ''}` : 'Avaliação antiga / outro técnico'}

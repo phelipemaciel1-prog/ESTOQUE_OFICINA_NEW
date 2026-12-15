@@ -13,6 +13,7 @@ import {
   Eye,
   FileText,
   Filter,
+  Flame,
   Image as ImageIcon,
   Lock,
   LogOut,
@@ -69,6 +70,7 @@ import {
   getOrderEvaluatorName,
   getOrderOverdueDays,
   getPauseReasonLabel,
+  getTechPrioritySealMeta,
   getTodayFormatted,
   hasOrderBeenTouched,
   isChecklistDone,
@@ -76,6 +78,9 @@ import {
   isOrderAwaitingConference,
   isOrderCompleted,
   isOrderPaused,
+  isPlaceholderParecer,
+  isTechPriorityAssignedToUser,
+  isTechPriorityOrder,
   DEFAULT_TECHNICIAN_PERMISSIONS,
 } from '../types';
 import {
@@ -185,7 +190,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const allStockMaint = stockMaintenance.length > 0 ? stockMaintenance : stockMaintenanceEquipments;
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<
-    'MINHAS_OS' | 'TODOS' | 'AGUARDANDO_CONF' | 'PARADAS' | 'PENDENTES' | 'AVALIADO' | 'CHECKLIST_FEITO' | 'COM_OS' | 'SEM_OS'
+    | 'PRIORIDADES'
+    | 'MINHAS_OS'
+    | 'TODOS'
+    | 'AGUARDANDO_CONF'
+    | 'PARADAS'
+    | 'PENDENTES'
+    | 'AVALIADO'
+    | 'CHECKLIST_FEITO'
+    | 'COM_OS'
+    | 'SEM_OS'
   >('TODOS');
   const didInitTechFilterRef = useRef(false);
   const [partSearch, setPartSearch] = useState('');
@@ -199,6 +213,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const [finishModalOpen, setFinishModalOpen] = useState(false);
   const [finishObs, setFinishObs] = useState('');
   const [finishBusy, setFinishBusy] = useState(false);
+  const [parecerError, setParecerError] = useState('');
+  const parecerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [pauseModalOpen, setPauseModalOpen] = useState(false);
   const [pauseReason, setPauseReason] = useState<OrderPauseReason | ''>('');
   const [pauseDetail, setPauseDetail] = useState('');
@@ -403,11 +419,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     ]).map((name) => ({ name, color: '#10B981' }));
   }, [catalogs, config.situacoes]);
 
-  // Unified items in maintenance (ocultando avaliações antigas / outro técnico, salvo se já em conferência)
+  // Unified items in maintenance (ocultando avaliações antigas, salvo se em conferência ou marcada como Prioridade para o técnico)
   const openOrders = useMemo(
     () =>
       orders.filter(
-        (o) => !isOrderCompleted(o) && (!isLegacyEvaluationOrder(o) || isOrderAwaitingConference(o))
+        (o) =>
+          !isOrderCompleted(o) &&
+          (!isLegacyEvaluationOrder(o) || isOrderAwaitingConference(o) || isTechPriorityOrder(o))
       ),
     [orders]
   );
@@ -580,9 +598,21 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     return list.filter((item) => adminRgFilterSet.has(item.rg.trim().toUpperCase()));
   }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, resolveOficinaAttachments, resolveStockAttachments]);
 
+  const isPriorityForCurrentView = useCallback(
+    (item: UnifiedTechItem) => {
+      if (!item.order) return false;
+      if (isRestrictedTech) {
+        return isTechPriorityAssignedToUser(item.order, user);
+      }
+      return isTechPriorityOrder(item.order);
+    },
+    [isRestrictedTech, user]
+  );
+
   const isAssignedToCurrentTech = useCallback(
     (item: UnifiedTechItem) => {
       if (!item.order) return false;
+      if (isTechPriorityAssignedToUser(item.order, user)) return true;
       const norm = (s?: string) =>
         String(s || '')
           .trim()
@@ -599,9 +629,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (confBy && (confBy === meName || confBy === meUser)) return true;
       return false;
     },
-    [user.full_name, user.username]
+    [user]
   );
 
+  const priorityCount = useMemo(
+    () => baseItems.filter(isPriorityForCurrentView).length,
+    [baseItems, isPriorityForCurrentView]
+  );
   const myOsCount = useMemo(() => baseItems.filter(isAssignedToCurrentTech).length, [baseItems, isAssignedToCurrentTech]);
   const awaitingConfCount = useMemo(
     () => baseItems.filter((i) => i.order && isOrderAwaitingConference(i.order)).length,
@@ -620,11 +654,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   useEffect(() => {
     if (!didInitTechFilterRef.current && baseItems.length > 0) {
       didInitTechFilterRef.current = true;
-      if (isRestrictedTech && myOsCount > 0) {
+      if (isRestrictedTech && priorityCount > 0) {
+        setFilterMode('PRIORIDADES');
+      } else if (isRestrictedTech && myOsCount > 0) {
         setFilterMode('MINHAS_OS');
       }
     }
-  }, [baseItems.length, isRestrictedTech, myOsCount]);
+  }, [baseItems.length, isRestrictedTech, priorityCount, myOsCount]);
 
   useEffect(() => {
     if (!partsDrawerOpen) return;
@@ -654,6 +690,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const unifiedList = useMemo<UnifiedTechItem[]>(() => {
     const q = search.trim().toLowerCase();
     const filtered = baseItems.filter((item) => {
+      if (filterMode === 'PRIORIDADES' && !isPriorityForCurrentView(item)) return false;
       if (filterMode === 'MINHAS_OS' && !isAssignedToCurrentTech(item)) return false;
       if (filterMode === 'AGUARDANDO_CONF' && !(item.order && isOrderAwaitingConference(item.order))) return false;
       if (filterMode === 'PARADAS' && !(item.order && isOrderPaused(item.order))) return false;
@@ -673,16 +710,25 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         item.parecer.toLowerCase().includes(q) ||
         item.resumoPecas.toLowerCase().includes(q) ||
         item.observacoes.toLowerCase().includes(q) ||
+        (item.order?.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
+        (item.order?.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
+        (item.order && isTechPriorityOrder(item.order)
+          ? getTechPrioritySealMeta(item.order).label.toLowerCase().includes(q)
+          : false) ||
         item.oficinaAnexos.some((a) => a.fileName.toLowerCase().includes(q) || a.slotShortLabel.toLowerCase().includes(q)) ||
         item.stockAnexos.some((s) => s.original_name.toLowerCase().includes(q))
       );
     });
 
-    // Urgentes e atrasadas primeiro; devolvidas ao técnico em destaque; depois mais antigas
+    // Devolvidas e Prioridades atribuídas primeiro; depois urgentes/atrasadas e mais antigas
     return [...filtered].sort((a, b) => {
       const aReturned = a.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(a.order) ? 0 : 1;
       const bReturned = b.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(b.order) ? 0 : 1;
       if (aReturned !== bReturned) return aReturned - bReturned;
+
+      const aTechPrio = a.order && isTechPriorityOrder(a.order) ? 0 : 1;
+      const bTechPrio = b.order && isTechPriorityOrder(b.order) ? 0 : 1;
+      if (aTechPrio !== bTechPrio) return aTechPrio - bTechPrio;
 
       if (a.order && b.order) {
         return compareOrdersByPriorityAndAge(a.order, b.order);
@@ -691,10 +737,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (!a.order && b.order) return 1;
       return a.updatedAt.localeCompare(b.updatedAt);
     });
-  }, [baseItems, search, filterMode, isAssignedToCurrentTech]);
+  }, [baseItems, search, filterMode, isPriorityForCurrentView, isAssignedToCurrentTech]);
 
   const handleOpenItem = (item: UnifiedTechItem) => {
     setPartSearch('');
+    setParecerError('');
     const srcMap: Partial<Record<AttachmentSlotKey, string>> = {};
     for (const a of item.oficinaAnexos) {
       if (a.sourceOrderId) srcMap[a.slot] = a.sourceOrderId;
@@ -1077,8 +1124,29 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const validateParecerBeforeSave = (): boolean => {
+    if (!formData) return false;
+    if (isPlaceholderParecer(formData.parecerTecnico)) {
+      const msg = 'Obrigatório: preencha o Parecer Técnico antes de salvar.';
+      setParecerError(msg);
+      setToastMsg(msg);
+      playScannerTone('not_found');
+      setTimeout(() => {
+        parecerInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        parecerInputRef.current?.focus();
+      }, 40);
+      setTimeout(() => setToastMsg(''), 3500);
+      return false;
+    }
+    setParecerError('');
+    return true;
+  };
+
   const handleSaveModal = async (forceConclude = false) => {
     if (!formData) return;
+    if (!forceConclude || isRestrictedTech) {
+      if (!validateParecerBeforeSave()) return;
+    }
     setSaving(true);
     try {
       const nowStamp = getNowTimestampPtBr();
@@ -1250,6 +1318,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleConfirmTechFinish = async () => {
     if (!formData) return;
+    if (!validateParecerBeforeSave()) {
+      setFinishModalOpen(false);
+      return;
+    }
     setFinishBusy(true);
     try {
       const normalizedParts = formData.pecasSelecionadas || [];
@@ -1550,6 +1622,23 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
           <button
             type="button"
+            onClick={() => setFilterMode('PRIORIDADES')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
+              filterMode === 'PRIORIDADES'
+                ? 'bg-rose-600 text-white shadow-sm'
+                : priorityCount > 0
+                ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5" />
+            <span>Prioridades ({priorityCount})</span>
+            {priorityCount > 0 && filterMode !== 'PRIORIDADES' && (
+              <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse" />
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setFilterMode('MINHAS_OS')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'MINHAS_OS'
@@ -1678,6 +1767,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             const dueOverdue = item.order ? getOrderOverdueDays(item.order) : 0;
             const awaitingConf = Boolean(item.order && isOrderAwaitingConference(item.order));
             const paused = Boolean(item.order && isOrderPaused(item.order));
+            const techPriority = Boolean(item.order && isTechPriorityOrder(item.order));
+            const sealMeta = techPriority && item.order ? getTechPrioritySealMeta(item.order) : null;
             const returnedMotivo = !awaitingConf ? item.order?.devolvidoAoTecnicoMotivo : '';
             return (
             <div
@@ -1688,11 +1779,40 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   ? 'border-rose-400 dark:border-rose-700 ring-1 ring-rose-300 dark:ring-rose-800'
                   : awaitingConf
                   ? 'border-purple-400 dark:border-purple-700 bg-purple-50/40 dark:bg-purple-950/20'
+                  : techPriority && sealMeta
+                  ? sealMeta.cardBorderClass
                   : dueOverdue > 0 || item.order?.prioridade === 'URGENTE'
                   ? 'border-rose-300 dark:border-rose-800'
                   : 'border-slate-200 dark:border-slate-800'
               }`}
             >
+              {techPriority && item.order && sealMeta && (
+                <div className={`p-2.5 rounded-xl border text-xs space-y-1 ${sealMeta.bannerClass}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-black uppercase tracking-wide text-[10px] ${sealMeta.badgeClass}`}>
+                      <Flame className="w-3 h-3 shrink-0" />
+                      {sealMeta.label}
+                    </span>
+                    {!isRestrictedTech && item.order.prioridadeTecnicoNome && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800/85 text-white text-[10px] font-bold">
+                        Para: {item.order.prioridadeTecnicoNome}
+                      </span>
+                    )}
+                  </div>
+                  {item.order.prioridadeTecnicoObs && (
+                    <div className="text-xs font-semibold whitespace-pre-wrap leading-snug">
+                      {item.order.prioridadeTecnicoObs}
+                    </div>
+                  )}
+                  {(item.order.prioridadeTecnicoPor || item.order.prioridadeTecnicoEm) && (
+                    <div className={`text-[10px] ${sealMeta.metaTextClass}`}>
+                      Marcado por {item.order.prioridadeTecnicoPor || 'Gestão'}
+                      {item.order.prioridadeTecnicoEm ? ` · ${item.order.prioridadeTecnicoEm}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {returnedMotivo && (
                 <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-200 flex items-start gap-2">
                   <RotateCcw className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -1908,6 +2028,41 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
             {/* Sheet Body */}
             <div className="p-4 overflow-y-auto space-y-4 text-xs flex-1">
+              {/* Banner: Prioridade atribuída pela gestão */}
+              {isTechPriorityOrder(formData) && (() => {
+                const sealMeta = getTechPrioritySealMeta(formData);
+                return (
+                  <div className={`p-3 rounded-xl border space-y-1.5 ${sealMeta.bannerClass}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-black text-[11px] uppercase tracking-wide ${sealMeta.badgeClass}`}>
+                        <Flame className="w-3.5 h-3.5 shrink-0" />
+                        <span>{sealMeta.label}</span>
+                      </div>
+                      {formData.prioridadeTecnicoNome && (
+                        <span className="px-2 py-0.5 rounded-md bg-slate-800/85 text-white text-[10px] font-bold">
+                          Técnico: {formData.prioridadeTecnicoNome}
+                        </span>
+                      )}
+                    </div>
+                    {formData.prioridadeTecnicoObs ? (
+                      <div className={`text-xs font-semibold whitespace-pre-wrap leading-relaxed border rounded-lg p-2.5 ${sealMeta.obsBoxClass}`}>
+                        {formData.prioridadeTecnicoObs}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] opacity-85">
+                        OS destacada com selo <strong>{sealMeta.label}</strong> para atendimento prioritário.
+                      </div>
+                    )}
+                    {(formData.prioridadeTecnicoPor || formData.prioridadeTecnicoEm) && (
+                      <div className={`text-[11px] ${sealMeta.metaTextClass}`}>
+                        Enviada por {formData.prioridadeTecnicoPor || 'Gestão'}
+                        {formData.prioridadeTecnicoEm ? ` em ${formData.prioridadeTecnicoEm}` : ''}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* Banner: OS devolvida ao técnico */}
               {formData.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(formData) && (
                 <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 space-y-1">
@@ -2035,41 +2190,74 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 )}
               </div>
 
-              {/* Parecer Técnico: digitação livre, sem necessidade de seleção */}
+              {/* Parecer Técnico: obrigatório antes de salvar ou concluir */}
               <div className="space-y-1.5">
-                <label className="block font-bold text-slate-700 dark:text-slate-300 uppercase">
-                  Parecer Técnico (Digite livremente)
-                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 uppercase">
+                    Parecer Técnico <span className="text-rose-600">*</span>
+                  </label>
+                  {isPlaceholderParecer(formData.parecerTecnico) ? (
+                    <span className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-extrabold text-[10px] uppercase">
+                      Obrigatório p/ salvar
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold text-[10px] uppercase">
+                      ✓ Preenchido
+                    </span>
+                  )}
+                </div>
                 <textarea
+                  ref={parecerInputRef}
                   rows={2}
                   value={formData.parecerTecnico}
-                  onChange={(e) => setFormData({ ...formData, parecerTecnico: e.target.value })}
-                  placeholder="Digite aqui o parecer técnico do equipamento..."
-                  className="w-full px-3 py-2 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setFormData({ ...formData, parecerTecnico: nextVal });
+                    if (parecerError && !isPlaceholderParecer(nextVal)) {
+                      setParecerError('');
+                    }
+                  }}
+                  placeholder="Obrigatório: digite aqui o parecer técnico do equipamento antes de salvar..."
+                  className={`w-full px-3 py-2 text-sm rounded-xl border bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 ${
+                    parecerError
+                      ? 'border-rose-500 ring-2 ring-rose-300 dark:ring-rose-800 focus:ring-rose-500'
+                      : 'border-slate-300 dark:border-slate-700 focus:ring-blue-500'
+                  }`}
                 />
-                {parecerCatalog.length > 0 && (
+                {parecerError && (
+                  <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-[11px] font-bold text-rose-700 dark:text-rose-200">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-600" />
+                    <span>{parecerError}</span>
+                  </div>
+                )}
+                {parecerCatalog.filter((p) => !isPlaceholderParecer(p.name)).length > 0 && (
                   <div className="pt-0.5">
                     <span className="text-[10px] text-slate-400 uppercase font-semibold block mb-1">
-                      Atalhos opcionais:
+                      Atalhos rápidos:
                     </span>
                     <div className="flex flex-wrap gap-1.5">
-                      {parecerCatalog.map((p) => {
-                        const active = formData.parecerTecnico === p.name;
-                        return (
-                          <button
-                            key={p.name}
-                            type="button"
-                            onClick={() => setFormData({ ...formData, parecerTecnico: p.name })}
-                            className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition border ${
-                              active
-                                ? 'bg-blue-600 text-white border-blue-600'
-                                : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                            }`}
-                          >
-                            {p.name}
-                          </button>
-                        );
-                      })}
+                      {parecerCatalog
+                        .filter((p) => !isPlaceholderParecer(p.name))
+                        .map((p) => {
+                          const active = formData.parecerTecnico === p.name;
+                          return (
+                            <button
+                              key={p.name}
+                              type="button"
+                              onClick={() => {
+                                setFormData({ ...formData, parecerTecnico: p.name });
+                                setParecerError('');
+                              }}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition border ${
+                                active
+                                  ? 'bg-blue-600 text-white border-blue-600'
+                                  : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {p.name}
+                            </button>
+                          );
+                        })}
                     </div>
                   </div>
                 )}
@@ -2591,6 +2779,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     type="button"
                     disabled={saving || finishBusy}
                     onClick={() => {
+                      if (!validateParecerBeforeSave()) return;
                       setFinishObs('');
                       setFinishModalOpen(true);
                     }}

@@ -11,8 +11,10 @@ import {
   CANONICAL_OFICINA_SITUATIONS,
   ORDER_PRIORITIES,
   ORDER_PAUSE_REASONS,
+  TECH_PRIORITY_SEALS,
   type OrderPriority,
   type OrderPauseReason,
+  type TechnicianUserOption,
   OrderAttachmentMeta,
   DEFAULT_TECHNICIANS,
   DEFAULT_REFRIGERATION_CHECKLIST,
@@ -22,6 +24,7 @@ import {
   getTodayFormatted,
   getNowTimestampPtBr,
   getEffectiveFeatures,
+  getTechPrioritySealMeta,
   getOrderEvaluatorName,
   getOrderOpenDays,
   getOrderOverdueDays,
@@ -86,6 +89,7 @@ import {
   Copy,
   Share2,
   Wrench,
+  Flame,
 } from 'lucide-react';
 
 interface OrderModalProps {
@@ -111,6 +115,7 @@ interface OrderModalProps {
   canConclude?: boolean;
   userRole?: string;
   currentUserName?: string;
+  technicianUsers?: TechnicianUserOption[];
 }
 
 function mergeOptions(list: string[], currentValue?: string): string[] {
@@ -245,6 +250,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   canConclude = true,
   userRole,
   currentUserName,
+  technicianUsers = [],
   onOpenPartsTab,
 }) => {
   const evaluatorAllowed = canRoleEvaluateOrder(userRole);
@@ -287,6 +293,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     concluidoManual: false,
     avaliacaoAntiga: false,
     avaliacaoAntigaNota: '',
+    prioridadeTecnico: false,
+    prioridadeTecnicoUserId: null,
+    prioridadeTecnicoUsername: '',
+    prioridadeTecnicoNome: '',
+    prioridadeTecnicoObs: '',
     checklistPdfData: {
       fabricante: config.checklistPdfConfig?.fabricanteDefault || '',
       tipoPorta: config.checklistPdfConfig?.tipoPortaDefault || '',
@@ -785,6 +796,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     if (situationRequiresPauseReason(activeSituation) && !formData.motivoParada) {
       setModalTab('dados');
       setErrorMsg('Quando a OS estiver parada ou aguardando peça, selecione o motivo obrigatório de parada antes de salvar.');
+      return;
+    }
+    if (canRoleEvaluateOrder(userRole) && isPlaceholderParecer(formData.parecerTecnico)) {
+      setModalTab('avaliacao');
+      setErrorMsg('Obrigatório: informe o Parecer Técnico na aba "2. Avaliação & Peças" antes de salvar.');
       return;
     }
     const order = buildFinalOrder(false);
@@ -1773,6 +1789,153 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         />
                       )}
                     </div>
+                  </div>
+
+                  {/* Prioridade dedicada para um Usuário Técnico específico (aparece na aba Prioridades do painel dele) */}
+                  <div
+                    className={`p-3 rounded-xl border transition-colors ${
+                      formData.prioridadeTecnico
+                        ? 'border-rose-400 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/30'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
+                    } ${!canEdit ? 'opacity-70' : ''}`}
+                  >
+                    <label className={`flex items-start gap-2.5 ${canEdit ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
+                      <input
+                        type="checkbox"
+                        disabled={!canEdit}
+                        checked={Boolean(formData.prioridadeTecnico)}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          const defaultTech =
+                            (formData.prioridadeTecnicoUserId
+                              ? technicianUsers.find(u => u.id === formData.prioridadeTecnicoUserId)
+                              : undefined) ||
+                            (technicianUsers.length === 1 ? technicianUsers[0] : undefined);
+                          const defaultSeal =
+                            formData.prioridadeTecnicoSelo ||
+                            (formData.avaliacaoAntiga ? 'ANALISE_ANTIGOS' : 'PRIORIDADE');
+                          const defaultSealMeta = getTechPrioritySealMeta({
+                            prioridadeTecnicoSelo: defaultSeal,
+                            prioridade: formData.prioridade,
+                          });
+                          setFormData({
+                            ...formData,
+                            prioridadeTecnico: checked,
+                            prioridadeTecnicoSelo: checked ? defaultSealMeta.value : '',
+                            prioridade: checked
+                              ? defaultSealMeta.defaultOrderPriority
+                              : formData.prioridade,
+                            prioridadeTecnicoUserId: checked ? defaultTech?.id ?? formData.prioridadeTecnicoUserId ?? null : null,
+                            prioridadeTecnicoUsername: checked ? defaultTech?.username ?? formData.prioridadeTecnicoUsername ?? '' : '',
+                            prioridadeTecnicoNome: checked ? defaultTech?.full_name ?? formData.prioridadeTecnicoNome ?? '' : '',
+                            prioridadeTecnicoPor: checked ? formData.prioridadeTecnicoPor || currentUserName || '' : '',
+                            prioridadeTecnicoEm: checked ? formData.prioridadeTecnicoEm || getNowTimestampPtBr() : '',
+                            ...(checked && defaultTech ? { tecnicoResponsavel: defaultTech.full_name } : {}),
+                            ...(!checked ? { prioridadeTecnicoObs: '' } : {}),
+                          });
+                        }}
+                        className="mt-0.5 accent-rose-600 w-4 h-4 shrink-0"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5 font-semibold text-xs text-rose-900 dark:text-rose-200">
+                          <Flame className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                          <span>Enviar para aba Prioridades do Técnico</span>
+                          {formData.prioridadeTecnico && formData.prioridadeTecnicoPor && (
+                            <span className="text-[10px] font-normal text-rose-700 dark:text-rose-300">
+                              (por {formData.prioridadeTecnicoPor}
+                              {formData.prioridadeTecnicoEm ? ` · ${formData.prioridadeTecnicoEm}` : ''})
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Destaca esta OS (inclusive BOs antigos) na aba separada de Prioridades do técnico escolhido, com selo e recado.
+                        </div>
+                      </div>
+                    </label>
+
+                    {formData.prioridadeTecnico && (
+                      <div className="mt-3 space-y-2.5">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
+                            Selo de Destaque *
+                          </label>
+                          <div className="grid grid-cols-3 gap-1.5">
+                            {TECH_PRIORITY_SEALS.map((seal) => {
+                              const active = getTechPrioritySealMeta(formData).value === seal.value;
+                              return (
+                                <button
+                                  key={seal.value}
+                                  type="button"
+                                  disabled={!canEdit}
+                                  onClick={() =>
+                                    setFormData({
+                                      ...formData,
+                                      prioridadeTecnicoSelo: seal.value,
+                                      prioridade: seal.defaultOrderPriority,
+                                    })
+                                  }
+                                  className={`px-2 py-2 rounded-lg border text-[10px] font-black uppercase tracking-wide transition text-center disabled:opacity-60 ${
+                                    active ? seal.buttonActiveClass : seal.buttonIdleClass
+                                  }`}
+                                >
+                                  {seal.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
+                            Usuário Técnico *
+                          </label>
+                          <select
+                            disabled={!canEdit}
+                            value={formData.prioridadeTecnicoUserId ? String(formData.prioridadeTecnicoUserId) : ''}
+                            onChange={e => {
+                              const picked = technicianUsers.find(u => String(u.id) === e.target.value);
+                              setFormData({
+                                ...formData,
+                                prioridadeTecnicoUserId: picked ? picked.id : null,
+                                prioridadeTecnicoUsername: picked ? picked.username : '',
+                                prioridadeTecnicoNome: picked ? picked.full_name : '',
+                                ...(picked ? { tecnicoResponsavel: picked.full_name } : {}),
+                              });
+                            }}
+                            className="w-full px-2.5 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+                          >
+                            <option value="">Selecione o usuário técnico...</option>
+                            {technicianUsers.map(t => (
+                              <option key={t.id} value={String(t.id)}>
+                                {t.full_name} (@{t.username})
+                              </option>
+                            ))}
+                            {formData.prioridadeTecnicoUserId &&
+                              !technicianUsers.some(t => t.id === formData.prioridadeTecnicoUserId) && (
+                                <option value={String(formData.prioridadeTecnicoUserId)}>
+                                  {formData.prioridadeTecnicoNome || formData.prioridadeTecnicoUsername || 'Técnico selecionado'}
+                                </option>
+                              )}
+                          </select>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
+                            Observação / Recado para o Técnico
+                          </label>
+                          <textarea
+                            rows={2}
+                            disabled={!canEdit}
+                            value={formData.prioridadeTecnicoObs || ''}
+                            onChange={e =>
+                              setFormData({ ...formData, prioridadeTecnicoObs: e.target.value })
+                            }
+                            placeholder="Ex.: BO antigo — cliente cobrando, priorizar avaliação e troca hoje..."
+                            className="w-full px-2.5 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

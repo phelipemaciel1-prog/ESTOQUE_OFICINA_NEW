@@ -4477,6 +4477,28 @@ def list_users(_user: Dict[str, Any] = Depends(require_any_perm(["manage_users",
     }
 
 
+@app.get("/api/oficina/technician-users")
+def list_oficina_technician_users(
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "edit_os", "create_os"])),
+):
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT id, username, full_name, role FROM users WHERE is_active = 1 AND UPPER(role) = 'TECNICO' ORDER BY full_name ASC, username ASC"
+    ).fetchall()
+    conn.close()
+    return {
+        "users": [
+            {
+                "id": r["id"],
+                "username": r["username"],
+                "full_name": r["full_name"],
+                "role": r["role"],
+            }
+            for r in rows
+        ]
+    }
+
+
 @app.post("/api/users", status_code=201)
 async def create_user(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("manage_users"))):
     uname = str(payload.get("username", "")).strip()
@@ -6197,6 +6219,21 @@ async def tech_finish_oficina_order(
     if current is None:
         conn.close()
         raise HTTPException(status_code=404, detail="OS não encontrada.")
+
+    parecer_raw = str(current.get("parecerTecnico") or "").strip()
+    parecer_norm = "".join(
+        ch for ch in unicodedata.normalize("NFD", parecer_raw) if unicodedata.category(ch) != "Mn"
+    ).upper()
+    if (
+        not parecer_norm
+        or parecer_norm.startswith("AGUARDANDO")
+        or parecer_norm in ("PENDENTE", "EM MANUTENCAO", "ABERTA / ENTRADA")
+    ):
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail="Obrigatório: informe o Parecer Técnico antes de salvar ou finalizar.",
+        )
 
     stamp = now_br_sp()
     now_iso = datetime.now(timezone.utc).isoformat()
