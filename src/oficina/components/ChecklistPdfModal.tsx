@@ -401,8 +401,8 @@ export const ChecklistPdfModal: React.FC<ChecklistPdfModalProps> = ({
               )}
 
               {summary.unmatchedParts.length > 0 && (
-                <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-200">
-                  Itens fora da lista fixa (vão para Observações): {summary.unmatchedParts.join(', ')}
+                <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
+                  Outras peças (aparecem no PDF): {summary.unmatchedParts.join(', ')}
                 </div>
               )}
             </div>
@@ -509,17 +509,9 @@ export const ChecklistPdfModal: React.FC<ChecklistPdfModalProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
-                  Texto no Campo Observações do Formulário (Opcional)
-                </label>
-                <input
-                  type="text"
-                  value={pdfData.observacaoGeralLinha ?? ''}
-                  onChange={(e) => setPdfData({ ...pdfData, observacaoGeralLinha: e.target.value })}
-                  placeholder="Deixe vazio para usar temperatura + obs. de peças/OS (sem parecer técnico)"
-                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
+              <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
+                <span className="font-bold text-slate-800 dark:text-slate-100">Observações protegidas:</span>{' '}
+                nenhuma observação (geral, das peças ou por linha) é impressa no PDF do Checklist Ambev — todas continuam salvas normalmente na OS. Apenas <span className="font-semibold">Outras peças</span> é exibido quando houver.
               </div>
             </div>
           </div>

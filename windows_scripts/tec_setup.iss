@@ -6,7 +6,7 @@
 ; ============================================================
 
 #define MyAppName "REFRIMAXX GERENCIADOR"
-#define MyAppVersion "2.9.0"
+#define MyAppVersion "3.0.0"
 #define MyAppPublisher "RefrimaXX Peças e Serviços"
 #define MyAppURL "https://github.com/phelipemaciel1-prog/controle_oficina_estoque"
 #define MyAppExeName "ControleEstoqueTEC.exe"
@@ -27,7 +27,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=force
 RestartApplications=no
 OutputDir=..\dist_installer
-OutputBaseFilename=RefrimaXX_Gerenciador_Setup_v2.9.0
+OutputBaseFilename=RefrimaXX_Gerenciador_Setup_v3.0.0
 SetupIconFile=refrimaxx.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2

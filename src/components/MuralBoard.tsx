@@ -39,6 +39,7 @@ interface MuralBoardProps {
   user: AuthUser;
   syncTrigger: number;
   onOpenRotas?: () => void;
+  hideRouteSummary?: boolean;
 }
 
 const MURAL_EMOJIS = ['📌', '⚠️', '🚨', '✅', '🔧', '🚚', '📦', '📞', '🔥', '💡', '👍', '⏰'];
@@ -135,7 +136,7 @@ function stopStatusTone(status: string, isNok: number): string {
   return 'text-slate-600 dark:text-slate-400';
 }
 
-export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpenRotas }) => {
+export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpenRotas, hideRouteSummary = false }) => {
   // Route Summary state
   const [routeDate, setRouteDate] = useState<string>(localTodayIso);
   const [routeSummary, setRouteSummary] = useState<MuralRouteSummaryResponse | null>(null);
@@ -365,6 +366,7 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
   return (
     <div className="space-y-4">
       {/* 1. RESUMO DA ROTA DO DIA */}
+      {!hideRouteSummary && (
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
         <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -648,6 +650,7 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
           )}
         </div>
       </section>
+      )}
 
       {/* 2. MURAL DE RECADOS & MENSAGENS DIRETAS */}
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">

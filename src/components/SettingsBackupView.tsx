@@ -92,39 +92,91 @@ const CATALOG_TABS: Array<{ id: CatalogType; label: string }> = [
 ];
 
 const PERMISSION_META: Array<{ key: PermissionKey; label: string; group: string }> = [
-  { key: 'view_stock', label: 'Visualizar painel de estoque', group: 'Estoque & Edição' },
-  { key: 'create_stock', label: 'Cadastrar equipamento manualmente', group: 'Estoque & Edição' },
-  { key: 'edit_stock', label: 'Editar equipamentos e marcações', group: 'Estoque & Edição' },
-  { key: 'batch_edit', label: 'Edição e marcação em lote', group: 'Estoque & Edição' },
-  { key: 'delete_stock', label: 'Excluir equipamentos e registros do estoque', group: 'Estoque & Edição' },
+  // Estoque
+  { key: 'view_stock', label: 'Ver painel de estoque', group: 'Estoque' },
+  { key: 'create_stock', label: 'Cadastrar equipamento no estoque', group: 'Estoque' },
+  { key: 'edit_stock', label: 'Editar equipamentos e marcações', group: 'Estoque' },
+  { key: 'batch_edit', label: 'Edição e marcação em lote', group: 'Estoque' },
+  { key: 'delete_stock', label: 'Excluir equipamentos do estoque', group: 'Estoque' },
+  { key: 'import_logsmart', label: 'Importar planilhas Log Smart', group: 'Estoque' },
+  { key: 'approve_import', label: 'Aprovar conferência e baixas de importação', group: 'Estoque' },
+  { key: 'manage_attachments', label: 'Enviar e gerenciar anexos e fotos', group: 'Estoque' },
 
-  { key: 'import_logsmart', label: 'Importar planilhas Log Smart (.xlsx/.xls/.csv)', group: 'Importação & Inventário' },
-  { key: 'approve_import', label: 'Aprovar conferência e baixas de importação', group: 'Importação & Inventário' },
-  { key: 'run_inventory', label: 'Executar inventários e leituras (Scanner/OCR)', group: 'Importação & Inventário' },
-  { key: 'approve_inventory', label: 'Concluir, aprovar e sobrepor duplicidades', group: 'Importação & Inventário' },
-
-  { key: 'manage_attachments', label: 'Enviar e gerenciar anexos e fotos', group: 'Fiscal, Sucata & Relatórios' },
-  { key: 'manage_fiscal', label: 'Gerenciar notas fiscais (Retorno/Armazenagem)', group: 'Fiscal, Sucata & Relatórios' },
-  { key: 'manage_scrap', label: 'Gerenciar sucata / descarte', group: 'Fiscal, Sucata & Relatórios' },
-  { key: 'record_exit', label: 'Registrar saída definitiva de equipamentos', group: 'Fiscal, Sucata & Relatórios' },
-  { key: 'export_reports', label: 'Exportar relatórios (.xlsx / .csv)', group: 'Fiscal, Sucata & Relatórios' },
-  { key: 'print_reports', label: 'Imprimir e gerar PDFs / etiquetas', group: 'Fiscal, Sucata & Relatórios' },
-
-  { key: 'view_oficina', label: 'Visualizar módulo Oficina (OS)', group: 'Oficina (OS)' },
-  { key: 'view_audit', label: 'Visualizar módulo Auditoria Campo', group: 'Auditoria Campo' },
-  { key: 'create_os', label: 'Abrir novas Ordens de Serviço (OS)', group: 'Oficina (OS)' },
+  // Oficina (OS)
+  { key: 'view_oficina', label: 'Ver módulo Oficina (OS)', group: 'Oficina (OS)' },
+  { key: 'create_os', label: 'Criar novas Ordens de Serviço (OS)', group: 'Oficina (OS)' },
   { key: 'edit_os', label: 'Editar OS, anexos e parecer técnico', group: 'Oficina (OS)' },
-  { key: 'conclude_os', label: 'Concluir Ordens de Serviço', group: 'Oficina (OS)' },
+  { key: 'import_os', label: 'Importar OS em lote', group: 'Oficina (OS)' },
+  { key: 'conclude_os', label: 'Concluir OS (Aprovar conferência)', group: 'Oficina (OS)' },
+  { key: 'return_os_to_tech', label: 'Devolver OS ao técnico com motivo', group: 'Oficina (OS)' },
   { key: 'reopen_os', label: 'Reabrir OS concluída', group: 'Oficina (OS)' },
   { key: 'delete_os', label: 'Excluir Ordens de Serviço', group: 'Oficina (OS)' },
-  { key: 'manage_parts', label: 'Gerenciar catálogo e saldo de peças', group: 'Oficina (OS)' },
 
+  // Peças (Oficina)
+  { key: 'view_parts', label: 'Ver catálogo e saldo de peças', group: 'Peças (Oficina)' },
+  { key: 'create_parts', label: 'Cadastrar peças e registrar entradas', group: 'Peças (Oficina)' },
+  { key: 'edit_parts', label: 'Editar peças, endereço e dar baixa/saída', group: 'Peças (Oficina)' },
+  { key: 'delete_parts', label: 'Excluir peças do catálogo', group: 'Peças (Oficina)' },
+  { key: 'manage_parts', label: 'Administrar estoque e contagem de peças', group: 'Peças (Oficina)' },
+
+  // Rotas & Logística
+  { key: 'view_rotas', label: 'Ver Rotas & Logística e Rota do Dia', group: 'Rotas & Logística' },
+  { key: 'create_rotas', label: 'Criar novos chamados e PDVs na rota', group: 'Rotas & Logística' },
+  { key: 'edit_rotas', label: 'Editar paradas, observações e ordem da rota', group: 'Rotas & Logística' },
+  { key: 'delete_rotas', label: 'Excluir chamados ou PDVs da rota', group: 'Rotas & Logística' },
+  { key: 'import_rotas', label: 'Importar programação de rotas', group: 'Rotas & Logística' },
+
+  // NF de Retorno & Fiscal
+  { key: 'view_nf_retorno', label: 'Ver módulo NF de Retorno · MTF', group: 'NF de Retorno' },
+  { key: 'create_nf_retorno', label: 'Criar romaneios e registros de NF de retorno', group: 'NF de Retorno' },
+  { key: 'edit_nf_retorno', label: 'Editar datas MTF, recolha e romaneios', group: 'NF de Retorno' },
+  { key: 'delete_nf_retorno', label: 'Excluir romaneios e vínculos de NF', group: 'NF de Retorno' },
+  { key: 'import_nf_retorno', label: 'Importar XML/PDF/ZIP de NF de retorno', group: 'NF de Retorno' },
+  { key: 'manage_fiscal', label: 'Gerenciar dados fiscais (Retorno/Armazenagem)', group: 'NF de Retorno' },
+  { key: 'manage_scrap', label: 'Gerenciar sucata / descarte', group: 'NF de Retorno' },
+
+  // Inventário & Saídas
+  { key: 'run_inventory', label: 'Executar inventários e Scanner/OCR', group: 'Inventário & Saídas' },
+  { key: 'approve_inventory', label: 'Aprovar e concluir conferências de inventário', group: 'Inventário & Saídas' },
+  { key: 'record_exit', label: 'Registrar e ver saídas definitivas', group: 'Inventário & Saídas' },
+
+  // Relatórios (por módulo)
+  { key: 'report_stock', label: 'Relatórios do módulo Estoque', group: 'Relatórios (por módulo)' },
+  { key: 'report_oficina', label: 'Relatórios do módulo Oficina', group: 'Relatórios (por módulo)' },
+  { key: 'report_rotas', label: 'Relatórios do módulo Rotas', group: 'Relatórios (por módulo)' },
+  { key: 'report_nf_retorno', label: 'Relatórios de NF de Retorno', group: 'Relatórios (por módulo)' },
+  { key: 'report_exits', label: 'Relatórios de Saídas e Inventário', group: 'Relatórios (por módulo)' },
+  { key: 'report_audit', label: 'Relatórios de Auditoria Campo', group: 'Relatórios (por módulo)' },
+  { key: 'export_reports', label: 'Exportar relatórios para Excel (.xlsx)', group: 'Relatórios (por módulo)' },
+  { key: 'print_reports', label: 'Gerar PDFs e imprimir etiquetas', group: 'Relatórios (por módulo)' },
+
+  // Mural
+  { key: 'view_mural', label: 'Ver recados e tarefas do Mural', group: 'Mural' },
+  { key: 'create_mural', label: 'Criar recados e tarefas no Mural', group: 'Mural' },
+  { key: 'edit_mural', label: 'Editar e concluir qualquer recado do Mural', group: 'Mural' },
+  { key: 'delete_mural', label: 'Excluir recados do Mural', group: 'Mural' },
+
+  // Diárias
+  { key: 'view_diarias', label: 'Ver módulo Diárias & Adiantamentos', group: 'Diárias' },
+  { key: 'create_diarias', label: 'Lançar diárias, cargas, vales e pessoal', group: 'Diárias' },
+  { key: 'edit_diarias', label: 'Editar lançamentos, tarifas e acertos', group: 'Diárias' },
+  { key: 'delete_diarias', label: 'Excluir lançamentos e cadastros de diárias', group: 'Diárias' },
+
+  // Auditoria Campo
+  { key: 'view_audit', label: 'Ver módulo Auditoria Campo', group: 'Auditoria Campo' },
+  { key: 'create_audit', label: 'Criar registros de Auditoria Campo', group: 'Auditoria Campo' },
+  { key: 'edit_audit', label: 'Editar registros de Auditoria Campo', group: 'Auditoria Campo' },
+  { key: 'delete_audit', label: 'Excluir registros de Auditoria Campo', group: 'Auditoria Campo' },
+
+  // Administração & Sistema
   { key: 'manage_backups', label: 'Gerar e restaurar backups (.zip)', group: 'Administração & Sistema' },
-  { key: 'manage_settings', label: 'Alterar empresa, tema, catálogos e porta/rede', group: 'Administração & Sistema' },
-  { key: 'manage_users', label: 'Criar usuários e editar autorizações individuais', group: 'Administração & Sistema' },
+  { key: 'manage_settings', label: 'Alterar empresa, tema, catálogos e rede', group: 'Administração & Sistema' },
+  { key: 'manage_users', label: 'Criar usuários e editar autorizações', group: 'Administração & Sistema' },
   { key: 'reset_user_passwords', label: 'Redefinir senhas de outros usuários', group: 'Administração & Sistema' },
-  { key: 'system_update', label: 'Atualizar programa e reverter versões', group: 'Administração & Sistema' },
+  { key: 'system_update', label: 'Atualizar sistema e reverter versões', group: 'Administração & Sistema' },
 ];
+
+const PERMISSION_GROUPS: string[] = Array.from(new Set(PERMISSION_META.map((p) => p.group)));
 
 const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
   ADMINISTRADOR: PERMISSION_META.map((p) => p.key),
@@ -145,38 +197,205 @@ const DEFAULT_ROLE_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'export_reports',
     'print_reports',
     'view_oficina',
-    'view_audit',
     'create_os',
     'edit_os',
     'conclude_os',
+    'return_os_to_tech',
     'reopen_os',
     'delete_os',
+    'import_os',
+    'view_parts',
+    'create_parts',
+    'edit_parts',
+    'delete_parts',
     'manage_parts',
-    'manage_backups',
-    'reset_user_passwords',
+    'view_rotas',
+    'create_rotas',
+    'edit_rotas',
+    'delete_rotas',
+    'import_rotas',
+    'view_nf_retorno',
+    'create_nf_retorno',
+    'edit_nf_retorno',
+    'delete_nf_retorno',
+    'import_nf_retorno',
+    'view_mural',
+    'create_mural',
+    'edit_mural',
+    'delete_mural',
+    'view_audit',
+    'create_audit',
+    'edit_audit',
+    'report_stock',
+    'report_oficina',
+    'report_rotas',
+    'report_nf_retorno',
+    'report_exits',
+    'report_audit',
   ],
   OPERADOR: [
     'view_stock',
     'create_stock',
     'edit_stock',
+    'batch_edit',
+    'import_logsmart',
     'manage_attachments',
     'manage_fiscal',
     'manage_scrap',
     'run_inventory',
+    'record_exit',
+    'view_rotas',
+    'create_rotas',
+    'edit_rotas',
+    'import_rotas',
+    'view_nf_retorno',
+    'create_nf_retorno',
+    'edit_nf_retorno',
+    'import_nf_retorno',
+    'view_mural',
+    'create_mural',
     'export_reports',
     'print_reports',
-    'view_oficina',
-    'create_os',
-    'edit_os',
-    'conclude_os',
+    'report_stock',
+    'report_rotas',
+    'report_nf_retorno',
+    'report_exits',
   ],
   TECNICO: [
     'view_oficina',
     'edit_os',
     'manage_attachments',
+    'view_parts',
   ],
-  CONSULTA: ['view_stock', 'export_reports', 'print_reports', 'view_oficina'],
-  AUDITOR: [],
+  CONSULTA: [
+    'view_stock',
+    'view_oficina',
+    'view_parts',
+    'view_rotas',
+    'view_nf_retorno',
+    'view_mural',
+    'export_reports',
+    'print_reports',
+    'report_stock',
+    'report_oficina',
+    'report_rotas',
+    'report_nf_retorno',
+    'report_exits',
+  ],
+  AUDITOR: [
+    'view_audit',
+    'create_audit',
+    'edit_audit',
+    'report_audit',
+  ],
+};
+
+interface PermissionSwitchMatrixProps {
+  selected: PermissionKey[];
+  onToggle: (key: PermissionKey) => void;
+  onSetGroup: (group: string, enable: boolean) => void;
+  search: string;
+  onSearchChange: (val: string) => void;
+  maxHeightClass?: string;
+}
+
+const PermissionSwitchMatrix: React.FC<PermissionSwitchMatrixProps> = ({
+  selected,
+  onToggle,
+  onSetGroup,
+  search,
+  onSearchChange,
+  maxHeightClass = 'max-h-[420px]',
+}) => {
+  const q = search.trim().toLowerCase();
+  const visibleGroups = PERMISSION_GROUPS.map((group) => {
+    const items = PERMISSION_META.filter(
+      (p) =>
+        p.group === group &&
+        (!q || p.label.toLowerCase().includes(q) || p.group.toLowerCase().includes(q) || p.key.toLowerCase().includes(q))
+    );
+    return { group, items };
+  }).filter((g) => g.items.length > 0);
+
+  return (
+    <div className="space-y-3">
+      <input
+        type="text"
+        value={search}
+        onChange={(e) => onSearchChange(e.target.value)}
+        placeholder="Filtrar autorização por módulo ou ação (ex: concluir, excluir, rotas, peças)..."
+        className="w-full px-3 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+      />
+      <div className={`${maxHeightClass} overflow-y-auto space-y-3 pr-1`}>
+        {visibleGroups.map(({ group, items }) => {
+          const groupAll = PERMISSION_META.filter((p) => p.group === group);
+          const activeCount = groupAll.filter((p) => selected.includes(p.key)).length;
+          const allOn = activeCount === groupAll.length;
+          return (
+            <div
+              key={group}
+              className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 overflow-hidden"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-100/90 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold text-xs sm:text-sm text-slate-800 dark:text-slate-100">{group}</span>
+                  <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                    {activeCount}/{groupAll.length}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSetGroup(group, !allOn)}
+                  className="px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                >
+                  {allOn ? 'Desligar grupo' : 'Ligar grupo'}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 divide-y sm:divide-y-0 sm:gap-2 p-2">
+                {items.map((perm) => {
+                  const checked = selected.includes(perm.key);
+                  return (
+                    <button
+                      key={perm.key}
+                      type="button"
+                      role="switch"
+                      aria-checked={checked}
+                      onClick={() => onToggle(perm.key)}
+                      className={`w-full min-h-[44px] flex items-center justify-between gap-3 px-3 py-2 rounded-lg border text-left transition-colors ${
+                        checked
+                          ? 'border-blue-400 bg-blue-50/80 dark:bg-blue-950/40 dark:border-blue-700'
+                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <span className="text-xs sm:text-[13px] font-medium text-slate-800 dark:text-slate-100 leading-snug">
+                        {perm.label}
+                      </span>
+                      <span
+                        className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                          checked ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                            checked ? 'translate-x-6' : 'translate-x-1'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+        {visibleGroups.length === 0 && (
+          <div className="text-center py-6 text-xs text-slate-500">
+            Nenhuma autorização encontrada para &ldquo;{search}&rdquo;.
+          </div>
+        )}
+      </div>
+    </div>
+  );
 };
 
 export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
@@ -222,13 +441,15 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   });
   const [newUserPermissions, setNewUserPermissions] = useState<PermissionKey[]>(DEFAULT_ROLE_PERMISSIONS.OPERADOR);
   const [newPermsCustomized, setNewPermsCustomized] = useState(false);
-  const [newPermsExpanded, setNewPermsExpanded] = useState(true);
+  const [newPermsExpanded, setNewPermsExpanded] = useState(false);
+  const [newPermSearch, setNewPermSearch] = useState('');
   const [editUserTarget, setEditUserTarget] = useState<ManagedUser | null>(null);
   const [editUserForm, setEditUserForm] = useState<{
     full_name: string;
     role: UserRole;
     permissions: PermissionKey[];
   }>({ full_name: '', role: 'OPERADOR', permissions: [] });
+  const [editPermSearch, setEditPermSearch] = useState('');
   const [editUserLoading, setEditUserLoading] = useState(false);
   const [editUserError, setEditUserError] = useState('');
   const [passwordTarget, setPasswordTarget] = useState<ManagedUser | null>(null);
@@ -280,7 +501,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   const [tunnelFixedUrlInput, setTunnelFixedUrlInput] = useState('');
 
   // System Updates (Admin only)
-  const [currentVersion, setCurrentVersion] = useState('2.9.0');
+  const [currentVersion, setCurrentVersion] = useState('3.0.0');
   const [dataDirectory, setDataDirectory] = useState('C:\\TEC_Dados');
   const [updatesHistory, setUpdatesHistory] = useState<SystemUpdateEntry[]>([]);
   const [releaseLoading, setReleaseLoading] = useState(false);
@@ -405,7 +626,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
           dataDirectory: string;
           updates: SystemUpdateEntry[];
         }>('/api/system/updates');
-        setCurrentVersion(updRes.currentVersion || '2.9.0');
+        setCurrentVersion(updRes.currentVersion || '3.0.0');
         setDataDirectory(updRes.dataDirectory || 'C:\\TEC_Dados');
         setUpdatesHistory(updRes.updates || []);
       } catch {
@@ -528,7 +749,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
         method: 'POST',
         body: JSON.stringify({
           ...newUser,
-          permissions: newUser.role === 'AUDITOR' ? [] : newUserPermissions,
+          permissions: newUserPermissions,
         }),
       });
       setNewUser({ username: '', full_name: '', password: '', role: 'OPERADOR' });
@@ -543,11 +764,6 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
 
   const handleNewUserRoleChange = (nextRole: UserRole) => {
     setNewUser((p) => ({ ...p, role: nextRole }));
-    if (nextRole === 'AUDITOR') {
-      setNewUserPermissions([]);
-      setNewPermsCustomized(false);
-      return;
-    }
     if (!newPermsCustomized) {
       setNewUserPermissions([...(roleDefaultsMap[nextRole] || DEFAULT_ROLE_PERMISSIONS[nextRole])]);
     }
@@ -558,6 +774,19 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
     setNewUserPermissions((prev) => (prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]));
   };
 
+  const setNewUserGroupPerms = (group: string, enable: boolean) => {
+    const keys = PERMISSION_META.filter((p) => p.group === group).map((p) => p.key);
+    setNewPermsCustomized(true);
+    setNewUserPermissions((prev) => {
+      const set = new Set(prev);
+      for (const k of keys) {
+        if (enable) set.add(k);
+        else set.delete(k);
+      }
+      return Array.from(set);
+    });
+  };
+
   const openEditUserModal = (u: ManagedUser) => {
     setEditUserTarget(u);
     setEditUserForm({
@@ -565,6 +794,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
       role: u.role,
       permissions: [...u.permissions],
     });
+    setEditPermSearch('');
     setEditUserError('');
   };
 
@@ -577,11 +807,22 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
     }));
   };
 
+  const setEditUserGroupPerms = (group: string, enable: boolean) => {
+    const keys = PERMISSION_META.filter((p) => p.group === group).map((p) => p.key);
+    setEditUserForm((prev) => {
+      const set = new Set(prev.permissions);
+      for (const k of keys) {
+        if (enable) set.add(k);
+        else set.delete(k);
+      }
+      return { ...prev, permissions: Array.from(set) };
+    });
+  };
+
   const handleEditUserRoleChange = (nextRole: UserRole) => {
     setEditUserForm((prev) => ({
       ...prev,
       role: nextRole,
-      permissions: nextRole === 'AUDITOR' ? [] : prev.permissions,
     }));
   };
 
@@ -600,11 +841,11 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
         body: JSON.stringify({
           full_name: editUserForm.full_name.trim(),
           role: editUserForm.role,
-          permissions: editUserForm.role === 'AUDITOR' ? [] : editUserForm.permissions,
+          permissions: editUserForm.permissions,
         }),
       });
       setSaveFeedback(
-        `Autorizações e perfil de ${editUserForm.full_name.trim()} (@${editUserTarget.username}) atualizados (${editUserForm.permissions.length} permissões).`
+        `Autorizações e perfil de ${editUserForm.full_name.trim()} (@${editUserTarget.username}) atualizados (${editUserForm.permissions.length} permissões). Efeito imediato.`
       );
       const editedSelf = editUserTarget.id === user.id;
       setEditUserTarget(null);
@@ -983,7 +1224,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   const handleApplySystemUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!updateFile) {
-      setErrorMsg('Selecione o instalador .exe (ex.: RefrimaXX_Gerenciador_Setup_v2.9.0.exe) ou pacote .zip.');
+      setErrorMsg('Selecione o instalador .exe (ex.: RefrimaXX_Gerenciador_Setup_v3.0.0.exe) ou pacote .zip.');
       return;
     }
     setErrorMsg('');
@@ -1716,88 +1957,64 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
                   </div>
 
                   {/* Seleção individual de autorizações na criação */}
-                  <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2">
-                    {newUser.role === 'AUDITOR' && (
-                      <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-2 text-xs text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/30 dark:text-indigo-200">
-                        O perfil AUDITOR acessa exclusivamente o módulo Auditoria Campo. As demais autorizações ficam bloqueadas.
-                      </div>
-                    )}
+                  <div className="pt-2 border-t border-slate-200 dark:border-slate-700 space-y-2.5">
+                    <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-2.5 text-xs text-blue-900 dark:border-blue-800 dark:bg-blue-950/30 dark:text-blue-200">
+                      O perfil define apenas o ponto de partida. Você pode ligar ou desligar qualquer autorização livremente para qualquer usuário.
+                    </div>
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <button
                         type="button"
                         onClick={() => setNewPermsExpanded((v) => !v)}
-                        className="inline-flex items-center gap-1.5 font-semibold text-blue-700 dark:text-blue-300 hover:underline"
+                        className="inline-flex items-center gap-1.5 min-h-[38px] font-semibold text-blue-700 dark:text-blue-300 hover:underline"
                       >
-                        <SlidersHorizontal className="w-3.5 h-3.5" />
-                        Autorizações individuais ({newUserPermissions.length} de {PERMISSION_META.length} selecionadas)
+                        <SlidersHorizontal className="w-4 h-4" />
+                        Autorizações individuais ({newUserPermissions.length} de {PERMISSION_META.length} ligadas) — {newPermsExpanded ? 'Recolher' : 'Configurar'}
                       </button>
                       <div className="flex flex-wrap gap-1.5">
                         <button
                           type="button"
-                          disabled={newUser.role === 'AUDITOR'}
                           onClick={() => {
                             setNewPermsCustomized(false);
                             setNewUserPermissions([
                               ...(roleDefaultsMap[newUser.role] || DEFAULT_ROLE_PERMISSIONS[newUser.role]),
                             ]);
                           }}
-                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
                         >
                           Padrão ({newUser.role})
                         </button>
                         <button
                           type="button"
-                          disabled={newUser.role === 'AUDITOR'}
                           onClick={() => {
                             setNewPermsCustomized(true);
                             setNewUserPermissions(PERMISSION_META.map((p) => p.key));
                           }}
-                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
                         >
-                          Marcar todas
+                          Ligar todas
                         </button>
                         <button
                           type="button"
-                          disabled={newUser.role === 'AUDITOR'}
                           onClick={() => {
                             setNewPermsCustomized(true);
                             setNewUserPermissions([]);
                           }}
-                          className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100"
                         >
-                          Limpar todas
+                          Desligar todas
                         </button>
                       </div>
                     </div>
 
                     {newPermsExpanded && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
-                        {PERMISSION_META.map((perm) => {
-                          const checked = newUserPermissions.includes(perm.key);
-                          return (
-                            <label
-                              key={perm.key}
-                              className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer transition-colors ${
-                                checked
-                                  ? 'border-blue-400 bg-blue-50/70 dark:bg-blue-950/30 dark:border-blue-800'
-                                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
-                              }`}
-                            >
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={() => toggleNewUserPerm(perm.key)}
-                                disabled={newUser.role === 'AUDITOR'}
-                                className="mt-0.5 rounded accent-blue-600"
-                              />
-                              <span className="leading-tight">
-                                <span className="block font-medium text-slate-800 dark:text-slate-100">{perm.label}</span>
-                                <span className="block text-[10px] text-slate-500">{perm.group}</span>
-                              </span>
-                            </label>
-                          );
-                        })}
-                      </div>
+                      <PermissionSwitchMatrix
+                        selected={newUserPermissions}
+                        onToggle={toggleNewUserPerm}
+                        onSetGroup={setNewUserGroupPerms}
+                        search={newPermSearch}
+                        onSearchChange={setNewPermSearch}
+                        maxHeightClass="max-h-96"
+                      />
                     )}
                   </div>
                 </form>
@@ -2754,7 +2971,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
             <form onSubmit={handleApplySystemUpdate} className="space-y-3 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30">
               <div className="font-semibold text-sm">Ou enviar instalador local (.exe) por este painel</div>
               <p className="text-[11px] text-slate-500">
-                Envie o instalador <code>RefrimaXX_Gerenciador_Setup_v2.9.0.exe</code> (ou <code>ControleEstoqueTEC.exe</code> / pacote <code>.zip</code>). Não envie “Source code (zip)”.
+                Envie o instalador <code>RefrimaXX_Gerenciador_Setup_v3.0.0.exe</code> (ou <code>ControleEstoqueTEC.exe</code> / pacote <code>.zip</code>). Não envie “Source code (zip)”.
               </p>
               <div className="flex flex-wrap items-center gap-3">
                 <input
@@ -3031,82 +3248,55 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
               </div>
             </div>
 
-            <div className="space-y-2 text-xs">
-              {editUserForm.role === 'AUDITOR' && (
-                <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-2 text-indigo-900 dark:border-indigo-800 dark:bg-indigo-950/30 dark:text-indigo-200">
-                  O perfil AUDITOR acessa exclusivamente o módulo Auditoria Campo. As demais autorizações ficam bloqueadas.
-                </div>
-              )}
+            <div className="space-y-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
-                  Selecione as autorizações uma por uma:
+                  Ligue ou desligue cada autorização (efeito imediato e registrado na auditoria):
                 </span>
                 <div className="flex flex-wrap gap-1.5">
                   <button
                     type="button"
-                    disabled={editUserForm.role === 'AUDITOR'}
                     onClick={() =>
                       setEditUserForm((p) => ({
                         ...p,
                         permissions: [...(roleDefaultsMap[p.role] || DEFAULT_ROLE_PERMISSIONS[p.role])],
                       }))
                     }
-                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
                     Aplicar padrão ({editUserForm.role})
                   </button>
                   <button
                     type="button"
-                    disabled={editUserForm.role === 'AUDITOR'}
                     onClick={() =>
                       setEditUserForm((p) => ({ ...p, permissions: PERMISSION_META.map((m) => m.key) }))
                     }
-                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
-                    Marcar todas
+                    Ligar todas
                   </button>
                   <button
                     type="button"
-                    disabled={editUserForm.role === 'AUDITOR'}
                     onClick={() => setEditUserForm((p) => ({ ...p, permissions: [] }))}
-                    className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
                   >
-                    Desmarcar todas
+                    Desligar todas
                   </button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-1">
-                {PERMISSION_META.map((perm) => {
-                  const checked = editUserForm.permissions.includes(perm.key);
-                  return (
-                    <label
-                      key={perm.key}
-                      className={`flex items-start gap-2 p-2.5 rounded-lg border cursor-pointer transition-colors ${
-                        checked
-                          ? 'border-indigo-400 bg-indigo-50/70 dark:bg-indigo-950/30 dark:border-indigo-800'
-                          : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleEditUserPerm(perm.key)}
-                        disabled={editUserForm.role === 'AUDITOR'}
-                        className="mt-0.5 rounded accent-indigo-600"
-                      />
-                      <span className="leading-tight">
-                        <span className="block font-medium text-slate-800 dark:text-slate-100">{perm.label}</span>
-                        <span className="block text-[10px] text-slate-500">{perm.group}</span>
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
+              <PermissionSwitchMatrix
+                selected={editUserForm.permissions}
+                onToggle={toggleEditUserPerm}
+                onSetGroup={setEditUserGroupPerms}
+                search={editPermSearch}
+                onSearchChange={setEditPermSearch}
+                maxHeightClass="max-h-[45vh]"
+              />
 
               {editUserForm.role === 'ADMINISTRADOR' && (
                 <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
-                  Nota: usuários com perfil <strong>ADMINISTRADOR</strong> possuem acesso administrativo completo por padrão. Para restringir módulos específicos, selecione <strong>SUPERVISOR</strong>, <strong>OPERADOR</strong> ou <strong>CONSULTA</strong> e marque apenas as autorizações desejadas.
+                  Nota: o perfil <strong>ADMINISTRADOR</strong> mantém acesso total garantido. Para personalizar e restringir módulos específicos, escolha outro perfil (Supervisor, Operador, Técnico, Consulta ou Auditor) e ligue exatamente as chaves desejadas.
                 </div>
               )}
 

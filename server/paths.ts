@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
+import { getTodayIsoSp } from './brTime.ts';
 
 export interface TecPaths {
   root: string;
@@ -446,7 +447,7 @@ export function renameFileWithoutOverwrite(oldPath: string, newPath: string): bo
 export function writeSystemLog(level: 'INFO' | 'WARN' | 'ERROR', message: string, context?: unknown): void {
   try {
     const paths = ensureTecDirectories();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayIsoSp();
     const logFile = path.join(paths.logs, `tec-${today}.log`);
     const line = `[${new Date().toISOString()}] [${level}] ${message}${context ? ' ' + JSON.stringify(context) : ''}\n`;
     fs.appendFileSync(logFile, line, 'utf8');

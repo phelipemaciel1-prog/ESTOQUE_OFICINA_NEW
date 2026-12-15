@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -115,7 +116,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   const [fiscalForm, setFiscalForm] = useState({
     nf_number: '',
     access_key: '',
-    issue_date: new Date().toISOString().slice(0, 10),
+    issue_date: getTodayIsoSp(),
     status: 'Pendente',
     notes: '',
   });
@@ -133,7 +134,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
 
   // Exit form
   const [exitForm, setExitForm] = useState({
-    exit_date: new Date().toISOString().slice(0, 10),
+    exit_date: getTodayIsoSp(),
     responsible: user.full_name,
     reason: '',
     observations: '',
@@ -497,7 +498,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
       setFiscalForm({
         nf_number: '',
         access_key: '',
-        issue_date: new Date().toISOString().slice(0, 10),
+        issue_date: getTodayIsoSp(),
         status: 'Pendente',
         notes: '',
       });
@@ -579,7 +580,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     setError('');
     setInfoMsg('');
     try {
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayIso = getTodayIsoSp();
       const nextStage = retornoStage === 'PENDENTE' ? 'ENVIADA_MTF' : 'RECOLHIDO';
       await apiFetch('/api/equipments/quick-nf-retorno', {
         method: 'POST',

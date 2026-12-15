@@ -127,6 +127,77 @@ export async function pushServerSyncState(payload: {
   }
 }
 
+export interface OrderVersionConflict {
+  conflict: true;
+  error: string;
+  serverVersion: number;
+  serverOrder: ServiceOrder;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export type SaveSingleOrderResult =
+  | { ok: true; order: ServiceOrder; version: number; updatedAt: number }
+  | OrderVersionConflict
+  | { ok: false; error: string };
+
+export async function saveSingleOficinaOrder(
+  order: ServiceOrder,
+  options?: { isNew?: boolean; expectedVersion?: number; forceOverwrite?: boolean }
+): Promise<SaveSingleOrderResult> {
+  try {
+    const isNew = Boolean(options?.isNew);
+    const url = isNew
+      ? '/api/oficina/orders'
+      : `/api/oficina/orders/${encodeURIComponent(order.id)}`;
+    const method = isNew ? 'POST' : 'PUT';
+    const res = await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(url, {
+      method,
+      body: JSON.stringify({
+        order,
+        expectedVersion: options?.expectedVersion ?? order.version,
+        forceOverwrite: Boolean(options?.forceOverwrite),
+      }),
+    });
+    return {
+      ok: true,
+      order: { ...res.order, version: res.version },
+      version: res.version,
+      updatedAt: res.updatedAt,
+    };
+  } catch (err: unknown) {
+    const status = (err as { status?: number })?.status;
+    const data = (err as { data?: Record<string, unknown> })?.data || {};
+    if (status === 409 && data.code === 'VERSION_CONFLICT') {
+      return {
+        conflict: true,
+        error: String(data.error || 'Esta OS foi alterada por outro usuário enquanto você editava.'),
+        serverVersion: Number(data.serverVersion || 1),
+        serverOrder: data.serverOrder as ServiceOrder,
+        updatedBy: String(data.updatedBy || 'outro usuário'),
+        updatedAt: String(data.updatedAt || ''),
+      };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao salvar OS no servidor.',
+    };
+  }
+}
+
+export async function deleteSingleOficinaOrder(
+  orderId: string
+): Promise<{ ok: boolean; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; updatedAt?: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}`,
+      { method: 'DELETE' }
+    );
+  } catch (err: unknown) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Falha ao excluir OS.' };
+  }
+}
+
 export async function syncStockConditionFromOficina(payload: {
   rg: string;
   condicao: string;
@@ -360,3 +431,82 @@ export async function syncTechnicianFullUpdate(payload: {
     return { ok: false };
   }
 }
+
+export async function techFinishOrder(
+  orderId: string,
+  payload: { obs?: string; order?: ServiceOrder }
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/tech-finish`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao enviar OS para conferência.',
+    };
+  }
+}
+
+export async function techUndoOrder(
+  orderId: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/tech-undo`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Não foi possível desfazer.',
+    };
+  }
+}
+
+export async function concludeOficinaOrder(
+  orderId: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/conclude`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao concluir OS.',
+    };
+  }
+}
+
+export async function returnOrderToTech(
+  orderId: string,
+  motivo: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/return-to-tech`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ motivo }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao devolver OS ao técnico.',
+    };
+  }
+}
+

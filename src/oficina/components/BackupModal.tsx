@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useEffect, useState } from 'react';
 import { ServiceOrder, AppConfig } from '../types';
 import { apiFetch, buildAuthenticatedFileUrl } from '../../lib/api';
@@ -86,7 +87,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `backup_oficina_tec_mov_${new Date().toISOString().slice(0, 10)}.json`;
+      link.download = `backup_oficina_tec_mov_${getTodayIsoSp()}.json`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);

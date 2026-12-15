@@ -20,7 +20,7 @@ from paths import (
     get_oficina_images_directory,
 )
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "3.0.0"
 CURRENT_SCHEMA_VERSION = 3
 
 DEFAULT_USER_COLUMNS = ["cdd", "rg", "logomarca", "modelo", "etiqueta", "status", "condicao", "data_estoque"]
@@ -870,6 +870,75 @@ def init_db() -> None:
           updated_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS workshop_orders (
+          id TEXT PRIMARY KEY,
+          version INTEGER NOT NULL DEFAULT 1,
+          data_json TEXT NOT NULL,
+          updated_by TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_workshop_orders_updated ON workshop_orders(updated_at);
+
+        CREATE TABLE IF NOT EXISTS workshop_parts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          code TEXT NOT NULL DEFAULT '',
+          name TEXT NOT NULL,
+          compatible_models TEXT NOT NULL DEFAULT '',
+          quantity INTEGER NOT NULL DEFAULT 0 CHECK(quantity >= 0),
+          min_stock INTEGER NOT NULL DEFAULT 1,
+          shelf TEXT NOT NULL DEFAULT '',
+          rack_level TEXT NOT NULL DEFAULT '',
+          box TEXT NOT NULL DEFAULT '',
+          address_code TEXT NOT NULL DEFAULT '',
+          origin_type TEXT NOT NULL DEFAULT 'NOVA',
+          origin_rg TEXT NOT NULL DEFAULT '',
+          to_identify INTEGER NOT NULL DEFAULT 0,
+          photo_path TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT '',
+          updated_by TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_workshop_parts_code ON workshop_parts(code);
+        CREATE INDEX IF NOT EXISTS idx_workshop_parts_address ON workshop_parts(address_code);
+        CREATE INDEX IF NOT EXISTS idx_workshop_parts_shelf ON workshop_parts(shelf);
+        CREATE INDEX IF NOT EXISTS idx_workshop_parts_identify ON workshop_parts(to_identify);
+
+        CREATE TABLE IF NOT EXISTS workshop_part_movements (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          part_id INTEGER NOT NULL,
+          movement_type TEXT NOT NULL,
+          qty_delta INTEGER NOT NULL,
+          qty_after INTEGER NOT NULL,
+          os_id TEXT NOT NULL DEFAULT '',
+          os_code TEXT NOT NULL DEFAULT '',
+          rg TEXT NOT NULL DEFAULT '',
+          reason TEXT NOT NULL DEFAULT '',
+          actor_name TEXT NOT NULL DEFAULT '',
+          user_id INTEGER,
+          created_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_part_mov_part ON workshop_part_movements(part_id, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_part_mov_os ON workshop_part_movements(os_id);
+
+        CREATE TABLE IF NOT EXISTS workshop_part_requests (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          part_id INTEGER,
+          part_name TEXT NOT NULL,
+          quantity INTEGER NOT NULL DEFAULT 1,
+          os_id TEXT NOT NULL DEFAULT '',
+          os_code TEXT NOT NULL DEFAULT '',
+          rg TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'PENDENTE',
+          notes TEXT NOT NULL DEFAULT '',
+          requested_by TEXT NOT NULL DEFAULT '',
+          requested_at TEXT NOT NULL DEFAULT '',
+          resolved_by TEXT NOT NULL DEFAULT '',
+          resolved_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_part_req_status ON workshop_part_requests(status, id DESC);
+
         CREATE TABLE IF NOT EXISTS oficina_attachments (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           order_id TEXT NOT NULL,
@@ -1305,173 +1374,122 @@ def init_db() -> None:
         conn.execute("INSERT OR IGNORE INTO catalogs (catalog_type, name, color) VALUES ('CONDICAO', ?, ?)", (cd, col))
 
     sync_equipment_catalogs(conn)
-    seed_ambev_routes_data(conn)
+    backfill_workshop_orders(conn)
+    migrate_user_permissions_v3(conn)
     conn.commit()
     conn.close()
 
 
-def seed_ambev_routes_data(conn: sqlite3.Connection) -> None:
+def migrate_user_permissions_v3(conn: sqlite3.Connection) -> None:
     try:
-        bundled_seed = get_bundled_resource_dir() / "server" / "data" / "ambev_rotas_seed.json"
-        dev_seed = Path(__file__).resolve().parent.parent / "server" / "data" / "ambev_rotas_seed.json"
-        seed_path = bundled_seed if bundled_seed.exists() else dev_seed
-        if not seed_path.exists():
+        done = conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = 'user_permissions_v3_migrated'"
+        ).fetchone()
+        if done:
             return
-        prod_cols = conn.execute("PRAGMA table_info(logistics_products)").fetchall()
-        pk_count = sum(1 for c in prod_cols if int(c["pk"] or 0) > 0)
-        has_usage = any(c["name"] == "usage_count" for c in prod_cols)
-        if pk_count < 2 or not has_usage:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS logistics_products_v2 (
-                  prod_code TEXT NOT NULL,
-                  descricao TEXT NOT NULL DEFAULT '',
-                  usage_count INTEGER NOT NULL DEFAULT 1,
-                  updated_by TEXT NOT NULL DEFAULT 'Sistema',
-                  updated_at TEXT NOT NULL DEFAULT '',
-                  PRIMARY KEY (prod_code, descricao)
-                );
-                INSERT OR IGNORE INTO logistics_products_v2 (prod_code, descricao, usage_count, updated_by, updated_at)
-                SELECT
-                  TRIM(prod_code),
-                  CASE WHEN TRIM(prod_code) = '128807' THEN 'CHOPEIRA F. BALCÃO' ELSE TRIM(descricao) END,
-                  1,
-                  updated_by,
-                  updated_at
-                FROM logistics_products
-                WHERE TRIM(prod_code) != '' AND TRIM(prod_code) NOT IN ('*', '-')
-                  AND TRIM(descricao) != '' AND TRIM(descricao) != '*';
-                DROP TABLE logistics_products;
-                ALTER TABLE logistics_products_v2 RENAME TO logistics_products;
-                CREATE INDEX IF NOT EXISTS idx_logistics_products_code ON logistics_products(prod_code);
-                """
-            )
-
-        raw = json.loads(seed_path.read_text(encoding="utf-8"))
+        legacy_defaults = {
+            "SUPERVISOR": [
+                "view_stock", "create_stock", "edit_stock", "batch_edit", "delete_stock",
+                "import_logsmart", "approve_import", "manage_attachments", "manage_fiscal",
+                "manage_scrap", "run_inventory", "approve_inventory", "record_exit",
+                "export_reports", "print_reports", "view_oficina", "view_audit",
+                "create_os", "edit_os", "conclude_os", "return_os_to_tech", "reopen_os",
+                "delete_os", "import_os", "manage_parts", "view_parts", "create_parts",
+                "edit_parts", "delete_parts", "view_rotas", "create_rotas", "edit_rotas",
+                "delete_rotas", "import_rotas", "view_nf_retorno", "create_nf_retorno",
+                "edit_nf_retorno", "delete_nf_retorno", "import_nf_retorno", "view_mural",
+                "create_mural", "edit_mural", "delete_mural", "create_audit", "edit_audit",
+                "report_stock", "report_oficina", "report_rotas", "report_nf_retorno",
+                "report_exits", "report_audit", "manage_backups", "reset_user_passwords",
+            ],
+            "OPERADOR": [
+                "view_stock", "create_stock", "edit_stock", "manage_attachments",
+                "manage_fiscal", "manage_scrap", "run_inventory", "export_reports",
+                "print_reports", "view_oficina", "create_os", "edit_os", "conclude_os",
+                "view_rotas", "create_rotas", "edit_rotas", "import_rotas",
+                "view_nf_retorno", "create_nf_retorno", "edit_nf_retorno", "import_nf_retorno",
+                "view_mural", "create_mural", "report_stock", "report_oficina",
+                "report_rotas", "report_nf_retorno",
+            ],
+            "TECNICO": ["view_oficina", "edit_os", "manage_attachments", "view_parts"],
+            "CONSULTA": [
+                "view_stock", "export_reports", "print_reports", "view_oficina",
+                "view_parts", "view_rotas", "view_nf_retorno", "view_mural",
+                "report_stock", "report_oficina", "report_rotas", "report_nf_retorno",
+            ],
+            "AUDITOR": ["view_audit", "create_audit", "edit_audit", "report_audit"],
+        }
         now = datetime.now(timezone.utc).isoformat()
-        fixed_prod_desc = {"128807": "CHOPEIRA F. BALCÃO"}
-        for p in raw.get("products", []):
-            code = str(p.get("prod_code") or "").strip()
-            raw_desc = str(p.get("descricao") or "").strip()
-            if not code or code in ("*", "-"):
+        rows = conn.execute("SELECT id, role, permissions_json FROM users").fetchall()
+        for u in rows:
+            if u["role"] == "ADMINISTRADOR":
                 continue
-            desc = fixed_prod_desc.get(code, raw_desc)
-            if not desc or desc == "*":
-                continue
-            cnt = max(1, int(p.get("usage_count") or 1))
+            current = []
+            if u["permissions_json"]:
+                try:
+                    parsed = json.loads(u["permissions_json"])
+                    if isinstance(parsed, list):
+                        current = [str(x) for x in parsed]
+                except Exception:
+                    current = []
+            preserved = set(current if current else legacy_defaults.get(u["role"], []))
+            if "manage_fiscal" in preserved or "manage_scrap" in preserved:
+                preserved.update(["view_nf_retorno", "create_nf_retorno", "edit_nf_retorno", "import_nf_retorno"])
+            if "manage_parts" in preserved:
+                preserved.update(["view_parts", "create_parts", "edit_parts", "delete_parts"])
+            if "export_reports" in preserved or "print_reports" in preserved:
+                preserved.add("report_stock")
+                if "view_oficina" in preserved:
+                    preserved.add("report_oficina")
+                preserved.add("report_rotas")
+                preserved.add("report_nf_retorno")
+                if "record_exit" in preserved:
+                    preserved.add("report_exits")
+            if "conclude_os" in preserved and u["role"] == "SUPERVISOR":
+                preserved.add("return_os_to_tech")
+            if u["role"] == "AUDITOR" and not preserved:
+                preserved.update(["view_audit", "create_audit", "edit_audit", "report_audit"])
             conn.execute(
-                """
-                INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
-                VALUES (?, ?, ?, 'Planilha Base', ?)
-                ON CONFLICT(prod_code, descricao) DO UPDATE SET
-                  usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
-                """,
-                (code, desc, cnt, now),
+                "UPDATE users SET permissions_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(sorted(preserved)), now, u["id"]),
             )
         conn.execute(
-            "DELETE FROM logistics_products WHERE prod_code = '128807' AND descricao != 'CHOPEIRA F. BALCÃO'"
-        )
-        conn.execute(
-            """
-            INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
-            VALUES ('128807', 'CHOPEIRA F. BALCÃO', 172, 'Planilha Base', ?)
-            ON CONFLICT(prod_code, descricao) DO UPDATE SET
-              usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
-            """,
+            "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('user_permissions_v3_migrated', 'true', ?)",
             (now,),
         )
-        multi_synced = conn.execute(
-            "SELECT value_json FROM app_settings WHERE key = 'ambev_products_multi_v2'"
-        ).fetchone()
-        if not multi_synced:
-            route_pairs = conn.execute(
-                """
-                SELECT TRIM(prod) AS prod_code, TRIM(descricao) AS descricao, COUNT(*) AS cnt
-                FROM logistics_routes
-                WHERE TRIM(prod) != '' AND TRIM(prod) NOT IN ('*', '-')
-                  AND TRIM(descricao) != '' AND TRIM(descricao) != '*'
-                GROUP BY TRIM(prod), TRIM(descricao)
-                """
-            ).fetchall()
-            for rp in route_pairs:
-                code = str(rp["prod_code"] or "").strip()
-                desc = str(rp["descricao"] or "").strip()
-                if not code or not desc or code in fixed_prod_desc:
-                    continue
-                conn.execute(
-                    """
-                    INSERT INTO logistics_products (prod_code, descricao, usage_count, updated_by, updated_at)
-                    VALUES (?, ?, ?, 'Planilha Base', ?)
-                    ON CONFLICT(prod_code, descricao) DO UPDATE SET
-                      usage_count = CASE WHEN excluded.usage_count > logistics_products.usage_count THEN excluded.usage_count ELSE logistics_products.usage_count END
-                    """,
-                    (code, desc, max(1, int(rp["cnt"] or 1)), now),
-                )
+    except Exception:
+        pass
+
+
+def backfill_workshop_orders(conn: sqlite3.Connection) -> None:
+    try:
+        existing = conn.execute("SELECT COUNT(*) FROM workshop_orders").fetchone()[0]
+        if existing > 0:
+            return
+        row = conn.execute("SELECT value_json, updated_at FROM oficina_state WHERE key = 'orders'").fetchone()
+        if not row or not row["value_json"]:
+            return
+        parsed = json.loads(row["value_json"])
+        if not isinstance(parsed, list) or len(parsed) == 0:
+            return
+        fallback_at = row["updated_at"] or datetime.now(timezone.utc).isoformat()
+        for idx, ord_item in enumerate(parsed):
+            if not isinstance(ord_item, dict):
+                continue
+            oid = str(ord_item.get("id") or f"os-migrated-{idx + 1}").strip()
+            if not oid:
+                continue
+            ver = max(1, int(ord_item.get("version") or 1))
+            normalized = dict(ord_item)
+            normalized["id"] = oid
+            normalized["version"] = ver
+            actor = str(ord_item.get("lastTouchedBy") or "Migracao")
             conn.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('ambev_products_multi_v2', 'true', ?)",
-                (now,),
-            )
-        already = conn.execute("SELECT value_json FROM app_settings WHERE key = 'ambev_rotas_seeded_v1'").fetchone()
-        cnt = conn.execute("SELECT COUNT(*) FROM logistics_routes").fetchone()[0]
-        if not already and cnt <= 5:
-            for p in raw.get("pdvs", []):
-                cod = str(p.get("cod_pdv") or "").strip().upper()
-                if not cod:
-                    continue
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO logistics_pdvs
-                      (cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes, updated_by, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, '', '', 'Planilha Base', ?)
-                    """,
-                    (
-                        cod,
-                        str(p.get("cliente") or "").strip(),
-                        str(p.get("cidade_bairro") or "").strip(),
-                        str(p.get("setor") or "").strip(),
-                        str(p.get("canal") or "").strip(),
-                        str(p.get("solicitante") or "").strip(),
-                        now,
-                    ),
-                )
-            order_idx = cnt + 1
-            for r in raw.get("routes", []):
-                conn.execute(
-                    """
-                    INSERT INTO logistics_routes (
-                      previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
-                      cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
-                      is_nok, sort_order, created_by, updated_by, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Planilha Base', 'Planilha Base', ?, ?)
-                    """,
-                    (
-                        str(r.get("previsao") or ""),
-                        str(r.get("num_chamado") or ""),
-                        str(r.get("canal") or ""),
-                        str(r.get("mov") or ""),
-                        str(r.get("cliente") or ""),
-                        str(r.get("cod_pdv") or ""),
-                        str(r.get("setor") or ""),
-                        str(r.get("prod") or ""),
-                        str(r.get("descricao") or ""),
-                        str(r.get("cidade_bairro") or ""),
-                        str(r.get("rg") or ""),
-                        str(r.get("obs_plus") or ""),
-                        str(r.get("nf") or ""),
-                        str(r.get("abertura") or ""),
-                        str(r.get("solicitante") or ""),
-                        str(r.get("data_venc") or ""),
-                        str(r.get("status") or "AGENDADO"),
-                        1 if r.get("is_nok") else 0,
-                        int(r.get("sort_order") or order_idx),
-                        now,
-                        now,
-                    ),
-                )
-                order_idx += 1
-            conn.execute(
-                "INSERT OR REPLACE INTO app_settings (key, value_json, updated_at) VALUES ('ambev_rotas_seeded_v1', 'true', ?)",
-                (now,),
+                """
+                INSERT OR IGNORE INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (oid, ver, json.dumps(normalized), actor, fallback_at),
             )
     except Exception:
         pass

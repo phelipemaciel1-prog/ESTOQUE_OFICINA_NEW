@@ -127,6 +127,57 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
             </div>
           )}
 
+          {alerts && alerts.awaitingConferenceOrders && alerts.awaitingConferenceOrders.length > 0 && (
+            <div className="space-y-2">
+              <div className="flex items-center gap-1.5 font-bold uppercase tracking-wider text-purple-700 dark:text-purple-300">
+                <ClipboardCheck className="w-3.5 h-3.5" />
+                <span>Aguardando Conferência ({alerts.awaitingConferenceOrders.length})</span>
+              </div>
+              <div className="space-y-1.5">
+                {alerts.awaitingConferenceOrders.map((item) => (
+                  <div
+                    key={item.id}
+                    className="p-2.5 rounded-xl border border-purple-300 dark:border-purple-700 bg-purple-50/80 dark:bg-purple-950/30 flex items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                        OS {item.osOrcamento || 'S/N'} · RG {item.rg || '—'}
+                      </div>
+                      <div className="text-[11px] text-purple-800 dark:text-purple-200 truncate">
+                        Técnico: {item.finishedBy || 'Técnico'}
+                        {item.finishedAt ? ` · ${item.finishedAt}` : ''}
+                      </div>
+                      {(item.marca || item.modelo) && (
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {item.marca} {item.modelo}
+                        </div>
+                      )}
+                      {item.obs && (
+                        <div className="text-[11px] text-slate-700 dark:text-slate-300 mt-0.5 line-clamp-2">
+                          Obs: {item.obs}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (item.rg) {
+                          onOpenOficina(item.rg);
+                        } else {
+                          onNavigate('oficina');
+                        }
+                        onClose();
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-bold shrink-0"
+                    >
+                      Conferir
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {techActivities.length > 0 && (
             <div className="space-y-3">
               {/* Tab selector */}
@@ -204,6 +255,8 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                       className={`p-2.5 rounded-xl border flex items-start justify-between gap-2 ${
                         act.is_read
                           ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 opacity-85'
+                          : act.action_type === 'CONFERENCIA'
+                          ? 'border-purple-300 dark:border-purple-700 bg-purple-50/80 dark:bg-purple-950/30'
                           : 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30'
                       }`}
                     >
@@ -211,14 +264,16 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                              act.action_type === 'ENTRADA'
+                              act.action_type === 'CONFERENCIA'
+                                ? 'bg-purple-200 text-purple-900 dark:bg-purple-900 dark:text-purple-100'
+                                : act.action_type === 'ENTRADA'
                                 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                                 : act.action_type === 'ANEXO'
                                 ? 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300'
                                 : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                             }`}
                           >
-                            {act.action_type}
+                            {act.action_type === 'CONFERENCIA' ? 'CONFERÊNCIA' : act.action_type}
                           </span>
                           <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
                             {act.user_name}

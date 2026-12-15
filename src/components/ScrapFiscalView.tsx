@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
@@ -97,17 +98,19 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
   const [mtfDateFrom, setMtfDateFrom] = useState('');
   const [mtfDateTo, setMtfDateTo] = useState('');
 
-  // Selection
+  // Selection & pagination
   const [selectedRgs, setSelectedRgs] = useState<string[]>([]);
   const [batchDatesOpen, setBatchDatesOpen] = useState(false);
+  const [nfPage, setNfPage] = useState(1);
+  const NF_PAGE_SIZE = 30;
 
   // Stage update modal (single or batch)
   const [stageModalRgs, setStageModalRgs] = useState<string[] | null>(null);
   const [modalStage, setModalStage] = useState<NfRetornoStage>('ENVIADA_MTF');
   const [modalNfNumber, setModalNfNumber] = useState('');
   const [modalAccessKey, setModalAccessKey] = useState('');
-  const [modalSentDate, setModalSentDate] = useState(new Date().toISOString().slice(0, 10));
-  const [modalCollectedDate, setModalCollectedDate] = useState(new Date().toISOString().slice(0, 10));
+  const [modalSentDate, setModalSentDate] = useState(getTodayIsoSp());
+  const [modalCollectedDate, setModalCollectedDate] = useState(getTodayIsoSp());
   const [modalCollectedBy, setModalCollectedBy] = useState('');
   const [modalNotes, setModalNotes] = useState('');
   const [modalRecordExit, setModalRecordExit] = useState(false);
@@ -119,8 +122,8 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
   const [addRgStage, setAddRgStage] = useState<NfRetornoStage>('ENVIADA_MTF');
   const [addRgNfNumber, setAddRgNfNumber] = useState('');
   const [addRgAccessKey, setAddRgAccessKey] = useState('');
-  const [addRgSentDate, setAddRgSentDate] = useState(new Date().toISOString().slice(0, 10));
-  const [addRgCollectedDate, setAddRgCollectedDate] = useState(new Date().toISOString().slice(0, 10));
+  const [addRgSentDate, setAddRgSentDate] = useState(getTodayIsoSp());
+  const [addRgCollectedDate, setAddRgCollectedDate] = useState(getTodayIsoSp());
   const [addRgCollectedBy, setAddRgCollectedBy] = useState('');
   const [addRgNotes, setAddRgNotes] = useState('');
   const [addRgSaving, setAddRgSaving] = useState(false);
@@ -251,6 +254,17 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
       return true;
     });
   }, [items, stageFilter, cddFilter, categoryFilter, mtfDateFrom, mtfDateTo, q]);
+
+  useEffect(() => {
+    setNfPage(1);
+  }, [stageFilter, cddFilter, categoryFilter, mtfDateFrom, mtfDateTo, q]);
+
+  const nfTotalPages = Math.max(1, Math.ceil(filteredItems.length / NF_PAGE_SIZE));
+  const safeNfPage = Math.min(nfPage, nfTotalPages);
+  const paginatedItems = useMemo(
+    () => filteredItems.slice((safeNfPage - 1) * NF_PAGE_SIZE, safeNfPage * NF_PAGE_SIZE),
+    [filteredItems, safeNfPage]
+  );
 
   // Keep selection synced with visible items
   const filteredRgSet = useMemo(() => new Set(filteredItems.map((i) => i.rg)), [filteredItems]);
@@ -427,7 +441,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
       const blob = await res.blob();
       const cd = res.headers.get('content-disposition') || '';
       const nameMatch = cd.match(/filename="?([^";]+)"?/i);
-      const fallbackStamp = new Date().toISOString().slice(0, 10);
+      const fallbackStamp = getTodayIsoSp();
       const filename =
         nameMatch?.[1] || `NF_Retorno_MTF_${fileTypes}_${fallbackStamp}.zip`;
 
@@ -477,7 +491,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
     targetStage: NfRetornoStage,
     existingEq?: Equipment
   ) => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayIsoSp();
     setStageModalRgs(rgs);
     setModalStage(targetStage);
     if (existingEq) {
@@ -656,7 +670,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              const today = new Date().toISOString().slice(0, 10);
+              const today = getTodayIsoSp();
               setAddRgStage('ENVIADA_MTF');
               setAddRgSentDate(today);
               setAddRgCollectedDate(today);
@@ -896,7 +910,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              const today = new Date().toISOString().slice(0, 10);
+              const today = getTodayIsoSp();
               setMtfDateFrom(today);
               setMtfDateTo('');
             }}
@@ -1091,9 +1105,132 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
         )}
       </div>
 
-      {/* Main Table */}
+      {/* Main List: Mobile Cards (md:hidden) + Desktop Table (hidden md:block) */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Mobile Card View */}
+        <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800">
+          {loading ? (
+            <div className="p-6 text-center text-sm text-slate-500">Carregando controle de NF de Retorno...</div>
+          ) : paginatedItems.length === 0 ? (
+            <div className="p-6 text-center text-sm text-slate-500">Nenhum equipamento encontrado nesta etapa ou filtro.</div>
+          ) : (
+            paginatedItems.map((eq) => {
+              const stage = getEquipmentNfRetornoStage(eq);
+              const category = getReturnCategoryLabel(eq);
+              const sentDateBr = formatIsoDateBr(eq.nf_retorno_date);
+              const collectedDateBr = formatIsoDateBr(eq.nf_retorno_collected_date);
+              const isSelected = selectedRgs.includes(eq.rg);
+              return (
+                <div
+                  key={eq.rg}
+                  className={`p-3.5 space-y-2.5 ${isSelected ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''}`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => toggleRow(eq.rg)}
+                        className="p-1 text-slate-500 hover:text-blue-600 shrink-0"
+                        aria-label={`Selecionar RG ${eq.rg}`}
+                      >
+                        {isSelected ? (
+                          <CheckSquare className="w-5 h-5 text-blue-600" />
+                        ) : (
+                          <Square className="w-5 h-5" />
+                        )}
+                      </button>
+                      <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenEquipment ? onOpenEquipment(eq.rg) : onOpenFiscalSheet(eq.rg)
+                          }
+                          className="font-mono font-bold text-sm text-blue-700 dark:text-blue-400 hover:underline text-left"
+                        >
+                          RG {eq.rg}
+                        </button>
+                        <div className="text-xs text-slate-600 dark:text-slate-300 truncate">
+                          {eq.cdd || '—'} · {eq.logomarca || '—'} · {eq.modelo || '—'}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`shrink-0 px-2 py-1 rounded-md text-xs font-semibold border ${
+                        stage === 'RECOLHIDO'
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200'
+                          : stage === 'ENVIADA_MTF'
+                          ? 'border-blue-300 bg-blue-50 text-blue-800 dark:border-blue-800 dark:bg-blue-950/50 dark:text-blue-200'
+                          : 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200'
+                      }`}
+                    >
+                      {stage === 'RECOLHIDO'
+                        ? 'Recolhido'
+                        : stage === 'ENVIADA_MTF'
+                        ? 'Enviada MTF'
+                        : 'Aguardando NF'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/40 rounded-lg p-2.5">
+                    <div>
+                      <span className="text-slate-400 block">Motivo</span>
+                      <span className="font-semibold text-slate-800 dark:text-slate-100">{category}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">NF Retorno</span>
+                      <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">
+                        {eq.nf_retorno_num || 'Sem NF'}
+                      </span>
+                    </div>
+                    {sentDateBr && (
+                      <div>
+                        <span className="text-slate-400 block">Envio MTF</span>
+                        <span>{sentDateBr}</span>
+                      </div>
+                    )}
+                    {collectedDateBr && (
+                      <div>
+                        <span className="text-slate-400 block">Recolha</span>
+                        <span>{collectedDateBr}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {stage === 'PENDENTE' && (
+                      <button
+                        type="button"
+                        onClick={() => openStageModal([eq.rg], 'ENVIADA_MTF', eq)}
+                        className="flex-1 min-h-[40px] px-3 py-2 rounded-lg bg-blue-600 text-white text-xs font-bold"
+                      >
+                        Marcar Enviada MTF
+                      </button>
+                    )}
+                    {stage === 'ENVIADA_MTF' && (
+                      <button
+                        type="button"
+                        onClick={() => openStageModal([eq.rg], 'RECOLHIDO', eq)}
+                        className="flex-1 min-h-[40px] px-3 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold"
+                      >
+                        Confirmar Recolha
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onOpenFiscalSheet(eq.rg)}
+                      className="flex-1 min-h-[40px] px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                    >
+                      NFs / Anexos
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop Table View (untouched) */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 text-[11px] uppercase text-slate-500">
@@ -1128,14 +1265,14 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
                     Carregando controle de NF de Retorno...
                   </td>
                 </tr>
-              ) : filteredItems.length === 0 ? (
+              ) : paginatedItems.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="px-4 py-10 text-center text-slate-500">
                     Nenhum equipamento encontrado nesta etapa ou filtro.
                   </td>
                 </tr>
               ) : (
-                filteredItems.map((eq) => {
+                paginatedItems.map((eq) => {
                   const stage = getEquipmentNfRetornoStage(eq);
                   const category = getReturnCategoryLabel(eq);
                   const sentDateBr = formatIsoDateBr(eq.nf_retorno_date);
@@ -1435,13 +1572,34 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
             </tbody>
           </table>
         </div>
-        <div className="px-3.5 py-2.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900 text-[11px] text-slate-500 flex items-center justify-between">
+        <div className="px-3.5 py-2.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900 text-xs text-slate-500 flex flex-wrap items-center justify-between gap-2">
           <span className="tabular-nums">
-            Exibindo {filteredItems.length} de {items.length} equipamento(s) no fluxo de NF de Retorno
+            Exibindo {paginatedItems.length} de {filteredItems.length} filtrado(s) ({items.length} total) · Página {safeNfPage} de {nfTotalPages}
           </span>
-          <span className="hidden sm:inline">
-            Clique no RG para abrir a ficha completa ou use NFs / Anexos para XML e PDF.
-          </span>
+          {nfTotalPages > 1 ? (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safeNfPage <= 1}
+                onClick={() => setNfPage((p) => Math.max(1, p - 1))}
+                className="min-h-[36px] px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold text-xs disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Anterior
+              </button>
+              <button
+                type="button"
+                disabled={safeNfPage >= nfTotalPages}
+                onClick={() => setNfPage((p) => Math.min(nfTotalPages, p + 1))}
+                className="min-h-[36px] px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold text-xs disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Próxima
+              </button>
+            </div>
+          ) : (
+            <span className="hidden sm:inline">
+              Clique no RG para abrir a ficha completa ou use NFs / Anexos para XML e PDF.
+            </span>
+          )}
         </div>
       </div>
 

@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckSquare,
@@ -73,7 +74,7 @@ export const ReturnCollectionModal: React.FC<ReturnCollectionModalProps> = ({
   onClose,
   onSaved,
 }) => {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIsoSp();
   const nowTime = new Date().toTimeString().slice(0, 5);
 
   const [collectionDate, setCollectionDate] = useState(todayIso);

@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -113,7 +114,7 @@ export const XmlZipImportModal: React.FC<XmlZipImportModalProps> = ({
   onClose,
   onSuccess,
 }) => {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIsoSp();
 
   const [extracting, setExtracting] = useState(false);
   const [committing, setCommitting] = useState(false);

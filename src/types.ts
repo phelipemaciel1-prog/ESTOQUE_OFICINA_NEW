@@ -9,21 +9,54 @@ export type PermissionKey =
   | 'import_logsmart'
   | 'approve_import'
   | 'manage_attachments'
+  | 'view_nf_retorno'
+  | 'create_nf_retorno'
+  | 'edit_nf_retorno'
+  | 'delete_nf_retorno'
+  | 'import_nf_retorno'
   | 'manage_fiscal'
   | 'manage_scrap'
   | 'run_inventory'
   | 'approve_inventory'
   | 'record_exit'
-  | 'export_reports'
-  | 'print_reports'
   | 'view_oficina'
-  | 'view_audit'
   | 'create_os'
   | 'edit_os'
   | 'conclude_os'
+  | 'return_os_to_tech'
   | 'reopen_os'
   | 'delete_os'
+  | 'import_os'
+  | 'view_parts'
+  | 'create_parts'
+  | 'edit_parts'
+  | 'delete_parts'
   | 'manage_parts'
+  | 'view_rotas'
+  | 'create_rotas'
+  | 'edit_rotas'
+  | 'delete_rotas'
+  | 'import_rotas'
+  | 'view_mural'
+  | 'create_mural'
+  | 'edit_mural'
+  | 'delete_mural'
+  | 'view_diarias'
+  | 'create_diarias'
+  | 'edit_diarias'
+  | 'delete_diarias'
+  | 'view_audit'
+  | 'create_audit'
+  | 'edit_audit'
+  | 'delete_audit'
+  | 'export_reports'
+  | 'print_reports'
+  | 'report_stock'
+  | 'report_oficina'
+  | 'report_rotas'
+  | 'report_nf_retorno'
+  | 'report_exits'
+  | 'report_audit'
   | 'manage_backups'
   | 'manage_settings'
   | 'manage_users'
@@ -470,6 +503,16 @@ export interface OperationalAlerts {
   }>;
   pendingReviewScans: number;
   pendingImportDiffs: number;
+  awaitingConferenceOrders?: Array<{
+    id: string;
+    osOrcamento: string;
+    rg: string;
+    marca: string;
+    modelo: string;
+    finishedBy: string;
+    finishedAt: string;
+    obs: string;
+  }>;
   technicianActivities?: TechnicianActivityLog[];
   unreadTechnicianCount?: number;
   totalAlerts: number;

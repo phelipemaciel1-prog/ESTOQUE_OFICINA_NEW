@@ -1,10 +1,13 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Bookmark,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   ChevronsLeft,
   ChevronsRight,
   Copy,
@@ -12,9 +15,11 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  Filter,
   Layers,
   RotateCcw,
   Save,
+  Sparkles,
   Table,
   Trash2,
 } from 'lucide-react';
@@ -60,6 +65,7 @@ import {
   type ImportVersion,
   type InventorySession,
   type LogisticsRoute,
+  type PermissionKey,
   type SegregatedEquipment,
   type StockColumnsAdminConfig,
 } from '../types';
@@ -74,7 +80,10 @@ type ReportMode =
   | 'SAIDAS'
   | 'INVENTARIO'
   | 'DIVERGENCIAS'
-  | 'DIARIAS_ADMIN';
+  | 'DIARIAS_ADMIN'
+  | 'ONE_TAP_OFICINA'
+  | 'ONE_TAP_ROTAS'
+  | 'ONE_TAP_NF_RETORNO';
 
 interface SavedReportPreset {
   id: string;
@@ -163,18 +172,27 @@ const REPORT_BASE_CARDS: Array<{
   label: string;
   shortDesc: string;
   adminOnly?: boolean;
+  permKey?: PermissionKey;
 }> = [
-  { id: 'ESTOQUE', label: 'Estoque', shortDesc: 'Completo ou filtrado (CDD, marcação, NF, rua)' },
-  { id: 'SELECIONADOS', label: 'Selecionados', shortDesc: 'Itens marcados no Painel Inicial' },
-  { id: 'OFICINA_CUSTOM', label: 'Oficina & OS', shortDesc: 'Cruza OS, estoque, parecer e fotos' },
-  { id: 'NF_RETORNO', label: 'NF Retorno MTF', shortDesc: 'Etapas, chaves de acesso e coleta' },
-  { id: 'SEGREGADOS', label: 'Segregados', shortDesc: 'Equipamentos em apuração fora do estoque' },
-  { id: 'ROTAS', label: 'Rotas & Logística', shortDesc: 'Chamados por período, status e NOK' },
-  { id: 'SAIDAS', label: 'Saídas / Baixas', shortDesc: 'Histórico com filtro de datas e motivo' },
-  { id: 'INVENTARIO', label: 'Inventário', shortDesc: 'Encontrados e pendentes por sessão' },
-  { id: 'DIVERGENCIAS', label: 'Divergências', shortDesc: 'Conferência por importação Log Smart' },
-  { id: 'DIARIAS_ADMIN', label: 'Diárias (Admin)', shortDesc: 'Diárias, carga/descarga e adiantamentos', adminOnly: true },
+  { id: 'ESTOQUE', label: 'Estoque', shortDesc: 'Completo ou filtrado (CDD, marcação, NF, rua)', permKey: 'report_stock' },
+  { id: 'SELECIONADOS', label: 'Selecionados', shortDesc: 'Itens marcados no Painel Inicial', permKey: 'report_stock' },
+  { id: 'OFICINA_CUSTOM', label: 'Oficina & OS', shortDesc: 'Cruza OS, estoque, parecer e fotos', permKey: 'report_oficina' },
+  { id: 'NF_RETORNO', label: 'NF Retorno MTF', shortDesc: 'Etapas, chaves de acesso e coleta', permKey: 'report_nf_retorno' },
+  { id: 'SEGREGADOS', label: 'Segregados', shortDesc: 'Equipamentos em apuração fora do estoque', permKey: 'report_stock' },
+  { id: 'ROTAS', label: 'Rotas & Logística', shortDesc: 'Chamados por período, status e NOK', permKey: 'report_rotas' },
+  { id: 'SAIDAS', label: 'Saídas / Baixas', shortDesc: 'Histórico com filtro de datas e motivo', permKey: 'report_exits' },
+  { id: 'INVENTARIO', label: 'Inventário', shortDesc: 'Encontrados e pendentes por sessão', permKey: 'run_inventory' },
+  { id: 'DIVERGENCIAS', label: 'Divergências', shortDesc: 'Conferência por importação Log Smart', permKey: 'report_stock' },
+  { id: 'DIARIAS_ADMIN', label: 'Diárias (Admin)', shortDesc: 'Diárias, carga/descarga e adiantamentos', adminOnly: true, permKey: 'view_diarias' },
 ];
+
+function diffDaysFromTodaySp(rawDate?: string | null): number | null {
+  const ts = parseDateBrOrIso(rawDate);
+  if (!ts) return null;
+  const todayIso = getTodayIsoSp();
+  const todayTs = new Date(`${todayIso}T00:00:00`).getTime();
+  return Math.floor((todayTs - ts) / 86400000);
+}
 
 function parseDateBrOrIso(val?: string | null): number {
   const s = String(val || '').trim();
@@ -253,10 +271,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const [includeSummaryBlock, setIncludeSummaryBlock] = useState(true);
   const [paperFormat, setPaperFormat] = useState<'a4' | 'a3'>('a4');
 
-  // Saved presets
+  // Saved presets & collapsible filters (Etapa 8)
   const [savedPresets, setSavedPresets] = useState<SavedReportPreset[]>(() => loadSavedPresets());
   const [presetNameInput, setPresetNameInput] = useState('');
   const [showSavePresetForm, setShowSavePresetForm] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
+  const generatedBy = user?.full_name || 'Sistema';
+  const userPerms = user?.permissions || [];
+  const hasSpecificReportPerms = userPerms.some((p) => p.startsWith('report_'));
+  const canUseReportPerm = (permKey?: PermissionKey, adminOnly?: boolean) => {
+    if (isAdmin) return true;
+    if (adminOnly) return userPerms.includes('view_diarias');
+    if (!permKey) return true;
+    if (hasSpecificReportPerms) return userPerms.includes(permKey);
+    return userPerms.includes('export_reports') || userPerms.includes('print_reports');
+  };
 
   // Auxiliary lists
   const [inventories, setInventories] = useState<InventorySession[]>([]);
@@ -462,17 +493,370 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(updated));
   };
 
-  const buildDataset = async (): Promise<{
+  const buildDataset = async (overrideMode?: ReportMode): Promise<{
     payload: ReportExportPayload;
     equipments?: Equipment[];
     nfRetornoRaw?: Equipment[];
   }> => {
+    const activeMode = overrideMode || mode;
     const fromTs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : 0;
     const toTs = dateTo ? new Date(`${dateTo}T23:59:59`).getTime() : 0;
     const needle = searchQuery.trim().toLowerCase();
+    const todayIso = getTodayIsoSp();
+    const todayTs = new Date(`${todayIso}T00:00:00`).getTime();
+
+    // === MODELOS DE UM TOQUE (ETAPA 8) ===
+    if (activeMode === 'ONE_TAP_OFICINA') {
+      const [oficinaRes, partsRes] = await Promise.all([
+        fetchServerSyncState(),
+        apiFetch<{
+          parts: Array<{
+            id: number;
+            name: string;
+            code: string;
+            quantity: number;
+            min_stock: number;
+            address_code: string;
+            to_identify: boolean;
+          }>;
+        }>('/api/oficina/parts').catch(() => ({ parts: [] })),
+      ]);
+      const allOrders = (oficinaRes?.orders || []).filter((o) => {
+        if (cdd !== 'TODOS' && (o.cdd || '').toUpperCase() !== cdd.toUpperCase()) return false;
+        if (fromTs || toTs) {
+          const ts = parseDateBrOrIso(o.dataAvaliacao || o.avaliadoEm || o.lastTouchedAt);
+          if (fromTs && (!ts || ts < fromTs)) return false;
+          if (toTs && (!ts || ts > toTs)) return false;
+        }
+        return true;
+      });
+
+      let overdueCount = 0;
+      let openCount = 0;
+      let totalLeadDays = 0;
+      let leadSamples = 0;
+
+      const enriched = allOrders.map((o) => {
+        const done = isOrderCompleted(o);
+        if (!done) openCount += 1;
+        const prevTs = parseDateBrOrIso(o.dataPrevista);
+        const startTs = parseDateBrOrIso(o.dataAvaliacao || o.avaliadoEm || o.lastTouchedAt);
+        const endTs = done ? parseDateBrOrIso(o.dataFinalizacao) || todayTs : todayTs;
+        const leadDays = startTs ? Math.max(0, Math.floor((endTs - startTs) / 86400000)) : 0;
+        if (startTs) {
+          totalLeadDays += leadDays;
+          leadSamples += 1;
+        }
+        const overdueDays = !done && prevTs && prevTs < todayTs ? Math.floor((todayTs - prevTs) / 86400000) : 0;
+        if (overdueDays > 0) overdueCount += 1;
+        return { o, done, leadDays, overdueDays };
+      });
+
+      enriched.sort((a, b) => b.overdueDays - a.overdueDays || Number(a.done) - Number(b.done) || b.leadDays - a.leadDays);
+
+      const lowStockParts = (partsRes.parts || []).filter((p) => !p.to_identify && p.quantity <= p.min_stock);
+      const avgDays = leadSamples > 0 ? (totalLeadDays / leadSamples).toFixed(1) : '0.0';
+
+      const headers: ReportColumn[] = [
+        { key: 'atraso', label: 'Atraso', noWrap: true, align: 'center' },
+        { key: 'osOrcamento', label: 'OS', noWrap: true },
+        { key: 'rg', label: 'RG', noWrap: true },
+        { key: 'cdd', label: 'CDD' },
+        { key: 'modelo', label: 'Modelo' },
+        { key: 'situacao', label: 'Situação' },
+        { key: 'dataPrevista', label: 'Prevista', noWrap: true, align: 'center' },
+        { key: 'tempoDias', label: 'Dias', noWrap: true, align: 'right' },
+        { key: 'tecnico', label: 'Técnico' },
+        { key: 'motivoParada', label: 'Motivo Parada / Obs.' },
+      ];
+      const rows = enriched.map(({ o, done, leadDays, overdueDays }) => ({
+        atraso: overdueDays > 0 ? `ATRASADA (${overdueDays}d)` : done ? 'Concluída' : 'No prazo',
+        osOrcamento: o.osOrcamento || o.osReprocesso || 'S/N',
+        rg: o.rg || '',
+        cdd: o.cdd || '',
+        modelo: o.modelo || o.marca || '',
+        situacao: done ? 'CONCLUÍDA' : o.situacaoAtual || o.statusOS || 'EM ABERTO',
+        dataPrevista: formatIsoDateBr(o.dataPrevista) || o.dataPrevista || '—',
+        tempoDias: `${leadDays}d`,
+        tecnico: o.tecnicoResponsavel || 'Sem técnico',
+        motivoParada:
+          [o.motivoParada, o.motivoParadaPecaNome, o.motivoParadaDetalhe].filter(Boolean).join(': ') ||
+          o.parecerTecnico ||
+          '',
+      }));
+
+      const breakdowns: BreakdownSection[] = [
+        buildBreakdownFromRows(rows, 'situacao', 'OS por Situação', 'Situação'),
+        buildBreakdownFromRows(rows, 'cdd', 'OS por CDD', 'CDD'),
+        lowStockParts.length > 0
+          ? {
+              title: 'Peças em Falta / Estoque Baixo',
+              labelHeader: 'Peça (Endereço)',
+              rows: lowStockParts.slice(0, 20).map((p) => ({
+                label: `${p.name}${p.address_code ? ` (${p.address_code})` : ''}`,
+                count: p.quantity,
+                extra: `Mínimo: ${p.min_stock}`,
+              })),
+            }
+          : null,
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        payload: {
+          title: 'Relatório Executivo da Oficina — Atrasadas, Tempo Médio & Peças em Falta',
+          subtitle: `Total: ${rows.length} OS · Atrasadas: ${overdueCount} · Tempo médio: ${avgDays}d · Peças em falta: ${lowStockParts.length}`,
+          filterSummary: [
+            dateFrom ? `De: ${formatIsoDateBr(dateFrom)}` : '',
+            dateTo ? `Até: ${formatIsoDateBr(dateTo)}` : '',
+            cdd !== 'TODOS' ? `CDD: ${cdd}` : 'Todos os CDDs',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          filePrefix: 'RefrimaXX_Oficina_Executivo',
+          headers,
+          rows,
+          company,
+          generatedBy,
+          metrics: [
+            { label: 'Total de OS', value: String(rows.length) },
+            { label: 'Atrasadas', value: String(overdueCount) },
+            { label: 'Em Aberto', value: String(openCount) },
+            { label: 'Tempo Médio', value: `${avgDays} dias` },
+            { label: 'Peças em Falta', value: String(lowStockParts.length) },
+          ],
+          breakdowns,
+        },
+      };
+    }
+
+    if (activeMode === 'ONE_TAP_ROTAS') {
+      const [routesRes, notesRes] = await Promise.all([
+        apiFetch<{ routes: LogisticsRoute[] }>('/api/routes'),
+        apiFetch<{ notes: Array<{ route_date: string; motorista: string }> }>('/api/routes/daily-notes').catch(() => ({
+          notes: [],
+        })),
+      ]);
+      const driverByDate = new Map<string, string>();
+      for (const n of notesRes.notes || []) {
+        if (n.route_date && n.motorista) driverByDate.set(n.route_date, n.motorista.trim());
+      }
+
+      const filtered = (routesRes.routes || []).filter((r) => {
+        if (cdd !== 'TODOS') {
+          const hayCdd = `${r.setor || ''} ${r.solicitante || ''} ${r.cidade_bairro || ''}`.toUpperCase();
+          if (!hayCdd.includes(cdd.toUpperCase())) return false;
+        }
+        if (fromTs || toTs) {
+          const ts = parseDateBrOrIso(r.previsao);
+          if (fromTs && (!ts || ts < fromTs)) return false;
+          if (toTs && (!ts || ts > toTs)) return false;
+        }
+        return true;
+      });
+
+      let feitas = 0;
+      let pendentes = 0;
+      let naoRealizadas = 0;
+      let atrasadas = 0;
+
+      const rows = filtered.map((r) => {
+        const stUp = String(r.status || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase();
+        const isDone = stUp.includes('ATENDID') || stUp.includes('CONCLU') || stUp.includes('REALIZAD') || stUp === 'OK';
+        const isNotDone = Boolean(r.is_nok) || stUp.includes('CANCEL') || stUp.includes('NAO REALIZ') || stUp.includes('NOK');
+        const pTs = parseDateBrOrIso(r.previsao);
+        const isLate = !isDone && !isNotDone && Boolean(pTs && pTs < todayTs);
+        if (isNotDone) naoRealizadas += 1;
+        else if (isDone) feitas += 1;
+        else pendentes += 1;
+        if (isLate) atrasadas += 1;
+
+        const isoDate = (r.previsao || '').slice(0, 10);
+        const motorista = driverByDate.get(isoDate) || 'Sem motorista informado';
+        const cddVal = (r.setor || r.solicitante || 'Não informado').trim();
+        const situacao = isNotDone ? 'NÃO REALIZADA' : isDone ? 'FEITA' : isLate ? 'PENDENTE (ATRASADA)' : 'PENDENTE';
+        return {
+          previsao: formatIsoDateBr(r.previsao) || r.previsao || '—',
+          situacao,
+          motorista,
+          cdd: cddVal,
+          num_chamado: r.num_chamado || '',
+          cliente: r.cliente || '',
+          cidade_bairro: r.cidade_bairro || '',
+          mov: r.mov || '',
+          rg: r.rg || '',
+          motivo: isNotDone ? r.obs_plus || r.status || 'Sem motivo registrado' : r.obs_plus || '',
+        };
+      });
+
+      const headers: ReportColumn[] = [
+        { key: 'previsao', label: 'Data', noWrap: true, align: 'center' },
+        { key: 'situacao', label: 'Situação', noWrap: true },
+        { key: 'motorista', label: 'Motorista' },
+        { key: 'cdd', label: 'CDD / Setor' },
+        { key: 'num_chamado', label: 'Chamado', noWrap: true },
+        { key: 'cliente', label: 'Cliente / PDV' },
+        { key: 'cidade_bairro', label: 'Cidade / Bairro' },
+        { key: 'mov', label: 'Tipo', noWrap: true },
+        { key: 'rg', label: 'RG', noWrap: true },
+        { key: 'motivo', label: 'Motivo / Observação' },
+      ];
+
+      const breakdowns = [
+        buildBreakdownFromRows(rows, 'motorista', 'Paradas por Motorista', 'Motorista'),
+        buildBreakdownFromRows(rows, 'cdd', 'Paradas por CDD / Setor', 'CDD / Setor'),
+        buildBreakdownFromRows(rows, 'situacao', 'Distribuição por Situação', 'Situação'),
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        payload: {
+          title: 'Relatório Executivo de Rotas — Feitas, Pendentes & Não Realizadas',
+          subtitle: `Total: ${rows.length} · Feitas: ${feitas} · Pendentes: ${pendentes} · Não Realizadas: ${naoRealizadas}`,
+          filterSummary: [
+            dateFrom ? `De: ${formatIsoDateBr(dateFrom)}` : '',
+            dateTo ? `Até: ${formatIsoDateBr(dateTo)}` : '',
+            cdd !== 'TODOS' ? `CDD: ${cdd}` : 'Todos os CDDs',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          filePrefix: 'RefrimaXX_Rotas_Executivo',
+          headers,
+          rows,
+          company,
+          generatedBy,
+          metrics: [
+            { label: 'Total de Paradas', value: String(rows.length) },
+            { label: 'Atrasadas', value: String(atrasadas) },
+            { label: 'Feitas', value: String(feitas) },
+            { label: 'Pendentes', value: String(pendentes) },
+            { label: 'Não Realizadas', value: String(naoRealizadas) },
+          ],
+          breakdowns,
+        },
+      };
+    }
+
+    if (activeMode === 'ONE_TAP_NF_RETORNO') {
+      const params = new URLSearchParams({ all: '1', scrapOnly: '1', includeInactive: '1' });
+      if (cdd !== 'TODOS') params.set('cdd', cdd);
+      const res = await apiFetch<{ items: Equipment[] }>(`/api/equipments?${params.toString()}`);
+      const eligible = (res.items || []).filter((eq) => isEligibleForNfRetorno(eq)).filter((eq) => {
+        if (fromTs || toTs) {
+          const ts = parseDateBrOrIso(eq.nf_retorno_date || eq.data_estoque || eq.updated_at);
+          if (fromTs && (!ts || ts < fromTs)) return false;
+          if (toTs && (!ts || ts > toTs)) return false;
+        }
+        return true;
+      });
+
+      const stageLabel = (s: NfRetornoStage) =>
+        s === 'RECOLHIDO' ? '3. Recolhido MTF' : s === 'ENVIADA_MTF' ? '2. NF Enviada MTF' : '1. Aguardando NF';
+
+      const enriched = eligible.map((eq) => {
+        const stage = getEquipmentNfRetornoStage(eq);
+        const refDate =
+          stage === 'RECOLHIDO'
+            ? eq.nf_retorno_collected_date || eq.nf_retorno_date || eq.updated_at
+            : stage === 'ENVIADA_MTF'
+            ? eq.nf_retorno_date || eq.updated_at
+            : eq.data_estoque || eq.updated_at;
+        const days = Math.max(0, diffDaysFromTodaySp(refDate) ?? 0);
+        const isLate = stage !== 'RECOLHIDO' && days > 15;
+        return { eq, stage, days, isLate, refDate };
+      });
+
+      // Mais antigos primeiro!
+      enriched.sort((a, b) => b.days - a.days);
+
+      const atrasadosCount = enriched.filter((x) => x.isLate).length;
+      const stageStats = new Map<string, { count: number; totalDays: number }>();
+      for (const x of enriched) {
+        const lbl = stageLabel(x.stage);
+        const cur = stageStats.get(lbl) || { count: 0, totalDays: 0 };
+        cur.count += 1;
+        cur.totalDays += x.days;
+        stageStats.set(lbl, cur);
+      }
+
+      const headers: ReportColumn[] = [
+        { key: 'dias_etapa', label: 'Dias na Etapa', noWrap: true, align: 'right' },
+        { key: 'atraso', label: 'Status Prazo', noWrap: true, align: 'center' },
+        { key: 'etapa', label: 'Etapa', noWrap: true },
+        { key: 'cdd', label: 'CDD' },
+        { key: 'rg', label: 'RG', noWrap: true },
+        { key: 'modelo', label: 'Modelo' },
+        { key: 'nf_retorno_num', label: 'Nº NF Retorno', noWrap: true },
+        { key: 'nf_retorno_date', label: 'Envio MTF', noWrap: true, align: 'center' },
+        { key: 'nf_retorno_collected_date', label: 'Recolhimento', noWrap: true, align: 'center' },
+      ];
+
+      const rows = enriched.map(({ eq, stage, days, isLate }) => ({
+        dias_etapa: `${days} dia(s)`,
+        atraso: isLate ? 'ATRASADO (>15d)' : stage === 'RECOLHIDO' ? 'Concluído' : 'No prazo',
+        etapa: stageLabel(stage),
+        cdd: eq.cdd || '',
+        rg: eq.rg || '',
+        modelo: eq.modelo || '',
+        nf_retorno_num: eq.nf_retorno_num || '—',
+        nf_retorno_date: formatIsoDateBr(eq.nf_retorno_date) || '—',
+        nf_retorno_collected_date: formatIsoDateBr(eq.nf_retorno_collected_date) || '—',
+      }));
+
+      const stageBreakdown: BreakdownSection = {
+        title: 'Quantidade e Média de Dias por Etapa',
+        labelHeader: 'Etapa',
+        rows: Array.from(stageStats.entries()).map(([label, st]) => ({
+          label,
+          count: st.count,
+          extra: `Média: ${(st.totalDays / Math.max(1, st.count)).toFixed(1)} dias`,
+        })),
+      };
+
+      const breakdowns = [
+        stageBreakdown,
+        buildBreakdownFromRows(rows, 'cdd', 'Por CDD', 'CDD'),
+      ].filter(Boolean) as BreakdownSection[];
+
+      return {
+        nfRetornoRaw: enriched.map((x) => x.eq),
+        payload: {
+          title: 'Relatório Executivo de NF de Retorno — Quantidade & Dias por Etapa (Mais Antigos Primeiro)',
+          subtitle: `Total: ${rows.length} · Atrasados (>15d): ${atrasadosCount}`,
+          filterSummary: [
+            dateFrom ? `De: ${formatIsoDateBr(dateFrom)}` : '',
+            dateTo ? `Até: ${formatIsoDateBr(dateTo)}` : '',
+            cdd !== 'TODOS' ? `CDD: ${cdd}` : 'Todos os CDDs',
+            'Ordenado: Mais antigos primeiro',
+          ]
+            .filter(Boolean)
+            .join(' · '),
+          filePrefix: 'RefrimaXX_NF_Retorno_Etapas',
+          headers,
+          rows,
+          company,
+          generatedBy,
+          metrics: [
+            { label: 'Total no Fluxo', value: String(rows.length) },
+            { label: 'Atrasados (>15d)', value: String(atrasadosCount) },
+            {
+              label: 'Aguardando NF',
+              value: `${stageStats.get('1. Aguardando NF')?.count || 0} (méd. ${((stageStats.get('1. Aguardando NF')?.totalDays || 0) / Math.max(1, stageStats.get('1. Aguardando NF')?.count || 1)).toFixed(0)}d)`,
+            },
+            {
+              label: 'Enviada MTF',
+              value: `${stageStats.get('2. NF Enviada MTF')?.count || 0} (méd. ${((stageStats.get('2. NF Enviada MTF')?.totalDays || 0) / Math.max(1, stageStats.get('2. NF Enviada MTF')?.count || 1)).toFixed(0)}d)`,
+            },
+            { label: 'Recolhidos MTF', value: String(stageStats.get('3. Recolhido MTF')?.count || 0) },
+          ],
+          breakdowns,
+        },
+      };
+    }
 
     // 1. HISTÓRICO DE SAÍDAS (com filtro de data, CDD, marca e busca!)
-    if (mode === 'SAIDAS') {
+    if (activeMode === 'SAIDAS') {
       const res = await apiFetch<{ exits: ExitRecord[] }>('/api/exits');
       const filtered = (res.exits || []).filter((e) => {
         if (cdd !== 'TODOS' && (e.cdd || '').toUpperCase() !== cdd.toUpperCase()) return false;
@@ -546,7 +930,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     // 2. DIVERGÊNCIAS DE IMPORTAÇÃO
-    if (mode === 'DIVERGENCIAS') {
+    if (activeMode === 'DIVERGENCIAS') {
       if (!selectedVerId) throw new Error('Selecione uma versão de importação.');
       const res = await apiFetch<{ diffs: ImportDiff[] }>(
         `/api/imports/${selectedVerId}/diffs?diffType=TODOS&resolution=TODOS`
@@ -589,7 +973,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     // 3. INVENTÁRIO
-    if (mode === 'INVENTARIO') {
+    if (activeMode === 'INVENTARIO') {
       if (!selectedInvId) throw new Error('Selecione uma sessão de inventário.');
       const res = await apiFetch<{
         inventory: InventorySession;
@@ -638,7 +1022,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     // 4. NF DE RETORNO · METALFRIO (POR ETAPAS)
-    if (mode === 'NF_RETORNO') {
+    if (activeMode === 'NF_RETORNO') {
       const params = new URLSearchParams({ all: '1', scrapOnly: '1' });
       if (nfIncludeInactive) params.set('includeInactive', '1');
       if (cdd !== 'TODOS') params.set('cdd', cdd);
@@ -727,7 +1111,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     // 5. EQUIPAMENTOS SEGREGADOS
-    if (mode === 'SEGREGADOS') {
+    if (activeMode === 'SEGREGADOS') {
       const res = await apiFetch<{ items: SegregatedEquipment[] }>('/api/segregated');
       const filtered = (res.items || []).filter((eq) => {
         if (cdd !== 'TODOS' && (eq.cdd || '').toUpperCase() !== cdd.toUpperCase()) return false;
@@ -806,7 +1190,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     // 6. ROTAS & LOGÍSTICA
-    if (mode === 'ROTAS') {
+    if (activeMode === 'ROTAS') {
       const res = await apiFetch<{ routes: LogisticsRoute[] }>('/api/routes');
       const filtered = (res.routes || []).filter((r) => {
         if (rotaStatusFilter !== 'TODOS' && (r.status || '').toUpperCase() !== rotaStatusFilter.toUpperCase()) return false;
@@ -888,7 +1272,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     // 7. DIÁRIAS & ADIANTAMENTOS (EXCLUSIVO ADMIN)
-    if (mode === 'DIARIAS_ADMIN') {
+    if (activeMode === 'DIARIAS_ADMIN') {
       if (!isAdmin) throw new Error('Relatório exclusivo do Administrador.');
       const res = await apiFetch<AdminDiariasPayload>('/api/admin/diarias');
       const filtered = (res.entries || []).filter((e) => {
@@ -990,7 +1374,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
 
     // 8. OFICINA & ESTOQUE PERSONALIZÁVEL
-    if (mode === 'OFICINA_CUSTOM') {
+    if (activeMode === 'OFICINA_CUSTOM') {
       const [oficinaRes, eqRes] = await Promise.all([
         fetchServerSyncState(),
         apiFetch<{ items: Equipment[] }>('/api/equipments?all=1'),
@@ -1172,7 +1556,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
     // 9. ESTOQUE (COMPLETO / FILTRADO) OU SELECIONADOS NO PAINEL
     const params = new URLSearchParams({ all: '1' });
-    if (mode === 'ESTOQUE') {
+    if (activeMode === 'ESTOQUE') {
       if (cdd !== 'TODOS') params.set('cdd', cdd);
       if (status !== 'TODOS') params.set('status', status);
       if (condicao !== 'TODOS') params.set('condicao', condicao);
@@ -1182,7 +1566,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     const res = await apiFetch<{ items: Equipment[] }>(`/api/equipments?${params.toString()}`);
     let list = res.items || [];
 
-    if (mode === 'SELECIONADOS') {
+    if (activeMode === 'SELECIONADOS') {
       const set = new Set(preselectedRgs);
       list = list.filter((i) => set.has(i.rg));
     } else {
@@ -1281,11 +1665,23 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     };
   };
 
-  const handlePreview = async () => {
+  const buildDatasetWithAuthor = async (overrideMode?: ReportMode) => {
+    const ds = await buildDataset(overrideMode);
+    return {
+      ...ds,
+      payload: {
+        ...ds.payload,
+        generatedBy: ds.payload.generatedBy || generatedBy,
+      },
+    };
+  };
+
+  const handlePreview = async (overrideMode?: ReportMode) => {
+    if (overrideMode) setMode(overrideMode);
     setLoading(true);
     setErrorMsg(null);
     try {
-      const ds = await buildDataset();
+      const ds = await buildDatasetWithAuthor(overrideMode);
       setRawEquipments(ds.equipments ?? null);
       setPreviewPayload(ds.payload);
       setPreviewPage(1);
@@ -1296,11 +1692,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
   };
 
-  const handleExportExcel = async () => {
+  const handleExportExcel = async (overrideMode?: ReportMode) => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const ds = await buildDataset();
+      const ds = await buildDatasetWithAuthor(overrideMode);
       const fname = exportStyledReportExcel(ds.payload);
       showTempFeedback(`Excel estilizado baixado: ${fname}`);
     } catch (err) {
@@ -1314,7 +1710,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const ds = await buildDataset();
+      const ds = await buildDatasetWithAuthor();
       const items = ds.nfRetornoRaw || [];
       const fname = exportNfRetornoWorkbook(items, {
         companyName: company.name,
@@ -1332,7 +1728,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const ds = await buildDataset();
+      const ds = await buildDatasetWithAuthor();
       const { headers, rows, filePrefix } = ds.payload;
       const esc = (v: string) => `"${String(v ?? '').replace(/"/g, '""')}"`;
       const lines = [
@@ -1343,7 +1739,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${filePrefix}_${new Date().toISOString().slice(0, 10)}.csv`;
+      a.download = `${filePrefix}_${getTodayIsoSp()}.csv`;
       a.click();
       URL.revokeObjectURL(url);
       showTempFeedback('Arquivo CSV baixado.');
@@ -1354,11 +1750,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
   };
 
-  const handleExportPdf = async () => {
+  const handleExportPdf = async (overrideMode?: ReportMode) => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const ds = await buildDataset();
+      const ds = await buildDatasetWithAuthor(overrideMode);
       const fname = exportStyledReportPdf(ds.payload, {
         includeLetterhead,
         includeSummaryBlock,
@@ -1376,7 +1772,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const ds = previewPayload ? { payload: previewPayload } : await buildDataset();
+      const ds = previewPayload ? { payload: previewPayload } : await buildDatasetWithAuthor();
       const text = buildWhatsappSummaryText(ds.payload);
       await navigator.clipboard.writeText(text);
       showTempFeedback('Resumo copiado para colar no WhatsApp!');
@@ -1387,7 +1783,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     }
   };
 
-  const visibleBaseCards = REPORT_BASE_CARDS.filter((c) => !c.adminOnly || isAdmin);
+  const visibleBaseCards = REPORT_BASE_CARDS.filter((c) => canUseReportPerm(c.permKey, c.adminOnly));
   const activeColumnCount = EQUIPMENT_MODES.includes(mode)
     ? selectedCols.length
     : mode === 'OFICINA_CUSTOM'
@@ -1503,10 +1899,124 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           </div>
         )}
 
+        {/* Modelos de Um Toque (Etapa 8) */}
+        <div className="p-4 rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50/50 dark:bg-blue-950/20 space-y-3">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-blue-800 dark:text-blue-300 flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4" />
+                <span>Modelos Prontos de Um Toque</span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                Totais e atrasados no topo, período, CDD, título, data/hora e quem gerou ({generatedBy}) em PDF e Excel.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                value={cdd}
+                onChange={(e) => setCdd(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-semibold"
+                title="Filtrar CDD nos modelos rápidos"
+              >
+                <option value="TODOS">Todos os CDDs</option>
+                {cddList.map((c) => (
+                  <option key={c.id} value={c.name}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="date"
+                value={dateFrom}
+                onChange={(e) => setDateFrom(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                title="Período: data inicial"
+              />
+              <input
+                type="date"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+                title="Período: data final"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            {([
+              {
+                id: 'ONE_TAP_OFICINA' as const,
+                permKey: 'report_oficina',
+                title: 'Oficina Executivo',
+                desc: 'OS atrasadas, tempo médio e peças em falta',
+                accent: 'border-amber-200 dark:border-amber-800/70',
+              },
+              {
+                id: 'ONE_TAP_ROTAS' as const,
+                permKey: 'report_rotas',
+                title: 'Rotas por Motorista e CDD',
+                desc: 'Feitas, pendentes e não realizadas com motivo',
+                accent: 'border-indigo-200 dark:border-indigo-800/70',
+              },
+              {
+                id: 'ONE_TAP_NF_RETORNO' as const,
+                permKey: 'report_nf_retorno',
+                title: 'NF de Retorno por Etapa',
+                desc: 'Quantidade e dias por etapa (mais antigos primeiro)',
+                accent: 'border-emerald-200 dark:border-emerald-800/70',
+              },
+            ] as Array<{
+              id: 'ONE_TAP_OFICINA' | 'ONE_TAP_ROTAS' | 'ONE_TAP_NF_RETORNO';
+              permKey: PermissionKey;
+              title: string;
+              desc: string;
+              accent: string;
+            }>)
+              .filter((tpl) => canUseReportPerm(tpl.permKey))
+              .map((tpl) => (
+                <div
+                  key={tpl.id}
+                  className={`bg-white dark:bg-slate-900 rounded-xl border ${tpl.accent} p-3 flex flex-col justify-between gap-2.5`}
+                >
+                  <div>
+                    <div className="text-sm font-bold text-slate-900 dark:text-white">{tpl.title}</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">{tpl.desc}</div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void handlePreview(tpl.id)}
+                      className="flex-1 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      Ver
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void handleExportPdf(tpl.id)}
+                      className="flex-1 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold disabled:opacity-50"
+                    >
+                      PDF
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void handleExportExcel(tpl.id)}
+                      className="flex-1 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
+                    >
+                      Excel
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </div>
+        </div>
+
         {/* Base Selector Grid */}
         <div className="space-y-2">
           <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
-            1. Escolha a base do relatório
+            1. Relatórios detalhados (escolha a base)
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
             {visibleBaseCards.map((card) => {
@@ -1532,7 +2042,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   }`}
                 >
                   <div className="text-xs font-semibold truncate">{label}</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1">
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1">
                     {card.shortDesc}
                   </div>
                 </button>
@@ -1541,12 +2051,24 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           </div>
         </div>
 
-        {/* Dynamic Combinable Filters */}
+        {/* Dynamic Combinable Filters (Recolhíveis - Etapa 8) */}
         <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
-          <div className="text-xs font-medium text-slate-600 dark:text-slate-400">
-            2. Filtros combináveis
-          </div>
+          <button
+            type="button"
+            onClick={() => setFiltersOpen((v) => !v)}
+            className="w-full flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-200 py-1 hover:text-blue-600"
+          >
+            <span className="flex items-center gap-1.5">
+              <Filter className="w-4 h-4 text-blue-600" />
+              <span>2. Filtros combináveis (recolhíveis)</span>
+            </span>
+            <span className="inline-flex items-center gap-1 text-slate-500">
+              <span>{filtersOpen ? 'Recolher filtros' : 'Abrir filtros'}</span>
+              {filtersOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </span>
+          </button>
 
+          {filtersOpen && (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
             {/* CDD filter for Stock, Oficina, NF Retorno, Segregados, Saidas */}
             {(mode === 'ESTOQUE' ||
@@ -1936,6 +2458,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               </div>
             )}
           </div>
+          )}
         </div>
 
         {/* Column Picker for Stock */}
@@ -2121,13 +2644,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           )}
         </div>
 
-        {/* Action Buttons */}
-        <div className="flex flex-wrap items-center gap-2 pt-1">
+        {/* Action Buttons — Barra sempre visível (Sticky) */}
+        <div className="sticky bottom-2 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border border-slate-200 dark:border-slate-700 rounded-xl p-2.5 shadow-md flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={loading}
-            onClick={handlePreview}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+            onClick={() => void handlePreview()}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <Eye className="w-4 h-4" />
             {loading ? 'Carregando...' : 'Visualizar na Tela'}
@@ -2136,30 +2659,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <button
             type="button"
             disabled={loading}
-            onClick={handleExportExcel}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            <FileSpreadsheet className="w-4 h-4" />
-            Excel Estilizado (.xlsx)
-          </button>
-
-          {mode === 'NF_RETORNO' && (
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handleExportNfRetorno4Sheets}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap shrink-0 disabled:opacity-50"
-            >
-              <Layers className="w-4 h-4" />
-              Planilha por Etapas (4 abas)
-            </button>
-          )}
-
-          <button
-            type="button"
-            disabled={loading}
-            onClick={handleExportPdf}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50"
+            onClick={() => void handleExportPdf()}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold text-white rounded-lg whitespace-nowrap shrink-0 disabled:opacity-50 shadow-sm"
             style={{ backgroundColor: 'var(--tec-button-bg)' }}
           >
             <Download className="w-4 h-4" />
@@ -2169,8 +2670,30 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           <button
             type="button"
             disabled={loading}
+            onClick={() => void handleExportExcel()}
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 whitespace-nowrap shrink-0 disabled:opacity-50 shadow-sm"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            Excel (.xlsx)
+          </button>
+
+          {(mode === 'NF_RETORNO' || mode === 'ONE_TAP_NF_RETORNO') && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={handleExportNfRetorno4Sheets}
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold rounded-lg bg-teal-700 text-white hover:bg-teal-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+            >
+              <Layers className="w-4 h-4" />
+              Planilha por Etapas (4 abas)
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={loading}
             onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <Table className="w-4 h-4" />
             CSV
@@ -2180,10 +2703,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             type="button"
             disabled={loading}
             onClick={handleCopyWhatsappSummary}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <Copy className="w-4 h-4" />
-            Copiar Resumo (WhatsApp)
+            WhatsApp
           </button>
         </div>
 
@@ -2331,46 +2854,75 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               Nenhum registro encontrado com os filtros selecionados. Ajuste os filtros acima e clique em <strong>Visualizar na Tela</strong>.
             </div>
           ) : (
-            <div className="overflow-x-auto max-h-[60vh]">
-              <table className="w-full text-xs text-left border-collapse">
-                <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700">
-                  <tr>
-                    <th className="px-2.5 py-2 text-right font-medium text-slate-400 tabular-nums">#</th>
-                    {previewHeaders.map((h) => (
-                      <th key={h.key} className="px-3 py-2 font-semibold whitespace-nowrap">
-                        {h.label}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                  {visiblePreviewRows.map((row, idx) => (
-                    <tr
-                      key={startIndex + idx}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="px-2.5 py-2 text-right font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
-                        {startIndex + idx + 1}
-                      </td>
-                      {previewHeaders.map((h) => {
-                        const noWrap = isNoWrapColumn(h);
-                        return (
-                          <td
-                            key={h.key}
-                            className={`px-3 py-2 text-slate-800 dark:text-slate-200 ${
-                              noWrap ? 'whitespace-nowrap font-mono tabular-nums text-[11.5px]' : 'max-w-[280px] truncate'
-                            }`}
-                            title={row[h.key] || ''}
-                          >
+            <>
+              {/* Mobile cards (< md) */}
+              <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800 max-h-[65vh] overflow-y-auto">
+                {visiblePreviewRows.map((row, idx) => (
+                  <div key={startIndex + idx} className="p-3.5 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-slate-400 font-bold">#{startIndex + idx + 1}</span>
+                      {previewHeaders[0] && (
+                        <span className="font-bold text-slate-900 dark:text-white truncate">
+                          {row[previewHeaders[0].key] || '—'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+                      {previewHeaders.slice(1, 7).map((h) => (
+                        <div key={h.key} className="min-w-0">
+                          <span className="text-slate-400 block">{h.label}</span>
+                          <span className="font-semibold text-slate-800 dark:text-slate-200 break-words">
                             {row[h.key] || '—'}
-                          </td>
-                        );
-                      })}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop table (>= md) */}
+              <div className="hidden md:block overflow-x-auto max-h-[60vh]">
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700">
+                    <tr>
+                      <th className="px-2.5 py-2 text-right font-medium text-slate-400 tabular-nums">#</th>
+                      {previewHeaders.map((h) => (
+                        <th key={h.key} className="px-3 py-2 font-semibold whitespace-nowrap">
+                          {h.label}
+                        </th>
+                      ))}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                    {visiblePreviewRows.map((row, idx) => (
+                      <tr
+                        key={startIndex + idx}
+                        className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <td className="px-2.5 py-2 text-right font-mono text-xs text-slate-400 tabular-nums whitespace-nowrap">
+                          {startIndex + idx + 1}
+                        </td>
+                        {previewHeaders.map((h) => {
+                          const noWrap = isNoWrapColumn(h);
+                          return (
+                            <td
+                              key={h.key}
+                              className={`px-3 py-2 text-slate-800 dark:text-slate-200 ${
+                                noWrap ? 'whitespace-nowrap font-mono tabular-nums text-xs' : 'max-w-[280px] truncate'
+                              }`}
+                              title={row[h.key] || ''}
+                            >
+                              {row[h.key] || '—'}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       )}

@@ -1,4 +1,5 @@
 import type { CSSProperties } from 'react';
+import { getNowBrSp, getTodayBrSp } from '../lib/brTime';
 
 export type AttachmentSlotKey =
   | 'CHECKLIST'
@@ -128,10 +129,40 @@ export const DEFAULT_CHECKLIST_PDF_CONFIG: ChecklistPdfConfig = {
   customRowLabels: {},
 };
 
+export type OrderPriority = 'URGENTE' | 'ALTA' | 'NORMAL' | 'BAIXA';
+
+export const ORDER_PRIORITIES: { value: OrderPriority; label: string; rank: number }[] = [
+  { value: 'URGENTE', label: 'Urgente', rank: 0 },
+  { value: 'ALTA', label: 'Alta', rank: 1 },
+  { value: 'NORMAL', label: 'Normal', rank: 2 },
+  { value: 'BAIXA', label: 'Baixa', rank: 3 },
+];
+
+export type OrderPauseReason = 'PECA' | 'TECNICO' | 'METALFRIO' | 'OUTRO';
+
+export const ORDER_PAUSE_REASONS: { value: OrderPauseReason; label: string }[] = [
+  { value: 'PECA', label: 'Peça (falta / aguardando peça)' },
+  { value: 'TECNICO', label: 'Técnico (aguardando disponibilidade)' },
+  { value: 'METALFRIO', label: 'Metalfrio (retorno / aprovação)' },
+  { value: 'OUTRO', label: 'Outro motivo' },
+];
+
+export const CANONICAL_OFICINA_SITUATIONS = [
+  'AGUARDANDO AVALIAÇÃO',
+  'AGUARDANDO PEÇA',
+  'EM CONSERTO',
+  'PARADA',
+  'AGUARDANDO CONFERÊNCIA',
+  'CONCLUÍDA',
+] as const;
+
 export interface ServiceOrder {
   id: string;
+  version?: number;
   dataAvaliacao: string;
+  dataPrevista?: string;
   dataFinalizacao?: string;
+  prioridade?: OrderPriority;
   cdd: string;
   osOrcamento: string;
   rg: string;
@@ -149,6 +180,17 @@ export interface ServiceOrder {
   resumoPecas: string;
   observacoes: string;
   situacaoAtual: string;
+  motivoParada?: OrderPauseReason | '';
+  motivoParadaDetalhe?: string;
+  motivoParadaPecaNome?: string;
+  motivoParadaEm?: string;
+  motivoParadaPor?: string;
+  aguardandoConferenciaPor?: string;
+  aguardandoConferenciaEm?: string;
+  aguardandoConferenciaObs?: string;
+  devolvidoAoTecnicoPor?: string;
+  devolvidoAoTecnicoEm?: string;
+  devolvidoAoTecnicoMotivo?: string;
   anexos?: OrderAttachmentMeta[];
   tecnicoResponsavel?: string;
   checklistTecnico?: string[];
@@ -216,6 +258,7 @@ export interface SituationColorsConfig {
   andamento: SituationColorPair;
   reprocesso: SituationColorPair;
   teste?: SituationColorPair;
+  conferencia?: SituationColorPair;
   concluido: SituationColorPair;
   sucata: SituationColorPair;
 }
@@ -323,6 +366,7 @@ export const DEFAULT_SITUATION_COLORS: SituationColorsConfig = {
   andamento: { bg: '#e0f2fe', border: '#0284c7', text: '#075985' },
   reprocesso: { bg: '#e0e7ff', border: '#4f46e5', text: '#3730a3' },
   teste: { bg: '#ccfbf1', border: '#0d9488', text: '#115e59' },
+  conferencia: { bg: '#f3e8ff', border: '#9333ea', text: '#6b21a8' },
   concluido: { bg: '#d1fae5', border: '#10b981', text: '#065f46' },
   sucata: { bg: '#ffe4e6', border: '#f43f5e', text: '#9f1239' },
 };
@@ -439,21 +483,11 @@ export function formatPartsSummaryWithQuantities(
 }
 
 export function getTodayFormatted(): string {
-  return new Date().toLocaleDateString('pt-BR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  });
+  return getTodayBrSp();
 }
 
 export function getNowTimestampPtBr(): string {
-  return new Date().toLocaleString('pt-BR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return getNowBrSp();
 }
 
 export function formatDateDDMMYYYY(val: string): string {
@@ -517,13 +551,170 @@ export function parseBrDateToDate(val: string): Date | null {
 export function getOrderOpenDays(startDateStr: string, endDateStr?: string): number | null {
   const start = parseBrDateToDate(startDateStr);
   if (!start) return null;
-  const end = endDateStr ? parseBrDateToDate(endDateStr) : new Date();
+  const end = endDateStr ? parseBrDateToDate(endDateStr) : parseBrDateToDate(getTodayBrSp());
   if (!end) return null;
 
   const startUtc = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
   const endUtc = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate());
   const diff = Math.floor((endUtc - startUtc) / 86400000);
   return diff < 0 ? 0 : diff;
+}
+
+function normOficinaText(val?: string | null): string {
+  return String(val || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+}
+
+export function isOrderAwaitingConference(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'concluidoManual'>): boolean {
+  if (order.concluidoManual) return false;
+  const sit = normOficinaText(order.situacaoAtual);
+  const st = normOficinaText(order.statusOS);
+  return sit.includes('CONFERENCIA') || st.includes('CONFERENCIA');
+}
+
+export function isOrderAwaitingParts(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'motivoParada'>): boolean {
+  const sit = normOficinaText(order.situacaoAtual);
+  const st = normOficinaText(order.statusOS);
+  return sit.includes('PECA') || st.includes('PECA') || order.motivoParada === 'PECA';
+}
+
+export function situationRequiresPauseReason(sitOrStatus?: string | null): boolean {
+  const norm = normOficinaText(sitOrStatus);
+  return norm.includes('PECA') || norm.includes('PARAD');
+}
+
+export function isOrderPaused(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'motivoParada'>): boolean {
+  return (
+    situationRequiresPauseReason(order.situacaoAtual) ||
+    situationRequiresPauseReason(order.statusOS) ||
+    Boolean(order.motivoParada)
+  );
+}
+
+export function getPauseReasonLabel(reason?: OrderPauseReason | ''): string {
+  if (!reason) return '';
+  const found = ORDER_PAUSE_REASONS.find((r) => r.value === reason);
+  return found ? found.label : reason;
+}
+
+export function getOrderPriorityRank(priority?: OrderPriority): number {
+  switch (priority) {
+    case 'URGENTE':
+      return 0;
+    case 'ALTA':
+      return 1;
+    case 'BAIXA':
+      return 3;
+    case 'NORMAL':
+    default:
+      return 2;
+  }
+}
+
+export function getOrderOverdueDays(order: Pick<ServiceOrder, 'dataPrevista' | 'concluidoManual' | 'situacaoAtual' | 'statusOS'>): number {
+  if (order.concluidoManual) return 0;
+  const due = parseBrDateToDate(order.dataPrevista || '');
+  if (!due) return 0;
+  const today = parseBrDateToDate(getTodayBrSp());
+  if (!today) return 0;
+  const dueUtc = Date.UTC(due.getFullYear(), due.getMonth(), due.getDate());
+  const todayUtc = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  const diff = Math.floor((todayUtc - dueUtc) / 86400000);
+  return diff > 0 ? diff : 0;
+}
+
+export function isOrderOverdueEffective(order: ServiceOrder, slaLimitDays = 7): boolean {
+  if (isOrderCompleted(order)) return false;
+  if (getOrderOverdueDays(order) > 0) return true;
+  const openDays = getOrderOpenDays(order.dataAvaliacao);
+  return openDays !== null && openDays >= slaLimitDays;
+}
+
+export function compareOrdersByPriorityAndAge(a: ServiceOrder, b: ServiceOrder): number {
+  const pa = getOrderPriorityRank(a.prioridade);
+  const pb = getOrderPriorityRank(b.prioridade);
+  if (pa !== pb) return pa - pb;
+
+  const oa = getOrderOverdueDays(a);
+  const ob = getOrderOverdueDays(b);
+  if (oa > 0 !== ob > 0) return oa > 0 ? -1 : 1;
+  if (oa !== ob) return ob - oa;
+
+  const da = parseBrDateToDate(a.dataAvaliacao || '')?.getTime() ?? Number.MAX_SAFE_INTEGER;
+  const db = parseBrDateToDate(b.dataAvaliacao || '')?.getTime() ?? Number.MAX_SAFE_INTEGER;
+  if (da !== db) return da - db; // Mais antiga primeiro
+
+  return (a.osOrcamento || a.rg || '').localeCompare(b.osOrcamento || b.rg || '', 'pt-BR', { numeric: true });
+}
+
+export interface WeeklyWorkshopSummary {
+  entradas: number;
+  saidas: number;
+  tempoMedioDias: number | null;
+  motivosParada: Record<OrderPauseReason, number>;
+  totalParadas: number;
+}
+
+export function getWeeklyWorkshopSummary(orders: ServiceOrder[]): WeeklyWorkshopSummary {
+  const today = parseBrDateToDate(getTodayBrSp());
+  const todayUtc = today
+    ? Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())
+    : Date.now();
+  const sevenDaysMs = 7 * 86400000;
+
+  let entradas = 0;
+  let saidas = 0;
+  const durations: number[] = [];
+  const motivosParada: Record<OrderPauseReason, number> = {
+    PECA: 0,
+    TECNICO: 0,
+    METALFRIO: 0,
+    OUTRO: 0,
+  };
+  let totalParadas = 0;
+
+  for (const o of orders) {
+    const start = parseBrDateToDate(o.dataAvaliacao || '');
+    if (start) {
+      const startUtc = Date.UTC(start.getFullYear(), start.getMonth(), start.getDate());
+      const age = todayUtc - startUtc;
+      if (age >= 0 && age <= sevenDaysMs) {
+        entradas += 1;
+      }
+    }
+
+    if (isOrderCompleted(o)) {
+      const end = parseBrDateToDate(o.dataFinalizacao || (o.concluidoEm || '').split(' ')[0] || '');
+      if (end) {
+        const endUtc = Date.UTC(end.getFullYear(), end.getMonth(), end.getDate());
+        const age = todayUtc - endUtc;
+        if (age >= 0 && age <= sevenDaysMs) {
+          saidas += 1;
+          const d = getOrderOpenDays(o.dataAvaliacao, o.dataFinalizacao || (o.concluidoEm || '').split(' ')[0]);
+          if (d !== null) durations.push(d);
+        }
+      }
+    } else if (isOrderPaused(o)) {
+      totalParadas += 1;
+      const reason: OrderPauseReason =
+        o.motivoParada && ['PECA', 'TECNICO', 'METALFRIO', 'OUTRO'].includes(o.motivoParada)
+          ? (o.motivoParada as OrderPauseReason)
+          : isOrderAwaitingParts(o)
+          ? 'PECA'
+          : 'OUTRO';
+      motivosParada[reason] += 1;
+    }
+  }
+
+  const tempoMedioDias =
+    durations.length > 0
+      ? Number((durations.reduce((acc, v) => acc + v, 0) / durations.length).toFixed(1))
+      : null;
+
+  return { entradas, saidas, tempoMedioDias, motivosParada, totalParadas };
 }
 
 export function buildWhatsAppOrderMessage(
@@ -619,6 +810,11 @@ export function getRowSituationStyle(
     key = 'naoIntegrou';
     label = 'Não Integrou';
   } else if (
+    isOrderAwaitingConference(order)
+  ) {
+    key = 'conferencia';
+    label = 'Aguardando Conferência';
+  } else if (
     isOrderCompleted(order) ||
     isLegacyOrderCompleted(order) ||
     normSit.includes('ENCERRAD') ||
@@ -638,21 +834,23 @@ export function getRowSituationStyle(
   } else if (normSit.includes('TESTE') || normSt.includes('TESTE')) {
     key = 'teste';
     label = 'Em Testes Finais';
-  } else if (normSit.includes('PECA') || normSt.includes('PECA')) {
+  } else if (normSit.includes('PECA') || normSt.includes('PECA') || normSit.includes('PARAD')) {
     key = 'pecas';
-    label = 'Aguardando Peças';
+    label = normSit.includes('PARAD') ? 'Parada' : 'Aguardando Peça';
   } else if (
     normSt.includes('APROVADO') ||
     normSt.includes('EXECU') ||
     normSt.includes('REPAR') ||
+    normSt.includes('CONSERTO') ||
     normSt.includes('HIGIEN') ||
     normSt.includes('PINTURA') ||
     normSit.includes('ANDAMENTO') ||
+    normSit.includes('CONSERTO') ||
     normSit.includes('MANUTEN') ||
     normSit.includes('APROVADO')
   ) {
     key = 'andamento';
-    label = 'Em Andamento';
+    label = 'Em Conserto / Andamento';
   } else if (
     normSit.includes('RETORNO') ||
     normSit.includes('APROVA') ||
@@ -665,10 +863,11 @@ export function getRowSituationStyle(
     normSt.includes('ANALISE') ||
     normSt.includes('CHECKLIST') ||
     normSit.includes('ANALISE') ||
+    normSit.includes('AVALIACAO') ||
     normSit.includes('CHECKLIST')
   ) {
     key = 'analise';
-    label = 'Em Análise / Ag. Checklist';
+    label = 'Aguardando Avaliação';
   }
 
   const pair = colors[key] || DEFAULT_SITUATION_COLORS[key] || DEFAULT_SITUATION_COLORS.aberto;
@@ -728,6 +927,12 @@ export const DEFAULT_CONFIG: AppConfig = {
     'SUCATA',
   ],
   statusList: [
+    'AGUARDANDO AVALIAÇÃO',
+    'AGUARDANDO PEÇA',
+    'EM CONSERTO',
+    'PARADA',
+    'AGUARDANDO CONFERÊNCIA',
+    'CONCLUÍDA',
     'PENDENTE',
     'ABRIR OS ORÇAMENTO',
     'ABRIR OS REPROCESSO',
@@ -742,6 +947,12 @@ export const DEFAULT_CONFIG: AppConfig = {
     'NÃO FAZER',
   ],
   situacoes: [
+    'AGUARDANDO AVALIAÇÃO',
+    'AGUARDANDO PEÇA',
+    'EM CONSERTO',
+    'PARADA',
+    'AGUARDANDO CONFERÊNCIA',
+    'CONCLUÍDA',
     'PENDENTE',
     'ABRIR OS ORÇAMENTO',
     'ABRIR OS REPROCESSO',

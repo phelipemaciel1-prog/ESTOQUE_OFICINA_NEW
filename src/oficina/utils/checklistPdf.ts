@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../../lib/brTime';
 import { PDFDocument, StandardFonts, rgb, type PDFFont } from 'pdf-lib';
 import {
   DEFAULT_CHECKLIST_PDF_CONFIG,
@@ -356,7 +357,7 @@ export async function generateFilledAmbevChecklistPdf({
     align: 'center',
   });
 
-  // 2. Linhas de Peças (QTD e Observações por peça; coluna TT permanece em branco)
+  // 2. Linhas de Peças (somente QTD; coluna TT e observações permanecem em branco no PDF)
   for (const item of summary.matchedRows) {
     fitAndDrawText(page, fontBold, String(item.qty), {
       x: 134.58,
@@ -365,51 +366,29 @@ export async function generateFilledAmbevChecklistPdf({
       size: 7.5,
       align: 'center',
     });
-
-    if (item.obs) {
-      fitAndDrawText(page, fontRegular, item.obs, {
-        x: 356,
-        y: item.spec.y,
-        maxWidth: 196,
-        size: 6.8,
-      });
-    }
   }
 
-  // Observação geral (temperatura, observações de peças/OS e itens extras — sem Parecer Técnico)
-  const generalObs = String(
-    perOrder.observacaoGeralLinha ??
-      [
-        order.temperaturaFinal ? `Temp: ${order.temperaturaFinal}` : '',
-        order.pecasObservacao ? order.pecasObservacao : '',
-        order.observacoes ? order.observacoes : '',
-        summary.unmatchedParts.length > 0 ? `Outras peças: ${summary.unmatchedParts.join(', ')}` : '',
-      ]
-        .filter(Boolean)
-        .join(' | ')
-  ).trim();
+  // Nenhuma observação (geral, das peças, por linha ou temperatura) vai para o PDF;
+  // apenas "Outras peças" (itens fora da lista fixa) quando houver.
+  const otherPartsText =
+    summary.unmatchedParts.length > 0
+      ? `Outras peças: ${summary.unmatchedParts.join(', ')}`
+      : '';
 
-  if (generalObs) {
-    // Escreve na primeira linha de observações disponível ou na linha de Higienização se ocupada
-    const firstMatchedY = new Set(summary.matchedRows.filter((r) => Boolean(r.obs)).map((r) => r.spec.y));
-    const candidateYs = [706.8, 696.48, 202.92];
-    const targetObsY = candidateYs.find((cy) => !firstMatchedY.has(cy)) ?? 202.92;
-    const obsChunks: string[] = [];
-    let rest = sanitizeWinAnsi(generalObs);
-    while (rest.length > 0 && obsChunks.length < 3) {
-      obsChunks.push(rest.slice(0, 56));
+  if (otherPartsText) {
+    const chunks: string[] = [];
+    let rest = sanitizeWinAnsi(otherPartsText);
+    while (rest.length > 0 && chunks.length < 3) {
+      chunks.push(rest.slice(0, 56));
       rest = rest.slice(56);
     }
-    obsChunks.forEach((chunk, idx) => {
-      const cy = targetObsY === 202.92 ? 202.92 : targetObsY - idx * 10.32;
-      if (!firstMatchedY.has(cy) || idx === 0) {
-        fitAndDrawText(page, fontRegular, chunk, {
-          x: 356,
-          y: cy,
-          maxWidth: 196,
-          size: 6.5,
-        });
-      }
+    chunks.forEach((chunk, idx) => {
+      fitAndDrawText(page, fontRegular, chunk, {
+        x: 356,
+        y: 706.8 - idx * 10.32,
+        maxWidth: 196,
+        size: 6.5,
+      });
     });
   }
 
@@ -537,7 +516,7 @@ export async function generateFilledAmbevChecklistPdf({
 
   // 7. Data da Avaliação (______ / ______ / _________) + Nome técnico Avaliador / Visto
   const formattedDate = formatDateDDMMYYYY(
-    perOrder.dataAvaliacaoPdf || order.dataAvaliacao || new Date().toISOString().slice(0, 10)
+    perOrder.dataAvaliacaoPdf || order.dataAvaliacao || getTodayIsoSp()
   );
   const dateParts = formattedDate.split('/');
   if (dateParts.length === 3) {

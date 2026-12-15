@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import JsBarcode from 'jsbarcode';
 import QRCode from 'qrcode';
@@ -182,7 +183,7 @@ export const BarcodeLabelModal: React.FC<BarcodeLabelModalProps> = ({
           : `Etiqueta RG ${limitedEquipments[0]?.rg || ''}`,
       fileName:
         layoutMode === 'pimaco4083'
-          ? `etiquetas_estoque_pimaco_4083_${new Date().toISOString().slice(0, 10)}.html`
+          ? `etiquetas_estoque_pimaco_4083_${getTodayIsoSp()}.html`
           : `etiqueta_rg_${limitedEquipments[0]?.rg.replace(/[^a-zA-Z0-9_-]/g, '_')}.html`,
       pageCss,
     });

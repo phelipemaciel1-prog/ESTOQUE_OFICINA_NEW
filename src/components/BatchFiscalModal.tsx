@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
@@ -35,7 +36,7 @@ export const BatchFiscalModal: React.FC<BatchFiscalModalProps> = ({
   const [nfType, setNfType] = useState<'RETORNO' | 'ARMAZENAGEM'>('RETORNO');
   const [nfNumber, setNfNumber] = useState('');
   const [accessKey, setAccessKey] = useState('');
-  const [issueDate, setIssueDate] = useState(new Date().toISOString().slice(0, 10));
+  const [issueDate, setIssueDate] = useState(getTodayIsoSp());
   const [status, setStatus] = useState('Documento anexado');
   const [notes, setNotes] = useState('');
 

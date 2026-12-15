@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useEffect, useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
@@ -123,7 +124,7 @@ export const MetalfrioBatchModal: React.FC<MetalfrioBatchModalProps> = ({
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Lote_Metalfrio');
-    XLSX.writeFile(wb, `Lote_Metalfrio_${new Date().toISOString().slice(0, 10)}.xlsx`);
+    XLSX.writeFile(wb, `Lote_Metalfrio_${getTodayIsoSp()}.xlsx`);
 
     if (andMarkSent) {
       onConfirmMarkSent(selectedOrders.map((o) => o.id));

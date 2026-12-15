@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from './brTime';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import XLSX from 'xlsx-js-style';
@@ -28,7 +29,7 @@ function nowStampBr(): string {
 
 function fileDateSlug(iso?: string): string {
   if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
-  return new Date().toISOString().slice(0, 10);
+  return getTodayIsoSp();
 }
 
 function formatPlatesDisplay(truckPlate?: string, trailerPlate?: string): string {

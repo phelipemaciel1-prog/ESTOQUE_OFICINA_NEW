@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useRef, useState } from 'react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -52,7 +53,7 @@ export const PrintOrdersModal: React.FC<PrintOrdersModalProps> = ({
   const handleDownloadPrintableHtml = () => {
     downloadPrintableHtmlFile(printableRef.current, {
       title: `Relatório de OS (${orders.length}) — ${systemTitle}`,
-      fileName: `impressao_os_${new Date().toISOString().slice(0, 10)}.html`,
+      fileName: `impressao_os_${getTodayIsoSp()}.html`,
       pageCss: 'size: A4 landscape; margin: 8mm;',
     });
   };
@@ -186,7 +187,7 @@ export const PrintOrdersModal: React.FC<PrintOrdersModalProps> = ({
         doc.text(pageStr, pageWidth - marginX - doc.getTextWidth(pageStr), pageHeight - 4);
       }
 
-      doc.save(`Oficina_OS_Selecionadas_${new Date().toISOString().slice(0, 10)}.pdf`);
+      doc.save(`Oficina_OS_Selecionadas_${getTodayIsoSp()}.pdf`);
     } finally {
       setExportingPdf(false);
     }

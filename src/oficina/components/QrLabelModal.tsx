@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
@@ -205,7 +206,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
           : `Etiqueta QR OS ${drafts[0]?.osOrcamento || ''}`,
       fileName:
         layoutMode === 'pimaco4083'
-          ? `etiquetas_pimaco_4083_${new Date().toISOString().slice(0, 10)}.html`
+          ? `etiquetas_pimaco_4083_${getTodayIsoSp()}.html`
           : `etiqueta_os_${(drafts[0]?.osOrcamento || 'qr').replace(/[^a-zA-Z0-9_-]/g, '_')}.html`,
       pageCss,
     });

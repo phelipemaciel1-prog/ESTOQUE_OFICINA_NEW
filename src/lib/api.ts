@@ -45,40 +45,100 @@ export async function apiFetch<T = unknown>(url: string, options: RequestInit = 
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, {
-    ...options,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      credentials: 'same-origin',
+      headers,
+    });
+  } catch {
+    throw new ApiError(
+      'Sem conexão com o servidor no momento. Verifique a rede e tente novamente.',
+      0,
+      { networkError: true }
+    );
+  }
 
   if (!res.ok) {
     let errMsg = `Erro HTTP ${res.status}`;
     let parsedData: Record<string, unknown> = {};
     try {
-      const data = await res.json();
-      if (data && typeof data === 'object') {
-        parsedData = data as Record<string, unknown>;
-        if (typeof (parsedData.error || parsedData.detail) === 'string') {
-          errMsg = String(parsedData.error || parsedData.detail);
+      const text = await res.text();
+      if (text) {
+        try {
+          const data = JSON.parse(text);
+          if (data && typeof data === 'object') {
+            parsedData = data as Record<string, unknown>;
+            if (typeof (parsedData.error || parsedData.detail) === 'string') {
+              errMsg = String(parsedData.error || parsedData.detail);
+            }
+          }
+        } catch {
+          if (res.status >= 500) {
+            errMsg = 'O servidor retornou uma resposta inesperada. Tente novamente.';
+          }
         }
       }
     } catch {
-      // ignore json parse failure
+      // ignore body read failure
     }
     throw new ApiError(errMsg, res.status, parsedData);
   }
 
-  const contentType = res.headers.get('content-type') || '';
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (contentType.includes('application/json')) {
-    return (await res.json()) as T;
+    const rawText = await res.text();
+    if (!rawText.trim()) {
+      return {} as T;
+    }
+    try {
+      return JSON.parse(rawText) as T;
+    } catch {
+      throw new ApiError('Resposta inválida do servidor (JSON malformado).', 502, {
+        invalidJson: true,
+      });
+    }
+  }
+  if (contentType.includes('text/html') && url.startsWith('/api/')) {
+    throw new ApiError('O servidor retornou HTML inesperado em uma rota de dados.', 502, {
+      unexpectedHtml: true,
+    });
   }
   return (await res.blob()) as unknown as T;
 }
 
+/**
+ * Clean URL without sensitive tokens in query strings.
+ * Same-origin file previews/downloads are authenticated automatically via the HttpOnly tec_session cookie.
+ */
 export function buildAuthenticatedFileUrl(url: string): string {
+  return url;
+}
+
+export async function downloadAuthenticatedFile(url: string, fallbackName = 'arquivo'): Promise<void> {
   const token = getAuthToken();
-  if (!token) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return `${url}${sep}token=${encodeURIComponent(token)}`;
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const res = await fetch(url, { credentials: 'same-origin', headers });
+  if (!res.ok) {
+    throw new ApiError(`Falha ao baixar arquivo (HTTP ${res.status}).`, res.status);
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get('content-disposition') || '';
+  const match = /filename\*?=(?:UTF-8''|")?([^";\n]+)/i.exec(cd);
+  const fileName = match ? decodeURIComponent(match[1].replace(/"/g, '').trim()) : fallbackName;
+  const objUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(objUrl), 4000);
+  }
 }
 
 export function useLiveSync(enabled: boolean, onSync: (msg: SyncMessage) => void) {
@@ -99,10 +159,18 @@ export function useLiveSync(enabled: boolean, onSync: (msg: SyncMessage) => void
     const connect = () => {
       if (disposed) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const token = getAuthToken();
-      ws = new WebSocket(`${proto}//${window.location.host}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`);
+      // Never pass auth tokens in the WebSocket URL query string
+      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
 
       ws.onopen = () => {
+        const token = getAuthToken();
+        if (token && ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'auth', token }));
+          } catch {
+            // cookie auth already covers same-origin upgrades
+          }
+        }
         setConnected(true);
       };
 

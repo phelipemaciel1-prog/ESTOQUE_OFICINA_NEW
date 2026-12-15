@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useState, useMemo, useEffect } from 'react';
 import * as XLSX from 'xlsx';
 import {
@@ -8,10 +9,14 @@ import {
   DEFAULT_SITUATION_COLORS,
   DEFAULT_TECHNICIANS,
   DEFAULT_OFICINA_COLUMNS,
+  CANONICAL_OFICINA_SITUATIONS,
   OficinaColumnConfig,
   isOrderCompleted,
   isBudgetClosedInCold,
   isChecklistDone,
+  isOrderAwaitingConference,
+  isOrderOverdueEffective,
+  isOrderPaused,
   hasOrderBeenTouched,
   getOrderEvaluatorName,
   getOrderUnifiedStatus,
@@ -19,6 +24,9 @@ import {
   getRowSituationStyle,
   getEffectiveFeatures,
   getOrderOpenDays,
+  getOrderOverdueDays,
+  getPauseReasonLabel,
+  compareOrdersByPriorityAndAge,
 } from '../types';
 import { getStockOrderFields } from '../utils/stockOrderFields';
 import { DateInput } from './DateInput';
@@ -67,6 +75,7 @@ interface TableViewProps {
   onDelete: (id: string) => void;
   onViewSummary: (order: ServiceOrder) => void;
   onConclude: (order: ServiceOrder) => void;
+  onReturnToTech?: (order: ServiceOrder) => void;
   onToggleConcludeManual?: (order: ServiceOrder) => void;
   onToggleMetalfrioFlag?: (order: ServiceOrder) => void;
   onToggleColdFlag?: (
@@ -96,8 +105,10 @@ interface TableViewProps {
   focusedRg?: string | null;
   stockMaintenanceEquipments?: StockMaintenanceEquipment[];
   onOpenOrCreateForStockEq?: (eq: StockMaintenanceEquipment) => void;
+  onOpenPartsTab?: () => void;
   canEdit?: boolean;
   canConclude?: boolean;
+  canReturnToTech?: boolean;
   canDelete?: boolean;
 }
 
@@ -207,6 +218,7 @@ export const TableView: React.FC<TableViewProps> = ({
   onDelete,
   onViewSummary,
   onConclude,
+  onReturnToTech,
   onToggleConcludeManual,
   onToggleMetalfrioFlag,
   onToggleColdFlag,
@@ -226,8 +238,10 @@ export const TableView: React.FC<TableViewProps> = ({
   focusedRg,
   stockMaintenanceEquipments = [],
   onOpenOrCreateForStockEq: _onOpenOrCreateForStockEq,
+  onOpenPartsTab,
   canEdit = true,
   canConclude = true,
+  canReturnToTech = false,
   canDelete = true,
 }) => {
   const [searchQuery, setSearchQuery] = useState(focusedRg || '');
@@ -282,9 +296,13 @@ export const TableView: React.FC<TableViewProps> = ({
     else setLocalOnlyWithoutOs(next);
   };
 
-  // Sorting
-  const [sortField, setSortField] = useState<keyof ServiceOrder>('dataAvaliacao');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
+  // Sorting — default open queue sorts by Priority + Overdue + Oldest first
+  const [sortField, setSortField] = useState<keyof ServiceOrder>(
+    tableMode === 'open' ? 'prioridade' : 'dataAvaliacao'
+  );
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(
+    tableMode === 'open' ? 'asc' : 'desc'
+  );
 
   // Pagination
   const [currentPage, setCurrentPage] = useState(1);
@@ -457,7 +475,7 @@ export const TableView: React.FC<TableViewProps> = ({
       pareceres: collect(config.pareceres, o => o.parecerTecnico),
       checklists: collect(config.statusChecklistList, o => o.statusChecklist),
       statusList: collect(config.statusList, o => o.statusOS),
-      situacoes: collect(config.situacoes, o => getOrderUnifiedStatus(o)),
+      situacoes: collect([...CANONICAL_OFICINA_SITUATIONS, ...config.situacoes], o => getOrderUnifiedStatus(o)),
       tecnicos: collect(config.technicians || DEFAULT_TECHNICIANS, o => o.tecnicoResponsavel || ''),
     };
   }, [activeOrders, config]);
@@ -623,7 +641,11 @@ export const TableView: React.FC<TableViewProps> = ({
 
   const sortedOrders = useMemo(() => {
     return [...filteredOrders].sort((a, b) => {
-      if (sortField === 'dataAvaliacao' || sortField === 'dataFinalizacao') {
+      if (sortField === 'prioridade') {
+        const cmp = compareOrdersByPriorityAndAge(a, b);
+        return sortDirection === 'asc' ? cmp : -cmp;
+      }
+      if (sortField === 'dataAvaliacao' || sortField === 'dataFinalizacao' || sortField === 'dataPrevista') {
         const da = parseBrDate(String(a[sortField] || ''));
         const db = parseBrDate(String(b[sortField] || ''));
         return sortDirection === 'asc' ? da - db : db - da;
@@ -705,7 +727,7 @@ export const TableView: React.FC<TableViewProps> = ({
       case 'statusOS':
         return config.statusList;
       case 'situacaoAtual':
-        return config.situacoes;
+        return Array.from(new Set([...CANONICAL_OFICINA_SITUATIONS, ...config.situacoes]));
       case 'marca':
         return config.marcas;
       case 'tecnicoResponsavel':
@@ -1481,7 +1503,7 @@ export const TableView: React.FC<TableViewProps> = ({
                 const ws = XLSX.utils.json_to_sheet(rows);
                 const wb = XLSX.utils.book_new();
                 XLSX.utils.book_append_sheet(wb, ws, 'Oficina_Abertas');
-                XLSX.writeFile(wb, `Oficina_Selecao_${new Date().toISOString().slice(0, 10)}.xlsx`);
+                XLSX.writeFile(wb, `Oficina_Selecao_${getTodayIsoSp()}.xlsx`);
               }}
               className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
               title="Baixar planilha Excel (.xlsx) apenas com os itens selecionados"
@@ -1543,11 +1565,16 @@ export const TableView: React.FC<TableViewProps> = ({
             const rgKey = (order.rg || '').trim().toUpperCase();
             const rgCount = rgKey ? rgCountsMap.get(rgKey) || 0 : 0;
 
+            const dueOverdueDays = getOrderOverdueDays(order);
+            const isOverdue = isOrderOverdueEffective(order, slaCrit);
+
             return (
               <div
                 key={order.id}
                 style={style.cardStyle}
-                className="rounded-2xl p-4 shadow-sm border space-y-3"
+                className={`rounded-2xl p-4 shadow-sm border space-y-3 ${
+                  dueOverdueDays > 0 ? 'ring-1 ring-rose-400' : ''
+                }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-start space-x-2.5">
@@ -1558,17 +1585,38 @@ export const TableView: React.FC<TableViewProps> = ({
                       className="mt-1 accent-amber-500 w-4 h-4"
                     />
                     <div>
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {order.prioridade && order.prioridade !== 'NORMAL' && (
+                          <span
+                            className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
+                              order.prioridade === 'URGENTE'
+                                ? 'bg-rose-600 text-white'
+                                : order.prioridade === 'ALTA'
+                                ? 'bg-amber-500 text-white'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {order.prioridade}
+                          </span>
+                        )}
                         <span className="text-xs font-bold px-2 py-0.5 rounded bg-sky-100 text-sky-800">
                           {order.cdd || '-'}
                         </span>
                         <span className="text-xs font-semibold text-slate-500">
                           {order.dataAvaliacao || '-'}
                         </span>
-                        {openDays !== null && (
+                        {dueOverdueDays > 0 ? (
+                          <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-rose-600 text-white">
+                            Atrasada {dueOverdueDays}d
+                          </span>
+                        ) : order.dataPrevista ? (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-300">
+                            Prev: {order.dataPrevista}
+                          </span>
+                        ) : openDays !== null ? (
                           <span
                             className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
-                              openDays >= slaCrit
+                              isOverdue
                                 ? 'bg-rose-600 text-white'
                                 : openDays >= slaWarn
                                 ? 'bg-amber-500 text-white'
@@ -1577,7 +1625,7 @@ export const TableView: React.FC<TableViewProps> = ({
                           >
                             {openDays}d
                           </span>
-                        )}
+                        ) : null}
                       </div>
                       <h4 className="font-bold text-slate-900 text-sm mt-1">
                         {order.marca || '-'}{' '}
@@ -1592,6 +1640,33 @@ export const TableView: React.FC<TableViewProps> = ({
                     {order.situacaoAtual || order.statusOS || '-'}
                   </span>
                 </div>
+
+                {(isOrderPaused(order) && order.motivoParada) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-orange-50 border border-orange-300 text-[11px] text-orange-900">
+                    <span>
+                      <strong>Parada:</strong> {getPauseReasonLabel(order.motivoParada)}
+                      {order.motivoParadaPecaNome ? ` · ${order.motivoParadaPecaNome}` : ''}
+                      {order.motivoParadaDetalhe ? ` (${order.motivoParadaDetalhe})` : ''}
+                    </span>
+                    {order.motivoParada === 'PECA' && onOpenPartsTab && (
+                      <button
+                        type="button"
+                        onClick={onOpenPartsTab}
+                        className="px-2 py-0.5 rounded bg-orange-600 text-white font-bold"
+                      >
+                        Ver Peças
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {isOrderAwaitingConference(order) && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-purple-100 border border-purple-300 text-[11px] text-purple-900 font-semibold">
+                    Aguardando conferência
+                    {order.aguardandoConferenciaPor ? ` · Técnico: ${order.aguardandoConferenciaPor}` : ''}
+                    {order.aguardandoConferenciaEm ? ` (${order.aguardandoConferenciaEm})` : ''}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2 text-xs bg-white/80 p-2.5 rounded-xl border border-slate-200/70">
                   <div>
@@ -1749,6 +1824,14 @@ export const TableView: React.FC<TableViewProps> = ({
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Concluir</span>
+                      </button>
+                    )}
+                    {canReturnToTech && onReturnToTech && isOrderAwaitingConference(order) && (
+                      <button
+                        onClick={() => onReturnToTech(order)}
+                        className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold"
+                      >
+                        Devolver ao técnico
                       </button>
                     )}
                     <button
@@ -1991,28 +2074,56 @@ export const TableView: React.FC<TableViewProps> = ({
           rgCount: number
         ) => {
           switch (col.key) {
-            case 'dataAvaliacao':
+            case 'dataAvaliacao': {
+              const dueOverdue = getOrderOverdueDays(order);
               return (
                 <td key={col.key} className="py-2 px-2 font-semibold text-slate-600 whitespace-nowrap">
-                  <div className="flex items-center space-x-1">
-                    {renderInlineInput(order, 'dataAvaliacao', <span>{order.dataAvaliacao || '-'}</span>, 'w-16')}
-                    {openDays !== null && (
+                  <div className="flex flex-col gap-0.5">
+                    <div className="flex items-center space-x-1">
+                      {order.prioridade && order.prioridade !== 'NORMAL' && (
+                        <span
+                          className={`text-[9px] font-black px-1 py-0.5 rounded ${
+                            order.prioridade === 'URGENTE'
+                              ? 'bg-rose-600 text-white'
+                              : order.prioridade === 'ALTA'
+                              ? 'bg-amber-500 text-white'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {order.prioridade === 'URGENTE' ? 'URG' : order.prioridade}
+                        </span>
+                      )}
+                      {renderInlineInput(order, 'dataAvaliacao', <span>{order.dataAvaliacao || '-'}</span>, 'w-16')}
+                      {openDays !== null && (
+                        <span
+                          title={`${openDays} dia(s) em aberto`}
+                          className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
+                            openDays >= slaCrit
+                              ? 'bg-rose-600 text-white'
+                              : openDays >= slaWarn
+                              ? 'bg-amber-500 text-white'
+                              : 'bg-slate-200/80 text-slate-700'
+                          }`}
+                        >
+                          {openDays}d
+                        </span>
+                      )}
+                    </div>
+                    {order.dataPrevista && (
                       <span
-                        title={`${openDays} dia(s) em aberto`}
-                        className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
-                          openDays >= slaCrit
-                            ? 'bg-rose-600 text-white'
-                            : openDays >= slaWarn
-                            ? 'bg-amber-500 text-white'
-                            : 'bg-slate-200/80 text-slate-700'
+                        className={`text-[10px] font-bold ${
+                          dueOverdue > 0
+                            ? 'text-rose-700 bg-rose-100 border border-rose-300 px-1.5 py-0.5 rounded w-fit'
+                            : 'text-slate-500'
                         }`}
                       >
-                        {openDays}d
+                        {dueOverdue > 0 ? `Atrasada ${dueOverdue}d (${order.dataPrevista})` : `Prev: ${order.dataPrevista}`}
                       </span>
                     )}
                   </div>
                 </td>
               );
+            }
             case 'cdd':
               return (
                 <td key={col.key} className="py-2 px-2 whitespace-nowrap">
@@ -2225,23 +2336,65 @@ export const TableView: React.FC<TableViewProps> = ({
             case 'situacaoAtual':
               return (
                 <td key={col.key} className="py-2 px-2 whitespace-nowrap">
-                  {order.id.startsWith('stock-virtual-') ? (
-                    <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700">
-                      Estoque s/ OS
-                    </span>
-                  ) : (
-                    renderInlineSelect(
-                      order,
-                      'situacaoAtual',
-                      config.situacoes,
-                      <span
-                        style={rowStyle.badgeStyle}
-                        className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold"
-                      >
-                        {getOrderUnifiedStatus(order)}
+                  <div className="flex flex-col gap-1">
+                    {order.id.startsWith('stock-virtual-') ? (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/60 dark:text-amber-200 dark:border-amber-700">
+                        Estoque s/ OS
                       </span>
-                    )
-                  )}
+                    ) : (
+                      renderInlineSelect(
+                        order,
+                        'situacaoAtual',
+                        Array.from(new Set([...CANONICAL_OFICINA_SITUATIONS, ...config.situacoes])),
+                        <span
+                          style={rowStyle.badgeStyle}
+                          className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold"
+                        >
+                          {getOrderUnifiedStatus(order)}
+                        </span>
+                      )
+                    )}
+                    {isOrderAwaitingConference(order) && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        {order.aguardandoConferenciaPor && (
+                          <span className="text-[10px] font-semibold text-purple-800">
+                            Por {order.aguardandoConferenciaPor}
+                          </span>
+                        )}
+                        {canConclude && (
+                          <button
+                            type="button"
+                            onClick={() => onConclude(order)}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                          >
+                            Concluir OS
+                          </button>
+                        )}
+                        {canReturnToTech && onReturnToTech && (
+                          <button
+                            type="button"
+                            onClick={() => onReturnToTech(order)}
+                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                          >
+                            Devolver
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {isOrderPaused(order) && order.motivoParada && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (order.motivoParada === 'PECA' && onOpenPartsTab) onOpenPartsTab();
+                          else onEdit(order);
+                        }}
+                        title="Clique para ver Peças ou editar motivo de parada"
+                        className="text-left text-[10px] font-bold text-orange-800 bg-orange-100 border border-orange-300 px-1.5 py-0.5 rounded w-fit hover:bg-orange-200"
+                      >
+                        Parada: {order.motivoParada === 'PECA' && order.motivoParadaPecaNome ? order.motivoParadaPecaNome : order.motivoParada}
+                      </button>
+                    )}
+                  </div>
                 </td>
               );
             case 'tecnicoResponsavel':
@@ -2334,10 +2487,23 @@ export const TableView: React.FC<TableViewProps> = ({
                 />
               </td>
 
-              {/* 2. CDD / Data */}
+              {/* 2. CDD / Data / Prazo */}
               <td className="py-2 px-1.5 align-top">
                 <div className="flex flex-col gap-1">
                   <div className="flex flex-wrap items-center gap-1">
+                    {order.prioridade && order.prioridade !== 'NORMAL' && (
+                      <span
+                        className={`text-[9px] font-black px-1 py-0.5 rounded leading-none ${
+                          order.prioridade === 'URGENTE'
+                            ? 'bg-rose-600 text-white'
+                            : order.prioridade === 'ALTA'
+                            ? 'bg-amber-500 text-white'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {order.prioridade === 'URGENTE' ? 'URG' : order.prioridade}
+                      </span>
+                    )}
                     {renderInlineSelect(
                       order,
                       'cdd',
@@ -2364,6 +2530,20 @@ export const TableView: React.FC<TableViewProps> = ({
                   <div className="text-[11px] font-semibold text-slate-600">
                     {renderInlineInput(order, 'dataAvaliacao', <span>{order.dataAvaliacao || '-'}</span>, 'w-20')}
                   </div>
+                  {order.dataPrevista && (() => {
+                    const dueOverdue = getOrderOverdueDays(order);
+                    return (
+                      <span
+                        className={`text-[10px] font-bold leading-tight ${
+                          dueOverdue > 0
+                            ? 'text-rose-700 bg-rose-100 border border-rose-300 px-1 py-0.5 rounded w-fit'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {dueOverdue > 0 ? `Atrasada ${dueOverdue}d` : `Prev: ${order.dataPrevista}`}
+                      </span>
+                    );
+                  })()}
                 </div>
               </td>
 
@@ -2541,23 +2721,59 @@ export const TableView: React.FC<TableViewProps> = ({
 
               {/* 6. Situação */}
               <td className="py-2 px-1.5 align-top">
-                {isVirtual ? (
-                  <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 whitespace-normal leading-tight">
-                    Estoque s/ OS
-                  </span>
-                ) : (
-                  renderInlineSelect(
-                    order,
-                    'situacaoAtual',
-                    config.situacoes,
-                    <span
-                      style={rowStyle.badgeStyle}
-                      className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold whitespace-normal leading-tight text-left"
-                    >
-                      {getOrderUnifiedStatus(order)}
+                <div className="flex flex-col gap-1">
+                  {isVirtual ? (
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 whitespace-normal leading-tight">
+                      Estoque s/ OS
                     </span>
-                  )
-                )}
+                  ) : (
+                    renderInlineSelect(
+                      order,
+                      'situacaoAtual',
+                      Array.from(new Set([...CANONICAL_OFICINA_SITUATIONS, ...config.situacoes])),
+                      <span
+                        style={rowStyle.badgeStyle}
+                        className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold whitespace-normal leading-tight text-left"
+                      >
+                        {getOrderUnifiedStatus(order)}
+                      </span>
+                    )
+                  )}
+                  {isOrderAwaitingConference(order) && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      {canConclude && (
+                        <button
+                          type="button"
+                          onClick={() => onConclude(order)}
+                          className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                        >
+                          Concluir OS
+                        </button>
+                      )}
+                      {canReturnToTech && onReturnToTech && (
+                        <button
+                          type="button"
+                          onClick={() => onReturnToTech(order)}
+                          className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                        >
+                          Devolver
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {isOrderPaused(order) && order.motivoParada && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (order.motivoParada === 'PECA' && onOpenPartsTab) onOpenPartsTab();
+                        else onEdit(order);
+                      }}
+                      className="text-left text-[10px] font-bold text-orange-800 bg-orange-100 border border-orange-300 px-1.5 py-0.5 rounded w-fit hover:bg-orange-200"
+                    >
+                      Parada: {order.motivoParada === 'PECA' && order.motivoParadaPecaNome ? order.motivoParadaPecaNome : order.motivoParada}
+                    </button>
+                  )}
+                </div>
               </td>
 
               {/* 7. MTF / Concluir */}

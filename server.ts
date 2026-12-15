@@ -20,6 +20,7 @@ import {
   generateSessionToken,
   hashPassword,
   mayJoinSync,
+  parseCookieValue,
   requireAdmin,
   requireAnyPermission,
   requirePermission,
@@ -29,6 +30,7 @@ import {
   type PermissionKey,
   verifyPassword,
 } from './server/auth.ts';
+import { getNowBrSp, getTodayBrSp, getTodayIsoSp } from './server/brTime.ts';
 import { getWorkshopOrderRgs, normalizeOrderRgForLookup } from './src/oficina/utils/orderIntegration.ts';
 import type { ServiceOrder } from './src/oficina/types.ts';
 import {
@@ -155,6 +157,8 @@ const wss = new WebSocketServer({ server, path: '/ws' });
 let httpsServer: https.Server | null = null;
 let wssHttps: WebSocketServer | null = null;
 
+const authenticatedSyncSockets = new Set<WebSocket>();
+
 function broadcastSync(
   domain: string,
   action: string,
@@ -172,30 +176,67 @@ function broadcastSync(
     details: extra?.details,
     timestamp: new Date().toISOString(),
   });
-  for (const client of wss.clients) {
+  for (const client of authenticatedSyncSockets) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(payload);
-    }
-  }
-  if (wssHttps) {
-    for (const client of wssHttps.clients) {
-      if (client.readyState === WebSocket.OPEN) {
-        client.send(payload);
-      }
+    } else if (client.readyState === WebSocket.CLOSED || client.readyState === WebSocket.CLOSING) {
+      authenticatedSyncSockets.delete(client);
     }
   }
 }
 
+function validateSyncToken(token: string | null): boolean {
+  if (!token) return false;
+  const row = getDb()
+    .prepare(`
+      SELECT u.role, u.is_active, s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?
+    `)
+    .get(token) as { role: UserRole; is_active: number; expires_at: string } | undefined;
+  return Boolean(
+    row && row.is_active && new Date(row.expires_at).getTime() >= Date.now() && mayJoinSync(row.role)
+  );
+}
+
 function authorizeSyncSocket(socket: WebSocket, request: http.IncomingMessage) {
-  const token = new URL(request.url || '/', 'http://localhost').searchParams.get('token') || '';
-  const row = getDb().prepare(`
-    SELECT u.role, u.is_active, s.expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?
-  `).get(token) as { role: UserRole; is_active: number; expires_at: string } | undefined;
-  if (!row || !row.is_active || new Date(row.expires_at).getTime() < Date.now() || !mayJoinSync(row.role)) {
-    socket.close(1008, 'Acesso WebSocket não autorizado.');
+  const cookieToken = parseCookieValue(request.headers.cookie, 'tec_session');
+
+  const markAuthorized = () => {
+    if (authenticatedSyncSockets.has(socket)) return;
+    authenticatedSyncSockets.add(socket);
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() }));
+    }
+  };
+
+  socket.on('close', () => {
+    authenticatedSyncSockets.delete(socket);
+  });
+
+  if (validateSyncToken(cookieToken)) {
+    markAuthorized();
     return;
   }
-  socket.send(JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() }));
+
+  // Fallback for non-cookie clients: require first message { type: 'auth', token } within 5s (never accept ?token= in URL)
+  const authTimeout = setTimeout(() => {
+    if (!authenticatedSyncSockets.has(socket)) {
+      socket.close(1008, 'Acesso WebSocket não autorizado.');
+    }
+  }, 5000);
+
+  socket.once('message', (raw) => {
+    clearTimeout(authTimeout);
+    try {
+      const msg = JSON.parse(String(raw || '{}')) as { type?: string; token?: string };
+      if (msg.type === 'auth' && typeof msg.token === 'string' && validateSyncToken(msg.token.trim())) {
+        markAuthorized();
+        return;
+      }
+    } catch {
+      // invalid auth payload
+    }
+    socket.close(1008, 'Acesso WebSocket não autorizado.');
+  });
 }
 
 wss.on('connection', authorizeSyncSocket);
@@ -267,11 +308,18 @@ app.use('/api', (req, res, next) => {
   if (apiPath === '/auth/login' || apiPath === '/settings/bootstrap') return next();
   const token = extractTokenFromRequest(req);
   if (!token) return next();
-  const row = getDb().prepare(`SELECT u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?`).get(token) as
-    | { role: UserRole } | undefined;
+  const row = getDb()
+    .prepare(`SELECT u.role, u.permissions_json FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?`)
+    .get(token) as { role: UserRole; permissions_json: string | null } | undefined;
   if (row?.role === 'AUDITOR' && !auditorMayAccessPath(apiPath)) {
-    res.status(403).json({ error: 'O perfil Auditor possui acesso exclusivo ao módulo Auditoria Campo.' });
-    return;
+    const perms = resolveEffectivePermissions(row.role, row.permissions_json);
+    const hasNonAuditPerm = perms.some(
+      (p) => !['view_audit', 'create_audit', 'edit_audit', 'delete_audit', 'report_audit'].includes(p)
+    );
+    if (!hasNonAuditPerm) {
+      res.status(403).json({ error: 'O perfil Auditor possui acesso exclusivo ao módulo Auditoria Campo.' });
+      return;
+    }
   }
   next();
 });
@@ -279,8 +327,10 @@ app.use('/api', (req, res, next) => {
 function requireAuditAccess(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
   if (
     !req.user ||
-    (!['ADMINISTRADOR', 'SUPERVISOR', 'AUDITOR'].includes(req.user.role) &&
-      !req.user.permissions.includes('view_audit'))
+    (req.user.role !== 'ADMINISTRADOR' &&
+      !req.user.permissions.includes('view_audit') &&
+      !req.user.permissions.includes('create_audit') &&
+      !req.user.permissions.includes('edit_audit'))
   ) {
     res.status(403).json({ error: 'Permissão insuficiente para acessar Auditoria Campo.' });
     return;
@@ -411,6 +461,16 @@ app.post('/api/auth/login', (req, res) => {
 
   writeSystemLog('INFO', `Login realizado: ${user.username}`);
 
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const cookieAttrs = [
+    `tec_session=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=86400',
+    isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax',
+  ].join('; ');
+  res.setHeader('Set-Cookie', cookieAttrs);
+
   res.json({
     token,
     user: {
@@ -428,6 +488,11 @@ app.post('/api/auth/logout', authenticateMiddleware, (req: AuthenticatedRequest,
   if (req.authToken) {
     getDb().prepare('DELETE FROM sessions WHERE token = ?').run(req.authToken);
   }
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  res.setHeader(
+    'Set-Cookie',
+    `tec_session=; Path=/; HttpOnly; Max-Age=0; ${isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax'}`
+  );
   res.json({ ok: true });
 });
 
@@ -513,6 +578,44 @@ app.put('/api/preferences/theme', authenticateMiddleware, (req: AuthenticatedReq
     `)
     .run(req.user!.id, JSON.stringify(payload), now);
   res.json({ ok: true, theme: payload });
+});
+
+app.get('/api/preferences/home-layout', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const row = getDb()
+    .prepare("SELECT value_json FROM user_preferences WHERE user_id = ? AND pref_key = 'home_layout'")
+    .get(req.user!.id) as { value_json: string } | undefined;
+  if (!row) {
+    res.json({ order: null });
+    return;
+  }
+  try {
+    const parsed = JSON.parse(row.value_json);
+    res.json({ order: Array.isArray(parsed?.order) ? parsed.order : Array.isArray(parsed) ? parsed : null });
+  } catch {
+    res.json({ order: null });
+  }
+});
+
+app.put('/api/preferences/home-layout', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const rawOrder = Array.isArray(req.body?.order) ? req.body.order : null;
+  const cleanOrder = rawOrder
+    ? Array.from(
+        new Set(
+          rawOrder
+            .map((v: unknown) => String(v ?? '').trim().slice(0, 60))
+            .filter(Boolean)
+        )
+      ).slice(0, 50)
+    : [];
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(`
+      INSERT INTO user_preferences (user_id, pref_key, value_json, updated_at)
+      VALUES (?, 'home_layout', ?, ?)
+      ON CONFLICT(user_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+    `)
+    .run(req.user!.id, JSON.stringify({ order: cleanOrder }), now);
+  res.json({ ok: true, order: cleanOrder });
 });
 
 // Equipments listing, KPIs & search
@@ -1505,7 +1608,7 @@ app.post(
   }
 );
 
-app.get('/api/attachments/:id/file', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+app.get('/api/attachments/:id/file', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina', 'manage_attachments']), (req: AuthenticatedRequest, res) => {
   const db = getDb();
   const row = db.prepare('SELECT * FROM attachments WHERE id = ?').get(Number(req.params.id)) as
     | {
@@ -2163,7 +2266,7 @@ app.post(
   }
 );
 
-app.get('/api/segregated/attachments/:attId/file', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+app.get('/api/segregated/attachments/:attId/file', authenticateMiddleware, requireAnyPermission(['view_stock', 'manage_attachments']), (req: AuthenticatedRequest, res) => {
   const attId = Number(req.params.attId);
   if (!Number.isInteger(attId) || attId <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -3440,7 +3543,7 @@ app.post(
     });
 
     const zipBuffer = zip.toBuffer();
-    const dateStamp = new Date().toISOString().slice(0, 10);
+    const dateStamp = getTodayIsoSp();
     const suffixLabel = fileTypes === 'XML' ? 'XMLs' : fileTypes === 'PDF' ? 'PDFs' : 'XML_PDF';
     const downloadName = `NF_Retorno_MTF_${suffixLabel}_${dateStamp}.zip`;
 
@@ -4269,7 +4372,7 @@ function hydrateReturnCollections(
 app.get(
   '/api/fiscal/return-collections',
   authenticateMiddleware,
-  requireAnyPermission(['view_stock', 'manage_fiscal', 'manage_scrap', 'export_reports']),
+  requireAnyPermission(['view_nf_retorno', 'manage_fiscal', 'manage_scrap', 'report_nf_retorno']),
   (req: AuthenticatedRequest, res) => {
     const db = getDb();
     const dateExact = String(req.query.date || '').trim();
@@ -4357,7 +4460,7 @@ app.get(
 app.post(
   '/api/fiscal/return-collections',
   authenticateMiddleware,
-  requireAnyPermission(['manage_fiscal', 'manage_scrap']),
+  requireAnyPermission(['create_nf_retorno', 'manage_fiscal']),
   (req: AuthenticatedRequest, res) => {
     const body = (req.body || {}) as {
       collection_date?: string;
@@ -4384,7 +4487,7 @@ app.post(
       }>;
     };
 
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIso = getTodayIsoSp();
     const collectionDate = String(body.collection_date || todayIso).trim().slice(0, 10);
     if (!ISO_DATE_RE.test(collectionDate)) {
       res.status(400).json({ error: 'Data de recolhimento inválida (use AAAA-MM-DD).' });
@@ -4907,7 +5010,7 @@ app.put(
 app.delete(
   '/api/fiscal/return-collections/:id',
   authenticateMiddleware,
-  requireAnyPermission(['manage_fiscal', 'manage_scrap']),
+  requirePermission('delete_nf_retorno'),
   (req: AuthenticatedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -6032,15 +6135,16 @@ app.post('/api/users', authenticateMiddleware, requirePermission('manage_users')
   }
 
   const now = new Date().toISOString();
-  const safePermissions: PermissionKey[] | null =
-    requestedRole === 'AUDITOR'
-      ? []
-      : Array.isArray(permissions)
-        ? permissions.filter(
+  const safePermissions: PermissionKey[] | null = Array.isArray(permissions)
+    ? Array.from(
+        new Set(
+          permissions.filter(
             (permission): permission is PermissionKey =>
               ALL_PERMISSIONS.includes(permission as PermissionKey)
           )
-        : null;
+        )
+      )
+    : null;
   const info = db
     .prepare(`
       INSERT INTO users (username, full_name, password_hash, role, permissions_json, is_active, created_at, updated_at)
@@ -6055,6 +6159,18 @@ app.post('/api/users', authenticateMiddleware, requirePermission('manage_users')
       now,
       now
     );
+
+  recordAuditLog(db, {
+    module: 'USUARIOS',
+    action: 'USUARIO_CRIADO',
+    entityId: String(info.lastInsertRowid),
+    summary: `Usuário ${username.trim()} (${requestedRole}) criado com ${
+      (safePermissions ?? ROLE_DEFAULT_PERMISSIONS[requestedRole as UserRole]).length
+    } autorizações`,
+    details: { role: requestedRole, permissions: safePermissions ?? ROLE_DEFAULT_PERMISSIONS[requestedRole as UserRole] },
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
 
   broadcastSync('users', 'create', Number(info.lastInsertRowid), req.user!.full_name);
   res.status(201).json({ id: Number(info.lastInsertRowid) });
@@ -6090,6 +6206,15 @@ app.put('/api/users/:id/password', authenticateMiddleware, requireAnyPermission(
   db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(hashPassword(password), now, id);
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(id, req.authToken || '');
 
+  recordAuditLog(db, {
+    module: 'USUARIOS',
+    action: 'SENHA_ALTERADA',
+    entityId: String(id),
+    summary: `Senha redefinida para o usuário ${target.username}`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+
   broadcastSync('users', 'update', id, req.user!.full_name);
   res.json({ ok: true });
 });
@@ -6108,8 +6233,10 @@ app.put('/api/users/:id', authenticateMiddleware, requirePermission('manage_user
     is_active?: boolean;
   };
   const db = getDb();
-  const target = db.prepare('SELECT id, role FROM users WHERE id = ?').get(id) as
-    | { id: number; role: UserRole }
+  const target = db
+    .prepare('SELECT id, username, full_name, role, permissions_json, is_active FROM users WHERE id = ?')
+    .get(id) as
+    | { id: number; username: string; full_name: string; role: UserRole; permissions_json: string | null; is_active: number }
     | undefined;
   if (!target) {
     res.status(404).json({ error: 'Usuário não encontrado.' });
@@ -6128,12 +6255,29 @@ app.put('/api/users/:id', authenticateMiddleware, requirePermission('manage_user
     return;
   }
 
-  const now = new Date().toISOString();
+  const nextRole = role || target.role;
+  const nextActive = is_active !== undefined ? Boolean(is_active) : Boolean(target.is_active);
 
-  if (id === req.user!.id && is_active === false) {
+  if (id === req.user!.id && !nextActive) {
     res.status(400).json({ error: 'Você não pode bloquear o próprio usuário logado.' });
     return;
   }
+
+  // Always guarantee at least 1 active ADMINISTRADOR exists
+  if (target.role === 'ADMINISTRADOR' && (nextRole !== 'ADMINISTRADOR' || !nextActive)) {
+    const otherAdmins = (
+      db
+        .prepare("SELECT COUNT(*) as c FROM users WHERE role = 'ADMINISTRADOR' AND is_active = 1 AND id != ?")
+        .get(id) as { c: number }
+    ).c;
+    if (otherAdmins < 1) {
+      res.status(400).json({ error: 'Sempre deve existir pelo menos um Administrador ativo no sistema.' });
+      return;
+    }
+  }
+
+  const prevEffective = resolveEffectivePermissions(target.role, target.permissions_json);
+  const now = new Date().toISOString();
 
   const sets: string[] = ['updated_at = ?'];
   const params: unknown[] = [now];
@@ -6145,21 +6289,22 @@ app.put('/api/users/:id', authenticateMiddleware, requirePermission('manage_user
     sets.push('role = ?');
     params.push(role);
   }
-  if (role === 'AUDITOR') {
-    sets.push('permissions_json = ?');
-    params.push(JSON.stringify([]));
-  } else if (permissions !== undefined) {
-    sets.push('permissions_json = ?');
-    params.push(
-      Array.isArray(permissions)
-        ? JSON.stringify(
-            permissions.filter(
-              (permission): permission is PermissionKey =>
-                ALL_PERMISSIONS.includes(permission as PermissionKey)
+  let nextPermissionsJson: string | null | undefined = undefined;
+  if (permissions !== undefined) {
+    nextPermissionsJson = Array.isArray(permissions)
+      ? JSON.stringify(
+          Array.from(
+            new Set(
+              permissions.filter(
+                (permission): permission is PermissionKey =>
+                  ALL_PERMISSIONS.includes(permission as PermissionKey)
+              )
             )
           )
-        : null
-    );
+        )
+      : null;
+    sets.push('permissions_json = ?');
+    params.push(nextPermissionsJson);
   }
   if (is_active !== undefined) {
     sets.push('is_active = ?');
@@ -6177,8 +6322,49 @@ app.put('/api/users/:id', authenticateMiddleware, requirePermission('manage_user
 
   db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params);
 
-  broadcastSync('users', 'update', id, req.user!.full_name);
-  res.json({ ok: true });
+  // If user was deactivated, revoke active sessions immediately
+  if (!nextActive) {
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+  }
+
+  const nextEffective = resolveEffectivePermissions(
+    nextRole,
+    nextPermissionsJson !== undefined ? nextPermissionsJson : target.permissions_json
+  );
+  const added = nextEffective.filter((p) => !prevEffective.includes(p));
+  const removed = prevEffective.filter((p) => !nextEffective.includes(p));
+
+  const changes: string[] = [];
+  if (nextRole !== target.role) changes.push(`perfil ${target.role} → ${nextRole}`);
+  if (nextActive !== Boolean(target.is_active)) changes.push(nextActive ? 'usuário ativado' : 'usuário bloqueado');
+  if (added.length > 0) changes.push(`+${added.length} autorização(ões)`);
+  if (removed.length > 0) changes.push(`-${removed.length} autorização(ões)`);
+
+  recordAuditLog(db, {
+    module: 'USUARIOS',
+    action: 'PERMISSOES_ALTERADAS',
+    entityId: String(id),
+    summary: `Autorizações de ${target.full_name} (@${target.username}) atualizadas por ${req.user!.full_name}${
+      changes.length ? ` (${changes.join(', ')})` : ''
+    }`,
+    details: {
+      targetUserId: id,
+      targetUsername: target.username,
+      previousRole: target.role,
+      nextRole,
+      added,
+      removed,
+      isActive: nextActive,
+    },
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+
+  broadcastSync('users', 'permissions_updated', id, req.user!.full_name, {
+    summary: `Permissões atualizadas para ${target.full_name}`,
+    details: { targetUserId: id },
+  });
+  res.json({ ok: true, permissions: nextEffective });
 });
 
 function getHttpsConfig(): { enabled: boolean; port: number } {
@@ -6265,8 +6451,8 @@ app.get('/api/system/network-info', authenticateMiddleware, async (req: Authenti
   });
 });
 
-// Public read-only endpoint so mobile devices on LAN HTTP can detect active HTTPS / Cloudflare Tunnel for 1-tap live camera
-app.get('/api/system/camera-access-info', async (_req, res) => {
+// Authenticated endpoint so mobile devices on LAN HTTP can detect active HTTPS / Cloudflare Tunnel for 1-tap live camera
+app.get('/api/system/camera-access-info', authenticateMiddleware, async (_req, res) => {
   const httpsCfg = getHttpsConfig();
   let tunnelUrl: string | null = null;
   try {
@@ -6288,7 +6474,7 @@ app.get('/api/system/camera-access-info', async (_req, res) => {
   });
 });
 
-app.get('/api/system/certificate', (_req, res) => {
+app.get('/api/system/certificate', authenticateMiddleware, (_req, res) => {
   const status = ensureLocalHttpsCertificate(false);
   if (!fs.existsSync(status.certPath)) {
     res.status(404).json({ error: 'Certificado HTTPS local ainda não foi gerado.' });
@@ -6962,7 +7148,7 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
   }
 
   const nowMs = Date.now();
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIsoSp();
 
   // 1. Overdue OS in Oficina
   const overdueOs: Array<{ id: string; osOrcamento: string; rg: string; marca: string; modelo: string; situacao: string; reason: string }> = [];
@@ -7026,6 +7212,26 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
       // ignore
     }
   }
+  try {
+    const wpLowRows = db
+      .prepare(
+        `SELECT name, code, quantity, min_stock, address_code FROM workshop_parts
+         WHERE to_identify = 0 AND quantity <= min_stock
+         ORDER BY quantity ASC, name ASC LIMIT 50`
+      )
+      .all() as Array<{ name: string; code: string; quantity: number; min_stock: number; address_code: string }>;
+    for (const wp of wpLowRows) {
+      const label = wp.code ? `${wp.name} (${wp.code})` : wp.name;
+      const loc = wp.address_code ? ` · ${wp.address_code}` : '';
+      lowParts.push({
+        name: label,
+        quantity: wp.quantity,
+        reason: `Saldo ${wp.quantity} (mín. ${wp.min_stock})${loc}`,
+      });
+    }
+  } catch {
+    // ignore
+  }
 
   // 2. Equipments in Maintenance > X days
   const maintRows = db
@@ -7076,9 +7282,46 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
     unreadTechnicianCount = 0;
   }
 
+  const awaitingConferenceOrders: Array<{
+    id: string;
+    osOrcamento: string;
+    rg: string;
+    marca: string;
+    modelo: string;
+    finishedBy: string;
+    finishedAt: string;
+    obs: string;
+  }> = [];
+  try {
+    const state = getOficinaStateRows(db);
+    for (const rawOrd of state.orders) {
+      const o = rawOrd as Record<string, unknown>;
+      if (o.concluidoManual) continue;
+      const sit = String(o.situacaoAtual || o.statusOS || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+      if (sit.includes('CONFERENCIA')) {
+        awaitingConferenceOrders.push({
+          id: String(o.id || ''),
+          osOrcamento: String(o.osOrcamento || ''),
+          rg: String(o.rg || ''),
+          marca: String(o.marca || ''),
+          modelo: String(o.modelo || ''),
+          finishedBy: String(o.aguardandoConferenciaPor || o.tecnicoResponsavel || ''),
+          finishedAt: String(o.aguardandoConferenciaEm || ''),
+          obs: String(o.aguardandoConferenciaObs || ''),
+        });
+      }
+    }
+  } catch {
+    // ignore
+  }
+
   res.json({
     config: { maintenanceAlertDays, lowPartThreshold },
     overdueOs,
+    awaitingConferenceOrders,
     lowParts,
     prolongedMaintenance,
     pendingReviewScans,
@@ -7087,6 +7330,7 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
     unreadTechnicianCount,
     totalAlerts:
       overdueOs.length +
+      awaitingConferenceOrders.length +
       lowParts.length +
       prolongedMaintenance.length +
       (pendingReviewScans > 0 ? 1 : 0) +
@@ -7189,7 +7433,7 @@ app.get('/api/global-search', authenticateMiddleware, requireAnyPermission(['vie
 });
 
 // Backup & Restore routes
-app.get('/api/backups', authenticateMiddleware, requirePermission('view_stock'), (_req, res) => {
+app.get('/api/backups', authenticateMiddleware, requirePermission('manage_backups'), (_req, res) => {
   const rows = getDb()
     .prepare('SELECT id, filename, size_bytes, backup_type, created_by, created_at, notes FROM backup_history ORDER BY created_at DESC')
     .all();
@@ -7350,8 +7594,1289 @@ function getOficinaStateRows(db: ReturnType<typeof getDb>) {
     }
   }
 
+  // Prefer normalized per-OS table `workshop_orders` when populated
+  const orderRows = db
+    .prepare('SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders ORDER BY rowid DESC')
+    .all() as Array<{ id: string; version: number; data_json: string; updated_by: string; updated_at: string }>;
+
+  if (orderRows.length > 0) {
+    const parsedFromTable: unknown[] = [];
+    for (const r of orderRows) {
+      try {
+        const obj = JSON.parse(r.data_json) as Record<string, unknown>;
+        parsedFromTable.push({
+          ...obj,
+          id: r.id,
+          version: Number(r.version || 1),
+        });
+      } catch {
+        // skip corrupted row
+      }
+    }
+    orders = parsedFromTable;
+    initialized = true;
+  }
+
   return { initialized, updatedAt, orders, parts, config };
 }
+
+function syncWorkshopOrdersMirror(db: ReturnType<typeof getDb>): { orders: Array<Record<string, unknown>>; updatedAt: number } {
+  const rows = db
+    .prepare('SELECT id, version, data_json FROM workshop_orders ORDER BY rowid DESC')
+    .all() as Array<{ id: string; version: number; data_json: string }>;
+  const orders: Array<Record<string, unknown>> = [];
+  for (const r of rows) {
+    try {
+      const obj = JSON.parse(r.data_json) as Record<string, unknown>;
+      orders.push({ ...obj, id: r.id, version: Number(r.version || 1) });
+    } catch {
+      // ignore
+    }
+  }
+  const now = new Date().toISOString();
+  const nextUpdatedAt = Date.now();
+  const upsert = db.prepare(`
+    INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+  `);
+  upsert.run('initialized', JSON.stringify(true), now);
+  upsert.run('updatedAt', JSON.stringify(nextUpdatedAt), now);
+  upsert.run('orders', JSON.stringify(orders), now);
+  return { orders, updatedAt: nextUpdatedAt };
+}
+
+app.get('/api/oficina/orders', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock']), (_req, res) => {
+  const db = getDb();
+  const state = getOficinaStateRows(db);
+  res.json({ orders: state.orders, updatedAt: state.updatedAt });
+});
+
+app.post(
+  '/api/oficina/orders',
+  authenticateMiddleware,
+  requireAnyPermission(['create_os', 'edit_os']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as { order?: Record<string, unknown> } & Record<string, unknown>;
+    const rawOrder = (body.order && typeof body.order === 'object' ? body.order : body) as Record<string, unknown>;
+    const oid = String(rawOrder.id || `os-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`).trim();
+    if (!oid) {
+      res.status(400).json({ error: 'ID da OS inválido.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?').get(oid) as
+      | { id: string; version: number; data_json: string; updated_by: string; updated_at: string }
+      | undefined;
+    if (existing) {
+      res.status(409).json({
+        error: 'Já existe uma OS cadastrada com este identificador.',
+        code: 'VERSION_CONFLICT',
+        serverVersion: existing.version,
+        serverOrder: { ...JSON.parse(existing.data_json), id: existing.id, version: existing.version },
+        updatedBy: existing.updated_by,
+        updatedAt: existing.updated_at,
+      });
+      return;
+    }
+    const now = new Date().toISOString();
+    const savedOrder: Record<string, unknown> = { ...rawOrder, id: oid, version: 1 };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+        VALUES (?, 1, ?, ?, ?)
+      `).run(oid, JSON.stringify(savedOrder), req.user!.full_name, now);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      const rg = String(savedOrder.rg || '').trim();
+      const osLabel = String(savedOrder.osOrcamento || oid);
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_CRIADA',
+        entityRg: rg,
+        entityId: oid,
+        summary: `OS ${osLabel} criada na Oficina${rg ? ` (RG ${rg})` : ''}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'create_order', oid, req.user!.full_name);
+    res.status(201).json({ ok: true, order: savedOrder, version: 1, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.put(
+  '/api/oficina/orders/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'create_os', 'conclude_os', 'reopen_os']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    if (!oid) {
+      res.status(400).json({ error: 'ID da OS obrigatório.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      order?: Record<string, unknown>;
+      expectedVersion?: number;
+      forceOverwrite?: boolean;
+    };
+    const incomingOrder = (body.order && typeof body.order === 'object' ? body.order : body) as Record<string, unknown>;
+    const expectedVersion =
+      typeof body.expectedVersion === 'number'
+        ? body.expectedVersion
+        : typeof incomingOrder.version === 'number'
+          ? incomingOrder.version
+          : undefined;
+    const forceOverwrite = Boolean(body.forceOverwrite);
+
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?')
+      .get(oid) as
+      | { id: string; version: number; data_json: string; updated_by: string; updated_at: string }
+      | undefined;
+
+    if (
+      existing &&
+      expectedVersion !== undefined &&
+      Number(existing.version) !== Number(expectedVersion) &&
+      !forceOverwrite
+    ) {
+      let serverOrder: Record<string, unknown> = { id: existing.id, version: existing.version };
+      try {
+        serverOrder = { ...JSON.parse(existing.data_json), id: existing.id, version: existing.version };
+      } catch {
+        // fallback
+      }
+      res.status(409).json({
+        error: `Esta OS foi alterada por ${existing.updated_by || 'outro usuário'} enquanto você editava. Nada do que você digitou foi perdido.`,
+        code: 'VERSION_CONFLICT',
+        serverVersion: Number(existing.version),
+        serverOrder,
+        updatedBy: existing.updated_by,
+        updatedAt: existing.updated_at,
+      });
+      return;
+    }
+
+    const prevParsed = existing ? (() => { try { return JSON.parse(existing.data_json) as Record<string, unknown>; } catch { return {}; } })() : {};
+    const canConcludeNow = req.user!.role === 'ADMINISTRADOR' || req.user!.permissions.includes('conclude_os');
+    if (Boolean(incomingOrder.concluidoManual) && !Boolean(prevParsed.concluidoManual) && !canConcludeNow) {
+      res.status(403).json({ error: 'Você não possui autorização para concluir OS. Use o botão "Terminei" para enviar para conferência.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const nextVersion = existing ? Number(existing.version) + 1 : 1;
+    const savedOrder: Record<string, unknown> = { ...incomingOrder, id: oid, version: nextVersion };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          version = excluded.version,
+          data_json = excluded.data_json,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+      `).run(oid, nextVersion, JSON.stringify(savedOrder), req.user!.full_name, now);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      const rg = String(savedOrder.rg || '').trim();
+      const osLabel = String(savedOrder.osOrcamento || oid);
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: existing ? 'OS_EDITADA' : 'OS_CRIADA',
+        entityRg: rg,
+        entityId: oid,
+        summary: `OS ${osLabel} ${existing ? `atualizada (v${nextVersion})` : 'criada'}${rg ? ` (RG ${rg})` : ''}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'update_order', oid, req.user!.full_name);
+    res.json({ ok: true, order: savedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.delete(
+  '/api/oficina/orders/:id',
+  authenticateMiddleware,
+  requirePermission('delete_os'),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    if (!oid) {
+      res.status(400).json({ error: 'ID da OS obrigatório.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT id, data_json FROM workshop_orders WHERE id = ?').get(oid) as
+      | { id: string; data_json: string }
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    let prevObj: Record<string, unknown> = {};
+    try {
+      prevObj = JSON.parse(existing.data_json) as Record<string, unknown>;
+    } catch {
+      // ignore
+    }
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare('DELETE FROM workshop_orders WHERE id = ?').run(oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_EXCLUIDA',
+        entityRg: String(prevObj.rg || ''),
+        entityId: oid,
+        summary: `OS ${String(prevObj.osOrcamento || oid)} excluída da Oficina`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'delete_order', oid, req.user!.full_name);
+    res.json({ ok: true, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/tech-finish',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'view_oficina']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const body = (req.body || {}) as { obs?: string; order?: Record<string, unknown> };
+    const obs = String(body.obs || '').trim();
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+
+    let current: Record<string, unknown> | null = null;
+    if (existing) {
+      try {
+        current = JSON.parse(existing.data_json) as Record<string, unknown>;
+      } catch {
+        current = { id: oid };
+      }
+    } else if (body.order && typeof body.order === 'object') {
+      current = { ...body.order, id: oid };
+    }
+    if (!current) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = existing ? Number(existing.version) + 1 : 1;
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
+      statusOS: 'AGUARDANDO CONFERÊNCIA',
+      concluidoManual: false, // NEVER concludes or touches stock!
+      aguardandoConferenciaPor: req.user!.full_name,
+      aguardandoConferenciaEm: stamp,
+      aguardandoConferenciaObs: obs,
+      tecnicoResponsavel: String(current.tecnicoResponsavel || '').trim() || req.user!.full_name,
+      avaliado: true,
+      avaliadoPor: String(current.avaliadoPor || '').trim() || req.user!.full_name,
+      avaliadoEm: String(current.avaliadoEm || '').trim() || stamp,
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Técnico finalizou ("Terminei") — ${req.user!.full_name}`,
+          detail: obs ? `Aguardando conferência · Obs: ${obs}` : 'Enviada para Aguardando Conferência',
+        },
+      ],
+    };
+
+    const rg = String(updatedOrder.rg || '').trim();
+    const osLabel = String(updatedOrder.osOrcamento || oid);
+    let nextUpdatedAt = Date.now();
+    let techLogId: number | bigint = 0;
+    const summaryText = `Técnico ${req.user!.full_name} clicou em "Terminei" na OS ${osLabel}${rg ? ` (RG ${rg})` : ''} — Aguardando conferência${obs ? `: ${obs}` : ''}`;
+
+    const tx = db.transaction(() => {
+      db.prepare(`
+        INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          version = excluded.version,
+          data_json = excluded.data_json,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+      `).run(oid, nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      const logRes = db.prepare(`
+        INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at)
+        VALUES (?, ?, 'CONFERENCIA', ?, ?, ?, ?, 0, ?)
+      `).run(
+        req.user!.id,
+        req.user!.full_name,
+        oid,
+        rg,
+        summaryText,
+        JSON.stringify({ orderId: oid, osOrcamento: osLabel, rg, obs, finishedAt: stamp }),
+        nowIso
+      );
+      techLogId = logRes.lastInsertRowid;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'TECNICO_TERMINOU',
+        entityRg: rg,
+        entityId: oid,
+        summary: summaryText,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'conference_ready', oid, req.user!.full_name);
+    broadcastSync('technician_activity', 'conference_ready', Number(techLogId) || oid, req.user!.full_name, {
+      summary: summaryText,
+      details: { orderId: oid, rg, actionType: 'CONFERENCIA' },
+    });
+    res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/tech-undo',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'view_oficina']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    if (Boolean(current.concluidoManual)) {
+      res.status(400).json({ error: 'Esta OS já foi concluída e não pode ser desfeita pelo técnico.' });
+      return;
+    }
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      situacaoAtual: 'EM CONSERTO',
+      statusOS: 'EM CONSERTO',
+      concluidoManual: false,
+      aguardandoConferenciaPor: '',
+      aguardandoConferenciaEm: '',
+      aguardandoConferenciaObs: '',
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Envio para conferência desfeito por ${req.user!.full_name}`,
+          detail: 'Voltou para EM CONSERTO',
+        },
+      ],
+    };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'TECNICO_DESFEZ_TERMINEI',
+        entityRg: String(updatedOrder.rg || ''),
+        entityId: oid,
+        summary: `OS ${String(updatedOrder.osOrcamento || oid)} retornada para EM CONSERTO por ${req.user!.full_name}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'tech_undo', oid, req.user!.full_name);
+    res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/conclude',
+  authenticateMiddleware,
+  requirePermission('conclude_os'),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const stamp = getNowBrSp();
+    const todayBr = getTodayBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      concluidoManual: true,
+      concluidoPor: req.user!.full_name,
+      concluidoEm: stamp,
+      dataFinalizacao: String(current.dataFinalizacao || '').trim() || todayBr,
+      situacaoAtual: 'CONCLUÍDA',
+      statusOS: 'CONCLUÍDA',
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `OS Concluída por ${req.user!.full_name}`,
+          detail: 'Conferida e movida para Concluídas',
+        },
+      ],
+    };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_CONCLUIDA',
+        entityRg: String(updatedOrder.rg || ''),
+        entityId: oid,
+        summary: `OS ${String(updatedOrder.osOrcamento || oid)} concluída por ${req.user!.full_name}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'conclude_order', oid, req.user!.full_name);
+    res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/return-to-tech',
+  authenticateMiddleware,
+  requirePermission('return_os_to_tech'),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const motivo = String(((req.body || {}) as { motivo?: string }).motivo || '').trim();
+    if (!motivo) {
+      res.status(400).json({ error: 'Informe o motivo para devolver a OS ao técnico.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      concluidoManual: false,
+      situacaoAtual: 'EM CONSERTO',
+      statusOS: 'EM CONSERTO',
+      aguardandoConferenciaPor: '',
+      aguardandoConferenciaEm: '',
+      devolvidoAoTecnicoPor: req.user!.full_name,
+      devolvidoAoTecnicoEm: stamp,
+      devolvidoAoTecnicoMotivo: motivo,
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Devolvida ao técnico por ${req.user!.full_name}`,
+          detail: `Motivo: ${motivo}`,
+        },
+      ],
+    };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_DEVOLVIDA_TECNICO',
+        entityRg: String(updatedOrder.rg || ''),
+        entityId: oid,
+        summary: `OS ${String(updatedOrder.osOrcamento || oid)} devolvida ao técnico por ${req.user!.full_name}: ${motivo}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'return_to_tech', oid, req.user!.full_name);
+    res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+// === ETAPA 7: PEÇAS DA OFICINA (CRUD, FOTO, ENDEREÇO E01-P02-C03, MOVIMENTAÇÕES, CONTAGEM POR ESTANTE, PEDIDOS) ===
+function normalizeAddressSegment(val: unknown, prefix: string): string {
+  const raw = String(val || '').trim().toUpperCase();
+  if (!raw) return '';
+  if (/^\d+$/.test(raw)) {
+    return `${prefix}${raw.padStart(2, '0')}`;
+  }
+  return raw;
+}
+
+function buildPartAddress(shelfRaw: unknown, rackRaw: unknown, boxRaw: unknown, addressCodeRaw: unknown) {
+  let shelf = normalizeAddressSegment(shelfRaw, 'E');
+  let rack = normalizeAddressSegment(rackRaw, 'P');
+  let box = normalizeAddressSegment(boxRaw, 'C');
+  const rawAddr = String(addressCodeRaw || '').trim().toUpperCase();
+  if (!shelf && !rack && !box && rawAddr) {
+    const segs = rawAddr.split('-').map((s) => s.trim()).filter(Boolean);
+    shelf = segs[0] ? normalizeAddressSegment(segs[0], 'E') : '';
+    rack = segs[1] ? normalizeAddressSegment(segs[1], 'P') : '';
+    box = segs[2] ? normalizeAddressSegment(segs[2], 'C') : '';
+  }
+  const addressCode = [shelf, rack, box].filter(Boolean).join('-') || rawAddr;
+  return { shelf, rack_level: rack, box, address_code: addressCode };
+}
+
+function mapWorkshopPartRow(r: Record<string, unknown>) {
+  const photoPath = String(r.photo_path || '');
+  return {
+    id: Number(r.id),
+    code: String(r.code || ''),
+    name: String(r.name || ''),
+    compatible_models: String(r.compatible_models || ''),
+    quantity: Number(r.quantity ?? 0),
+    min_stock: Number(r.min_stock ?? 1),
+    shelf: String(r.shelf || ''),
+    rack_level: String(r.rack_level || ''),
+    box: String(r.box || ''),
+    address_code: String(r.address_code || ''),
+    origin_type: String(r.origin_type || 'NOVA'),
+    origin_rg: String(r.origin_rg || ''),
+    to_identify: Boolean(r.to_identify),
+    has_photo: Boolean(photoPath),
+    photo_url: photoPath ? `/api/oficina/parts/${Number(r.id)}/photo?v=${encodeURIComponent(String(r.updated_at || '1'))}` : '',
+    notes: String(r.notes || ''),
+    created_by: String(r.created_by || ''),
+    updated_by: String(r.updated_by || ''),
+    created_at: String(r.created_at || ''),
+    updated_at: String(r.updated_at || ''),
+  };
+}
+
+app.get(
+  '/api/oficina/parts',
+  authenticateMiddleware,
+  requireAnyPermission(['view_parts', 'view_oficina', 'manage_parts']),
+  (req, res) => {
+    const db = getDb();
+    const search = String(req.query.search || '').trim();
+    const shelfFilter = String(req.query.shelf || '').trim().toUpperCase();
+    const originFilter = String(req.query.origin_type || '').trim().toUpperCase();
+    const toIdentifyParam = String(req.query.to_identify || '').trim();
+    const lowStockOnly = String(req.query.low_stock || '').trim() === '1' || String(req.query.low_stock || '').trim() === 'true';
+
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (search) {
+      const q = `%${search}%`;
+      where.push(`(
+        NORM_PT(name) LIKE NORM_PT(?)
+        OR NORM_PT(code) LIKE NORM_PT(?)
+        OR NORM_PT(compatible_models) LIKE NORM_PT(?)
+        OR NORM_PT(origin_rg) LIKE NORM_PT(?)
+        OR NORM_PT(address_code) LIKE NORM_PT(?)
+      )`);
+      params.push(q, q, q, q, q);
+    }
+    if (shelfFilter && shelfFilter !== 'TODAS') {
+      where.push('UPPER(shelf) = ?');
+      params.push(shelfFilter);
+    }
+    if (originFilter && originFilter !== 'TODAS') {
+      where.push('UPPER(origin_type) = ?');
+      params.push(originFilter);
+    }
+    if (toIdentifyParam === '1' || toIdentifyParam === 'true') {
+      where.push('to_identify = 1');
+    } else if (toIdentifyParam === '0' || toIdentifyParam === 'false') {
+      where.push('to_identify = 0');
+    }
+    if (lowStockOnly) {
+      where.push('to_identify = 0 AND quantity <= min_stock');
+    }
+
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = db
+      .prepare(`SELECT * FROM workshop_parts ${whereSql} ORDER BY to_identify DESC, address_code ASC, name ASC`)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const allRows = db
+      .prepare('SELECT shelf, quantity, min_stock, to_identify FROM workshop_parts')
+      .all() as Array<{ shelf: string; quantity: number; min_stock: number; to_identify: number }>;
+
+    const shelvesSet = new Set<string>();
+    let totalUnits = 0;
+    let lowStockCount = 0;
+    let zeroStockCount = 0;
+    let toIdentifyCount = 0;
+    for (const r of allRows) {
+      if (r.shelf) shelvesSet.add(r.shelf.toUpperCase());
+      totalUnits += Number(r.quantity || 0);
+      if (r.to_identify) {
+        toIdentifyCount += 1;
+      } else {
+        if (Number(r.quantity || 0) <= 0) zeroStockCount += 1;
+        if (Number(r.quantity || 0) <= Number(r.min_stock ?? 1)) lowStockCount += 1;
+      }
+    }
+
+    const pendingRequests = (
+      db.prepare("SELECT COUNT(*) as c FROM workshop_part_requests WHERE status = 'PENDENTE'").get() as { c: number }
+    ).c;
+
+    res.json({
+      parts: rows.map(mapWorkshopPartRow),
+      shelves: Array.from(shelvesSet).sort(),
+      summary: {
+        totalItems: allRows.length,
+        totalUnits,
+        lowStockCount,
+        zeroStockCount,
+        toIdentifyCount,
+        pendingRequests,
+      },
+    });
+  }
+);
+
+app.post(
+  '/api/oficina/parts',
+  authenticateMiddleware,
+  requireAnyPermission(['create_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const b = (req.body || {}) as Record<string, unknown>;
+    const toIdentify = Boolean(b.to_identify);
+    const name = String(b.name || '').trim() || (toIdentify ? 'PEÇA A IDENTIFICAR' : '');
+    if (!name) {
+      res.status(400).json({ error: 'Informe o nome da peça.' });
+      return;
+    }
+    const quantity = Math.floor(Number(b.quantity ?? 0));
+    const minStock = Math.max(0, Math.floor(Number(b.min_stock ?? 1)));
+    if (!Number.isFinite(quantity) || quantity < 0) {
+      res.status(400).json({ error: 'A quantidade não pode ser negativa.' });
+      return;
+    }
+    const originType = String(b.origin_type || 'NOVA').trim().toUpperCase() === 'RETIRADA' ? 'RETIRADA' : 'NOVA';
+    const originRg = originType === 'RETIRADA' ? String(b.origin_rg || '').trim().toUpperCase() : '';
+    const addr = buildPartAddress(b.shelf, b.rack_level, b.box, b.address_code);
+    const code = String(b.code || '').trim().toUpperCase();
+    const compatibleModels = String(b.compatible_models || '').trim();
+    const notes = String(b.notes || '').trim();
+    const nowIso = new Date().toISOString();
+    const stamp = getNowBrSp();
+
+    const info = db
+      .prepare(`
+        INSERT INTO workshop_parts (
+          code, name, compatible_models, quantity, min_stock,
+          shelf, rack_level, box, address_code,
+          origin_type, origin_rg, to_identify, photo_path, notes,
+          created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+      `)
+      .run(
+        code,
+        name,
+        compatibleModels,
+        quantity,
+        minStock,
+        addr.shelf,
+        addr.rack_level,
+        addr.box,
+        addr.address_code,
+        originType,
+        originRg,
+        toIdentify ? 1 : 0,
+        notes,
+        req.user!.full_name,
+        req.user!.full_name,
+        nowIso,
+        nowIso
+      );
+
+    const newId = Number(info.lastInsertRowid);
+    if (quantity > 0) {
+      db.prepare(`
+        INSERT INTO workshop_part_movements (
+          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
+        ) VALUES (?, 'ENTRADA', ?, ?, '', '', ?, 'Saldo inicial no cadastro', ?, ?, ?)
+      `).run(newId, quantity, quantity, originRg, req.user!.full_name, req.user!.id, stamp);
+    }
+
+    recordAuditLog(db, {
+      module: 'OFICINA',
+      action: 'PECA_CRIADA',
+      entityRg: originRg,
+      entityId: String(newId),
+      summary: `Peça cadastrada: ${name}${addr.address_code ? ` (${addr.address_code})` : ''} · Qtd ${quantity}`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+
+    const created = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(newId) as Record<string, unknown>;
+    broadcastSync('oficina_parts', 'create', newId, req.user!.full_name);
+    res.status(201).json({ ok: true, part: mapWorkshopPartRow(created) });
+  }
+);
+
+app.get(
+  '/api/oficina/parts/requests',
+  authenticateMiddleware,
+  requireAnyPermission(['view_parts', 'view_oficina', 'manage_parts']),
+  (req, res) => {
+    const db = getDb();
+    const statusFilter = String(req.query.status || '').trim().toUpperCase();
+    const rows =
+      statusFilter && statusFilter !== 'TODOS'
+        ? db
+            .prepare('SELECT * FROM workshop_part_requests WHERE status = ? ORDER BY id DESC LIMIT 200')
+            .all(statusFilter)
+        : db.prepare('SELECT * FROM workshop_part_requests ORDER BY CASE WHEN status = \'PENDENTE\' THEN 0 ELSE 1 END, id DESC LIMIT 200').all();
+    res.json({ requests: rows });
+  }
+);
+
+app.post(
+  '/api/oficina/parts/requests',
+  authenticateMiddleware,
+  requireAnyPermission(['view_parts', 'view_oficina', 'edit_os', 'create_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const b = (req.body || {}) as Record<string, unknown>;
+    const partId = b.part_id ? Number(b.part_id) : null;
+    let partName = String(b.part_name || '').trim();
+    if (!partName && partId) {
+      const pRow = db.prepare('SELECT name FROM workshop_parts WHERE id = ?').get(partId) as { name: string } | undefined;
+      if (pRow) partName = pRow.name;
+    }
+    if (!partName) {
+      res.status(400).json({ error: 'Informe a peça solicitada.' });
+      return;
+    }
+    const qty = Math.max(1, Math.floor(Number(b.quantity ?? 1) || 1));
+    const osId = String(b.os_id || '').trim();
+    const osCode = String(b.os_code || '').trim();
+    const rg = String(b.rg || '').trim().toUpperCase();
+    const notes = String(b.notes || '').trim();
+    const stamp = getNowBrSp();
+
+    const info = db
+      .prepare(`
+        INSERT INTO workshop_part_requests (
+          part_id, part_name, quantity, os_id, os_code, rg, status, notes, requested_by, requested_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'PENDENTE', ?, ?, ?)
+      `)
+      .run(partId, partName, qty, osId, osCode, rg, notes, req.user!.full_name, stamp);
+
+    const newId = Number(info.lastInsertRowid);
+    db.prepare(`
+      INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at)
+      VALUES (?, ?, 'PEDIDO_PECA', ?, ?, ?, ?, 0, ?)
+    `).run(
+      req.user!.id,
+      req.user!.full_name,
+      osId,
+      rg,
+      `${req.user!.full_name} pediu ${qty}x ${partName}${osCode ? ` (OS ${osCode})` : ''}`,
+      JSON.stringify({ requestId: newId, partId, partName, quantity: qty, osId, osCode, rg, notes }),
+      new Date().toISOString()
+    );
+
+    const created = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(newId);
+    broadcastSync('oficina_parts', 'request_created', newId, req.user!.full_name);
+    res.status(201).json({ ok: true, request: created });
+  }
+);
+
+app.put(
+  '/api/oficina/parts/requests/:reqId',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_parts', 'manage_parts', 'edit_os']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const reqId = Number(req.params.reqId);
+    const existing = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(reqId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Pedido de peça não encontrado.' });
+      return;
+    }
+    const b = (req.body || {}) as Record<string, unknown>;
+    const status = String(b.status || 'ATENDIDO').trim().toUpperCase();
+    if (!['PENDENTE', 'ATENDIDO', 'CANCELADO'].includes(status)) {
+      res.status(400).json({ error: 'Status de pedido inválido.' });
+      return;
+    }
+    const deductStock = Boolean(b.deduct_stock);
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+
+    if (status === 'ATENDIDO' && deductStock && existing.part_id) {
+      const part = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(Number(existing.part_id)) as Record<string, unknown> | undefined;
+      if (part) {
+        const currentQty = Number(part.quantity || 0);
+        const reqQty = Math.max(1, Number(existing.quantity || 1));
+        if (currentQty - reqQty < 0) {
+          res.status(400).json({ error: `Saldo insuficiente em estoque (${currentQty} un. disponível para pedido de ${reqQty} un.).` });
+          return;
+        }
+        const nextQty = currentQty - reqQty;
+        db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+          nextQty,
+          req.user!.full_name,
+          nowIso,
+          Number(part.id)
+        );
+        db.prepare(`
+          INSERT INTO workshop_part_movements (
+            part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
+          ) VALUES (?, 'SAIDA', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          Number(part.id),
+          -reqQty,
+          nextQty,
+          String(existing.os_id || ''),
+          String(existing.os_code || ''),
+          String(existing.rg || ''),
+          `Atendimento pedido #${reqId} (${String(existing.requested_by || '')})`,
+          req.user!.full_name,
+          req.user!.id,
+          stamp
+        );
+      }
+    }
+
+    db.prepare(`
+      UPDATE workshop_part_requests
+      SET status = ?, resolved_by = ?, resolved_at = ?, notes = COALESCE(?, notes)
+      WHERE id = ?
+    `).run(status, req.user!.full_name, stamp, b.notes !== undefined ? String(b.notes) : null, reqId);
+
+    const updated = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(reqId);
+    broadcastSync('oficina_parts', 'request_updated', reqId, req.user!.full_name);
+    res.json({ ok: true, request: updated });
+  }
+);
+
+app.get(
+  '/api/oficina/parts/movements/recent',
+  authenticateMiddleware,
+  requireAnyPermission(['view_parts', 'view_oficina', 'manage_parts']),
+  (req, res) => {
+    const db = getDb();
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 80)));
+    const rows = db
+      .prepare(`
+        SELECT m.*, p.name as part_name, p.code as part_code, p.address_code
+        FROM workshop_part_movements m
+        LEFT JOIN workshop_parts p ON p.id = m.part_id
+        ORDER BY m.id DESC
+        LIMIT ?
+      `)
+      .all(limit);
+    res.json({ movements: rows });
+  }
+);
+
+app.post(
+  '/api/oficina/parts/shelf-count',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const body = (req.body || {}) as {
+      shelf?: string;
+      items?: Array<{ part_id: number; counted_qty: number; notes?: string }>;
+    };
+    const items = Array.isArray(body.items) ? body.items : [];
+    if (items.length === 0) {
+      res.status(400).json({ error: 'Informe os itens da contagem.' });
+      return;
+    }
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    let adjustedCount = 0;
+
+    const tx = db.transaction(() => {
+      for (const item of items) {
+        const partId = Number(item.part_id);
+        const counted = Math.floor(Number(item.counted_qty));
+        if (!Number.isFinite(counted) || counted < 0) {
+          throw new Error('Quantidade contada não pode ser negativa.');
+        }
+        const row = db.prepare('SELECT id, name, quantity, shelf FROM workshop_parts WHERE id = ?').get(partId) as
+          | { id: number; name: string; quantity: number; shelf: string }
+          | undefined;
+        if (!row) continue;
+        const delta = counted - Number(row.quantity || 0);
+        if (delta !== 0) {
+          db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+            counted,
+            req.user!.full_name,
+            nowIso,
+            partId
+          );
+          db.prepare(`
+            INSERT INTO workshop_part_movements (
+              part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
+            ) VALUES (?, 'AJUSTE', ?, ?, '', '', '', ?, ?, ?, ?)
+          `).run(
+            partId,
+            delta,
+            counted,
+            `Contagem estante ${String(body.shelf || row.shelf || '-').toUpperCase()}${item.notes ? `: ${item.notes}` : ''}`,
+            req.user!.full_name,
+            req.user!.id,
+            stamp
+          );
+          adjustedCount += 1;
+        }
+      }
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'CONTAGEM_ESTANTE',
+        entityId: String(body.shelf || 'TODAS'),
+        summary: `Contagem na estante ${String(body.shelf || 'TODAS').toUpperCase()}: ${items.length} conferida(s), ${adjustedCount} ajustada(s)`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+
+    try {
+      tx();
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro na contagem.' });
+      return;
+    }
+
+    broadcastSync('oficina_parts', 'shelf_count', body.shelf || 'all', req.user!.full_name);
+    res.json({ ok: true, checked: items.length, adjusted: adjustedCount });
+  }
+);
+
+app.put(
+  '/api/oficina/parts/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const partId = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Peça não encontrada.' });
+      return;
+    }
+    const b = (req.body || {}) as Record<string, unknown>;
+    const toIdentify = b.to_identify !== undefined ? Boolean(b.to_identify) : Boolean(existing.to_identify);
+    const name = b.name !== undefined ? String(b.name).trim() : String(existing.name);
+    if (!name) {
+      res.status(400).json({ error: 'Nome da peça é obrigatório.' });
+      return;
+    }
+    const nextQty = b.quantity !== undefined ? Math.floor(Number(b.quantity)) : Number(existing.quantity);
+    if (!Number.isFinite(nextQty) || nextQty < 0) {
+      res.status(400).json({ error: 'A quantidade não pode ser negativa.' });
+      return;
+    }
+    const nextMin = b.min_stock !== undefined ? Math.max(0, Math.floor(Number(b.min_stock))) : Number(existing.min_stock);
+    const originType =
+      b.origin_type !== undefined
+        ? String(b.origin_type).trim().toUpperCase() === 'RETIRADA'
+          ? 'RETIRADA'
+          : 'NOVA'
+        : String(existing.origin_type || 'NOVA');
+    const originRg =
+      originType === 'RETIRADA'
+        ? String(b.origin_rg !== undefined ? b.origin_rg : existing.origin_rg || '')
+            .trim()
+            .toUpperCase()
+        : '';
+    const addr = buildPartAddress(
+      b.shelf !== undefined ? b.shelf : existing.shelf,
+      b.rack_level !== undefined ? b.rack_level : existing.rack_level,
+      b.box !== undefined ? b.box : existing.box,
+      b.address_code !== undefined ? b.address_code : existing.address_code
+    );
+    const nowIso = new Date().toISOString();
+    const stamp = getNowBrSp();
+    const prevQty = Number(existing.quantity || 0);
+
+    db.prepare(`
+      UPDATE workshop_parts
+      SET code = ?, name = ?, compatible_models = ?, quantity = ?, min_stock = ?,
+          shelf = ?, rack_level = ?, box = ?, address_code = ?,
+          origin_type = ?, origin_rg = ?, to_identify = ?, notes = ?,
+          updated_by = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      b.code !== undefined ? String(b.code).trim().toUpperCase() : String(existing.code || ''),
+      name,
+      b.compatible_models !== undefined ? String(b.compatible_models).trim() : String(existing.compatible_models || ''),
+      nextQty,
+      nextMin,
+      addr.shelf,
+      addr.rack_level,
+      addr.box,
+      addr.address_code,
+      originType,
+      originRg,
+      toIdentify ? 1 : 0,
+      b.notes !== undefined ? String(b.notes).trim() : String(existing.notes || ''),
+      req.user!.full_name,
+      nowIso,
+      partId
+    );
+
+    if (nextQty !== prevQty) {
+      db.prepare(`
+        INSERT INTO workshop_part_movements (
+          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
+        ) VALUES (?, 'AJUSTE', ?, ?, '', '', ?, 'Ajuste manual na ficha da peça', ?, ?, ?)
+      `).run(partId, nextQty - prevQty, nextQty, originRg, req.user!.full_name, req.user!.id, stamp);
+    }
+
+    const updated = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown>;
+    broadcastSync('oficina_parts', 'update', partId, req.user!.full_name);
+    res.json({ ok: true, part: mapWorkshopPartRow(updated) });
+  }
+);
+
+app.delete(
+  '/api/oficina/parts/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['delete_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const partId = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Peça não encontrada.' });
+      return;
+    }
+    db.prepare('DELETE FROM workshop_parts WHERE id = ?').run(partId);
+    recordAuditLog(db, {
+      module: 'OFICINA',
+      action: 'PECA_EXCLUIDA',
+      entityId: String(partId),
+      summary: `Peça removida: ${String(existing.name || partId)}`,
+      userId: req.user!.id,
+      userName: req.user!.full_name,
+    });
+    broadcastSync('oficina_parts', 'delete', partId, req.user!.full_name);
+    res.json({ ok: true });
+  }
+);
+
+app.post(
+  '/api/oficina/parts/:id/photo',
+  authenticateMiddleware,
+  requireAnyPermission(['create_parts', 'edit_parts', 'manage_parts']),
+  uploadMemory.single('file'),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const partId = Number(req.params.id);
+    const existing = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Peça não encontrada.' });
+      return;
+    }
+    let buffer: Buffer | null = null;
+    let ext = '.jpg';
+    if (req.file && req.file.buffer) {
+      buffer = req.file.buffer;
+      const mime = String(req.file.mimetype || '').toLowerCase();
+      if (mime.includes('png')) ext = '.png';
+      else if (mime.includes('webp')) ext = '.webp';
+    } else if (req.body && typeof req.body.dataUrl === 'string') {
+      const match = String(req.body.dataUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (match) {
+        const mime = match[1].toLowerCase();
+        if (mime.includes('png')) ext = '.png';
+        else if (mime.includes('webp')) ext = '.webp';
+        buffer = Buffer.from(match[2], 'base64');
+      }
+    }
+    if (!buffer || buffer.length === 0) {
+      res.status(400).json({ error: 'Envie uma imagem válida.' });
+      return;
+    }
+    const partsImgDir = path.join(getOficinaImagesDirectory(), 'parts');
+    fs.mkdirSync(partsImgDir, { recursive: true });
+    const fileName = `part_${partId}_${Date.now()}${ext}`;
+    const relPath = path.posix.join('parts', fileName);
+    fs.writeFileSync(path.join(partsImgDir, fileName), buffer);
+
+    const nowIso = new Date().toISOString();
+    db.prepare('UPDATE workshop_parts SET photo_path = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+      relPath,
+      req.user!.full_name,
+      nowIso,
+      partId
+    );
+    const updated = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown>;
+    broadcastSync('oficina_parts', 'photo', partId, req.user!.full_name);
+    res.json({ ok: true, part: mapWorkshopPartRow(updated) });
+  }
+);
+
+app.get(
+  '/api/oficina/parts/:id/photo',
+  authenticateMiddleware,
+  requireAnyPermission(['view_parts', 'view_oficina', 'manage_parts']),
+  (req, res) => {
+    const db = getDb();
+    const partId = Number(req.params.id);
+    const row = db.prepare('SELECT photo_path FROM workshop_parts WHERE id = ?').get(partId) as { photo_path: string } | undefined;
+    if (!row || !row.photo_path) {
+      res.status(404).json({ error: 'Foto não encontrada.' });
+      return;
+    }
+    const abs = resolveSafeSubpath(getOficinaImagesDirectory(), row.photo_path);
+    if (!abs || !fs.existsSync(abs)) {
+      res.status(404).json({ error: 'Arquivo de foto não encontrado.' });
+      return;
+    }
+    res.sendFile(abs);
+  }
+);
+
+app.post(
+  '/api/oficina/parts/:id/move',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_parts', 'manage_parts', 'edit_os']),
+  (req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const partId = Number(req.params.id);
+    const b = (req.body || {}) as Record<string, unknown>;
+    const moveType = String(b.movement_type || '').trim().toUpperCase();
+    if (!['ENTRADA', 'SAIDA', 'AJUSTE'].includes(moveType)) {
+      res.status(400).json({ error: 'Tipo de movimentação inválido (use ENTRADA, SAIDA ou AJUSTE).' });
+      return;
+    }
+    const rawQty = Math.floor(Number(b.quantity ?? 0));
+    if (!Number.isFinite(rawQty) || (moveType !== 'AJUSTE' && rawQty <= 0) || (moveType === 'AJUSTE' && rawQty < 0)) {
+      res.status(400).json({ error: 'Quantidade inválida.' });
+      return;
+    }
+    const osId = String(b.os_id || '').trim();
+    const osCode = String(b.os_code || '').trim();
+    const rg = String(b.rg || '').trim().toUpperCase();
+    const reason = String(b.reason || '').trim();
+    const actorName = String(b.actor_name || '').trim() || req.user!.full_name;
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+
+    const existing = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown> | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Peça não encontrada.' });
+      return;
+    }
+    const currentQty = Number(existing.quantity || 0);
+    let nextQty = currentQty;
+    let delta = 0;
+    if (moveType === 'ENTRADA') {
+      delta = rawQty;
+      nextQty = currentQty + rawQty;
+    } else if (moveType === 'SAIDA') {
+      delta = -rawQty;
+      nextQty = currentQty - rawQty;
+    } else {
+      nextQty = rawQty;
+      delta = rawQty - currentQty;
+    }
+
+    if (nextQty < 0) {
+      res.status(400).json({
+        error: `Estoque não pode ficar negativo (saldo atual: ${currentQty}, saída solicitada: ${rawQty}).`,
+      });
+      return;
+    }
+
+    const tx = db.transaction(() => {
+      db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+        nextQty,
+        req.user!.full_name,
+        nowIso,
+        partId
+      );
+      db.prepare(`
+        INSERT INTO workshop_part_movements (
+          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(partId, moveType, delta, nextQty, osId, osCode, rg, reason, actorName, req.user!.id, stamp);
+
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: `PECA_${moveType}`,
+        entityRg: rg,
+        entityId: String(partId),
+        summary: `${moveType} de ${Math.abs(delta)}x ${String(existing.name)} (saldo ${nextQty})${osCode ? ` · OS ${osCode}` : ''} · ${actorName}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+
+    const updated = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown>;
+    broadcastSync('oficina_parts', 'move', partId, req.user!.full_name);
+    res.json({ ok: true, part: mapWorkshopPartRow(updated) });
+  }
+);
+
+app.get(
+  '/api/oficina/parts/:id/movements',
+  authenticateMiddleware,
+  requireAnyPermission(['view_parts', 'view_oficina', 'manage_parts']),
+  (req, res) => {
+    const db = getDb();
+    const partId = Number(req.params.id);
+    const rows = db
+      .prepare('SELECT * FROM workshop_part_movements WHERE part_id = ? ORDER BY id DESC LIMIT 100')
+      .all(partId);
+    res.json({ movements: rows });
+  }
+);
 
 app.get('/api/oficina/state', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock']), (_req, res) => {
   const db = getDb();
@@ -7398,6 +8923,7 @@ app.put(
       orders?: Array<Record<string, unknown>>;
       parts?: string[];
       config?: Record<string, unknown> | null;
+      allowEmptyOverwrite?: boolean;
     };
     if (!body || !Array.isArray(body.orders) || !Array.isArray(body.parts)) {
       res.status(400).json({ error: 'Payload inválido para estado da Oficina.' });
@@ -7407,8 +8933,15 @@ app.put(
     const db = getDb();
     const prevState = getOficinaStateRows(db);
     const prevOrders = Array.isArray(prevState.orders) ? (prevState.orders as Array<Record<string, unknown>>) : [];
+
+    // Safeguard: an empty list MUST NEVER wipe existing persisted orders
+    const effectiveOrders =
+      body.orders.length === 0 && prevOrders.length > 0 && !body.allowEmptyOverwrite
+        ? prevOrders
+        : body.orders;
+
     const prevMap = new Map(prevOrders.map((o) => [String(o.id || ''), o]));
-    const nextMap = new Map(body.orders.map((o) => [String(o.id || ''), o]));
+    const nextMap = new Map(effectiveOrders.map((o) => [String(o.id || ''), o]));
 
     const now = new Date().toISOString();
     const nextUpdatedAt = Date.now();
@@ -7416,15 +8949,37 @@ app.put(
       INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
     `);
-    const tx = db.transaction(() => {
-      upsert.run('initialized', JSON.stringify(true), now);
-      upsert.run('updatedAt', JSON.stringify(nextUpdatedAt), now);
-      upsert.run('orders', JSON.stringify(body.orders), now);
-      upsert.run('parts', JSON.stringify(body.parts), now);
-      upsert.run('config', JSON.stringify(body.config ?? null), now);
+    const upsertOrderRow = db.prepare(`
+      INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        version = excluded.version,
+        data_json = excluded.data_json,
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at
+    `);
+    const canDeleteOs = req.user!.role === 'ADMINISTRADOR' || req.user!.permissions.includes('delete_os');
 
+    const tx = db.transaction(() => {
+      const normalizedOut: Array<Record<string, unknown>> = [];
       for (const [oid, nextO] of nextMap.entries()) {
+        if (!oid) continue;
         const prevO = prevMap.get(oid);
+        const existingRow = db.prepare('SELECT version, data_json FROM workshop_orders WHERE id = ?').get(oid) as
+          | { version: number; data_json: string }
+          | undefined;
+        const changed = !prevO || JSON.stringify({ ...prevO, version: undefined }) !== JSON.stringify({ ...nextO, version: undefined });
+        const nextVer = existingRow
+          ? changed
+            ? Number(existingRow.version) + 1
+            : Number(existingRow.version)
+          : Math.max(1, Number(nextO.version || 1));
+        const withVer = { ...nextO, id: oid, version: nextVer };
+        normalizedOut.push(withVer);
+        if (!existingRow || changed) {
+          upsertOrderRow.run(oid, nextVer, JSON.stringify(withVer), req.user!.full_name, now);
+        }
+
         const rg = String(nextO.rg || '').trim();
         const osLabel = String(nextO.osOrcamento || oid);
         if (!prevO) {
@@ -7437,7 +8992,7 @@ app.put(
             userId: req.user!.id,
             userName: req.user!.full_name,
           });
-        } else if (JSON.stringify(prevO) !== JSON.stringify(nextO)) {
+        } else if (changed) {
           const wasConcl = String(prevO.statusOS || '').toUpperCase().includes('CONCLU') || Boolean(prevO.dataConclusao);
           const isConcl = String(nextO.statusOS || '').toUpperCase().includes('CONCLU') || Boolean(nextO.dataConclusao);
           const action = !wasConcl && isConcl ? 'OS_CONCLUIDA' : wasConcl && !isConcl ? 'OS_REABERTA' : 'OS_EDITADA';
@@ -7452,19 +9007,32 @@ app.put(
           });
         }
       }
+
       for (const [oid, prevO] of prevMap.entries()) {
         if (!nextMap.has(oid)) {
-          recordAuditLog(db, {
-            module: 'OFICINA',
-            action: 'OS_EXCLUIDA',
-            entityRg: String(prevO.rg || ''),
-            entityId: oid,
-            summary: `OS ${String(prevO.osOrcamento || oid)} excluída da Oficina`,
-            userId: req.user!.id,
-            userName: req.user!.full_name,
-          });
+          if (canDeleteOs) {
+            db.prepare('DELETE FROM workshop_orders WHERE id = ?').run(oid);
+            recordAuditLog(db, {
+              module: 'OFICINA',
+              action: 'OS_EXCLUIDA',
+              entityRg: String(prevO.rg || ''),
+              entityId: oid,
+              summary: `OS ${String(prevO.osOrcamento || oid)} excluída da Oficina`,
+              userId: req.user!.id,
+              userName: req.user!.full_name,
+            });
+          } else {
+            // Preserve order if caller does not have delete_os permission
+            normalizedOut.push(prevO);
+          }
         }
       }
+
+      upsert.run('initialized', JSON.stringify(true), now);
+      upsert.run('updatedAt', JSON.stringify(nextUpdatedAt), now);
+      upsert.run('orders', JSON.stringify(normalizedOut), now);
+      upsert.run('parts', JSON.stringify(body.parts), now);
+      upsert.run('config', JSON.stringify(body.config ?? null), now);
     });
     tx();
 
@@ -8442,8 +10010,12 @@ app.delete(
 // ROTAS & LOGÍSTICA (Programação Diária Ambev + Cadastro PDV)
 // ============================================================
 
-const ROUTE_READ_PERMS = ['view_stock', 'view_oficina', 'record_exit'] as const;
-const ROUTE_WRITE_PERMS = ['edit_stock', 'create_stock', 'edit_os', 'create_os', 'record_exit'] as const;
+const ROUTE_READ_PERMS = ['view_rotas'] as const;
+const ROUTE_WRITE_PERMS = ['edit_rotas', 'create_rotas'] as const;
+const ROUTE_CREATE_PERMS = ['create_rotas'] as const;
+const ROUTE_EDIT_PERMS = ['edit_rotas'] as const;
+const ROUTE_DELETE_PERMS = ['delete_rotas'] as const;
+const ROUTE_IMPORT_PERMS = ['import_rotas'] as const;
 
 const cleanRouteText = (val: unknown, maxLen = 250): string =>
   String(val ?? '').trim().slice(0, maxLen);
@@ -8609,7 +10181,7 @@ app.put(
 app.delete(
   '/api/routes/pdvs/:codPdv',
   authenticateMiddleware,
-  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  requireAnyPermission([...ROUTE_DELETE_PERMS]),
   (req: AuthenticatedRequest, res) => {
     const cod = normalizePdvCode(req.params.codPdv);
     if (!cod) {
@@ -8772,7 +10344,7 @@ app.get(
 app.post(
   '/api/routes/import',
   authenticateMiddleware,
-  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  requireAnyPermission([...ROUTE_IMPORT_PERMS]),
   (req: AuthenticatedRequest, res) => {
     const items = Array.isArray(req.body?.routes) ? req.body.routes : [];
     const mode = req.body?.mode === 'replace' ? 'replace' : 'append';
@@ -8906,7 +10478,7 @@ app.post(
 app.post(
   '/api/routes',
   authenticateMiddleware,
-  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  requireAnyPermission([...ROUTE_CREATE_PERMS]),
   (req: AuthenticatedRequest, res) => {
     const b = req.body || {};
     const previsao = normalizeRouteDateIso(b.previsao);
@@ -9127,8 +10699,22 @@ app.put(
 );
 
 app.get(
+  '/api/routes/daily-notes',
+  authenticateMiddleware,
+  requireAnyPermission([...ROUTE_READ_PERMS, 'report_rotas', 'export_reports']),
+  (_req: AuthenticatedRequest, res) => {
+    const db = getDb();
+    const notes = db
+      .prepare('SELECT route_date, motorista, ajudante, veiculo, hora_saida, observacao_geral FROM logistics_daily_notes ORDER BY route_date DESC')
+      .all();
+    res.json({ notes });
+  }
+);
+
+app.get(
   '/api/routes/daily-note',
   authenticateMiddleware,
+  requireAnyPermission([...ROUTE_READ_PERMS]),
   (req: AuthenticatedRequest, res) => {
     const routeDate = normalizeRouteDateIso(req.query.date);
     if (!routeDate) {
@@ -9158,7 +10744,7 @@ app.get(
 app.put(
   '/api/routes/daily-note',
   authenticateMiddleware,
-  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  requireAnyPermission([...ROUTE_EDIT_PERMS]),
   (req: AuthenticatedRequest, res) => {
     const routeDate = normalizeRouteDateIso(req.body?.route_date);
     if (!routeDate) {
@@ -9299,7 +10885,7 @@ app.put(
 app.delete(
   '/api/routes/:id',
   authenticateMiddleware,
-  requireAnyPermission([...ROUTE_WRITE_PERMS]),
+  requireAnyPermission([...ROUTE_DELETE_PERMS]),
   (req: AuthenticatedRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -9557,7 +11143,7 @@ app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedR
   });
 });
 
-app.get('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+app.get('/api/mural', authenticateMiddleware, requireAnyPermission(['view_mural', 'create_mural', 'edit_mural']), (req: AuthenticatedRequest, res) => {
   const db = getDb();
   const userId = req.user!.id;
   const rows = db
@@ -9580,7 +11166,7 @@ app.get('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) =
   res.json({ posts });
 });
 
-app.post('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+app.post('/api/mural', authenticateMiddleware, requirePermission('create_mural'), (req: AuthenticatedRequest, res) => {
   const b = (req.body || {}) as Record<string, unknown>;
   const kind = normalizeMuralKind(b.kind);
   const priority = normalizeMuralPriority(b.priority);
@@ -9653,7 +11239,7 @@ app.post('/api/mural', authenticateMiddleware, (req: AuthenticatedRequest, res) 
   res.status(201).json({ ok: true, post: serializeMuralPost(createdRow) });
 });
 
-app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+app.put('/api/mural/:id', authenticateMiddleware, requireAnyPermission(['edit_mural', 'create_mural']), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -9672,7 +11258,7 @@ app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, re
   }
 
   const b = (req.body || {}) as Record<string, unknown>;
-  const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.role === 'SUPERVISOR';
+  const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.permissions.includes('edit_mural');
   const isOwner = Number(existing.author_id) === req.user!.id;
   const editingContentFields =
     b.title !== undefined ||
@@ -9686,7 +11272,7 @@ app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, re
     b.recipient_ids !== undefined;
 
   if (editingContentFields && !isOwner && !isPrivileged) {
-    res.status(403).json({ error: 'Somente o autor ou um Administrador/Supervisor pode editar esta publicação.' });
+    res.status(403).json({ error: 'Somente o autor ou quem possui permissão de editar mural pode alterar esta publicação.' });
     return;
   }
 
@@ -9777,7 +11363,7 @@ app.put('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, re
   res.json({ ok: true, post: serializeMuralPost(updatedRow) });
 });
 
-app.delete('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+app.delete('/api/mural/:id', authenticateMiddleware, requireAnyPermission(['delete_mural', 'create_mural']), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -9793,10 +11379,10 @@ app.delete('/api/mural/:id', authenticateMiddleware, (req: AuthenticatedRequest,
     res.status(403).json({ error: 'Você não tem permissão para excluir esta mensagem.' });
     return;
   }
-  const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.role === 'SUPERVISOR';
+  const isPrivileged = req.user!.role === 'ADMINISTRADOR' || req.user!.permissions.includes('delete_mural');
   const isOwner = Number(existing.author_id) === req.user!.id;
   if (!isOwner && !isPrivileged) {
-    res.status(403).json({ error: 'Somente o autor ou um Administrador/Supervisor pode excluir esta publicação.' });
+    res.status(403).json({ error: 'Somente o autor ou quem possui permissão de excluir mural pode remover esta publicação.' });
     return;
   }
 
@@ -9848,7 +11434,7 @@ function getAdminDiariasConfig(db: ReturnType<typeof getDb>): { defaultDailyRate
   }
 }
 
-app.get('/api/admin/diarias', authenticateMiddleware, requireAdmin, (_req: AuthenticatedRequest, res) => {
+app.get('/api/admin/diarias', authenticateMiddleware, requirePermission('view_diarias'), (_req: AuthenticatedRequest, res) => {
   const db = getDb();
   const config = getAdminDiariasConfig(db);
   const entries = db
@@ -9899,7 +11485,7 @@ app.get('/api/admin/diarias', authenticateMiddleware, requireAdmin, (_req: Authe
   res.json({ config, entries, notes, people, suggestedNames });
 });
 
-app.post('/api/admin/diarias/people', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.post('/api/admin/diarias/people', authenticateMiddleware, requirePermission('create_diarias'), (req: AuthenticatedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
   const fullName = String(body.full_name || '').trim().slice(0, 120);
   const roleLabel = String(body.role_label || 'Motorista / Ajudante').trim().slice(0, 60) || 'Motorista / Ajudante';
@@ -9942,7 +11528,7 @@ app.post('/api/admin/diarias/people', authenticateMiddleware, requireAdmin, (req
   res.status(201).json({ ok: true, person });
 });
 
-app.put('/api/admin/diarias/people/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.put('/api/admin/diarias/people/:id', authenticateMiddleware, requirePermission('edit_diarias'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -10023,7 +11609,7 @@ app.put('/api/admin/diarias/people/:id', authenticateMiddleware, requireAdmin, (
   res.json({ ok: true, person });
 });
 
-app.delete('/api/admin/diarias/people/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.delete('/api/admin/diarias/people/:id', authenticateMiddleware, requirePermission('delete_diarias'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -10049,7 +11635,7 @@ app.delete('/api/admin/diarias/people/:id', authenticateMiddleware, requireAdmin
   res.json({ ok: true });
 });
 
-app.put('/api/admin/diarias/config', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.put('/api/admin/diarias/config', authenticateMiddleware, requirePermission('edit_diarias'), (req: AuthenticatedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
   const defaultDailyRate = normalizeDiariaAmount(body.defaultDailyRate);
   const defaultCargoRate =
@@ -10079,7 +11665,7 @@ app.put('/api/admin/diarias/config', authenticateMiddleware, requireAdmin, (req:
   res.json({ ok: true, config });
 });
 
-app.post('/api/admin/diarias/entries', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.post('/api/admin/diarias/entries', authenticateMiddleware, requirePermission('create_diarias'), (req: AuthenticatedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
   const rawNamesList: string[] = [];
   if (Array.isArray(body.person_names)) {
@@ -10183,7 +11769,7 @@ app.post('/api/admin/diarias/entries', authenticateMiddleware, requireAdmin, (re
   res.status(201).json({ ok: true, entry: createdList[0], entries: createdList, count: createdList.length });
 });
 
-app.put('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.put('/api/admin/diarias/entries/:id', authenticateMiddleware, requirePermission('edit_diarias'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -10261,7 +11847,7 @@ app.put('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmin, 
   res.json({ ok: true, entry: updated });
 });
 
-app.post('/api/admin/diarias/entries/settle', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.post('/api/admin/diarias/entries/settle', authenticateMiddleware, requirePermission('edit_diarias'), (req: AuthenticatedRequest, res) => {
   const body = (req.body || {}) as { ids?: unknown[]; is_settled?: boolean };
   const ids = Array.isArray(body.ids)
     ? Array.from(new Set(body.ids.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)))
@@ -10292,7 +11878,7 @@ app.post('/api/admin/diarias/entries/settle', authenticateMiddleware, requireAdm
   res.json({ ok: true, count: ids.length, is_settled: settled });
 });
 
-app.delete('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.delete('/api/admin/diarias/entries/:id', authenticateMiddleware, requirePermission('delete_diarias'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -10318,7 +11904,7 @@ app.delete('/api/admin/diarias/entries/:id', authenticateMiddleware, requireAdmi
   res.json({ ok: true });
 });
 
-app.post('/api/admin/diarias/notes', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.post('/api/admin/diarias/notes', authenticateMiddleware, requirePermission('create_diarias'), (req: AuthenticatedRequest, res) => {
   const body = (req.body || {}) as Record<string, unknown>;
   const personName = String(body.person_name || '').trim().slice(0, 120);
   const title = String(body.title || '').trim().slice(0, 140);
@@ -10342,7 +11928,7 @@ app.post('/api/admin/diarias/notes', authenticateMiddleware, requireAdmin, (req:
   res.status(201).json({ ok: true, note });
 });
 
-app.put('/api/admin/diarias/notes/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.put('/api/admin/diarias/notes/:id', authenticateMiddleware, requirePermission('edit_diarias'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });
@@ -10374,7 +11960,7 @@ app.put('/api/admin/diarias/notes/:id', authenticateMiddleware, requireAdmin, (r
   res.json({ ok: true, note });
 });
 
-app.delete('/api/admin/diarias/notes/:id', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+app.delete('/api/admin/diarias/notes/:id', authenticateMiddleware, requirePermission('delete_diarias'), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) {
     res.status(400).json({ error: 'ID inválido.' });

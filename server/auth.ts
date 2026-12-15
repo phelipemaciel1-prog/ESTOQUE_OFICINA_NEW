@@ -4,6 +4,7 @@ import type { NextFunction, Request, Response } from 'express';
 export type UserRole = 'ADMINISTRADOR' | 'SUPERVISOR' | 'OPERADOR' | 'TECNICO' | 'CONSULTA' | 'AUDITOR';
 
 export type PermissionKey =
+  // Estoque
   | 'view_stock'
   | 'create_stock'
   | 'edit_stock'
@@ -12,21 +13,64 @@ export type PermissionKey =
   | 'import_logsmart'
   | 'approve_import'
   | 'manage_attachments'
+  // NF de Retorno & Fiscal / Sucata
+  | 'view_nf_retorno'
+  | 'create_nf_retorno'
+  | 'edit_nf_retorno'
+  | 'delete_nf_retorno'
+  | 'import_nf_retorno'
   | 'manage_fiscal'
   | 'manage_scrap'
+  // Inventário & Saídas
   | 'run_inventory'
   | 'approve_inventory'
   | 'record_exit'
-  | 'export_reports'
-  | 'print_reports'
+  // Oficina (OS)
   | 'view_oficina'
-  | 'view_audit'
   | 'create_os'
   | 'edit_os'
   | 'conclude_os'
+  | 'return_os_to_tech'
   | 'reopen_os'
   | 'delete_os'
+  | 'import_os'
+  // Peças (Oficina)
+  | 'view_parts'
+  | 'create_parts'
+  | 'edit_parts'
+  | 'delete_parts'
   | 'manage_parts'
+  // Rotas & Logística
+  | 'view_rotas'
+  | 'create_rotas'
+  | 'edit_rotas'
+  | 'delete_rotas'
+  | 'import_rotas'
+  // Mural
+  | 'view_mural'
+  | 'create_mural'
+  | 'edit_mural'
+  | 'delete_mural'
+  // Diárias
+  | 'view_diarias'
+  | 'create_diarias'
+  | 'edit_diarias'
+  | 'delete_diarias'
+  // Auditoria Campo
+  | 'view_audit'
+  | 'create_audit'
+  | 'edit_audit'
+  | 'delete_audit'
+  // Relatórios (geral + por módulo)
+  | 'export_reports'
+  | 'print_reports'
+  | 'report_stock'
+  | 'report_oficina'
+  | 'report_rotas'
+  | 'report_nf_retorno'
+  | 'report_exits'
+  | 'report_audit'
+  // Administração & Sistema
   | 'manage_backups'
   | 'manage_settings'
   | 'manage_users'
@@ -42,21 +86,54 @@ export const ALL_PERMISSIONS: PermissionKey[] = [
   'import_logsmart',
   'approve_import',
   'manage_attachments',
+  'view_nf_retorno',
+  'create_nf_retorno',
+  'edit_nf_retorno',
+  'delete_nf_retorno',
+  'import_nf_retorno',
   'manage_fiscal',
   'manage_scrap',
   'run_inventory',
   'approve_inventory',
   'record_exit',
-  'export_reports',
-  'print_reports',
   'view_oficina',
-  'view_audit',
   'create_os',
   'edit_os',
   'conclude_os',
+  'return_os_to_tech',
   'reopen_os',
   'delete_os',
+  'import_os',
+  'view_parts',
+  'create_parts',
+  'edit_parts',
+  'delete_parts',
   'manage_parts',
+  'view_rotas',
+  'create_rotas',
+  'edit_rotas',
+  'delete_rotas',
+  'import_rotas',
+  'view_mural',
+  'create_mural',
+  'edit_mural',
+  'delete_mural',
+  'view_diarias',
+  'create_diarias',
+  'edit_diarias',
+  'delete_diarias',
+  'view_audit',
+  'create_audit',
+  'edit_audit',
+  'delete_audit',
+  'export_reports',
+  'print_reports',
+  'report_stock',
+  'report_oficina',
+  'report_rotas',
+  'report_nf_retorno',
+  'report_exits',
+  'report_audit',
   'manage_backups',
   'manage_settings',
   'manage_users',
@@ -75,22 +152,49 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'import_logsmart',
     'approve_import',
     'manage_attachments',
+    'view_nf_retorno',
+    'create_nf_retorno',
+    'edit_nf_retorno',
+    'delete_nf_retorno',
+    'import_nf_retorno',
     'manage_fiscal',
     'manage_scrap',
     'run_inventory',
     'approve_inventory',
     'record_exit',
-    'export_reports',
-    'print_reports',
     'view_oficina',
-    'view_audit',
     'create_os',
     'edit_os',
     'conclude_os',
+    'return_os_to_tech',
     'reopen_os',
     'delete_os',
+    'import_os',
+    'view_parts',
+    'create_parts',
+    'edit_parts',
+    'delete_parts',
     'manage_parts',
-    'manage_backups',
+    'view_rotas',
+    'create_rotas',
+    'edit_rotas',
+    'delete_rotas',
+    'import_rotas',
+    'view_mural',
+    'create_mural',
+    'edit_mural',
+    'delete_mural',
+    'view_audit',
+    'create_audit',
+    'edit_audit',
+    'export_reports',
+    'print_reports',
+    'report_stock',
+    'report_oficina',
+    'report_rotas',
+    'report_nf_retorno',
+    'report_exits',
+    'report_audit',
     'reset_user_passwords',
   ],
   OPERADOR: [
@@ -98,23 +202,46 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'create_stock',
     'edit_stock',
     'manage_attachments',
+    'view_nf_retorno',
+    'create_nf_retorno',
+    'edit_nf_retorno',
+    'import_nf_retorno',
     'manage_fiscal',
     'manage_scrap',
     'run_inventory',
+    'view_rotas',
+    'create_rotas',
+    'edit_rotas',
+    'import_rotas',
+    'view_mural',
+    'create_mural',
     'export_reports',
     'print_reports',
-    'view_oficina',
-    'create_os',
-    'edit_os',
-    'conclude_os',
+    'report_stock',
+    'report_rotas',
+    'report_nf_retorno',
   ],
   TECNICO: [
     'view_oficina',
     'edit_os',
     'manage_attachments',
+    'view_parts',
   ],
-  CONSULTA: ['view_stock', 'export_reports', 'print_reports', 'view_oficina'],
-  AUDITOR: [],
+  CONSULTA: [
+    'view_stock',
+    'view_oficina',
+    'view_parts',
+    'view_rotas',
+    'view_nf_retorno',
+    'view_mural',
+    'export_reports',
+    'print_reports',
+    'report_stock',
+    'report_oficina',
+    'report_rotas',
+    'report_nf_retorno',
+  ],
+  AUDITOR: ['view_audit', 'create_audit', 'edit_audit', 'report_audit'],
 };
 
 export interface AuthUser {
@@ -127,11 +254,16 @@ export interface AuthUser {
 }
 
 export function auditorMayAccessPath(pathname: string): boolean {
-  return pathname === '/auth/me' || pathname === '/auth/logout' || pathname.startsWith('/audit/');
+  return (
+    pathname === '/auth/me' ||
+    pathname === '/auth/logout' ||
+    pathname.startsWith('/audit/') ||
+    pathname.startsWith('/preferences/')
+  );
 }
 
 export function mayJoinSync(role: UserRole): boolean {
-  return role !== 'AUDITOR';
+  return Boolean(role);
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -160,16 +292,15 @@ export function generateSessionToken(): string {
 }
 
 export function resolveEffectivePermissions(role: UserRole, customJson?: string | null): PermissionKey[] {
+  if (role === 'ADMINISTRADOR') return [...ALL_PERMISSIONS];
   const base = ROLE_DEFAULT_PERMISSIONS[role] || ROLE_DEFAULT_PERMISSIONS.CONSULTA;
-  if (role === 'AUDITOR') return [];
   if (!customJson) return [...base];
   try {
     const parsed = JSON.parse(customJson);
     if (Array.isArray(parsed)) {
-      const resolved = parsed.filter((p): p is PermissionKey => ALL_PERMISSIONS.includes(p));
-      return role === 'SUPERVISOR'
-        ? [...new Set([...base, ...resolved])]
-        : resolved;
+      return Array.from(
+        new Set(parsed.filter((p): p is PermissionKey => ALL_PERMISSIONS.includes(p)))
+      );
     }
   } catch {
     // Fallback to role defaults
@@ -177,13 +308,34 @@ export function resolveEffectivePermissions(role: UserRole, customJson?: string 
   return [...base];
 }
 
+export function parseCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const val = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
 export function extractTokenFromRequest(req: Request): string | null {
   const header = req.headers.authorization;
   if (header && header.startsWith('Bearer ')) {
-    return header.slice(7).trim();
+    const t = header.slice(7).trim();
+    if (t) return t;
   }
-  if (typeof req.query.token === 'string' && req.query.token.trim()) {
-    return req.query.token.trim();
+  const cookieToken = parseCookieValue(req.headers.cookie, 'tec_session');
+  if (cookieToken) {
+    return cookieToken;
   }
   return null;
 }

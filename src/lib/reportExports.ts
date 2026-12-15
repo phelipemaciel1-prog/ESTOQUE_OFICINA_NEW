@@ -1,3 +1,4 @@
+import { getNowBrSp, getTodayIsoSp } from './brTime';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import XLSX from 'xlsx-js-style';
@@ -35,6 +36,7 @@ export interface ReportExportPayload {
   metrics?: ReportSummaryMetric[];
   breakdowns?: BreakdownSection[];
   filterSummary?: string;
+  generatedBy?: string;
 }
 
 export interface PdfExportOptions {
@@ -226,23 +228,17 @@ export function buildBreakdownFromRows(
  *  - Sheet 2 ("02 - Detalhado"): Styled header, autofilter, zebra rows, auto widths, text-locked codes
  */
 export function exportStyledReportExcel(payload: ReportExportPayload): string {
-  const { title, subtitle, filePrefix, headers, rows, company, metrics = [], breakdowns = [], filterSummary } = payload;
-  const now = new Date();
-  const dateLabel = now.toLocaleString('pt-BR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-  const companyName = (company.name || 'ESTOQUE TEC. MOVIMENTAÇÃO').trim();
+  const { title, subtitle, filePrefix, headers, rows, company, metrics = [], breakdowns = [], filterSummary, generatedBy } = payload;
+  const dateLabel = getNowBrSp();
+  const authorSuffix = generatedBy ? `  |  Gerado por: ${generatedBy}` : '';
+  const companyName = (company.name || 'REFRIMAXX GERENCIADOR').trim();
 
   const wb = XLSX.utils.book_new();
 
   // ---- SHEET 1: 01 - Resumo ----
   const summaryAoa: Array<Array<string | number>> = [
     [title.toUpperCase(), '', '', ''],
-    [`${companyName}  |  Gerado em ${dateLabel}`, '', '', ''],
+    [`${companyName}  |  Gerado em ${dateLabel}${authorSuffix}`, '', '', ''],
     [filterSummary || subtitle, '', '', ''],
     ['', '', '', ''],
     ['INDICADORES DO RELATÓRIO', '', '', ''],
@@ -405,7 +401,7 @@ export function exportStyledReportExcel(payload: ReportExportPayload): string {
   const headerLabels = headers.map((h) => h.label);
   const detailAoa: Array<Array<string | number>> = [
     [`${title.toUpperCase()} (${rows.length} registros)`, ...Array(colCount - 1).fill('')],
-    [`${companyName}  |  Gerado em ${dateLabel}  |  ${filterSummary || subtitle}`, ...Array(colCount - 1).fill('')],
+    [`${companyName}  |  Gerado em ${dateLabel}${authorSuffix}  |  ${filterSummary || subtitle}`, ...Array(colCount - 1).fill('')],
     Array(colCount).fill(''),
     headerLabels,
     ...rows.map((r) => headers.map((h) => String(r[h.key] ?? ''))),
@@ -503,7 +499,7 @@ export function exportStyledReportExcel(payload: ReportExportPayload): string {
 
   XLSX.utils.book_append_sheet(wb, wsDetail, '02 - Detalhado');
 
-  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const stamp = getTodayIsoSp();
   const filename = `${filePrefix}_${stamp}.xlsx`;
   XLSX.writeFile(wb, filename);
   return filename;
@@ -618,7 +614,7 @@ export function exportStyledReportPdf(
   payload: ReportExportPayload,
   options: PdfExportOptions
 ): string {
-  const { title, subtitle, filePrefix, headers, rows, company, metrics = [], filterSummary } = payload;
+  const { title, subtitle, filePrefix, headers, rows, company, metrics = [], filterSummary, generatedBy } = payload;
   const colCount = headers.length;
   const paperFormat = options.paperFormat || (colCount > 15 ? 'a3' : 'a4');
   const useLandscape =
@@ -638,7 +634,8 @@ export function exportStyledReportPdf(
   const pageHeight = doc.internal.pageSize.getHeight();
   const marginX = options.includeLetterhead ? 10 : 6;
   const printableW = pageWidth - marginX * 2;
-  const nowStr = new Date().toLocaleString('pt-BR');
+  const nowStr = getNowBrSp();
+  const authorLabel = generatedBy ? ` · Por: ${generatedBy}` : '';
 
   let startY = 8;
 
@@ -680,7 +677,7 @@ export function exportStyledReportPdf(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
     doc.setTextColor(100, 116, 139);
-    const rightMeta = `Emitido em ${nowStr}`;
+    const rightMeta = `Emitido em ${nowStr}${authorLabel}`;
     doc.text(rightMeta, pageWidth - marginX - doc.getTextWidth(rightMeta), 12);
 
     doc.setDrawColor(203, 213, 225);
@@ -700,7 +697,7 @@ export function exportStyledReportPdf(
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.2);
     doc.setTextColor(100, 116, 139);
-    const metaRight = `${nowStr} · ${rows.length} reg.`;
+    const metaRight = `${nowStr}${authorLabel} · ${rows.length} reg.`;
     doc.text(metaRight, pageWidth - marginX - doc.getTextWidth(metaRight), 9.5);
     startY = 12.5;
   }
@@ -812,25 +809,19 @@ export function exportStyledReportPdf(
     doc.text(pageLabel, pageWidth - marginX - doc.getTextWidth(pageLabel), pageHeight - 4);
   }
 
-  const stamp = new Date().toISOString().slice(0, 10);
+  const stamp = getTodayIsoSp();
   const filename = `${filePrefix}_${stamp}.pdf`;
   doc.save(filename);
   return filename;
 }
 
 export function buildWhatsappSummaryText(payload: ReportExportPayload): string {
-  const { title, rows, filterSummary, metrics = [], breakdowns = [], company } = payload;
-  const nowStr = new Date().toLocaleString('pt-BR', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  const { title, rows, filterSummary, metrics = [], breakdowns = [], company, generatedBy } = payload;
+  const nowStr = getNowBrSp();
 
   const lines: string[] = [
     `*${title.toUpperCase()}*`,
-    `${company.name || 'TEC. MOVIMENTAÇÃO'} · ${nowStr}`,
+    `${company.name || 'REFRIMAXX GERENCIADOR'} · ${nowStr}${generatedBy ? ` · Por: ${generatedBy}` : ''}`,
   ];
   if (filterSummary) lines.push(`Filtros: ${filterSummary}`);
   lines.push('');

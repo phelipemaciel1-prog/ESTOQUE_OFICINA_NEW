@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   ClipboardCheck,
@@ -9,6 +9,7 @@ import {
   History,
   Home,
   LayoutDashboard,
+  Loader2,
   LogOut,
   Menu,
   Moon,
@@ -24,26 +25,60 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { AdminDiariasView } from './components/AdminDiariasView';
 import { AlertsDrawer } from './components/AlertsDrawer';
 import { AuditLogModal } from './components/AuditLogModal';
 import { EquipmentDetailModal } from './components/EquipmentDetailModal';
-import { FieldAuditView } from './components/FieldAuditView';
-import { ExitsView } from './components/ExitsView';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { HomeHubView, type HubNavItem } from './components/HomeHubView';
-import { ImportView } from './components/ImportView';
-import { InventoryView } from './components/InventoryView';
 import { LoginView } from './components/LoginView';
-import { OficinaView } from './oficina/OficinaView';
-import { ReportsView } from './components/ReportsView';
-import { RotasView } from './components/RotasView';
-import { ScannerOcrView } from './components/ScannerOcrView';
-import { ScrapFiscalView } from './components/ScrapFiscalView';
-import { SettingsBackupView } from './components/SettingsBackupView';
-import { StockDashboard } from './components/StockDashboard';
+import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
 import { apiFetch, getAuthToken, setAuthToken, useLiveSync } from './lib/api';
 import { playTechnicianNotificationTone } from './lib/scannerAudio';
+
+// Carregamento sob demanda por módulo (Etapa 9: cada módulo carrega só quando abrir)
+const AdminDiariasView = lazy(() =>
+  import('./components/AdminDiariasView').then((m) => ({ default: m.AdminDiariasView }))
+);
+const FieldAuditView = lazy(() =>
+  import('./components/FieldAuditView').then((m) => ({ default: m.FieldAuditView }))
+);
+const ExitsView = lazy(() =>
+  import('./components/ExitsView').then((m) => ({ default: m.ExitsView }))
+);
+const ImportView = lazy(() =>
+  import('./components/ImportView').then((m) => ({ default: m.ImportView }))
+);
+const InventoryView = lazy(() =>
+  import('./components/InventoryView').then((m) => ({ default: m.InventoryView }))
+);
+const OficinaView = lazy(() =>
+  import('./oficina/OficinaView').then((m) => ({ default: m.OficinaView }))
+);
+const ReportsView = lazy(() =>
+  import('./components/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const RotasView = lazy(() =>
+  import('./components/RotasView').then((m) => ({ default: m.RotasView }))
+);
+const ScannerOcrView = lazy(() =>
+  import('./components/ScannerOcrView').then((m) => ({ default: m.ScannerOcrView }))
+);
+const ScrapFiscalView = lazy(() =>
+  import('./components/ScrapFiscalView').then((m) => ({ default: m.ScrapFiscalView }))
+);
+const SettingsBackupView = lazy(() =>
+  import('./components/SettingsBackupView').then((m) => ({ default: m.SettingsBackupView }))
+);
+const StockDashboard = lazy(() =>
+  import('./components/StockDashboard').then((m) => ({ default: m.StockDashboard }))
+);
+
+const ModuleLoadingFallback: React.FC = () => (
+  <div className="min-h-[260px] flex flex-col items-center justify-center gap-2.5 text-slate-500 dark:text-slate-400">
+    <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+    <span className="text-sm font-medium">Carregando módulo...</span>
+  </div>
+);
 import type {
   AuthUser,
   CatalogItem,
@@ -219,13 +254,19 @@ export default function App() {
     apiFetch<{ user: AuthUser }>('/api/auth/me')
       .then((res) => {
         setUser(res.user);
-        if (res.user.role === 'AUDITOR') {
+        const nonAuditPerms = res.user.permissions.filter(
+          (p) => !['view_audit', 'create_audit', 'edit_audit', 'delete_audit', 'report_audit'].includes(p)
+        );
+        if (res.user.role === 'AUDITOR' && nonAuditPerms.length === 0) {
           setActiveTab('auditoria');
           setShowHomeHub(false);
           return;
         }
         if (res.user.role === 'TECNICO') {
           setActiveTab('oficina');
+          setShowHomeHub(false);
+          setSidebarCollapsed(true);
+          return loadAuthenticatedContext(res.user.id, res.user.role);
         }
         setShowHomeHub(true);
         setSidebarCollapsed(true);
@@ -275,9 +316,21 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [techToast]);
 
-  const { connected: wsConnected } = useLiveSync(Boolean(user && user.role !== 'AUDITOR'), (msg) => {
+  const { connected: wsConnected } = useLiveSync(Boolean(user), (msg) => {
     setSyncTrigger((n) => n + 1);
-    loadAuthenticatedContext();
+    if (msg?.domain === 'users') {
+      apiFetch<{ user: AuthUser }>('/api/auth/me')
+        .then((res) => {
+          setUser(res.user);
+        })
+        .catch(() => {
+          setAuthToken(null);
+          setUser(null);
+        });
+    }
+    if (user && user.role !== 'AUDITOR') {
+      loadAuthenticatedContext();
+    }
     if (
       msg?.domain === 'technician_activity' &&
       msg.action !== 'read' &&
@@ -352,27 +405,52 @@ export default function App() {
         onSuccess={(u) => {
           setUser(u);
           setSidebarCollapsed(true);
-          if (u.role === 'AUDITOR') {
+          const nonAuditPerms = u.permissions.filter(
+            (p) => !['view_audit', 'create_audit', 'edit_audit', 'delete_audit', 'report_audit'].includes(p)
+          );
+          if (u.role === 'AUDITOR' && nonAuditPerms.length === 0) {
             setActiveTab('auditoria');
             setShowHomeHub(false);
+          } else if (u.role === 'TECNICO') {
+            setActiveTab('oficina');
+            setShowHomeHub(false);
+            loadAuthenticatedContext(u.id, u.role);
           } else {
-            if (u.role === 'TECNICO') {
-              setActiveTab('oficina');
-            }
             setShowHomeHub(true);
+            loadAuthenticatedContext(u.id, u.role);
           }
-          if (u.role !== 'AUDITOR') loadAuthenticatedContext(u.id, u.role);
         }}
       />
     );
   }
 
   const isAdmin = user.role === 'ADMINISTRADOR';
-  const isAuditor = user.role === 'AUDITOR';
   const isTecnico = user.role === 'TECNICO';
-  const isFullAccess = isAdmin || user.role === 'SUPERVISOR';
+  const isAuditor =
+    user.role === 'AUDITOR' &&
+    user.permissions.every((p) =>
+      ['view_audit', 'create_audit', 'edit_audit', 'delete_audit', 'report_audit'].includes(p)
+    );
   const hasPerm = (p: AuthUser['permissions'][number]) =>
-    isFullAccess || user.permissions.includes(p);
+    isAdmin || user.permissions.includes(p);
+
+  const hasAnyReportPerm =
+    hasPerm('export_reports') ||
+    hasPerm('print_reports') ||
+    hasPerm('report_stock') ||
+    hasPerm('report_oficina') ||
+    hasPerm('report_rotas') ||
+    hasPerm('report_nf_retorno') ||
+    hasPerm('report_exits') ||
+    hasPerm('report_audit');
+
+  const hasAnyAdminSettingsPerm =
+    isAdmin ||
+    hasPerm('manage_settings') ||
+    hasPerm('manage_users') ||
+    hasPerm('reset_user_passwords') ||
+    hasPerm('manage_backups') ||
+    hasPerm('system_update');
 
   const allNavItems: Array<{
     id: NavTab;
@@ -390,16 +468,16 @@ export default function App() {
       group: 'Operação',
       icon: LayoutDashboard,
       accentClass: 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-400',
-      visible: !isTecnico && !isAuditor && hasPerm('view_stock'),
+      visible: hasPerm('view_stock'),
     },
     {
       id: 'oficina',
-      label: 'Oficina (OS)',
-      shortDesc: 'Ordens de serviço e avaliação',
+      label: isTecnico ? 'Painel do Técnico' : 'Oficina (OS)',
+      shortDesc: isTecnico ? 'Minhas OS, fotos e peças' : 'Ordens de serviço e avaliação',
       group: 'Operação',
       icon: Wrench,
       accentClass: 'bg-amber-50 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400',
-      visible: !isAuditor && hasPerm('view_oficina'),
+      visible: hasPerm('view_oficina'),
     },
     {
       id: 'rotas',
@@ -408,7 +486,7 @@ export default function App() {
       group: 'Operação',
       icon: Truck,
       accentClass: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400',
-      visible: !isTecnico && !isAuditor && (hasPerm('view_stock') || hasPerm('view_oficina') || hasPerm('record_exit')),
+      visible: hasPerm('view_rotas'),
     },
     {
       id: 'auditoria',
@@ -417,7 +495,7 @@ export default function App() {
       group: 'Operação',
       icon: ClipboardList,
       accentClass: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-400',
-      visible: isAuditor || hasPerm('view_audit'),
+      visible: hasPerm('view_audit') || hasPerm('create_audit') || hasPerm('edit_audit'),
     },
     {
       id: 'importar',
@@ -426,7 +504,7 @@ export default function App() {
       group: 'Movimentação & Controle',
       icon: FileSpreadsheet,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-      visible: !isAuditor && !isTecnico && (hasPerm('import_logsmart') || hasPerm('approve_import')),
+      visible: hasPerm('import_logsmart') || hasPerm('approve_import'),
     },
     {
       id: 'scanner',
@@ -435,7 +513,7 @@ export default function App() {
       group: 'Movimentação & Controle',
       icon: ScanBarcode,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-      visible: !isTecnico && !isAuditor && hasPerm('run_inventory'),
+      visible: hasPerm('run_inventory'),
     },
     {
       id: 'inventario',
@@ -444,7 +522,7 @@ export default function App() {
       group: 'Movimentação & Controle',
       icon: ClipboardCheck,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-      visible: !isTecnico && !isAuditor && hasPerm('run_inventory'),
+      visible: hasPerm('run_inventory'),
     },
     {
       id: 'sucatas',
@@ -453,7 +531,7 @@ export default function App() {
       group: 'Movimentação & Controle',
       icon: Recycle,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-      visible: !isTecnico && !isAuditor && (hasPerm('manage_scrap') || hasPerm('manage_fiscal')),
+      visible: hasPerm('view_nf_retorno') || hasPerm('manage_scrap') || hasPerm('manage_fiscal'),
     },
     {
       id: 'saidas',
@@ -462,7 +540,7 @@ export default function App() {
       group: 'Movimentação & Controle',
       icon: History,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-      visible: !isTecnico && !isAuditor && hasPerm('record_exit'),
+      visible: hasPerm('record_exit'),
     },
     {
       id: 'relatorios',
@@ -471,25 +549,25 @@ export default function App() {
       group: 'Relatórios & Sistema',
       icon: FileText,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-      visible: !isTecnico && !isAuditor && (hasPerm('export_reports') || hasPerm('print_reports')),
+      visible: hasAnyReportPerm,
     },
     {
       id: 'diarias_admin',
       label: 'Diárias & Adiantamentos',
-      shortDesc: 'Exclusivo Admin · diárias, carga e vales',
+      shortDesc: 'Diárias, carga/descarga e vales',
       group: 'Relatórios & Sistema',
       icon: Wallet,
       accentClass: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400',
-      visible: isAdmin,
+      visible: hasPerm('view_diarias'),
     },
     {
       id: 'configuracoes',
-      label: isTecnico ? 'Cores do Painel' : 'Configurações & Backup',
-      shortDesc: isTecnico ? 'Preferências visuais' : 'Usuários, aparência e backup',
+      label: 'Configurações & Backup',
+      shortDesc: 'Usuários, autorizações e backup',
       group: 'Relatórios & Sistema',
       icon: Settings,
       accentClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300',
-      visible: !isAuditor,
+      visible: !isTecnico && hasAnyAdminSettingsPerm,
     },
   ];
 
@@ -519,6 +597,7 @@ export default function App() {
       accentClass: n.accentClass,
     }));
     return (
+      <ModuleErrorBoundary moduleName="Tela Inicial">
       <HomeHubView
         user={user}
         company={company}
@@ -533,6 +612,7 @@ export default function App() {
         onToggleTheme={() => void toggleQuickDarkMode()}
         onLogout={() => void handleLogout()}
       />
+      </ModuleErrorBoundary>
     );
   }
 
@@ -727,11 +807,11 @@ export default function App() {
       )}
 
       {/* Main Content Area */}
-      <div className={`print-main flex-1 min-w-0 ${sidebarCollapsed ? 'md:pl-16' : 'md:pl-64'} flex flex-col min-h-screen pb-16 md:pb-0 transition-all duration-200`}>
+      <div className={`print-main flex-1 min-w-0 ${sidebarCollapsed ? 'md:pl-16' : 'md:pl-64'} flex flex-col min-h-screen pb-20 md:pb-0 transition-all duration-200`}>
         {/* Top Bar */}
         <header className="no-print sticky top-0 z-20 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <div className="md:hidden text-[10px] font-bold uppercase tracking-wider text-[#140F5E] dark:text-[#F5D400] truncate">
+            <div className="md:hidden text-xs font-bold uppercase tracking-wider text-[#140F5E] dark:text-[#F5D400] truncate">
               {company.name || 'REFRIMAXX GERENCIADOR'}
             </div>
             <h1 className="font-display font-bold text-base sm:text-lg truncate">
@@ -796,7 +876,13 @@ export default function App() {
         </header>
 
         <main className="flex-1 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
-          {activeTab === 'estoque' && hasPerm('view_stock') && !isAuditor && (
+          <ModuleErrorBoundary
+            key={safeActiveTab}
+            moduleName={navItems.find((n) => n.id === safeActiveTab)?.label || safeActiveTab}
+            onGoHome={!isAuditor && !isTecnico ? () => setShowHomeHub(true) : undefined}
+          >
+          <Suspense fallback={<ModuleLoadingFallback />}>
+          {safeActiveTab === 'estoque' && hasPerm('view_stock') && !isAuditor && (
             <StockDashboard
               user={user}
               company={company}
@@ -815,9 +901,9 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'auditoria' && (isAuditor || hasPerm('view_audit')) && <FieldAuditView user={user} />}
+          {safeActiveTab === 'auditoria' && (isAuditor || hasPerm('view_audit') || hasPerm('create_audit') || hasPerm('edit_audit')) && <FieldAuditView user={user} />}
 
-          {activeTab === 'oficina' && hasPerm('view_oficina') && (
+          {safeActiveTab === 'oficina' && hasPerm('view_oficina') && (
             <OficinaView
               user={user}
               company={company}
@@ -833,13 +919,13 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'rotas' && !isTecnico && !isAuditor && (hasPerm('view_stock') || hasPerm('view_oficina') || hasPerm('record_exit')) && (
+          {safeActiveTab === 'rotas' && !isTecnico && !isAuditor && hasPerm('view_rotas') && (
             <RotasView user={user} company={company} syncTrigger={syncTrigger} />
           )}
 
-          {activeTab === 'importar' && !isAuditor && (hasPerm('import_logsmart') || hasPerm('approve_import')) && <ImportView user={user} syncTrigger={syncTrigger} />}
+          {safeActiveTab === 'importar' && !isAuditor && (hasPerm('import_logsmart') || hasPerm('approve_import')) && <ImportView user={user} syncTrigger={syncTrigger} />}
 
-          {activeTab === 'scanner' && !isAuditor && hasPerm('run_inventory') && (
+          {safeActiveTab === 'scanner' && !isAuditor && hasPerm('run_inventory') && (
             <ScannerOcrView
               company={company}
               syncTrigger={syncTrigger}
@@ -854,7 +940,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'inventario' && !isAuditor && hasPerm('run_inventory') && (
+          {safeActiveTab === 'inventario' && !isAuditor && hasPerm('run_inventory') && (
             <InventoryView
               user={user}
               catalogs={catalogs}
@@ -866,7 +952,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'sucatas' && !isAuditor && (hasPerm('manage_scrap') || hasPerm('manage_fiscal')) && (
+          {safeActiveTab === 'sucatas' && !isAuditor && (hasPerm('view_nf_retorno') || hasPerm('manage_scrap') || hasPerm('manage_fiscal')) && (
             <ScrapFiscalView
               company={company}
               syncTrigger={syncTrigger}
@@ -881,7 +967,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'saidas' && !isAuditor && hasPerm('record_exit') && (
+          {safeActiveTab === 'saidas' && !isAuditor && hasPerm('record_exit') && (
             <ExitsView
               user={user}
               syncTrigger={syncTrigger}
@@ -892,7 +978,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'relatorios' && !isAuditor && (hasPerm('export_reports') || hasPerm('print_reports')) && (
+          {safeActiveTab === 'relatorios' && !isAuditor && hasAnyReportPerm && (
             <ReportsView
               user={user}
               company={company}
@@ -902,11 +988,11 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'diarias_admin' && isAdmin && (
+          {safeActiveTab === 'diarias_admin' && hasPerm('view_diarias') && (
             <AdminDiariasView company={company} syncTrigger={syncTrigger} />
           )}
 
-          {safeActiveTab === 'configuracoes' && (
+          {safeActiveTab === 'configuracoes' && !isTecnico && hasAnyAdminSettingsPerm && (
             <SettingsBackupView
               user={user}
               company={company}
@@ -921,124 +1007,86 @@ export default function App() {
               }}
             />
           )}
+          </Suspense>
+          </ModuleErrorBoundary>
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation */}
-      <nav className={`no-print md:hidden fixed bottom-0 inset-x-0 z-30 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 grid ${isAuditor ? 'grid-cols-2' : isTecnico ? 'grid-cols-3' : 'grid-cols-5'} h-16`}>
-        {(isAuditor
-          ? [{ id: 'auditoria' as NavTab, label: 'Auditoria', icon: ClipboardList, visible: true }]
-          : isTecnico
-          ? [
-              { id: 'oficina' as NavTab, label: 'Oficina', icon: Wrench, visible: hasPerm('view_oficina') },
-              { id: 'configuracoes' as NavTab, label: 'Cores', icon: Settings, visible: true },
-            ]
-          : [
-              { id: 'estoque' as NavTab, label: 'Estoque', icon: LayoutDashboard, visible: hasPerm('view_stock') },
-              { id: 'scanner' as NavTab, label: 'Scanner', icon: ScanBarcode, visible: hasPerm('run_inventory') },
-              { id: 'inventario' as NavTab, label: 'Inventário', icon: ClipboardCheck, visible: hasPerm('run_inventory') },
-              { id: 'importar' as NavTab, label: 'Planilha', icon: FileSpreadsheet, visible: hasPerm('import_logsmart') || hasPerm('approve_import') },
-            ]
-        ).filter((item) => item.visible).map((item) => {
-          const Icon = item.icon;
-          const active = safeActiveTab === item.id;
-          return (
+      {/* Mobile Bottom Navigation — menu para uma mão com fonte mínima 12px */}
+      <nav
+        className="no-print md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-t border-slate-200 dark:border-slate-800 shadow-[0_-4px_16px_rgba(15,23,42,0.08)] flex items-stretch justify-around min-h-[62px] pb-[env(safe-area-inset-bottom)]"
+        aria-label="Navegação rápida"
+      >
+        {isAuditor ? (
+          <>
             <button
-              key={item.id}
               type="button"
-              onClick={() => {
-                setActiveTab(item.id);
-                setMobileMoreOpen(false);
-              }}
-              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium ${
-                active ? 'text-blue-600 dark:text-blue-400' : 'text-slate-500'
-              }`}
+              onClick={() => setActiveTab('auditoria')}
+              className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400"
             >
-              <Icon className="w-5 h-5" />
-              <span>{item.label}</span>
+              <ClipboardList className="w-5 h-5" />
+              <span>Auditoria</span>
             </button>
-          );
-        })}
-        {isTecnico || isAuditor ? (
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-rose-600"
-          >
-            <LogOut className="w-5 h-5" />
-            <span>Sair</span>
-          </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-rose-600"
+            >
+              <LogOut className="w-5 h-5" />
+              <span>Sair</span>
+            </button>
+          </>
+        ) : isTecnico ? (
+          <>
+            <button
+              type="button"
+              onClick={() => setActiveTab('oficina')}
+              className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400"
+            >
+              <Wrench className="w-5 h-5" />
+              <span>Minhas OS</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleQuickDarkMode()}
+              className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300"
+            >
+              {theme.mode === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+              <span>{theme.mode === 'dark' ? 'Claro' : 'Escuro'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-rose-600"
+            >
+              <LogOut className="w-5 h-5" />
+              <span>Sair</span>
+            </button>
+          </>
         ) : (
-          <button
-            type="button"
-            onClick={() => setMobileMoreOpen((v) => !v)}
-            className="flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-slate-500"
-          >
-            <Menu className="w-5 h-5" />
-            <span>Mais</span>
-          </button>
-        )}
-      </nav>
-
-      {/* Mobile More Drawer */}
-      {mobileMoreOpen && !isTecnico && !isAuditor && (
-        <div className="md:hidden fixed inset-0 z-40 bg-slate-950/50 flex items-end">
-          <div className="w-full bg-white dark:bg-slate-900 rounded-t-2xl p-4 space-y-2 border-t border-slate-200 dark:border-slate-800">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
-              <span className="font-display font-semibold text-sm">Módulos & Sistema</span>
-              <button type="button" onClick={() => setMobileMoreOpen(false)}>
-                <X className="w-5 h-5" />
+          <>
+            {navItems.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  setShowHomeHub(true);
+                }}
+                className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 active:bg-slate-100 dark:active:bg-slate-800"
+              >
+                <Home className="w-5 h-5" />
+                <span>Início</span>
               </button>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setShowHomeHub(true);
-                setMobileMoreOpen(false);
-              }}
-              className="w-full flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <Home className="w-4 h-4 text-blue-600" />
-              Tela Inicial (Módulos)
-            </button>
+            )}
             {[
-              {
-                id: 'rotas' as NavTab,
-                label: 'Rotas & Logística (Ambev)',
-                icon: Truck,
-                visible: hasPerm('view_stock') || hasPerm('view_oficina') || hasPerm('record_exit'),
-              },
-              {
-                id: 'auditoria' as NavTab,
-                label: 'Auditoria Campo',
-                icon: ClipboardList,
-                visible: hasPerm('view_audit'),
-              },
-              {
-                id: 'oficina' as NavTab,
-                label: 'Oficina (Controle de OS)',
-                icon: Wrench,
-                visible: hasPerm('view_oficina'),
-              },
-              { id: 'sucatas' as NavTab, label: 'NF Retorno · Metalfrio', icon: Recycle, visible: hasPerm('manage_scrap') || hasPerm('manage_fiscal') },
-              { id: 'saidas' as NavTab, label: 'Histórico de Saídas', icon: History, visible: hasPerm('record_exit') },
-              {
-                id: 'relatorios' as NavTab,
-                label: 'Relatórios & PDF',
-                icon: FileText,
-                visible: hasPerm('export_reports') || hasPerm('print_reports'),
-              },
-              {
-                id: 'diarias_admin' as NavTab,
-                label: 'Diárias & Adiantamentos (Admin)',
-                icon: Wallet,
-                visible: isAdmin,
-              },
-              { id: 'configuracoes' as NavTab, label: 'Configurações, Wi-Fi & Backup', icon: Settings, visible: true },
+              { id: 'oficina' as NavTab, label: 'Oficina', icon: Wrench, visible: hasPerm('view_oficina') },
+              { id: 'rotas' as NavTab, label: 'Rotas', icon: Truck, visible: hasPerm('view_rotas') },
+              { id: 'estoque' as NavTab, label: 'Estoque', icon: LayoutDashboard, visible: hasPerm('view_stock') },
             ]
               .filter((item) => item.visible)
               .map((item) => {
                 const Icon = item.icon;
+                const active = safeActiveTab === item.id;
                 return (
                   <button
                     key={item.id}
@@ -1047,21 +1095,112 @@ export default function App() {
                       setActiveTab(item.id);
                       setMobileMoreOpen(false);
                     }}
-                    className="w-full flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                    className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold transition-colors ${
+                      active
+                        ? 'text-blue-600 dark:text-blue-400 bg-blue-50/60 dark:bg-blue-950/30'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
                   >
-                    <Icon className="w-4 h-4 text-blue-600" />
-                    {item.label}
+                    <Icon className="w-5 h-5" />
+                    <span>{item.label}</span>
                   </button>
                 );
               })}
             <button
               type="button"
-              onClick={handleLogout}
-              className="w-full flex items-center gap-3 px-3 py-3 rounded-lg text-sm font-medium text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40"
+              onClick={() => setMobileMoreOpen((v) => !v)}
+              className={`flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold ${
+                mobileMoreOpen ? 'text-blue-600 dark:text-blue-400' : 'text-slate-600 dark:text-slate-300'
+              }`}
             >
-              <LogOut className="w-4 h-4" />
-              Sair ({user.full_name})
+              <Menu className="w-5 h-5" />
+              <span>Mais</span>
             </button>
+          </>
+        )}
+      </nav>
+
+      {/* Mobile More Drawer (menu para uma mão, agrupado pelas permissões reais do usuário) */}
+      {mobileMoreOpen && !isTecnico && !isAuditor && (
+        <div
+          className="md:hidden fixed inset-0 z-40 bg-slate-950/50 flex items-end"
+          onClick={() => setMobileMoreOpen(false)}
+        >
+          <div
+            className="w-full max-h-[82vh] overflow-y-auto bg-white dark:bg-slate-900 rounded-t-2xl p-4 pb-6 space-y-2 border-t border-slate-200 dark:border-slate-800 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between pb-2.5 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <div className="font-display font-bold text-base">Todos os Módulos</div>
+                <div className="text-xs text-slate-500">
+                  {user.full_name} · {user.role}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMobileMoreOpen(false)}
+                className="p-2 rounded-xl border border-slate-200 dark:border-slate-700"
+                aria-label="Fechar menu"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {navItems.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowHomeHub(true);
+                  setMobileMoreOpen(false);
+                }}
+                className="w-full flex items-center gap-3 px-3.5 min-h-[48px] rounded-xl text-sm font-semibold bg-slate-50 dark:bg-slate-800/70 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <Home className="w-5 h-5 text-blue-600 shrink-0" />
+                Tela Inicial (Módulos &amp; Rota do Dia)
+              </button>
+            )}
+
+            <div className="grid grid-cols-1 gap-1.5 pt-1">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = safeActiveTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMoreOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3.5 min-h-[48px] rounded-xl text-sm font-semibold text-left transition-colors ${
+                      active
+                        ? 'bg-blue-600 text-white'
+                        : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100'
+                    }`}
+                  >
+                    <Icon className={`w-5 h-5 shrink-0 ${active ? 'text-white' : 'text-blue-600 dark:text-blue-400'}`} />
+                    <div className="min-w-0">
+                      <div className="truncate">{item.label}</div>
+                      <div className={`text-xs truncate ${active ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {item.shortDesc}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="w-full flex items-center justify-center gap-2 px-3.5 min-h-[48px] rounded-xl text-sm font-bold text-rose-600 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/50"
+              >
+                <LogOut className="w-4 h-4" />
+                Sair ({user.full_name})
+              </button>
+            </div>
           </div>
         </div>
       )}

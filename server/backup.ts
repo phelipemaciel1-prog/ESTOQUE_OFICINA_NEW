@@ -126,7 +126,7 @@ export function createSyncSnapshotBackup(
   };
   const manifest = {
     app: 'REFRIMAXX GERENCIADOR',
-    version: '2.9.0',
+    version: '3.0.0',
     unified: true,
     createdAt: new Date().toISOString(),
     createdBy: actorName,
@@ -183,7 +183,7 @@ export async function createFullBackup(
   const equipCount = safeCount('SELECT COUNT(*) as c FROM equipments WHERE is_active = 1');
   const manifest: Record<string, unknown> = {
     app: 'REFRIMAXX GERENCIADOR',
-    version: '2.9.0',
+    version: '3.0.0',
     unified: true,
     createdAt: new Date().toISOString(),
     createdBy: actorName,

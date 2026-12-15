@@ -14,21 +14,54 @@ ALL_PERMISSIONS: List[str] = [
     "import_logsmart",
     "approve_import",
     "manage_attachments",
+    "view_nf_retorno",
+    "create_nf_retorno",
+    "edit_nf_retorno",
+    "delete_nf_retorno",
+    "import_nf_retorno",
     "manage_fiscal",
     "manage_scrap",
     "run_inventory",
     "approve_inventory",
     "record_exit",
-    "export_reports",
-    "print_reports",
     "view_oficina",
-    "view_audit",
     "create_os",
     "edit_os",
     "conclude_os",
+    "return_os_to_tech",
     "reopen_os",
     "delete_os",
+    "import_os",
+    "view_parts",
+    "create_parts",
+    "edit_parts",
+    "delete_parts",
     "manage_parts",
+    "view_rotas",
+    "create_rotas",
+    "edit_rotas",
+    "delete_rotas",
+    "import_rotas",
+    "view_mural",
+    "create_mural",
+    "edit_mural",
+    "delete_mural",
+    "view_diarias",
+    "create_diarias",
+    "edit_diarias",
+    "delete_diarias",
+    "view_audit",
+    "create_audit",
+    "edit_audit",
+    "delete_audit",
+    "export_reports",
+    "print_reports",
+    "report_stock",
+    "report_oficina",
+    "report_rotas",
+    "report_nf_retorno",
+    "report_exits",
+    "report_audit",
     "manage_backups",
     "manage_settings",
     "manage_users",
@@ -47,22 +80,49 @@ ROLE_DEFAULT_PERMISSIONS = {
         "import_logsmart",
         "approve_import",
         "manage_attachments",
+        "view_nf_retorno",
+        "create_nf_retorno",
+        "edit_nf_retorno",
+        "delete_nf_retorno",
+        "import_nf_retorno",
         "manage_fiscal",
         "manage_scrap",
         "run_inventory",
         "approve_inventory",
         "record_exit",
-        "export_reports",
-        "print_reports",
         "view_oficina",
-        "view_audit",
         "create_os",
         "edit_os",
         "conclude_os",
+        "return_os_to_tech",
         "reopen_os",
         "delete_os",
+        "import_os",
+        "view_parts",
+        "create_parts",
+        "edit_parts",
+        "delete_parts",
         "manage_parts",
-        "manage_backups",
+        "view_rotas",
+        "create_rotas",
+        "edit_rotas",
+        "delete_rotas",
+        "import_rotas",
+        "view_mural",
+        "create_mural",
+        "edit_mural",
+        "delete_mural",
+        "view_audit",
+        "create_audit",
+        "edit_audit",
+        "export_reports",
+        "print_reports",
+        "report_stock",
+        "report_oficina",
+        "report_rotas",
+        "report_nf_retorno",
+        "report_exits",
+        "report_audit",
         "reset_user_passwords",
     ],
     "OPERADOR": [
@@ -70,30 +130,59 @@ ROLE_DEFAULT_PERMISSIONS = {
         "create_stock",
         "edit_stock",
         "manage_attachments",
+        "view_nf_retorno",
+        "create_nf_retorno",
+        "edit_nf_retorno",
+        "import_nf_retorno",
         "manage_fiscal",
         "manage_scrap",
         "run_inventory",
+        "view_rotas",
+        "create_rotas",
+        "edit_rotas",
+        "import_rotas",
+        "view_mural",
+        "create_mural",
         "export_reports",
         "print_reports",
-        "view_oficina",
-        "create_os",
-        "edit_os",
-        "conclude_os",
+        "report_stock",
+        "report_rotas",
+        "report_nf_retorno",
     ],
     "TECNICO": [
         "view_oficina",
         "edit_os",
         "manage_attachments",
+        "view_parts",
     ],
-    "CONSULTA": ["view_stock", "export_reports", "print_reports", "view_oficina"],
-    "AUDITOR": [],
+    "CONSULTA": [
+        "view_stock",
+        "view_oficina",
+        "view_parts",
+        "view_rotas",
+        "view_nf_retorno",
+        "view_mural",
+        "export_reports",
+        "print_reports",
+        "report_stock",
+        "report_oficina",
+        "report_rotas",
+        "report_nf_retorno",
+    ],
+    "AUDITOR": ["view_audit", "create_audit", "edit_audit", "report_audit"],
 }
 
+
 def auditor_may_access_path(path: str) -> bool:
-    return path in ("/api/auth/me", "/api/auth/logout") or path.startswith("/api/audit/")
+    return (
+        path in ("/api/auth/me", "/api/auth/logout")
+        or path.startswith("/api/audit/")
+        or path.startswith("/api/preferences/")
+    )
+
 
 def may_join_sync(role: str) -> bool:
-    return role != "AUDITOR"
+    return bool(role)
 
 
 def hash_password(password: str) -> str:
@@ -116,18 +205,15 @@ def generate_token() -> str:
 
 
 def resolve_permissions(role: str, permissions_json: str | None) -> List[str]:
+    if role == "ADMINISTRADOR":
+        return list(ALL_PERMISSIONS)
     base = ROLE_DEFAULT_PERMISSIONS.get(role, ROLE_DEFAULT_PERMISSIONS["CONSULTA"])
-    if role == "AUDITOR":
-        return []
     if not permissions_json:
         return list(base)
     try:
         parsed = json.loads(permissions_json)
         if isinstance(parsed, list):
-            resolved = [p for p in parsed if p in ALL_PERMISSIONS]
-            if role == "SUPERVISOR":
-                return list(dict.fromkeys([*base, *resolved]))
-            return resolved
+            return list(dict.fromkeys([p for p in parsed if p in ALL_PERMISSIONS]))
     except Exception:
         pass
     return list(base)

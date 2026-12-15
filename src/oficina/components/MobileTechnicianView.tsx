@@ -8,6 +8,7 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   Download,
   Eye,
   FileText,
@@ -17,10 +18,12 @@ import {
   LogOut,
   Minus,
   Package,
+  PauseCircle,
   Plus,
   Printer,
   QrCode as QrCodeIcon,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ScanBarcode,
   Search,
@@ -28,11 +31,13 @@ import {
   StopCircle,
   Thermometer,
   Trash2,
+  Undo2,
   Wrench,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { apiFetch } from '../../lib/api';
 import {
   applyCameraAutoFocus,
   decodeCodeOrRgFromImageFile,
@@ -52,17 +57,24 @@ import {
   AttachmentSlotKey,
   CHECKLIST_PARTS,
   DOOR_TYPES,
+  ORDER_PAUSE_REASONS,
   OrderAttachmentMeta,
+  OrderPauseReason,
   ServiceOrder,
   SucataMotivo,
   canRoleEvaluateOrder,
+  compareOrdersByPriorityAndAge,
   formatPartsSummaryWithQuantities,
   getNowTimestampPtBr,
   getOrderEvaluatorName,
+  getOrderOverdueDays,
+  getPauseReasonLabel,
   getTodayFormatted,
   hasOrderBeenTouched,
   isChecklistDone,
+  isOrderAwaitingConference,
   isOrderCompleted,
+  isOrderPaused,
   DEFAULT_TECHNICIAN_PERMISSIONS,
 } from '../types';
 import {
@@ -81,6 +93,8 @@ import {
   fetchServerAttachmentListBundle,
   notifyTechnicianPresence,
   syncTechnicianFullUpdate,
+  techFinishOrder,
+  techUndoOrder,
   updateServerOsNumber,
 } from '../utils/networkSync';
 import { getStockOrderFields } from '../utils/stockOrderFields';
@@ -161,17 +175,37 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   onLogout,
 }) => {
   const isRestrictedTech = user.role === 'TECNICO';
+  const canConcludeHere =
+    !isRestrictedTech &&
+    (user.role === 'ADMINISTRADOR' || user.permissions.includes('conclude_os'));
   const allStockMaint = stockMaintenance.length > 0 ? stockMaintenance : stockMaintenanceEquipments;
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<
-    'TODOS' | 'PENDENTES' | 'AVALIADO' | 'CHECKLIST_FEITO' | 'COM_OS' | 'SEM_OS'
+    'MINHAS_OS' | 'TODOS' | 'AGUARDANDO_CONF' | 'PARADAS' | 'PENDENTES' | 'AVALIADO' | 'CHECKLIST_FEITO' | 'COM_OS' | 'SEM_OS'
   >('TODOS');
+  const didInitTechFilterRef = useRef(false);
   const [partSearch, setPartSearch] = useState('');
   const [showPartsSection, setShowPartsSection] = useState(true);
   const [selectedItem, setSelectedItem] = useState<{
     order?: ServiceOrder;
     stockEq?: StockMaintenanceEquipment;
   } | null>(null);
+
+  // Etapa 5 modals: Terminei, Parado, Ver/Pedir Peças
+  const [finishModalOpen, setFinishModalOpen] = useState(false);
+  const [finishObs, setFinishObs] = useState('');
+  const [finishBusy, setFinishBusy] = useState(false);
+  const [pauseModalOpen, setPauseModalOpen] = useState(false);
+  const [pauseReason, setPauseReason] = useState<OrderPauseReason | ''>('');
+  const [pauseDetail, setPauseDetail] = useState('');
+  const [pausePartName, setPausePartName] = useState('');
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [partsDrawerOpen, setPartsDrawerOpen] = useState(false);
+  const [partsDrawerSearch, setPartsDrawerSearch] = useState('');
+  const [warehouseParts, setWarehouseParts] = useState<
+    Array<{ id?: number; name: string; code?: string; quantity?: number; min_stock?: number; address_code?: string; compatible_models?: string }>
+  >([]);
+  const [partRequestSending, setPartRequestSending] = useState<string | null>(null);
 
   const [liveServerAttachments, setLiveServerAttachments] = useState<ServerAttachmentListItem[]>(serverAttachmentList);
   const [liveStockAttachments, setLiveStockAttachments] = useState<StockAttachmentListItem[]>(stockAttachmentList);
@@ -536,11 +570,62 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     return list.filter((item) => adminRgFilterSet.has(item.rg.trim().toUpperCase()));
   }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, resolveOficinaAttachments, resolveStockAttachments]);
 
+  const isAssignedToCurrentTech = useCallback(
+    (item: UnifiedTechItem) => {
+      if (!item.order) return false;
+      const norm = (s?: string) =>
+        String(s || '')
+          .trim()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase();
+      const meName = norm(user.full_name);
+      const meUser = norm(user.username);
+      const tech = norm(item.order.tecnicoResponsavel);
+      const evalBy = norm(item.order.avaliadoPor);
+      const confBy = norm(item.order.aguardandoConferenciaPor);
+      if (tech && (tech === meName || tech === meUser || (meName.length >= 3 && tech.includes(meName)))) return true;
+      if (evalBy && (evalBy === meName || evalBy === meUser)) return true;
+      if (confBy && (confBy === meName || confBy === meUser)) return true;
+      return false;
+    },
+    [user.full_name, user.username]
+  );
+
+  const myOsCount = useMemo(() => baseItems.filter(isAssignedToCurrentTech).length, [baseItems, isAssignedToCurrentTech]);
+  const awaitingConfCount = useMemo(
+    () => baseItems.filter((i) => i.order && isOrderAwaitingConference(i.order)).length,
+    [baseItems]
+  );
+  const pausedCount = useMemo(
+    () => baseItems.filter((i) => i.order && isOrderPaused(i.order)).length,
+    [baseItems]
+  );
   const withOsCount = useMemo(() => baseItems.filter((i) => !i.isStockOnly).length, [baseItems]);
   const stockOnlyCount = useMemo(() => baseItems.filter((i) => i.isStockOnly).length, [baseItems]);
   const touchedCount = useMemo(() => baseItems.filter((i) => i.touched).length, [baseItems]);
   const checklistDoneCount = useMemo(() => baseItems.filter((i) => i.checklistDone).length, [baseItems]);
   const pendingTouchCount = useMemo(() => baseItems.filter((i) => !i.touched).length, [baseItems]);
+
+  useEffect(() => {
+    if (!didInitTechFilterRef.current && baseItems.length > 0) {
+      didInitTechFilterRef.current = true;
+      if (isRestrictedTech && myOsCount > 0) {
+        setFilterMode('MINHAS_OS');
+      }
+    }
+  }, [baseItems.length, isRestrictedTech, myOsCount]);
+
+  useEffect(() => {
+    if (!partsDrawerOpen) return;
+    apiFetch<{ parts?: Array<{ id?: number; name: string; code?: string; quantity?: number; min_stock?: number; address_code?: string; compatible_models?: string }> }>('/api/oficina/parts')
+      .then((res) => {
+        if (Array.isArray(res?.parts)) setWarehouseParts(res.parts);
+      })
+      .catch(() => {
+        // fallback to catalog/config parts when warehouse parts table is not yet populated
+      });
+  }, [partsDrawerOpen]);
 
   const availablePartsList = useMemo(() => {
     const customCatParts = (catalogs || [])
@@ -558,7 +643,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const unifiedList = useMemo<UnifiedTechItem[]>(() => {
     const q = search.trim().toLowerCase();
-    return baseItems.filter((item) => {
+    const filtered = baseItems.filter((item) => {
+      if (filterMode === 'MINHAS_OS' && !isAssignedToCurrentTech(item)) return false;
+      if (filterMode === 'AGUARDANDO_CONF' && !(item.order && isOrderAwaitingConference(item.order))) return false;
+      if (filterMode === 'PARADAS' && !(item.order && isOrderPaused(item.order))) return false;
       if (filterMode === 'COM_OS' && item.isStockOnly) return false;
       if (filterMode === 'SEM_OS' && !item.isStockOnly) return false;
       if (filterMode === 'AVALIADO' && !item.touched) return false;
@@ -579,7 +667,21 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         item.stockAnexos.some((s) => s.original_name.toLowerCase().includes(q))
       );
     });
-  }, [baseItems, search, filterMode]);
+
+    // Urgentes e atrasadas primeiro; devolvidas ao técnico em destaque; depois mais antigas
+    return [...filtered].sort((a, b) => {
+      const aReturned = a.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(a.order) ? 0 : 1;
+      const bReturned = b.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(b.order) ? 0 : 1;
+      if (aReturned !== bReturned) return aReturned - bReturned;
+
+      if (a.order && b.order) {
+        return compareOrdersByPriorityAndAge(a.order, b.order);
+      }
+      if (a.order && !b.order) return -1;
+      if (!a.order && b.order) return 1;
+      return a.updatedAt.localeCompare(b.updatedAt);
+    });
+  }, [baseItems, search, filterMode, isAssignedToCurrentTech]);
 
   const handleOpenItem = (item: UnifiedTechItem) => {
     setPartSearch('');
@@ -1133,6 +1235,193 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const handleConfirmTechFinish = async () => {
+    if (!formData) return;
+    setFinishBusy(true);
+    try {
+      const normalizedParts = formData.pecasSelecionadas || [];
+      const normalizedQty = formData.pecasQuantidades || {};
+      const formattedParts =
+        normalizedParts.length > 0
+          ? formatPartsSummaryWithQuantities(normalizedParts, normalizedQty)
+          : formData.resumoPecas || '';
+
+      const preparedOrder: ServiceOrder = {
+        ...formData,
+        osOrcamento: isRestrictedTech ? originalOs : formData.osOrcamento,
+        tecnicoResponsavel: (formData.tecnicoResponsavel || '').trim() || user.full_name,
+        pecasSelecionadas: normalizedParts,
+        pecasQuantidades: normalizedQty,
+        resumoPecas: formattedParts,
+        concluidoManual: false,
+      };
+
+      // Save current form edits first so parecer/fotos/peças are preserved
+      await syncTechnicianFullUpdate({
+        orderId: preparedOrder.id,
+        rg: preparedOrder.rg,
+        patch: preparedOrder,
+        summary: `RG ${preparedOrder.rg}: Dados salvos antes de enviar para conferência`,
+      });
+
+      const res = await techFinishOrder(preparedOrder.id, {
+        obs: finishObs.trim(),
+        order: preparedOrder,
+      });
+
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Erro ao enviar OS para conferência.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+
+      setFormData(res.order);
+      onSaveOrder(res.order);
+      setFinishModalOpen(false);
+      setFinishObs('');
+      playScannerTone('valid');
+      setToastMsg('Enviado para AGUARDANDO CONFERÊNCIA! O responsável foi avisado.');
+      setTimeout(() => setToastMsg(''), 3500);
+    } catch {
+      setToastMsg('Erro ao enviar OS para conferência.');
+      setTimeout(() => setToastMsg(''), 3500);
+    } finally {
+      setFinishBusy(false);
+    }
+  };
+
+  const handleUndoTechFinish = async () => {
+    if (!formData) return;
+    setFinishBusy(true);
+    try {
+      const res = await techUndoOrder(formData.id);
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Não foi possível desfazer.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+      setFormData(res.order);
+      onSaveOrder(res.order);
+      playScannerTone('valid');
+      setToastMsg('Terminei desfeito! OS retornou para EM CONSERTO.');
+      setTimeout(() => setToastMsg(''), 3000);
+    } finally {
+      setFinishBusy(false);
+    }
+  };
+
+  const handleConfirmPause = async () => {
+    if (!formData || !pauseReason) return;
+    setPauseBusy(true);
+    try {
+      const nowStamp = getNowTimestampPtBr();
+      const nextSit = pauseReason === 'PECA' ? 'AGUARDANDO PEÇA' : 'PARADA';
+      const reasonLabel = getPauseReasonLabel(pauseReason);
+      const detailTxt = pauseDetail.trim();
+      const partTxt = pauseReason === 'PECA' ? pausePartName.trim() : '';
+
+      const pauseHistoryEntry = {
+        at: nowStamp,
+        action: `OS parada por ${user.full_name}`,
+        detail: `Motivo: ${reasonLabel}${partTxt ? ` · Peça: ${partTxt}` : ''}${detailTxt ? ` · ${detailTxt}` : ''}`,
+      };
+      const pausedOrder: ServiceOrder = {
+        ...formData,
+        situacaoAtual: nextSit,
+        statusOS: nextSit,
+        concluidoManual: false,
+        motivoParada: pauseReason,
+        motivoParadaDetalhe: detailTxt,
+        motivoParadaPecaNome: partTxt,
+        motivoParadaEm: nowStamp,
+        motivoParadaPor: user.full_name,
+        tecnicoResponsavel: (formData.tecnicoResponsavel || '').trim() || user.full_name,
+        historico: [...(formData.historico || []), pauseHistoryEntry],
+      };
+
+      const syncRes = await syncTechnicianFullUpdate({
+        orderId: pausedOrder.id,
+        rg: pausedOrder.rg,
+        patch: pausedOrder,
+        summary: `RG ${pausedOrder.rg}: Parada (${reasonLabel}${partTxt ? ` - ${partTxt}` : ''})`,
+        historyEntry: pauseHistoryEntry,
+      });
+
+      const saved = syncRes.ok && syncRes.order ? { ...pausedOrder, ...syncRes.order } : pausedOrder;
+      setFormData(saved);
+      onSaveOrder(saved);
+      setPauseModalOpen(false);
+      setPauseReason('');
+      setPauseDetail('');
+      setPausePartName('');
+      playScannerTone('valid');
+      setToastMsg(`OS marcada como ${nextSit} (${reasonLabel}).`);
+      setTimeout(() => setToastMsg(''), 3000);
+    } catch {
+      setToastMsg('Erro ao registrar parada da OS.');
+      setTimeout(() => setToastMsg(''), 3000);
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
+  const handleRequestPart = async (partName: string, partId?: number) => {
+    const clean = partName.trim();
+    if (!clean) return;
+    setPartRequestSending(clean);
+    try {
+      // Try server parts request endpoint (live in Etapa 7)
+      try {
+        await apiFetch('/api/oficina/parts/requests', {
+          method: 'POST',
+          body: JSON.stringify({
+            part_id: partId ?? null,
+            part_name: clean,
+            quantity: 1,
+            os_id: formData?.id || '',
+            os_code: formData?.osOrcamento || '',
+            rg: formData?.rg || '',
+            notes: `Solicitado pelo técnico ${user.full_name}`,
+          }),
+        });
+      } catch {
+        // Fallback when request endpoint is not yet active
+      }
+
+      if (formData) {
+        const selected = formData.pecasSelecionadas || [];
+        const qtyMap = { ...(formData.pecasQuantidades || {}) };
+        const nextSelected = selected.includes(clean) ? selected : [...selected, clean];
+        qtyMap[clean] = (qtyMap[clean] || 0) + 1;
+        const nowStamp = getNowTimestampPtBr();
+        const nextOrder: ServiceOrder = {
+          ...formData,
+          pecasSelecionadas: nextSelected,
+          pecasQuantidades: qtyMap,
+          resumoPecas: formatPartsSummaryWithQuantities(nextSelected, qtyMap),
+          historico: [
+            ...(formData.historico || []),
+            {
+              at: nowStamp,
+              action: `Peça solicitada por ${user.full_name}`,
+              detail: clean,
+            },
+          ],
+        };
+        setFormData(nextOrder);
+      }
+      playScannerTone('valid');
+      setToastMsg(
+        formData
+          ? `Peça "${clean}" pedida e adicionada à OS RG ${formData.rg}!`
+          : `Pedido de peça "${clean}" registrado!`
+      );
+      setTimeout(() => setToastMsg(''), 3000);
+    } finally {
+      setPartRequestSending(null);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-20">
       {/* Mobile Top Bar */}
@@ -1160,6 +1449,15 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setPartsDrawerOpen(true)}
+              className="p-2 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 inline-flex items-center gap-1 text-xs font-bold"
+              title="Ver estoque de peças e pedir peças"
+            >
+              <Package className="w-4 h-4" />
+              <span className="hidden xs:inline">Peças</span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1227,22 +1525,55 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         </div>
 
         {/* Filter chips */}
-        <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px] font-semibold">
+        <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
+          <button
+            type="button"
+            onClick={() => setFilterMode('MINHAS_OS')}
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
+              filterMode === 'MINHAS_OS'
+                ? 'bg-blue-700 text-white shadow-sm'
+                : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800'
+            }`}
+          >
+            Minhas OS ({myOsCount})
+          </button>
           <button
             type="button"
             onClick={() => setFilterMode('TODOS')}
-            className={`px-3 py-1 rounded-full whitespace-nowrap transition-colors ${
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'TODOS'
-                ? 'bg-blue-600 text-white shadow-sm'
+                ? 'bg-slate-800 text-white shadow-sm'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
             }`}
           >
-            Todos ({baseItems.length})
+            Todas ({baseItems.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilterMode('AGUARDANDO_CONF')}
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
+              filterMode === 'AGUARDANDO_CONF'
+                ? 'bg-purple-600 text-white shadow-sm'
+                : 'bg-purple-50 dark:bg-purple-950/40 text-purple-800 dark:text-purple-200'
+            }`}
+          >
+            Ag. Conferência ({awaitingConfCount})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilterMode('PARADAS')}
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
+              filterMode === 'PARADAS'
+                ? 'bg-orange-600 text-white shadow-sm'
+                : 'bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-200'
+            }`}
+          >
+            Paradas ({pausedCount})
           </button>
           <button
             type="button"
             onClick={() => setFilterMode('PENDENTES')}
-            className={`px-3 py-1 rounded-full whitespace-nowrap transition-colors ${
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'PENDENTES'
                 ? 'bg-amber-600 text-white shadow-sm'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -1253,7 +1584,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           <button
             type="button"
             onClick={() => setFilterMode('AVALIADO')}
-            className={`px-3 py-1 rounded-full whitespace-nowrap transition-colors ${
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'AVALIADO'
                 ? 'bg-indigo-600 text-white shadow-sm'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -1264,7 +1595,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           <button
             type="button"
             onClick={() => setFilterMode('CHECKLIST_FEITO')}
-            className={`px-3 py-1 rounded-full whitespace-nowrap transition-colors ${
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'CHECKLIST_FEITO'
                 ? 'bg-emerald-600 text-white shadow-sm'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -1275,7 +1606,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           <button
             type="button"
             onClick={() => setFilterMode('COM_OS')}
-            className={`px-3 py-1 rounded-full whitespace-nowrap transition-colors ${
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'COM_OS'
                 ? 'bg-blue-600 text-white shadow-sm'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -1286,7 +1617,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           <button
             type="button"
             onClick={() => setFilterMode('SEM_OS')}
-            className={`px-3 py-1 rounded-full whitespace-nowrap transition-colors ${
+            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'SEM_OS'
                 ? 'bg-amber-600 text-white shadow-sm'
                 : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -1308,19 +1639,70 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       {/* List of Equipments */}
       <main className="p-3.5 space-y-2.5 max-w-xl mx-auto">
         {unifiedList.length === 0 ? (
-          <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 text-slate-500 text-xs">
-            Nenhum equipamento em manutenção encontrado com os filtros atuais.
+          <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 text-slate-500 text-xs space-y-3">
+            <div>Nenhum equipamento em manutenção encontrado com os filtros atuais.</div>
+            {filterMode !== 'TODOS' && (
+              <button
+                type="button"
+                onClick={() => setFilterMode('TODOS')}
+                className="px-4 py-2 rounded-xl bg-blue-600 text-white font-bold text-xs"
+              >
+                Ver todas as OS disponíveis ({baseItems.length})
+              </button>
+            )}
           </div>
         ) : (
-          unifiedList.map((item) => (
+          unifiedList.map((item) => {
+            const dueOverdue = item.order ? getOrderOverdueDays(item.order) : 0;
+            const awaitingConf = Boolean(item.order && isOrderAwaitingConference(item.order));
+            const paused = Boolean(item.order && isOrderPaused(item.order));
+            const returnedMotivo = !awaitingConf ? item.order?.devolvidoAoTecnicoMotivo : '';
+            return (
             <div
               key={item.key}
               onClick={() => handleOpenItem(item)}
-              className="p-3.5 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 active:scale-[0.99] transition shadow-sm space-y-2 cursor-pointer hover:border-blue-400"
+              className={`p-3.5 bg-white dark:bg-slate-900 rounded-2xl border active:scale-[0.99] transition shadow-sm space-y-2 cursor-pointer hover:border-blue-400 ${
+                returnedMotivo
+                  ? 'border-rose-400 dark:border-rose-700 ring-1 ring-rose-300 dark:ring-rose-800'
+                  : awaitingConf
+                  ? 'border-purple-400 dark:border-purple-700 bg-purple-50/40 dark:bg-purple-950/20'
+                  : dueOverdue > 0 || item.order?.prioridade === 'URGENTE'
+                  ? 'border-rose-300 dark:border-rose-800'
+                  : 'border-slate-200 dark:border-slate-800'
+              }`}
             >
+              {returnedMotivo && (
+                <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-200 flex items-start gap-2">
+                  <RotateCcw className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-extrabold">Devolvida para ajuste</div>
+                    <div className="text-[11px]">{returnedMotivo}</div>
+                    {item.order?.devolvidoAoTecnicoPor && (
+                      <div className="text-[10px] opacity-80">
+                        Por {item.order.devolvidoAoTecnicoPor}
+                        {item.order.devolvidoAoTecnicoEm ? ` · ${item.order.devolvidoAoTecnicoEm}` : ''}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5 flex-wrap">
+                    {item.order?.prioridade && item.order.prioridade !== 'NORMAL' && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-black uppercase ${
+                          item.order.prioridade === 'URGENTE'
+                            ? 'bg-rose-600 text-white'
+                            : item.order.prioridade === 'ALTA'
+                            ? 'bg-amber-500 text-white'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}
+                      >
+                        {item.order.prioridade}
+                      </span>
+                    )}
                     <span className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
                       {item.rg || 'SEM RG'}
                     </span>
@@ -1331,6 +1713,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     ) : (
                       <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200 text-[10px] font-extrabold uppercase tracking-wide">
                         Sem OS
+                      </span>
+                    )}
+                    {dueOverdue > 0 && (
+                      <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-extrabold">
+                        <Clock className="w-3 h-3" />
+                        Atrasada {dueOverdue}d
                       </span>
                     )}
                     {item.etiqueta && (
@@ -1374,6 +1762,20 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {awaitingConf && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-600 text-white font-extrabold uppercase tracking-wide">
+                    <CheckCircle2 className="w-3 h-3" />
+                    AGUARDANDO CONFERÊNCIA
+                  </span>
+                )}
+                {paused && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-950/70 text-orange-900 dark:text-orange-200 font-extrabold border border-orange-300 dark:border-orange-700">
+                    <PauseCircle className="w-3 h-3" />
+                    PARADA: {item.order?.motivoParada === 'PECA' && item.order?.motivoParadaPecaNome
+                      ? item.order.motivoParadaPecaNome
+                      : getPauseReasonLabel(item.order?.motivoParada) || 'Parada'}
+                  </span>
+                )}
                 {item.checklistDone && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-300 font-extrabold uppercase tracking-wide border border-emerald-300 dark:border-emerald-700">
                     <ClipboardCheck className="w-3 h-3" />
@@ -1441,7 +1843,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
             </div>
-          ))
+            );
+          })
         )}
       </main>
 
@@ -1483,6 +1886,51 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
             {/* Sheet Body */}
             <div className="p-4 overflow-y-auto space-y-4 text-xs flex-1">
+              {/* Banner: OS devolvida ao técnico */}
+              {formData.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(formData) && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 space-y-1">
+                  <div className="font-extrabold flex items-center gap-1.5 text-xs">
+                    <RotateCcw className="w-4 h-4 text-rose-600" />
+                    <span>Devolvida ao técnico para correção</span>
+                  </div>
+                  <div className="text-xs font-medium">{formData.devolvidoAoTecnicoMotivo}</div>
+                  {formData.devolvidoAoTecnicoPor && (
+                    <div className="text-[11px] opacity-80">
+                      Por {formData.devolvidoAoTecnicoPor}
+                      {formData.devolvidoAoTecnicoEm ? ` em ${formData.devolvidoAoTecnicoEm}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Banner: Aguardando Conferência com botão Desfazer */}
+              {isOrderAwaitingConference(formData) && (
+                <div className="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/50 border border-purple-300 dark:border-purple-700 text-purple-900 dark:text-purple-100 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-purple-600" />
+                      <span>AGUARDANDO CONFERÊNCIA</span>
+                    </div>
+                    <div className="text-[11px]">
+                      Enviado por {formData.aguardandoConferenciaPor || user.full_name}
+                      {formData.aguardandoConferenciaEm ? ` em ${formData.aguardandoConferenciaEm}` : ''}
+                    </div>
+                    {formData.aguardandoConferenciaObs && (
+                      <div className="text-[11px] italic">Obs: {formData.aguardandoConferenciaObs}</div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={finishBusy}
+                    onClick={() => void handleUndoTechFinish()}
+                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-purple-400 text-purple-800 dark:text-purple-200 font-bold text-xs inline-flex items-center gap-1.5 hover:bg-purple-100 disabled:opacity-50"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                    <span>{finishBusy ? 'Desfazendo...' : 'Desfazer Terminei'}</span>
+                  </button>
+                </div>
+              )}
+
               {/* Status CHECKLIST FEITO & AVALIADO banner */}
               <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2103,31 +2551,378 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               </div>
             </div>
 
-            {/* Sheet Footer: TECNICO não pode concluir a OS */}
-            <div className="p-3.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 flex items-center gap-2">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => handleSaveModal(false)}
-                className="flex-1 py-3 px-4 rounded-xl text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-md disabled:opacity-50 active:scale-95 transition"
-                style={{ backgroundColor: 'var(--tec-button-bg)' }}
-              >
-                <Check className="w-4 h-4" />
-                <span>{saving ? 'Salvando...' : 'Salvar Parecer e Fotos'}</span>
-              </button>
+            {/* Sheet Footer: Terminei (conferência) + Parado + Peças + Salvar */}
+            <div className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                {isOrderAwaitingConference(formData) ? (
+                  <button
+                    type="button"
+                    disabled={finishBusy}
+                    onClick={() => void handleUndoTechFinish()}
+                    className="min-h-[48px] px-3 rounded-xl bg-purple-100 dark:bg-purple-950/60 border-2 border-purple-400 text-purple-900 dark:text-purple-100 font-extrabold text-sm flex items-center justify-center gap-1.5 active:scale-95 transition disabled:opacity-50"
+                  >
+                    <Undo2 className="w-4 h-4" />
+                    <span>Desfazer Terminei</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={saving || finishBusy}
+                    onClick={() => {
+                      setFinishObs('');
+                      setFinishModalOpen(true);
+                    }}
+                    className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-5 h-5" />
+                    <span>Terminei</span>
+                  </button>
+                )}
 
-              {!isRestrictedTech && (
+                <button
+                  type="button"
+                  disabled={saving || pauseBusy}
+                  onClick={() => {
+                    setPauseReason((formData.motivoParada as OrderPauseReason) || '');
+                    setPauseDetail(formData.motivoParadaDetalhe || '');
+                    setPausePartName(formData.motivoParadaPecaNome || '');
+                    setPauseModalOpen(true);
+                  }}
+                  className="min-h-[48px] px-3 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
+                >
+                  <PauseCircle className="w-5 h-5" />
+                  <span>Parado</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPartsDrawerOpen(true)}
+                  className="min-h-[44px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 font-bold text-xs flex items-center justify-center gap-1.5"
+                >
+                  <Package className="w-4 h-4" />
+                  <span>Pedir Peça</span>
+                </button>
                 <button
                   type="button"
                   disabled={saving}
-                  onClick={() => handleSaveModal(true)}
-                  className="py-3 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1 shadow-md disabled:opacity-50 active:scale-95 transition"
-                  title="Concluir Ordem de Serviço"
+                  onClick={() => handleSaveModal(false)}
+                  className="flex-1 min-h-[44px] px-4 rounded-xl text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 active:scale-95 transition"
+                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
                 >
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>Concluir OS</span>
+                  <Check className="w-4 h-4" />
+                  <span>{saving ? 'Salvando...' : 'Salvar Rascunho'}</span>
                 </button>
-              )}
+
+                {canConcludeHere && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => handleSaveModal(true)}
+                    className="min-h-[44px] px-3 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs flex items-center justify-center gap-1 shadow-sm disabled:opacity-50"
+                    title="Concluir Ordem de Serviço (Admin/Supervisor)"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Concluir</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Confirmação: Terminei -> Aguardando Conferência */}
+      {finishModalOpen && formData && (
+        <div className="fixed inset-0 z-[75] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-emerald-300 dark:border-emerald-700">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                  <span>Confirmar serviço terminado?</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  RG <strong className="font-mono">{formData.rg}</strong> · {formData.marca} {formData.modelo}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFinishModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 text-xs text-purple-900 dark:text-purple-200">
+              A OS será enviada para <strong>AGUARDANDO CONFERÊNCIA</strong> e o Administrador/Supervisor receberá um aviso na hora. O estoque não será alterado até a conferência final.
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Observação opcional para quem vai conferir
+              </label>
+              <textarea
+                rows={3}
+                value={finishObs}
+                onChange={(e) => setFinishObs(e.target.value)}
+                placeholder="Ex: Testada e higienizada, pronta para conferência..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFinishModalOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-xs text-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={finishBusy}
+                onClick={() => void handleConfirmTechFinish()}
+                className="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md disabled:opacity-50"
+              >
+                {finishBusy ? 'Enviando...' : 'Sim, Terminei'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Marcar OS como Parada com motivo obrigatório */}
+      {pauseModalOpen && formData && (
+        <div className="fixed inset-0 z-[75] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-orange-300 dark:border-orange-700">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <PauseCircle className="w-5 h-5 text-orange-600" />
+                  <span>Marcar OS como Parada</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Escolha o motivo obrigatório para pausar RG <strong className="font-mono">{formData.rg}</strong>.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPauseModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              {ORDER_PAUSE_REASONS.map((opt) => {
+                const active = pauseReason === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => setPauseReason(opt.value)}
+                    className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-extrabold transition ${
+                      active
+                        ? 'bg-orange-600 text-white border-orange-700 shadow'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {pauseReason === 'PECA' && (
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Qual peça está faltando?
+                </label>
+                <input
+                  type="text"
+                  value={pausePartName}
+                  onChange={(e) => setPausePartName(e.target.value)}
+                  placeholder="Ex: Termostato, borracha da porta, compressor..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Detalhe da parada (opcional)
+              </label>
+              <textarea
+                rows={2}
+                value={pauseDetail}
+                onChange={(e) => setPauseDetail(e.target.value)}
+                placeholder="Descreva rapidamente o que falta para continuar..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPauseModalOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-xs text-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!pauseReason || pauseBusy}
+                onClick={() => void handleConfirmPause()}
+                className="flex-1 min-h-[44px] rounded-xl bg-orange-600 hover:bg-orange-700 text-white font-extrabold text-sm shadow-md disabled:opacity-40"
+              >
+                {pauseBusy ? 'Salvando...' : 'Confirmar Parada'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Drawer: Ver e Pedir Peças */}
+      {partsDrawerOpen && (
+        <div
+          className="fixed inset-0 z-[75] bg-slate-950/75 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-0 sm:p-4"
+          onClick={() => setPartsDrawerOpen(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-h-[85vh] max-w-lg w-full mx-auto flex flex-col shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Package className="w-4 h-4 text-amber-600" />
+                  <span>Ver e Pedir Peças da Oficina</span>
+                </h3>
+                {formData && (
+                  <p className="text-[11px] text-slate-500">
+                    Pedido será vinculado à OS RG <strong className="font-mono">{formData.rg}</strong>
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setPartsDrawerOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={partsDrawerSearch}
+                  onChange={(e) => setPartsDrawerSearch(e.target.value)}
+                  placeholder="Buscar peça por nome, código ou modelo..."
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-2 text-xs">
+              {(() => {
+                const q = partsDrawerSearch.trim().toLowerCase();
+                const merged: Array<{
+                  key: string;
+                  id?: number;
+                  name: string;
+                  code?: string;
+                  quantity?: number;
+                  min_stock?: number;
+                  address_code?: string;
+                  compatible_models?: string;
+                }> = [];
+                const seen = new Set<string>();
+                for (const wp of warehouseParts) {
+                  const k = wp.name.trim().toUpperCase();
+                  seen.add(k);
+                  merged.push({ key: `wp-${wp.id || k}`, ...wp });
+                }
+                for (const name of availablePartsList) {
+                  const k = name.trim().toUpperCase();
+                  if (seen.has(k)) continue;
+                  seen.add(k);
+                  const legacy = config.partsStock?.[name];
+                  merged.push({
+                    key: `cat-${k}`,
+                    name,
+                    quantity: legacy?.quantity,
+                    min_stock: legacy?.minStock,
+                    address_code: legacy?.location,
+                  });
+                }
+                const filtered = q
+                  ? merged.filter(
+                      (p) =>
+                        p.name.toLowerCase().includes(q) ||
+                        (p.code || '').toLowerCase().includes(q) ||
+                        (p.compatible_models || '').toLowerCase().includes(q) ||
+                        (p.address_code || '').toLowerCase().includes(q)
+                    )
+                  : merged;
+
+                if (filtered.length === 0) {
+                  return (
+                    <div className="py-8 text-center text-slate-400 space-y-2">
+                      <div>Nenhuma peça encontrada com &quot;{partsDrawerSearch}&quot;.</div>
+                      {partsDrawerSearch.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRequestPart(partsDrawerSearch.trim())}
+                          className="px-4 py-2 rounded-xl bg-amber-600 text-white font-bold text-xs"
+                        >
+                          Pedir &quot;{partsDrawerSearch.trim()}&quot; mesmo assim
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
+
+                return filtered.slice(0, 60).map((p) => {
+                  const low =
+                    typeof p.quantity === 'number' &&
+                    typeof p.min_stock === 'number' &&
+                    p.quantity <= p.min_stock;
+                  return (
+                    <div
+                      key={p.key}
+                      className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 dark:text-white truncate">{p.name}</div>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap gap-x-2">
+                          {p.code && <span className="font-mono">Cód: {p.code}</span>}
+                          {p.address_code && <span className="font-mono text-indigo-600 dark:text-indigo-400">{p.address_code}</span>}
+                          {typeof p.quantity === 'number' && (
+                            <span className={low ? 'text-rose-600 font-bold' : 'text-emerald-700 dark:text-emerald-400 font-semibold'}>
+                              Estoque: {p.quantity}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={partRequestSending === p.name}
+                        onClick={() => void handleRequestPart(p.name, p.id)}
+                        className="px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shrink-0 disabled:opacity-50"
+                      >
+                        {partRequestSending === p.name ? '...' : 'Pedir'}
+                      </button>
+                    </div>
+                  );
+                });
+              })()}
             </div>
           </div>
         </div>

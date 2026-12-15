@@ -8,6 +8,11 @@ import {
   ATTACHMENT_SLOTS,
   CHECKLIST_PARTS,
   DOOR_TYPES,
+  CANONICAL_OFICINA_SITUATIONS,
+  ORDER_PRIORITIES,
+  ORDER_PAUSE_REASONS,
+  type OrderPriority,
+  type OrderPauseReason,
   OrderAttachmentMeta,
   DEFAULT_TECHNICIANS,
   DEFAULT_REFRIGERATION_CHECKLIST,
@@ -19,11 +24,13 @@ import {
   getEffectiveFeatures,
   getOrderEvaluatorName,
   getOrderOpenDays,
+  getOrderOverdueDays,
   hasOrderBeenTouched,
   isChecklistDone,
   isPlaceholderParecer,
   parseBrDateToDate,
   isOrderCompleted,
+  situationRequiresPauseReason,
 } from '../types';
 import {
   findOpenRgOsConflicts,
@@ -99,6 +106,7 @@ interface OrderModalProps {
   onOpenRgHistory?: (rg: string, currentOrderId?: string) => void;
   onOpenQrLabel?: (order: ServiceOrder) => void;
   onOpenChecklistPdf?: (order: ServiceOrder) => void;
+  onOpenPartsTab?: () => void;
   canEdit?: boolean;
   canConclude?: boolean;
   userRole?: string;
@@ -237,13 +245,19 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   canConclude = true,
   userRole,
   currentUserName,
+  onOpenPartsTab,
 }) => {
   const evaluatorAllowed = canRoleEvaluateOrder(userRole);
 
   const createEmptyOrder = (): ServiceOrder => ({
     id: `os-${Date.now()}`,
     dataAvaliacao: getTodayFormatted(),
+    dataPrevista: '',
     dataFinalizacao: '',
+    prioridade: 'NORMAL',
+    motivoParada: '',
+    motivoParadaDetalhe: '',
+    motivoParadaPecaNome: '',
     cdd: '',
     osOrcamento: '',
     rg: '',
@@ -548,10 +562,19 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   if (!isOpen) return null;
 
   const handleSituacaoChange = (newSit: string) => {
+    const needsPause = situationRequiresPauseReason(newSit);
+    const isPartsSit = newSit.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().includes('PECA');
     setFormData(prev => ({
       ...prev,
       situacaoAtual: newSit,
       statusOS: newSit,
+      ...(needsPause
+        ? {
+            motivoParada: prev.motivoParada || (isPartsSit ? 'PECA' : ''),
+            motivoParadaEm: prev.motivoParadaEm || getNowTimestampPtBr(),
+            motivoParadaPor: prev.motivoParadaPor || currentUserName || '',
+          }
+        : {}),
     }));
   };
 
@@ -745,6 +768,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     if (!formData.rg.trim()) {
       setModalTab('dados');
       setErrorMsg('Informe o RG do equipamento na aba "1. Dados & Status" antes de salvar.');
+      return;
+    }
+    const activeSituation = formData.situacaoAtual || formData.statusOS;
+    if (situationRequiresPauseReason(activeSituation) && !formData.motivoParada) {
+      setModalTab('dados');
+      setErrorMsg('Quando a OS estiver parada ou aguardando peça, selecione o motivo obrigatório de parada antes de salvar.');
       return;
     }
     const order = buildFinalOrder(false);
@@ -1118,6 +1147,33 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
             {modalTab === 'dados' && (
               <div className="space-y-4">
+                {features.rgHistory && rgHistoryInfo.count > 0 && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="font-bold">
+                          Atenção: máquina retornou à oficina! ({rgHistoryInfo.count} OS anterior{rgHistoryInfo.count > 1 ? 'es' : ''} para este RG)
+                        </div>
+                        <div className="text-[11px] text-amber-800 dark:text-amber-200 mt-0.5">
+                          Última passagem: {rgHistoryInfo.lastOrder?.dataFinalizacao || rgHistoryInfo.lastOrder?.dataAvaliacao || '—'}
+                          {rgHistoryInfo.lastOrder?.parecerTecnico ? ` · Parecer: ${rgHistoryInfo.lastOrder.parecerTecnico}` : ''}
+                          {rgHistoryInfo.warrantyDaysAgo !== null ? ` · Retorno em ${rgHistoryInfo.warrantyDaysAgo}d` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    {onOpenRgHistory && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenRgHistory(formData.rg, formData.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0"
+                      >
+                        Ver histórico do RG
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
                   <div>
                     <label className="block text-xs font-medium text-slate-500 mb-1">RG (Equipamento) *</label>
@@ -1268,11 +1324,139 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
                     >
                       <option value="">Não informado</option>
-                      {Array.from(new Set([...situacaoOptions, ...statusOSOptions].filter(Boolean))).map((sit, idx) => (
+                      {Array.from(
+                        new Set([
+                          ...CANONICAL_OFICINA_SITUATIONS,
+                          ...situacaoOptions,
+                          ...statusOSOptions,
+                        ].filter(Boolean))
+                      ).map((sit, idx) => (
                         <option key={idx} value={sit}>{sit}</option>
                       ))}
                     </select>
                   </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-500 mb-1">Prioridade da Fila</label>
+                    <select
+                      disabled={!canEdit}
+                      value={formData.prioridade || 'NORMAL'}
+                      onChange={e => setFormData({ ...formData, prioridade: e.target.value as OrderPriority })}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                    >
+                      {ORDER_PRIORITIES.map(p => (
+                        <option key={p.value} value={p.value}>{p.label}</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="flex items-center justify-between text-xs font-medium text-slate-500 mb-1">
+                      <span>Data Prevista (DD/MM/AAAA)</span>
+                      {getOrderOverdueDays(formData) > 0 && (
+                        <span className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                          Atrasada há {getOrderOverdueDays(formData)}d
+                        </span>
+                      )}
+                    </label>
+                    <DateInput
+                      value={formData.dataPrevista || ''}
+                      onChange={val => canEdit && setFormData({ ...formData, dataPrevista: val })}
+                      placeholder="DD/MM/AAAA"
+                      className={`w-full px-3 py-2 pr-9 rounded-lg border text-sm font-mono focus:outline-none ${
+                        getOrderOverdueDays(formData) > 0
+                          ? 'border-rose-500 bg-rose-50/50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200 focus:border-rose-600'
+                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:border-blue-500'
+                      }`}
+                    />
+                  </div>
+
+                  {situationRequiresPauseReason(formData.situacaoAtual || formData.statusOS) && (
+                    <div className="sm:col-span-2 lg:col-span-3 p-3.5 rounded-xl bg-orange-50/90 dark:bg-orange-950/30 border border-orange-300 dark:border-orange-800 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-orange-900 dark:text-orange-200 flex items-center gap-1.5">
+                          <AlertCircle className="w-4 h-4 text-orange-600 shrink-0" />
+                          <span>Motivo obrigatório de parada *</span>
+                        </div>
+                        {formData.motivoParada === 'PECA' && onOpenPartsTab && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              onOpenPartsTab();
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold"
+                          >
+                            <Wrench className="w-3.5 h-3.5" />
+                            Abrir aba Peças
+                          </button>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
+                            Motivo *
+                          </label>
+                          <select
+                            disabled={!canEdit}
+                            value={formData.motivoParada || ''}
+                            onChange={e =>
+                              setFormData({
+                                ...formData,
+                                motivoParada: e.target.value as OrderPauseReason | '',
+                                motivoParadaEm: formData.motivoParadaEm || getNowTimestampPtBr(),
+                                motivoParadaPor: formData.motivoParadaPor || currentUserName || '',
+                              })
+                            }
+                            className="w-full px-3 py-2 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                          >
+                            <option value="">Selecione o motivo...</option>
+                            {ORDER_PAUSE_REASONS.map(r => (
+                              <option key={r.value} value={r.value}>{r.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                        {formData.motivoParada === 'PECA' && (
+                          <div>
+                            <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
+                              Peça aguardada (catálogo)
+                            </label>
+                            <input
+                              type="text"
+                              disabled={!canEdit}
+                              list="pecas-parada-sugestoes"
+                              value={formData.motivoParadaPecaNome || ''}
+                              onChange={e =>
+                                setFormData({ ...formData, motivoParadaPecaNome: e.target.value })
+                              }
+                              placeholder="Ex: COMPRESSOR, CONTROLADOR..."
+                              className="w-full px-3 py-2 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs"
+                            />
+                            <datalist id="pecas-parada-sugestoes">
+                              {allModalParts.map(p => (
+                                <option key={p} value={p} />
+                              ))}
+                            </datalist>
+                          </div>
+                        )}
+                        <div className={formData.motivoParada === 'PECA' ? '' : 'sm:col-span-2'}>
+                          <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
+                            Detalhe da parada (opcional)
+                          </label>
+                          <input
+                            type="text"
+                            disabled={!canEdit}
+                            value={formData.motivoParadaDetalhe || ''}
+                            onChange={e =>
+                              setFormData({ ...formData, motivoParadaDetalhe: e.target.value })
+                            }
+                            placeholder="Ex: Aguardando entrega do fornecedor ou aprovação MTF..."
+                            className="w-full px-3 py-2 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-xs font-medium text-slate-500 mb-1">Data Avaliação (DD/MM/AAAA)</label>

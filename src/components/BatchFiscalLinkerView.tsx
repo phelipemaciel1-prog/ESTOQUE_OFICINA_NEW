@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -136,7 +137,7 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
   onQueueCountChange,
   onDataChanged,
 }) => {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIsoSp();
   const canManageFiscal = user.permissions.includes('manage_fiscal');
 
   const [rows, setRows] = useState<BatchDocRow[]>([]);

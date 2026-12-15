@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import AdmZip from 'adm-zip';
 import Database from 'better-sqlite3';
 import { getTecPaths } from './paths.ts';
+import { getTodayIsoSp } from './brTime.ts';
 
 export type AuditConfig = {
   companyName: string;
@@ -142,7 +143,7 @@ export function saveAuditRecord(input: any, actor: string) {
   });
   const db = openAuditDb();
   const now = new Date().toISOString();
-  const values = [input.visitDate || new Date().toISOString().slice(0, 10), input.pdvName || '', input.address || '',
+  const values = [input.visitDate || getTodayIsoSp(), input.pdvName || '', input.address || '',
     input.cnpj || '', input.responsible || '', input.phone || '', JSON.stringify(input.answers || {})];
   const id = Number(input.id || 0);
   const directory = auditDirectory();

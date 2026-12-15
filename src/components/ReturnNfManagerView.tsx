@@ -1,3 +1,4 @@
+import { getTodayIsoSp } from '../lib/brTime';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
@@ -71,7 +72,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
   onCountChange,
   onDataChanged,
 }) => {
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getTodayIsoSp();
   const canManage =
     user.permissions.includes('manage_fiscal') || user.permissions.includes('manage_scrap');
   const canEditDates = canManage || user.permissions.includes('edit_stock');

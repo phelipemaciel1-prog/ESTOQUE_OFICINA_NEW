@@ -37,6 +37,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from auth import ALL_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, auditor_may_access_path, generate_token, hash_password, may_join_sync, resolve_permissions, verify_password
+from br_time import now_br_sp, today_br_sp, today_date_sp, today_iso_sp
 from database import (
     APP_VERSION,
     ALL_EQUIPMENT_COLUMNS,
@@ -202,7 +203,11 @@ ws_manager = SyncManager()
 
 def get_current_user(request: Request) -> Dict[str, Any]:
     auth_header = request.headers.get("authorization", "")
-    token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else request.query_params.get("token", "").strip()
+    token = ""
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+    if not token:
+        token = str(request.cookies.get("tec_session") or "").strip()
     if not token:
         raise HTTPException(status_code=401, detail="Autenticação necessária.")
     conn = get_connection()
@@ -213,19 +218,32 @@ def get_current_user(request: Request) -> Dict[str, Any]:
         """,
         (token,),
     ).fetchone()
-    conn.close()
     if not row:
+        conn.close()
         raise HTTPException(status_code=401, detail="Sessão inválida ou expirada.")
+    try:
+        expires_at = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+        if expires_at < datetime.now(timezone.utc):
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            conn.close()
+            raise HTTPException(status_code=401, detail="Sessão expirada. Faça login novamente.")
+    except ValueError:
+        pass
+    conn.close()
     if not row["is_active"]:
         raise HTTPException(status_code=403, detail="Usuário bloqueado.")
+    resolved_perms = resolve_permissions(row["role"], row["permissions_json"])
     if row["role"] == "AUDITOR" and not auditor_may_access_path(request.url.path):
-        raise HTTPException(status_code=403, detail="O perfil Auditor possui acesso exclusivo ao módulo Auditoria Campo.")
+        audit_only = {"view_audit", "create_audit", "edit_audit", "delete_audit", "report_audit"}
+        if not any(p not in audit_only for p in resolved_perms):
+            raise HTTPException(status_code=403, detail="O perfil Auditor possui acesso exclusivo ao módulo Auditoria Campo.")
     return {
         "id": row["id"],
         "username": row["username"],
         "full_name": row["full_name"],
         "role": row["role"],
-        "permissions": resolve_permissions(row["role"], row["permissions_json"]),
+        "permissions": resolved_perms,
         "is_active": bool(row["is_active"]),
         "token": token,
     }
@@ -253,26 +271,51 @@ def require_admin(user: Dict[str, Any] = Depends(get_current_user)):
     return user
 
 
-@app.websocket("/ws")
-async def websocket_endpoint(ws: WebSocket):
-    token = ws.query_params.get("token", "").strip()
+def _validate_sync_token(token: str) -> bool:
+    if not token:
+        return False
     conn = get_connection()
-    row = conn.execute("""
+    row = conn.execute(
+        """
         SELECT u.role, u.is_active, s.expires_at FROM sessions s
         JOIN users u ON u.id=s.user_id WHERE s.token=?
-    """, (token,)).fetchone()
+        """,
+        (token,),
+    ).fetchone()
     conn.close()
-    expired = True
-    if row:
+    if not row or not row["is_active"] or not may_join_sync(row["role"]):
+        return False
+    try:
+        expires_at = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+        return expires_at >= datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket):
+    import asyncio
+
+    cookie_token = str(ws.cookies.get("tec_session") or "").strip()
+    if _validate_sync_token(cookie_token):
+        await ws_manager.connect(ws)
+    else:
+        await ws.accept()
         try:
-            expires_at = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
-            expired = expires_at < datetime.now(timezone.utc)
-        except ValueError:
-            expired = True
-    if not row or not row["is_active"] or not may_join_sync(row["role"]) or expired:
-        await ws.close(code=1008)
-        return
-    await ws_manager.connect(ws)
+            raw = await asyncio.wait_for(ws.receive_text(), timeout=5.0)
+            msg = json.loads(raw)
+            msg_token = str(msg.get("token") or "").strip() if isinstance(msg, dict) and msg.get("type") == "auth" else ""
+            if not _validate_sync_token(msg_token):
+                await ws.close(code=1008)
+                return
+            ws_manager.clients.add(ws)
+            await ws.send_text(json.dumps({"type": "connected", "timestamp": datetime.now(timezone.utc).isoformat()}))
+        except Exception:
+            try:
+                await ws.close(code=1008)
+            except Exception:
+                pass
+            return
     try:
         while True:
             await ws.receive_text()
@@ -289,7 +332,7 @@ def settings_bootstrap():
 
 
 @app.post("/api/auth/login")
-async def login(payload: Dict[str, Any], request: Request):
+async def login(payload: Dict[str, Any], request: Request, response: Response):
     username = str(payload.get("username", "")).strip()
     password = str(payload.get("password", ""))
     if not username or not password:
@@ -330,6 +373,18 @@ async def login(payload: Dict[str, Any], request: Request):
     )
     conn.commit()
     conn.close()
+
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(
+        key="tec_session",
+        value=token,
+        httponly=True,
+        max_age=86400,
+        path="/",
+        samesite="none" if is_https else "lax",
+        secure=is_https,
+    )
+
     return {
         "token": token,
         "user": {
@@ -344,11 +399,12 @@ async def login(payload: Dict[str, Any], request: Request):
 
 
 @app.post("/api/auth/logout")
-def logout(user: Dict[str, Any] = Depends(get_current_user)):
+def logout(response: Response, user: Dict[str, Any] = Depends(get_current_user)):
     conn = get_connection()
     conn.execute("DELETE FROM sessions WHERE token = ?", (user["token"],))
     conn.commit()
     conn.close()
+    response.delete_cookie("tec_session", path="/")
     return {"ok": True}
 
 
@@ -422,6 +478,53 @@ def put_theme_pref(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_c
     conn.commit()
     conn.close()
     return {"ok": True, "theme": data}
+
+
+@app.get("/api/preferences/home-layout")
+def get_home_layout_pref(user: Dict[str, Any] = Depends(get_current_user)):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT value_json FROM user_preferences WHERE user_id = ? AND pref_key = 'home_layout'",
+        (user["id"],),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return {"order": None}
+    try:
+        parsed = json.loads(row["value_json"])
+        if isinstance(parsed, dict) and isinstance(parsed.get("order"), list):
+            return {"order": parsed["order"]}
+        if isinstance(parsed, list):
+            return {"order": parsed}
+        return {"order": None}
+    except Exception:
+        return {"order": None}
+
+
+@app.put("/api/preferences/home-layout")
+def put_home_layout_pref(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)):
+    raw_order = payload.get("order") if isinstance(payload, dict) and isinstance(payload.get("order"), list) else []
+    clean_order: List[str] = []
+    seen: Set[str] = set()
+    for item in raw_order:
+        s = str(item or "").strip()[:60]
+        if s and s not in seen:
+            seen.add(s)
+            clean_order.append(s)
+            if len(clean_order) >= 50:
+                break
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    conn.execute(
+        """
+        INSERT INTO user_preferences (user_id, pref_key, value_json, updated_at) VALUES (?, 'home_layout', ?, ?)
+        ON CONFLICT(user_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (user["id"], json.dumps({"order": clean_order}), now),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "order": clean_order}
 
 
 @app.get("/api/equipments")
@@ -1003,7 +1106,11 @@ async def upload_attachments(
 
 
 @app.get("/api/attachments/{att_id}/file")
-def get_attachment_file(att_id: int, download: str = "0", _user: Dict[str, Any] = Depends(get_current_user)):
+def get_attachment_file(
+    att_id: int,
+    download: str = "0",
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina", "manage_attachments"])),
+):
     conn = get_connection()
     row = conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
     conn.close()
@@ -1531,7 +1638,7 @@ async def upload_segregated_attachments(
 def get_segregated_attachment_file(
     att_id: int,
     download: str = "0",
-    _user: Dict[str, Any] = Depends(get_current_user),
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "manage_attachments"])),
 ):
     conn = get_connection()
     row = conn.execute("SELECT * FROM segregated_attachments WHERE id = ?", (att_id,)).fetchone()
@@ -2962,7 +3069,7 @@ def list_return_collections(
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     perms = set(user.get("permissions") or [])
-    if not (perms & {"view_stock", "manage_fiscal", "manage_scrap", "export_reports"}):
+    if user.get("role") != "ADMINISTRADOR" and not (perms & {"view_nf_retorno", "manage_fiscal", "manage_scrap", "report_nf_retorno"}):
         raise HTTPException(status_code=403, detail="Permissão insuficiente.")
     conn = get_connection()
     where = ["1=1"]
@@ -3038,7 +3145,7 @@ async def create_return_collection(
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     perms = set(user.get("permissions") or [])
-    if not (perms & {"manage_fiscal", "manage_scrap"}):
+    if user.get("role") != "ADMINISTRADOR" and not (perms & {"create_nf_retorno", "manage_fiscal"}):
         raise HTTPException(status_code=403, detail="Permissão insuficiente para registrar romaneios.")
 
     now = datetime.now(timezone.utc).isoformat()
@@ -3350,7 +3457,7 @@ async def delete_return_collection(
     user: Dict[str, Any] = Depends(get_current_user),
 ):
     perms = set(user.get("permissions") or [])
-    if not (perms & {"manage_fiscal", "manage_scrap"}):
+    if user.get("role") != "ADMINISTRADOR" and "delete_nf_retorno" not in perms:
         raise HTTPException(status_code=403, detail="Permissão insuficiente.")
     conn = get_connection()
     existing = conn.execute("SELECT id, manifest_code FROM nf_return_collections WHERE id = ?", (cid,)).fetchone()
@@ -4389,7 +4496,7 @@ async def create_user(payload: Dict[str, Any], user: Dict[str, Any] = Depends(re
         conn.close()
         raise HTTPException(status_code=409, detail="Nome de usuário já cadastrado.")
     requested_perms = payload.get("permissions")
-    perms = [] if role == "AUDITOR" else (
+    perms = (
         [permission for permission in requested_perms if permission in ALL_PERMISSIONS]
         if isinstance(requested_perms, list)
         else None
@@ -4399,8 +4506,19 @@ async def create_user(payload: Dict[str, Any], user: Dict[str, Any] = Depends(re
         "INSERT INTO users (username, full_name, password_hash, role, permissions_json, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
         (uname, fname, hash_password(pw), role, perms_json, now, now),
     )
-    conn.commit()
     uid = cur.lastrowid
+    effective_perms = resolve_effective_permissions(role, perms_json)
+    record_audit_log(
+        conn,
+        "USUARIOS",
+        "CRIAR_USUARIO",
+        f"Usuário {fname} (@{uname}) criado com perfil {role} ({len(effective_perms)} permissões).",
+        user["full_name"],
+        entity_id=str(uid),
+        details={"role": role, "permissionsCount": len(effective_perms)},
+        user_id=user["id"],
+    )
+    conn.commit()
     conn.close()
     await ws_manager.broadcast("users", "create", uid, user["full_name"])
     return {"id": uid}
@@ -4417,7 +4535,7 @@ async def update_user_password(
         raise HTTPException(status_code=400, detail="A nova senha deve ter entre 6 e 128 caracteres.")
     now = datetime.now(timezone.utc).isoformat()
     conn = get_connection()
-    target = conn.execute("SELECT id, role FROM users WHERE id = ?", (uid,)).fetchone()
+    target = conn.execute("SELECT id, username, full_name, role FROM users WHERE id = ?", (uid,)).fetchone()
     if not target:
         conn.close()
         raise HTTPException(status_code=404, detail="Usuário não encontrado.")
@@ -4426,6 +4544,15 @@ async def update_user_password(
         raise HTTPException(status_code=403, detail="Apenas Administradores podem alterar a senha de um Administrador.")
     conn.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", (hash_password(new_pw), now, uid))
     conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (uid, user.get("token", "")))
+    record_audit_log(
+        conn,
+        "USUARIOS",
+        "ALTERAR_SENHA",
+        f"Senha redefinida para {target['full_name']} (@{target['username']}).",
+        user["full_name"],
+        entity_id=str(uid),
+        user_id=user["id"],
+    )
     conn.commit()
     conn.close()
     await ws_manager.broadcast("users", "update", uid, user["full_name"])
@@ -4436,7 +4563,10 @@ async def update_user_password(
 async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_perm("manage_users"))):
     now = datetime.now(timezone.utc).isoformat()
     conn = get_connection()
-    target = conn.execute("SELECT id, role FROM users WHERE id = ?", (uid,)).fetchone()
+    target = conn.execute(
+        "SELECT id, username, full_name, role, permissions_json, is_active FROM users WHERE id = ?",
+        (uid,),
+    ).fetchone()
     if not target:
         conn.close()
         raise HTTPException(status_code=404, detail="Usuário não encontrado.")
@@ -4449,26 +4579,42 @@ async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = 
     if uid == user["id"] and payload.get("is_active") is False:
         conn.close()
         raise HTTPException(status_code=400, detail="Você não pode bloquear o próprio usuário logado.")
+
+    requested_role = payload.get("role")
+    next_role = requested_role if isinstance(requested_role, str) and requested_role in ROLE_DEFAULT_PERMISSIONS else target["role"]
+    next_active = (1 if payload["is_active"] else 0) if "is_active" in payload else int(target["is_active"])
+    if target["role"] == "ADMINISTRADOR" and int(target["is_active"]) == 1 and (next_role != "ADMINISTRADOR" or next_active == 0):
+        other_admins = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE role = 'ADMINISTRADOR' AND is_active = 1 AND id != ?",
+            (uid,),
+        ).fetchone()["c"]
+        if int(other_admins) < 1:
+            conn.close()
+            raise HTTPException(
+                status_code=400,
+                detail="Sempre deve existir pelo menos um Administrador ativo no sistema.",
+            )
+
+    prev_perms = resolve_effective_permissions(target["role"], target["permissions_json"])
     sets = ["updated_at = ?"]
     params: List[Any] = [now]
     if isinstance(payload.get("full_name"), str) and payload["full_name"].strip():
         sets.append("full_name = ?")
         params.append(payload["full_name"].strip())
-    requested_role = payload.get("role")
     if requested_role:
         if not isinstance(requested_role, str) or requested_role not in ROLE_DEFAULT_PERMISSIONS:
             conn.close()
             raise HTTPException(status_code=400, detail="Perfil de usuário inválido.")
         sets.append("role = ?")
         params.append(requested_role)
-    if requested_role == "AUDITOR":
-        sets.append("permissions_json = ?")
-        params.append(json.dumps([]))
-    elif "permissions" in payload:
+
+    next_perms_json = target["permissions_json"]
+    if "permissions" in payload:
         perms = payload["permissions"]
         safe_perms = [permission for permission in perms if permission in ALL_PERMISSIONS] if isinstance(perms, list) else None
+        next_perms_json = json.dumps(safe_perms) if safe_perms is not None else None
         sets.append("permissions_json = ?")
-        params.append(json.dumps(safe_perms) if safe_perms is not None else None)
+        params.append(next_perms_json)
     if "is_active" in payload:
         sets.append("is_active = ?")
         params.append(1 if payload["is_active"] else 0)
@@ -4481,9 +4627,34 @@ async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = 
         params.append(hash_password(pw))
     params.append(uid)
     conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", tuple(params))
+
+    next_perms = resolve_effective_permissions(next_role, next_perms_json)
+    added = [p for p in next_perms if p not in prev_perms]
+    removed = [p for p in prev_perms if p not in next_perms]
+    if added or removed or next_role != target["role"] or next_active != int(target["is_active"]):
+        summary_parts = [f"Usuário {target['full_name']} (@{target['username']}) atualizado por {user['full_name']}"]
+        if next_role != target["role"]:
+            summary_parts.append(f"perfil {target['role']} -> {next_role}")
+        if next_active != int(target["is_active"]):
+            summary_parts.append("ativado" if next_active else "bloqueado")
+        if added:
+            summary_parts.append(f"+{len(added)} autorizações")
+        if removed:
+            summary_parts.append(f"-{len(removed)} autorizações")
+        record_audit_log(
+            conn,
+            "USUARIOS",
+            "PERMISSOES_ALTERADAS",
+            " · ".join(summary_parts),
+            user["full_name"],
+            entity_id=str(uid),
+            details={"added": added, "removed": removed, "previousRole": target["role"], "nextRole": next_role},
+            user_id=user["id"],
+        )
+
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("users", "update", uid, user["full_name"])
+    await ws_manager.broadcast("users", "permissions_updated", uid, user["full_name"])
     return {"ok": True}
 
 
@@ -4567,7 +4738,7 @@ def network_info(user: Dict[str, Any] = Depends(get_current_user)):
 
 
 @app.get("/api/system/camera-access-info")
-def camera_access_info():
+def camera_access_info(_user: Dict[str, Any] = Depends(get_current_user)):
     https_cfg = _get_https_config()
     cert_status = ensure_local_https_certificate(False)
     tunnel_url = None
@@ -4586,7 +4757,7 @@ def camera_access_info():
 
 
 @app.get("/api/system/certificate")
-def download_certificate():
+def download_certificate(_user: Dict[str, Any] = Depends(get_current_user)):
     status = ensure_local_https_certificate(False)
     cert_path = Path(status["certPath"])
     if not cert_path.exists():
@@ -5350,7 +5521,9 @@ async def rollback_system_update(uid: int, user: Dict[str, Any] = Depends(requir
 
 
 def require_audit_access(user: Dict[str, Any] = Depends(get_current_user)):
-    if user["role"] not in ("AUDITOR", "SUPERVISOR", "ADMINISTRADOR") and "view_audit" not in user["permissions"]:
+    if user["role"] != "ADMINISTRADOR" and not any(
+        p in user["permissions"] for p in ("view_audit", "create_audit", "edit_audit", "delete_audit")
+    ):
         raise HTTPException(status_code=403, detail="Permissão insuficiente para acessar Auditoria Campo.")
     return user
 
@@ -5494,6 +5667,19 @@ def get_operational_alerts(_user: Dict[str, Any] = Depends(require_any_perm(["vi
                 low_parts.append({"name": pr["name"], "quantity": qty, "reason": f"Saldo {qty:g} (mín. {mn:g})"})
         except Exception:
             pass
+    try:
+        for wp in conn.execute(
+            "SELECT name, code, quantity, min_stock, address_code FROM workshop_parts WHERE to_identify = 0 AND quantity <= min_stock ORDER BY quantity ASC, name ASC LIMIT 50"
+        ).fetchall():
+            label = f"{wp['name']} ({wp['code']})" if wp["code"] else wp["name"]
+            loc = f" · {wp['address_code']}" if wp["address_code"] else ""
+            low_parts.append({
+                "name": label,
+                "quantity": int(wp["quantity"] or 0),
+                "reason": f"Saldo {int(wp['quantity'] or 0)} (mín. {int(wp['min_stock'] or 0)}){loc}",
+            })
+    except Exception:
+        pass
     prolonged_maint = []
     now_dt = datetime.now(timezone.utc)
     for eq in conn.execute("SELECT rg, cdd, logomarca, modelo, updated_at FROM equipments WHERE is_active = 1 AND (NORM_PT(condicao) LIKE '%manutencao%' OR NORM_PT(status) LIKE '%manutencao%')").fetchall():
@@ -5519,17 +5705,41 @@ def get_operational_alerts(_user: Dict[str, Any] = Depends(require_any_perm(["vi
     except Exception:
         tech_activities = []
         unread_tech_count = 0
+    awaiting_conf_orders: List[Dict[str, Any]] = []
+    try:
+        import unicodedata as _ud
+        for ord_item in _read_workshop_orders(conn):
+            if ord_item.get("concluidoManual"):
+                continue
+            raw_sit = str(ord_item.get("situacaoAtual") or ord_item.get("statusOS") or "")
+            norm_sit = "".join(c for c in _ud.normalize("NFD", raw_sit) if _ud.category(c) != "Mn").upper()
+            if "CONFERENCIA" in norm_sit:
+                awaiting_conf_orders.append(
+                    {
+                        "id": str(ord_item.get("id") or ""),
+                        "osOrcamento": str(ord_item.get("osOrcamento") or ""),
+                        "rg": str(ord_item.get("rg") or ""),
+                        "marca": str(ord_item.get("marca") or ""),
+                        "modelo": str(ord_item.get("modelo") or ""),
+                        "finishedBy": str(ord_item.get("aguardandoConferenciaPor") or ord_item.get("tecnicoResponsavel") or ""),
+                        "finishedAt": str(ord_item.get("aguardandoConferenciaEm") or ""),
+                        "obs": str(ord_item.get("aguardandoConferenciaObs") or ""),
+                    }
+                )
+    except Exception:
+        pass
     conn.close()
     return {
         "config": {"maintenanceAlertDays": maint_days, "lowPartThreshold": low_part_thr},
         "overdueOs": overdue_os,
+        "awaitingConferenceOrders": awaiting_conf_orders,
         "lowParts": low_parts,
         "prolongedMaintenance": prolonged_maint,
         "pendingReviewScans": pending_rev,
         "pendingImportDiffs": pending_diffs,
         "technicianActivities": tech_activities,
         "unreadTechnicianCount": unread_tech_count,
-        "totalAlerts": len(overdue_os) + len(low_parts) + len(prolonged_maint) + (1 if pending_rev > 0 else 0) + unread_tech_count,
+        "totalAlerts": len(overdue_os) + len(awaiting_conf_orders) + len(low_parts) + len(prolonged_maint) + (1 if pending_rev > 0 else 0) + unread_tech_count,
     }
 
 
@@ -5608,7 +5818,7 @@ def global_search(q: str = "", _user: Dict[str, Any] = Depends(require_any_perm(
 
 
 @app.get("/api/backups")
-def list_backups(_user: Dict[str, Any] = Depends(require_perm("view_stock"))):
+def list_backups(_user: Dict[str, Any] = Depends(require_perm("manage_backups"))):
     conn = get_connection()
     rows = [dict(r) for r in conn.execute(
         "SELECT id, filename, size_bytes, backup_type, created_by, created_at, notes FROM backup_history ORDER BY created_at DESC"
@@ -5733,6 +5943,975 @@ def _resolve_oficina_file(rel_path: str) -> Path:
     return target
 
 
+def _read_workshop_orders(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, version, data_json FROM workshop_orders ORDER BY rowid DESC"
+    ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            obj = json.loads(r["data_json"])
+            if isinstance(obj, dict):
+                obj["id"] = r["id"]
+                obj["version"] = int(r["version"] or 1)
+                out.append(obj)
+        except Exception:
+            pass
+    return out
+
+
+def _sync_workshop_orders_mirror(conn: sqlite3.Connection) -> int:
+    orders = _read_workshop_orders(conn)
+    now = datetime.now(timezone.utc).isoformat()
+    next_updated_at = int(datetime.now(timezone.utc).timestamp() * 1000)
+    for k, v in (
+        ("initialized", True),
+        ("updatedAt", next_updated_at),
+        ("orders", orders),
+    ):
+        conn.execute(
+            """
+            INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+            """,
+            (k, json.dumps(v), now),
+        )
+    return next_updated_at
+
+
+@app.get("/api/oficina/orders")
+def list_oficina_orders(_user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock"]))):
+    conn = get_connection()
+    orders = _read_workshop_orders(conn)
+    if not orders:
+        row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'orders'").fetchone()
+        if row and row["value_json"]:
+            try:
+                parsed = json.loads(row["value_json"])
+                if isinstance(parsed, list):
+                    orders = parsed
+            except Exception:
+                pass
+    upd_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'updatedAt'").fetchone()
+    updated_at = 0
+    if upd_row and upd_row["value_json"]:
+        try:
+            updated_at = int(json.loads(upd_row["value_json"]) or 0)
+        except Exception:
+            updated_at = 0
+    conn.close()
+    return {"orders": orders, "updatedAt": updated_at}
+
+
+@app.post("/api/oficina/orders", status_code=201)
+async def create_oficina_order(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["create_os", "edit_os"])),
+):
+    raw_order = payload.get("order") if isinstance(payload.get("order"), dict) else payload
+    oid = str(raw_order.get("id") or f"os-{int(time.time() * 1000)}").strip()
+    if not oid:
+        raise HTTPException(status_code=400, detail="ID da OS inválido.")
+    conn = get_connection()
+    existing = conn.execute(
+        "SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?",
+        (oid,),
+    ).fetchone()
+    if existing:
+        conn.close()
+        srv_order: Dict[str, Any] = {"id": existing["id"], "version": int(existing["version"] or 1)}
+        try:
+            srv_order = {**json.loads(existing["data_json"]), "id": existing["id"], "version": int(existing["version"] or 1)}
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "Já existe uma OS cadastrada com este identificador.",
+                "code": "VERSION_CONFLICT",
+                "serverVersion": int(existing["version"] or 1),
+                "serverOrder": srv_order,
+                "updatedBy": existing["updated_by"],
+                "updatedAt": existing["updated_at"],
+            },
+        )
+    now = datetime.now(timezone.utc).isoformat()
+    saved_order = {**raw_order, "id": oid, "version": 1}
+    conn.execute(
+        "INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at) VALUES (?, 1, ?, ?, ?)",
+        (oid, json.dumps(saved_order), user["full_name"], now),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    rg = str(saved_order.get("rg") or "").strip()
+    os_label = str(saved_order.get("osOrcamento") or oid)
+    record_audit_log(conn, "OFICINA", "OS_CRIADA", f"OS {os_label} criada na Oficina" + (f" (RG {rg})" if rg else ""), user["full_name"], entity_rg=rg, entity_id=oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "create_order", oid, user["full_name"])
+    return {"ok": True, "order": saved_order, "version": 1, "updatedAt": next_updated_at}
+
+
+@app.put("/api/oficina/orders/{oid}")
+async def update_oficina_order(
+    oid: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "conclude_os", "reopen_os"])),
+):
+    clean_oid = str(oid or "").strip()
+    if not clean_oid:
+        raise HTTPException(status_code=400, detail="ID da OS obrigatório.")
+    incoming_order = payload.get("order") if isinstance(payload.get("order"), dict) else payload
+    expected_version = payload.get("expectedVersion")
+    if expected_version is None and isinstance(incoming_order, dict) and isinstance(incoming_order.get("version"), int):
+        expected_version = incoming_order.get("version")
+    force_overwrite = bool(payload.get("forceOverwrite"))
+
+    conn = get_connection()
+    existing = conn.execute(
+        "SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?",
+        (clean_oid,),
+    ).fetchone()
+    if existing and expected_version is not None and int(existing["version"]) != int(expected_version) and not force_overwrite:
+        srv_order: Dict[str, Any] = {"id": existing["id"], "version": int(existing["version"] or 1)}
+        try:
+            srv_order = {**json.loads(existing["data_json"]), "id": existing["id"], "version": int(existing["version"] or 1)}
+        except Exception:
+            pass
+        conn.close()
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": f"Esta OS foi alterada por {existing['updated_by'] or 'outro usuário'} enquanto você editava. Nada do que você digitou foi perdido.",
+                "code": "VERSION_CONFLICT",
+                "serverVersion": int(existing["version"] or 1),
+                "serverOrder": srv_order,
+                "updatedBy": existing["updated_by"],
+                "updatedAt": existing["updated_at"],
+            },
+        )
+
+    prev_parsed: Dict[str, Any] = {}
+    if existing:
+        try:
+            prev_parsed = json.loads(existing["data_json"])
+        except Exception:
+            prev_parsed = {}
+    can_conclude_now = user.get("role") == "ADMINISTRADOR" or "conclude_os" in (user.get("permissions") or [])
+    if bool(incoming_order.get("concluidoManual")) and not bool(prev_parsed.get("concluidoManual")) and not can_conclude_now:
+        conn.close()
+        raise HTTPException(
+            status_code=403,
+            detail='Você não possui autorização para concluir OS. Use o botão "Terminei" para enviar para conferência.',
+        )
+
+    now = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1 if existing else 1
+    saved_order = {**incoming_order, "id": clean_oid, "version": next_ver}
+    conn.execute(
+        """
+        INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          version = excluded.version,
+          data_json = excluded.data_json,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (clean_oid, next_ver, json.dumps(saved_order), user["full_name"], now),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    rg = str(saved_order.get("rg") or "").strip()
+    os_label = str(saved_order.get("osOrcamento") or clean_oid)
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_EDITADA" if existing else "OS_CRIADA",
+        f"OS {os_label} {'atualizada (v' + str(next_ver) + ')' if existing else 'criada'}" + (f" (RG {rg})" if rg else ""),
+        user["full_name"],
+        entity_rg=rg,
+        entity_id=clean_oid,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "update_order", clean_oid, user["full_name"])
+    return {"ok": True, "order": saved_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.delete("/api/oficina/orders/{oid}")
+async def delete_oficina_order(
+    oid: str,
+    user: Dict[str, Any] = Depends(require_perm("delete_os")),
+):
+    clean_oid = str(oid or "").strip()
+    conn = get_connection()
+    existing = conn.execute("SELECT id, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    prev_obj: Dict[str, Any] = {}
+    try:
+        prev_obj = json.loads(existing["data_json"])
+    except Exception:
+        pass
+    conn.execute("DELETE FROM workshop_orders WHERE id = ?", (clean_oid,))
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_EXCLUIDA",
+        f"OS {prev_obj.get('osOrcamento') or clean_oid} excluída da Oficina",
+        user["full_name"],
+        entity_rg=str(prev_obj.get("rg") or ""),
+        entity_id=clean_oid,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "delete_order", clean_oid, user["full_name"])
+    return {"ok": True, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/tech-finish")
+async def tech_finish_oficina_order(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "view_oficina"])),
+):
+    clean_oid = str(oid or "").strip()
+    obs = str((payload or {}).get("obs") or "").strip()
+    incoming_ord = (payload or {}).get("order")
+    conn = get_connection()
+    existing = conn.execute(
+        "SELECT id, version, data_json FROM workshop_orders WHERE id = ?",
+        (clean_oid,),
+    ).fetchone()
+    current: Optional[Dict[str, Any]] = None
+    if existing:
+        try:
+            current = json.loads(existing["data_json"])
+        except Exception:
+            current = {"id": clean_oid}
+    elif isinstance(incoming_ord, dict):
+        current = {**incoming_ord, "id": clean_oid}
+    if current is None:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1 if existing else 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "situacaoAtual": "AGUARDANDO CONFERÊNCIA",
+        "statusOS": "AGUARDANDO CONFERÊNCIA",
+        "concluidoManual": False,
+        "aguardandoConferenciaPor": user["full_name"],
+        "aguardandoConferenciaEm": stamp,
+        "aguardandoConferenciaObs": obs,
+        "tecnicoResponsavel": str(current.get("tecnicoResponsavel") or "").strip() or user["full_name"],
+        "avaliado": True,
+        "avaliadoPor": str(current.get("avaliadoPor") or "").strip() or user["full_name"],
+        "avaliadoEm": str(current.get("avaliadoEm") or "").strip() or stamp,
+        "historico": [
+            *prev_hist,
+            {
+                "at": stamp,
+                "action": f'Técnico finalizou ("Terminei") — {user["full_name"]}',
+                "detail": f"Aguardando conferência · Obs: {obs}" if obs else "Enviada para Aguardando Conferência",
+            },
+        ],
+    }
+    rg = str(updated_order.get("rg") or "").strip()
+    os_label = str(updated_order.get("osOrcamento") or clean_oid)
+    summary_text = f'Técnico {user["full_name"]} clicou em "Terminei" na OS {os_label}' + (f" (RG {rg})" if rg else "") + " — Aguardando conferência" + (f": {obs}" if obs else "")
+    conn.execute(
+        """
+        INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          version = excluded.version,
+          data_json = excluded.data_json,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (clean_oid, next_ver, json.dumps(updated_order), user["full_name"], now_iso),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    cur = conn.execute(
+        "INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at) VALUES (?, ?, 'CONFERENCIA', ?, ?, ?, ?, 0, ?)",
+        (user["id"], user["full_name"], clean_oid, rg, summary_text, json.dumps({"orderId": clean_oid, "osOrcamento": os_label, "rg": rg, "obs": obs, "finishedAt": stamp}), now_iso),
+    )
+    tech_log_id = cur.lastrowid
+    record_audit_log(conn, "OFICINA", "TECNICO_TERMINOU", summary_text, user["full_name"], entity_rg=rg, entity_id=clean_oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "conference_ready", clean_oid, user["full_name"])
+    await ws_manager.broadcast("technician_activity", "conference_ready", tech_log_id or clean_oid, user["full_name"], summary=summary_text, details={"orderId": clean_oid, "rg": rg, "actionType": "CONFERENCIA"})
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/tech-undo")
+async def tech_undo_oficina_order(
+    oid: str,
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "view_oficina"])),
+):
+    clean_oid = str(oid or "").strip()
+    conn = get_connection()
+    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    if bool(current.get("concluidoManual")):
+        conn.close()
+        raise HTTPException(status_code=400, detail="Esta OS já foi concluída e não pode ser desfeita pelo técnico.")
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "situacaoAtual": "EM CONSERTO",
+        "statusOS": "EM CONSERTO",
+        "concluidoManual": False,
+        "aguardandoConferenciaPor": "",
+        "aguardandoConferenciaEm": "",
+        "aguardandoConferenciaObs": "",
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"Envio para conferência desfeito por {user['full_name']}", "detail": "Voltou para EM CONSERTO"},
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(conn, "OFICINA", "TECNICO_DESFEZ_TERMINEI", f"OS {updated_order.get('osOrcamento') or clean_oid} retornada para EM CONSERTO por {user['full_name']}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "tech_undo", clean_oid, user["full_name"])
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/conclude")
+async def conclude_oficina_order(
+    oid: str,
+    user: Dict[str, Any] = Depends(require_perm("conclude_os")),
+):
+    clean_oid = str(oid or "").strip()
+    conn = get_connection()
+    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    today_br = today_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "concluidoManual": True,
+        "concluidoPor": user["full_name"],
+        "concluidoEm": stamp,
+        "dataFinalizacao": str(current.get("dataFinalizacao") or "").strip() or today_br,
+        "situacaoAtual": "CONCLUÍDA",
+        "statusOS": "CONCLUÍDA",
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"OS Concluída por {user['full_name']}", "detail": "Conferida e movida para Concluídas"},
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(conn, "OFICINA", "OS_CONCLUIDA", f"OS {updated_order.get('osOrcamento') or clean_oid} concluída por {user['full_name']}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "conclude_order", clean_oid, user["full_name"])
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/return-to-tech")
+async def return_oficina_order_to_tech(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_perm("return_os_to_tech")),
+):
+    clean_oid = str(oid or "").strip()
+    motivo = str((payload or {}).get("motivo") or "").strip()
+    if not motivo:
+        raise HTTPException(status_code=400, detail="Informe o motivo para devolver a OS ao técnico.")
+    conn = get_connection()
+    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "concluidoManual": False,
+        "situacaoAtual": "EM CONSERTO",
+        "statusOS": "EM CONSERTO",
+        "aguardandoConferenciaPor": "",
+        "aguardandoConferenciaEm": "",
+        "devolvidoAoTecnicoPor": user["full_name"],
+        "devolvidoAoTecnicoEm": stamp,
+        "devolvidoAoTecnicoMotivo": motivo,
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"Devolvida ao técnico por {user['full_name']}", "detail": f"Motivo: {motivo}"},
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(conn, "OFICINA", "OS_DEVOLVIDA_TECNICO", f"OS {updated_order.get('osOrcamento') or clean_oid} devolvida ao técnico por {user['full_name']}: {motivo}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "return_to_tech", clean_oid, user["full_name"])
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+# === ETAPA 7: PEÇAS DA OFICINA ===
+def _norm_addr_seg(val: Any, prefix: str) -> str:
+    raw = str(val or "").strip().upper()
+    if not raw:
+        return ""
+    if raw.isdigit():
+        return f"{prefix}{raw.zfill(2)}"
+    return raw
+
+
+def _build_part_address(shelf_raw: Any, rack_raw: Any, box_raw: Any, addr_raw: Any) -> Dict[str, str]:
+    shelf = _norm_addr_seg(shelf_raw, "E")
+    rack = _norm_addr_seg(rack_raw, "P")
+    box = _norm_addr_seg(box_raw, "C")
+    raw_addr = str(addr_raw or "").strip().upper()
+    if not shelf and not rack and not box and raw_addr:
+        segs = [s.strip() for s in raw_addr.split("-") if s.strip()]
+        shelf = _norm_addr_seg(segs[0], "E") if len(segs) > 0 else ""
+        rack = _norm_addr_seg(segs[1], "P") if len(segs) > 1 else ""
+        box = _norm_addr_seg(segs[2], "C") if len(segs) > 2 else ""
+    address_code = "-".join([s for s in (shelf, rack, box) if s]) or raw_addr
+    return {"shelf": shelf, "rack_level": rack, "box": box, "address_code": address_code}
+
+
+def _map_workshop_part(r: Any) -> Dict[str, Any]:
+    d = dict(r)
+    photo_path = str(d.get("photo_path") or "")
+    pid = int(d["id"])
+    return {
+        "id": pid,
+        "code": str(d.get("code") or ""),
+        "name": str(d.get("name") or ""),
+        "compatible_models": str(d.get("compatible_models") or ""),
+        "quantity": int(d.get("quantity") or 0),
+        "min_stock": int(d.get("min_stock") if d.get("min_stock") is not None else 1),
+        "shelf": str(d.get("shelf") or ""),
+        "rack_level": str(d.get("rack_level") or ""),
+        "box": str(d.get("box") or ""),
+        "address_code": str(d.get("address_code") or ""),
+        "origin_type": str(d.get("origin_type") or "NOVA"),
+        "origin_rg": str(d.get("origin_rg") or ""),
+        "to_identify": bool(d.get("to_identify")),
+        "has_photo": bool(photo_path),
+        "photo_url": f"/api/oficina/parts/{pid}/photo?v={urllib.parse.quote(str(d.get('updated_at') or '1'))}" if photo_path else "",
+        "notes": str(d.get("notes") or ""),
+        "created_by": str(d.get("created_by") or ""),
+        "updated_by": str(d.get("updated_by") or ""),
+        "created_at": str(d.get("created_at") or ""),
+        "updated_at": str(d.get("updated_at") or ""),
+    }
+
+
+@app.get("/api/oficina/parts")
+def list_workshop_parts(
+    search: str = "",
+    shelf: str = "",
+    origin_type: str = "",
+    to_identify: str = "",
+    low_stock: str = "",
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "manage_parts"])),
+):
+    conn = get_connection()
+    where: List[str] = []
+    params: List[Any] = []
+    if search.strip():
+        q = f"%{search.strip()}%"
+        where.append("(NORM_PT(name) LIKE NORM_PT(?) OR NORM_PT(code) LIKE NORM_PT(?) OR NORM_PT(compatible_models) LIKE NORM_PT(?) OR NORM_PT(origin_rg) LIKE NORM_PT(?) OR NORM_PT(address_code) LIKE NORM_PT(?))")
+        params.extend([q, q, q, q, q])
+    if shelf.strip() and shelf.strip().upper() != "TODAS":
+        where.append("UPPER(shelf) = ?")
+        params.append(shelf.strip().upper())
+    if origin_type.strip() and origin_type.strip().upper() != "TODAS":
+        where.append("UPPER(origin_type) = ?")
+        params.append(origin_type.strip().upper())
+    if to_identify.strip() in ("1", "true"):
+        where.append("to_identify = 1")
+    elif to_identify.strip() in ("0", "false"):
+        where.append("to_identify = 0")
+    if low_stock.strip() in ("1", "true"):
+        where.append("to_identify = 0 AND quantity <= min_stock")
+    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+    rows = conn.execute(f"SELECT * FROM workshop_parts {where_sql} ORDER BY to_identify DESC, address_code ASC, name ASC", params).fetchall()
+    all_rows = conn.execute("SELECT shelf, quantity, min_stock, to_identify FROM workshop_parts").fetchall()
+    shelves = sorted({str(r["shelf"]).upper() for r in all_rows if r["shelf"]})
+    total_units = sum(int(r["quantity"] or 0) for r in all_rows)
+    to_identify_cnt = sum(1 for r in all_rows if r["to_identify"])
+    low_cnt = sum(1 for r in all_rows if not r["to_identify"] and int(r["quantity"] or 0) <= int(r["min_stock"] or 0))
+    zero_cnt = sum(1 for r in all_rows if not r["to_identify"] and int(r["quantity"] or 0) <= 0)
+    pending_reqs = int(conn.execute("SELECT COUNT(*) FROM workshop_part_requests WHERE status = 'PENDENTE'").fetchone()[0])
+    conn.close()
+    return {
+        "parts": [_map_workshop_part(r) for r in rows],
+        "shelves": shelves,
+        "summary": {
+            "totalItems": len(all_rows),
+            "totalUnits": total_units,
+            "lowStockCount": low_cnt,
+            "zeroStockCount": zero_cnt,
+            "toIdentifyCount": to_identify_cnt,
+            "pendingRequests": pending_reqs,
+        },
+    }
+
+
+@app.post("/api/oficina/parts", status_code=201)
+async def create_workshop_part(
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["create_parts", "manage_parts"])),
+):
+    to_identify = bool(body.get("to_identify"))
+    name = str(body.get("name") or "").strip() or ("PEÇA A IDENTIFICAR" if to_identify else "")
+    if not name:
+        raise HTTPException(status_code=400, detail="Informe o nome da peça.")
+    try:
+        qty = int(body.get("quantity") if body.get("quantity") is not None else 0)
+    except Exception:
+        qty = -1
+    if qty < 0:
+        raise HTTPException(status_code=400, detail="A quantidade não pode ser negativa.")
+    min_stock = max(0, int(body.get("min_stock") if body.get("min_stock") is not None else 1))
+    origin_type = "RETIRADA" if str(body.get("origin_type") or "NOVA").strip().upper() == "RETIRADA" else "NOVA"
+    origin_rg = str(body.get("origin_rg") or "").strip().upper() if origin_type == "RETIRADA" else ""
+    addr = _build_part_address(body.get("shelf"), body.get("rack_level"), body.get("box"), body.get("address_code"))
+    code = str(body.get("code") or "").strip().upper()
+    compat = str(body.get("compatible_models") or "").strip()
+    notes = str(body.get("notes") or "").strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    stamp = now_br_sp()
+    conn = get_connection()
+    cur = conn.execute(
+        """
+        INSERT INTO workshop_parts (
+            code, name, compatible_models, quantity, min_stock,
+            shelf, rack_level, box, address_code,
+            origin_type, origin_rg, to_identify, photo_path, notes,
+            created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+        """,
+        (code, name, compat, qty, min_stock, addr["shelf"], addr["rack_level"], addr["box"], addr["address_code"], origin_type, origin_rg, 1 if to_identify else 0, notes, user["full_name"], user["full_name"], now_iso, now_iso),
+    )
+    new_id = int(cur.lastrowid)
+    if qty > 0:
+        conn.execute(
+            "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, 'ENTRADA', ?, ?, '', '', ?, 'Saldo inicial no cadastro', ?, ?, ?)",
+            (new_id, qty, qty, origin_rg, user["full_name"], user["id"], stamp),
+        )
+    record_audit_log(conn, "PECAS", "PECA_CRIADA", f"Peça cadastrada: {name} · Qtd {qty}", user["full_name"], entity_rg=origin_rg, entity_id=str(new_id), user_id=user["id"])
+    created = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (new_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "create", new_id, user["full_name"])
+    return {"ok": True, "part": _map_workshop_part(created)}
+
+
+@app.get("/api/oficina/parts/requests")
+def list_workshop_part_requests(
+    status: str = "",
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "manage_parts"])),
+):
+    conn = get_connection()
+    if status.strip() and status.strip().upper() != "TODOS":
+        rows = conn.execute("SELECT * FROM workshop_part_requests WHERE status = ? ORDER BY id DESC LIMIT 200", (status.strip().upper(),)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM workshop_part_requests ORDER BY CASE WHEN status = 'PENDENTE' THEN 0 ELSE 1 END, id DESC LIMIT 200").fetchall()
+    conn.close()
+    return {"requests": [dict(r) for r in rows]}
+
+
+@app.post("/api/oficina/parts/requests", status_code=201)
+async def create_workshop_part_request(
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "edit_os", "create_parts", "manage_parts"])),
+):
+    conn = get_connection()
+    part_id = int(body["part_id"]) if body.get("part_id") else None
+    part_name = str(body.get("part_name") or "").strip()
+    if not part_name and part_id:
+        pr = conn.execute("SELECT name FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+        if pr:
+            part_name = str(pr["name"])
+    if not part_name:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe a peça solicitada.")
+    qty = max(1, int(body.get("quantity") or 1))
+    os_id = str(body.get("os_id") or "").strip()
+    os_code = str(body.get("os_code") or "").strip()
+    rg = str(body.get("rg") or "").strip().upper()
+    notes = str(body.get("notes") or "").strip()
+    stamp = now_br_sp()
+    cur = conn.execute(
+        "INSERT INTO workshop_part_requests (part_id, part_name, quantity, os_id, os_code, rg, status, notes, requested_by, requested_at) VALUES (?, ?, ?, ?, ?, ?, 'PENDENTE', ?, ?, ?)",
+        (part_id, part_name, qty, os_id, os_code, rg, notes, user["full_name"], stamp),
+    )
+    new_id = int(cur.lastrowid)
+    conn.execute(
+        "INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at) VALUES (?, ?, 'PEDIDO_PECA', ?, ?, ?, ?, 0, ?)",
+        (user["id"], user["full_name"], os_id, rg, f"{user['full_name']} pediu {qty}x {part_name}" + (f" (OS {os_code})" if os_code else ""), json.dumps({"requestId": new_id, "partId": part_id, "partName": part_name, "quantity": qty, "osId": os_id, "osCode": os_code, "rg": rg, "notes": notes}), datetime.now(timezone.utc).isoformat()),
+    )
+    created = conn.execute("SELECT * FROM workshop_part_requests WHERE id = ?", (new_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "request_created", new_id, user["full_name"])
+    return {"ok": True, "request": dict(created)}
+
+
+@app.put("/api/oficina/parts/requests/{req_id}")
+async def update_workshop_part_request(
+    req_id: int,
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_parts", "manage_parts", "edit_os"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM workshop_part_requests WHERE id = ?", (req_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Pedido de peça não encontrado.")
+    status = str(body.get("status") or "ATENDIDO").strip().upper()
+    if status not in ("PENDENTE", "ATENDIDO", "CANCELADO"):
+        conn.close()
+        raise HTTPException(status_code=400, detail="Status de pedido inválido.")
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if status == "ATENDIDO" and bool(body.get("deduct_stock")) and existing["part_id"]:
+        part = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (int(existing["part_id"]),)).fetchone()
+        if part:
+            cur_qty = int(part["quantity"] or 0)
+            req_qty = max(1, int(existing["quantity"] or 1))
+            if cur_qty - req_qty < 0:
+                conn.close()
+                raise HTTPException(status_code=400, detail=f"Saldo insuficiente em estoque ({cur_qty} un. disponível).")
+            next_qty = cur_qty - req_qty
+            conn.execute("UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?", (next_qty, user["full_name"], now_iso, int(part["id"])))
+            conn.execute(
+                "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, 'SAIDA', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (int(part["id"]), -req_qty, next_qty, str(existing["os_id"] or ""), str(existing["os_code"] or ""), str(existing["rg"] or ""), f"Atendimento pedido #{req_id} ({existing['requested_by']})", user["full_name"], user["id"], stamp),
+            )
+    conn.execute(
+        "UPDATE workshop_part_requests SET status = ?, resolved_by = ?, resolved_at = ?, notes = COALESCE(?, notes) WHERE id = ?",
+        (status, user["full_name"], stamp, str(body["notes"]) if "notes" in body else None, req_id),
+    )
+    updated = conn.execute("SELECT * FROM workshop_part_requests WHERE id = ?", (req_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "request_updated", req_id, user["full_name"])
+    return {"ok": True, "request": dict(updated)}
+
+
+@app.get("/api/oficina/parts/movements/recent")
+def list_recent_part_movements(
+    limit: int = 80,
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "manage_parts"])),
+):
+    lim = min(200, max(1, limit))
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT m.*, p.name as part_name, p.code as part_code, p.address_code FROM workshop_part_movements m LEFT JOIN workshop_parts p ON p.id = m.part_id ORDER BY m.id DESC LIMIT ?",
+        (lim,),
+    ).fetchall()
+    conn.close()
+    return {"movements": [dict(r) for r in rows]}
+
+
+@app.post("/api/oficina/parts/shelf-count")
+async def shelf_count_workshop_parts(
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_parts", "manage_parts"])),
+):
+    items = body.get("items") if isinstance(body.get("items"), list) else []
+    if not items:
+        raise HTTPException(status_code=400, detail="Informe os itens da contagem.")
+    shelf = str(body.get("shelf") or "TODAS").upper()
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    adjusted = 0
+    for item in items:
+        pid = int(item.get("part_id") or 0)
+        counted = int(item.get("counted_qty") if item.get("counted_qty") is not None else -1)
+        if counted < 0:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Quantidade contada não pode ser negativa.")
+        row = conn.execute("SELECT id, name, quantity, shelf FROM workshop_parts WHERE id = ?", (pid,)).fetchone()
+        if not row:
+            continue
+        delta = counted - int(row["quantity"] or 0)
+        if delta != 0:
+            conn.execute("UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?", (counted, user["full_name"], now_iso, pid))
+            extra = f": {item.get('notes')}" if item.get("notes") else ""
+            conn.execute(
+                "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, 'AJUSTE', ?, ?, '', '', '', ?, ?, ?, ?)",
+                (pid, delta, counted, f"Contagem estante {shelf}{extra}", user["full_name"], user["id"], stamp),
+            )
+            adjusted += 1
+    record_audit_log(conn, "PECAS", "CONTAGEM_ESTANTE", f"Contagem estante {shelf}: {len(items)} conferida(s), {adjusted} ajustada(s)", user["full_name"], entity_id=shelf, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "shelf_count", shelf, user["full_name"])
+    return {"ok": True, "checked": len(items), "adjusted": adjusted}
+
+
+@app.put("/api/oficina/parts/{part_id}")
+async def update_workshop_part(
+    part_id: int,
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_parts", "manage_parts"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Peça não encontrada.")
+    to_identify = bool(body["to_identify"]) if "to_identify" in body else bool(existing["to_identify"])
+    name = str(body["name"]).strip() if "name" in body else str(existing["name"])
+    if not name:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Nome da peça é obrigatório.")
+    next_qty = int(body["quantity"]) if "quantity" in body else int(existing["quantity"] or 0)
+    if next_qty < 0:
+        conn.close()
+        raise HTTPException(status_code=400, detail="A quantidade não pode ser negativa.")
+    next_min = max(0, int(body["min_stock"])) if "min_stock" in body else int(existing["min_stock"] or 0)
+    origin_type = ("RETIRADA" if str(body["origin_type"]).strip().upper() == "RETIRADA" else "NOVA") if "origin_type" in body else str(existing["origin_type"] or "NOVA")
+    origin_rg = str(body.get("origin_rg", existing["origin_rg"]) or "").strip().upper() if origin_type == "RETIRADA" else ""
+    addr = _build_part_address(
+        body["shelf"] if "shelf" in body else existing["shelf"],
+        body["rack_level"] if "rack_level" in body else existing["rack_level"],
+        body["box"] if "box" in body else existing["box"],
+        body["address_code"] if "address_code" in body else existing["address_code"],
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    stamp = now_br_sp()
+    prev_qty = int(existing["quantity"] or 0)
+    conn.execute(
+        """
+        UPDATE workshop_parts
+        SET code = ?, name = ?, compatible_models = ?, quantity = ?, min_stock = ?,
+            shelf = ?, rack_level = ?, box = ?, address_code = ?,
+            origin_type = ?, origin_rg = ?, to_identify = ?, notes = ?,
+            updated_by = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            str(body["code"]).strip().upper() if "code" in body else str(existing["code"] or ""),
+            name,
+            str(body["compatible_models"]).strip() if "compatible_models" in body else str(existing["compatible_models"] or ""),
+            next_qty,
+            next_min,
+            addr["shelf"],
+            addr["rack_level"],
+            addr["box"],
+            addr["address_code"],
+            origin_type,
+            origin_rg,
+            1 if to_identify else 0,
+            str(body["notes"]).strip() if "notes" in body else str(existing["notes"] or ""),
+            user["full_name"],
+            now_iso,
+            part_id,
+        ),
+    )
+    if next_qty != prev_qty:
+        conn.execute(
+            "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, 'AJUSTE', ?, ?, '', '', ?, 'Ajuste manual na ficha da peça', ?, ?, ?)",
+            (part_id, next_qty - prev_qty, next_qty, origin_rg, user["full_name"], user["id"], stamp),
+        )
+    updated = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "update", part_id, user["full_name"])
+    return {"ok": True, "part": _map_workshop_part(updated)}
+
+
+@app.delete("/api/oficina/parts/{part_id}")
+async def delete_workshop_part(
+    part_id: int,
+    user: Dict[str, Any] = Depends(require_any_perm(["delete_parts", "manage_parts"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Peça não encontrada.")
+    conn.execute("DELETE FROM workshop_parts WHERE id = ?", (part_id,))
+    record_audit_log(conn, "PECAS", "PECA_EXCLUIDA", f"Peça removida: {existing['name']}", user["full_name"], entity_id=str(part_id), user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "delete", part_id, user["full_name"])
+    return {"ok": True}
+
+
+@app.post("/api/oficina/parts/{part_id}/photo")
+async def upload_workshop_part_photo(
+    part_id: int,
+    request: Request,
+    file: Optional[UploadFile] = File(None),
+    user: Dict[str, Any] = Depends(require_any_perm(["create_parts", "edit_parts", "manage_parts"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Peça não encontrada.")
+    data: Optional[bytes] = None
+    ext = ".jpg"
+    if file is not None:
+        data = await file.read()
+        ct = str(file.content_type or "").lower()
+        if "png" in ct:
+            ext = ".png"
+        elif "webp" in ct:
+            ext = ".webp"
+    else:
+        try:
+            body = await request.json()
+            durl = str(body.get("dataUrl") or "")
+            m = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", durl)
+            if m:
+                if "png" in m.group(1).lower():
+                    ext = ".png"
+                elif "webp" in m.group(1).lower():
+                    ext = ".webp"
+                data = base64.b64decode(m.group(2))
+        except Exception:
+            data = None
+    if not data:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Envie uma imagem válida.")
+    parts_dir = Path(get_oficina_images_directory()) / "parts"
+    parts_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"part_{part_id}_{int(datetime.now(timezone.utc).timestamp() * 1000)}{ext}"
+    (parts_dir / fname).write_bytes(data)
+    rel_path = f"parts/{fname}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE workshop_parts SET photo_path = ?, updated_by = ?, updated_at = ? WHERE id = ?", (rel_path, user["full_name"], now_iso, part_id))
+    updated = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "photo", part_id, user["full_name"])
+    return {"ok": True, "part": _map_workshop_part(updated)}
+
+
+@app.get("/api/oficina/parts/{part_id}/photo")
+def get_workshop_part_photo(
+    part_id: int,
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "manage_parts"])),
+):
+    conn = get_connection()
+    row = conn.execute("SELECT photo_path FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    conn.close()
+    if not row or not row["photo_path"]:
+        raise HTTPException(status_code=404, detail="Foto não encontrada.")
+    root = Path(get_oficina_images_directory()).resolve()
+    target = (root / str(row["photo_path"])).resolve()
+    if root not in target.parents or not target.exists():
+        raise HTTPException(status_code=404, detail="Arquivo de foto não encontrado.")
+    return FileResponse(str(target))
+
+
+@app.post("/api/oficina/parts/{part_id}/move")
+async def move_workshop_part(
+    part_id: int,
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_parts", "manage_parts", "edit_os"])),
+):
+    move_type = str(body.get("movement_type") or "").strip().upper()
+    if move_type not in ("ENTRADA", "SAIDA", "AJUSTE"):
+        raise HTTPException(status_code=400, detail="Tipo de movimentação inválido.")
+    raw_qty = int(body.get("quantity") if body.get("quantity") is not None else -1)
+    if (move_type != "AJUSTE" and raw_qty <= 0) or (move_type == "AJUSTE" and raw_qty < 0):
+        raise HTTPException(status_code=400, detail="Quantidade inválida.")
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Peça não encontrada.")
+    cur_qty = int(existing["quantity"] or 0)
+    if move_type == "ENTRADA":
+        delta = raw_qty
+        next_qty = cur_qty + raw_qty
+    elif move_type == "SAIDA":
+        delta = -raw_qty
+        next_qty = cur_qty - raw_qty
+    else:
+        next_qty = raw_qty
+        delta = raw_qty - cur_qty
+    if next_qty < 0:
+        conn.close()
+        raise HTTPException(status_code=400, detail=f"Estoque não pode ficar negativo (saldo atual: {cur_qty}, saída solicitada: {raw_qty}).")
+    os_id = str(body.get("os_id") or "").strip()
+    os_code = str(body.get("os_code") or "").strip()
+    rg = str(body.get("rg") or "").strip().upper()
+    reason = str(body.get("reason") or "").strip()
+    actor_name = str(body.get("actor_name") or "").strip() or user["full_name"]
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    conn.execute("UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?", (next_qty, user["full_name"], now_iso, part_id))
+    conn.execute(
+        "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (part_id, move_type, delta, next_qty, os_id, os_code, rg, reason, actor_name, user["id"], stamp),
+    )
+    record_audit_log(conn, "PECAS", f"PECA_{move_type}", f"{move_type} de {abs(delta)}x {existing['name']} (saldo {next_qty}) · {actor_name}", user["full_name"], entity_rg=rg, entity_id=str(part_id), user_id=user["id"])
+    updated = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "move", part_id, user["full_name"])
+    return {"ok": True, "part": _map_workshop_part(updated)}
+
+
+@app.get("/api/oficina/parts/{part_id}/movements")
+def list_workshop_part_movements(
+    part_id: int,
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "manage_parts"])),
+):
+    conn = get_connection()
+    rows = conn.execute("SELECT * FROM workshop_part_movements WHERE part_id = ? ORDER BY id DESC LIMIT 100", (part_id,)).fetchall()
+    conn.close()
+    return {"movements": [dict(r) for r in rows]}
+
+
 @app.get("/api/oficina/state")
 def get_oficina_state(_user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock"]))):
     conn = get_connection()
@@ -5752,6 +6931,11 @@ def get_oficina_state(_user: Dict[str, Any] = Depends(require_any_perm(["view_of
     orders = safe_load(data_map.get("orders"), [])
     parts = safe_load(data_map.get("parts"), [])
     config = safe_load(data_map.get("config"), None)
+
+    table_orders = _read_workshop_orders(conn)
+    if table_orders:
+        orders = table_orders
+        initialized = True
 
     if not initialized:
         paths = ensure_tec_directories()
@@ -5855,10 +7039,50 @@ async def save_oficina_state(
     now = datetime.now(timezone.utc).isoformat()
     next_updated_at = int(datetime.now(timezone.utc).timestamp() * 1000)
     conn = get_connection()
+    prev_orders = _read_workshop_orders(conn)
+    allow_empty = bool(payload.get("allowEmptyOverwrite"))
+    effective_orders = prev_orders if (len(orders) == 0 and len(prev_orders) > 0 and not allow_empty) else orders
+
+    prev_map = {str(o.get("id") or ""): o for o in prev_orders if isinstance(o, dict) and o.get("id")}
+    next_map = {str(o.get("id") or ""): o for o in effective_orders if isinstance(o, dict) and o.get("id")}
+    can_delete_os = user["role"] == "ADMINISTRADOR" or "delete_os" in user["permissions"]
+
+    normalized_out: List[Dict[str, Any]] = []
+    for oid, next_o in next_map.items():
+        prev_o = prev_map.get(oid)
+        ex_row = conn.execute("SELECT version FROM workshop_orders WHERE id = ?", (oid,)).fetchone()
+        changed = (
+            prev_o is None
+            or json.dumps({k: v for k, v in prev_o.items() if k != "version"}, sort_keys=True)
+            != json.dumps({k: v for k, v in next_o.items() if k != "version"}, sort_keys=True)
+        )
+        next_ver = (int(ex_row["version"]) + (1 if changed else 0)) if ex_row else max(1, int(next_o.get("version") or 1))
+        with_ver = {**next_o, "id": oid, "version": next_ver}
+        normalized_out.append(with_ver)
+        if not ex_row or changed:
+            conn.execute(
+                """
+                INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  version = excluded.version,
+                  data_json = excluded.data_json,
+                  updated_by = excluded.updated_by,
+                  updated_at = excluded.updated_at
+                """,
+                (oid, next_ver, json.dumps(with_ver), user["full_name"], now),
+            )
+    for oid, prev_o in prev_map.items():
+        if oid not in next_map:
+            if can_delete_os:
+                conn.execute("DELETE FROM workshop_orders WHERE id = ?", (oid,))
+            else:
+                normalized_out.append(prev_o)
+
     for k, v in (
         ("initialized", True),
         ("updatedAt", next_updated_at),
-        ("orders", orders),
+        ("orders", normalized_out),
         ("parts", parts),
         ("config", payload.get("config")),
     ):
@@ -5869,7 +7093,7 @@ async def save_oficina_state(
             """,
             (k, json.dumps(v), now),
         )
-    record_audit_log(conn, "OFICINA", "OFICINA_STATE", f"Estado da Oficina salvo ({len(orders)} OS)", user["full_name"], user_id=user["id"])
+    record_audit_log(conn, "OFICINA", "OFICINA_STATE", f"Estado da Oficina salvo ({len(normalized_out)} OS)", user["full_name"], user_id=user["id"])
     conn.commit()
     conn.close()
     await ws_manager.broadcast("oficina", "update", "state", user["full_name"])
@@ -6677,8 +7901,12 @@ async def delete_oficina_attachment(
 # ROTAS & LOGÍSTICA (Programação Diária Ambev + Cadastro PDV)
 # ============================================================
 
-_ROUTE_READ_PERMS = ["view_stock", "view_oficina", "record_exit"]
-_ROUTE_WRITE_PERMS = ["edit_stock", "create_stock", "edit_os", "create_os", "record_exit"]
+_ROUTE_READ_PERMS = ["view_rotas"]
+_ROUTE_WRITE_PERMS = ["edit_rotas", "create_rotas"]
+_ROUTE_CREATE_PERMS = ["create_rotas"]
+_ROUTE_EDIT_PERMS = ["edit_rotas"]
+_ROUTE_DELETE_PERMS = ["delete_rotas"]
+_ROUTE_IMPORT_PERMS = ["import_rotas"]
 
 
 def _clean_route_text(val: Any, max_len: int = 250) -> str:
@@ -6820,7 +8048,7 @@ async def upsert_logistics_pdv(
 @app.delete("/api/routes/pdvs/{cod_pdv}")
 async def delete_logistics_pdv(
     cod_pdv: str,
-    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_DELETE_PERMS)),
 ):
     cod = _normalize_pdv_code(cod_pdv)
     if not cod:
@@ -6975,7 +8203,7 @@ def list_logistics_routes(
 @app.post("/api/routes/import")
 async def import_logistics_routes(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_IMPORT_PERMS)),
 ):
     items = payload.get("routes") if isinstance(payload.get("routes"), list) else []
     mode = "replace" if payload.get("mode") == "replace" else "append"
@@ -7068,7 +8296,7 @@ async def import_logistics_routes(
 @app.post("/api/routes")
 async def create_logistics_route(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_CREATE_PERMS)),
 ):
     previsao = _normalize_route_date_iso(payload.get("previsao"))
     num_chamado = _clean_route_text(payload.get("num_chamado"), 80)
@@ -7243,10 +8471,22 @@ async def bulk_update_logistics_routes(
     return {"ok": True, "updated": updated}
 
 
+@app.get("/api/routes/daily-notes")
+async def list_logistics_daily_notes(
+    user: Dict[str, Any] = Depends(require_any_perm([*_ROUTE_READ_PERMS, "report_rotas", "export_reports"])),
+):
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT route_date, motorista, ajudante, veiculo, hora_saida, observacao_geral FROM logistics_daily_notes ORDER BY route_date DESC"
+    ).fetchall()
+    conn.close()
+    return {"notes": [dict(r) for r in rows]}
+
+
 @app.get("/api/routes/daily-note")
 async def get_logistics_daily_note(
     date: str = Query(""),
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_READ_PERMS)),
 ):
     route_date = _normalize_route_date_iso(date)
     if not route_date:
@@ -7273,7 +8513,7 @@ async def get_logistics_daily_note(
 @app.put("/api/routes/daily-note")
 async def save_logistics_daily_note(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_EDIT_PERMS)),
 ):
     route_date = _normalize_route_date_iso(payload.get("route_date"))
     if not route_date:
@@ -7401,7 +8641,7 @@ async def update_logistics_route(
 @app.delete("/api/routes/{route_id}")
 async def delete_logistics_route(
     route_id: int,
-    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_WRITE_PERMS)),
+    user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_DELETE_PERMS)),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT num_chamado, cliente, rg FROM logistics_routes WHERE id = ?", (route_id,)).fetchone()
@@ -7659,7 +8899,7 @@ def get_mural_route_summary(
 
 
 @app.get("/api/mural")
-def list_mural_posts(user: Dict[str, Any] = Depends(get_current_user)):
+def list_mural_posts(user: Dict[str, Any] = Depends(require_any_perm(["view_mural", "create_mural", "edit_mural"]))):
     conn = get_connection()
     rows = conn.execute(
         """
@@ -7681,7 +8921,7 @@ def list_mural_posts(user: Dict[str, Any] = Depends(get_current_user)):
 @app.post("/api/mural", status_code=201)
 async def create_mural_post(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(require_perm("create_mural")),
 ):
     kind = _norm_mural_kind(payload.get("kind"))
     priority = _norm_mural_priority(payload.get("priority"))
@@ -7757,7 +8997,7 @@ async def create_mural_post(
 async def update_mural_post(
     post_id: int,
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_mural", "create_mural"])),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
@@ -7769,7 +9009,7 @@ async def update_mural_post(
         conn.close()
         raise HTTPException(status_code=403, detail="Você não tem permissão para acessar esta mensagem privada.")
 
-    is_privileged = user["role"] in ("ADMINISTRADOR", "SUPERVISOR")
+    is_privileged = user["role"] == "ADMINISTRADOR" or "edit_mural" in user["permissions"]
     is_owner = existing["author_id"] == user["id"]
     editing_content = any(
         k in payload
@@ -7789,7 +9029,7 @@ async def update_mural_post(
         conn.close()
         raise HTTPException(
             status_code=403,
-            detail="Somente o autor ou um Administrador/Supervisor pode editar esta publicação.",
+            detail="Somente o autor ou quem possui permissão de editar mural pode alterar esta publicação.",
         )
 
     kind = _norm_mural_kind(payload["kind"]) if "kind" in payload else str(existing["kind"] or "TAREFA")
@@ -7883,7 +9123,7 @@ async def update_mural_post(
 @app.delete("/api/mural/{post_id}")
 async def delete_mural_post(
     post_id: int,
-    user: Dict[str, Any] = Depends(get_current_user),
+    user: Dict[str, Any] = Depends(require_any_perm(["delete_mural", "create_mural"])),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT * FROM mural_posts WHERE id = ?", (post_id,)).fetchone()
@@ -7895,13 +9135,13 @@ async def delete_mural_post(
         conn.close()
         raise HTTPException(status_code=403, detail="Você não tem permissão para excluir esta mensagem.")
 
-    is_privileged = user["role"] in ("ADMINISTRADOR", "SUPERVISOR")
+    is_privileged = user["role"] == "ADMINISTRADOR" or "delete_mural" in user["permissions"]
     is_owner = existing["author_id"] == user["id"]
     if not is_owner and not is_privileged:
         conn.close()
         raise HTTPException(
             status_code=403,
-            detail="Somente o autor ou um Administrador/Supervisor pode excluir esta publicação.",
+            detail="Somente o autor ou quem possui permissão de excluir mural pode remover esta publicação.",
         )
 
     conn.execute("DELETE FROM mural_posts WHERE id = ?", (post_id,))
@@ -7964,7 +9204,7 @@ def _get_admin_diarias_config(conn: sqlite3.Connection) -> Dict[str, float]:
 
 
 @app.get("/api/admin/diarias")
-async def get_admin_diarias(_user: Dict[str, Any] = Depends(require_admin)):
+async def get_admin_diarias(_user: Dict[str, Any] = Depends(require_perm("view_diarias"))):
     conn = get_connection()
     config = _get_admin_diarias_config(conn)
     entries = [
@@ -8020,7 +9260,7 @@ async def get_admin_diarias(_user: Dict[str, Any] = Depends(require_admin)):
 @app.post("/api/admin/diarias/people", status_code=201)
 async def create_admin_diaria_person(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("create_diarias")),
 ):
     full_name = str(payload.get("full_name") or "").strip()[:120]
     role_label = str(payload.get("role_label") or "Motorista / Ajudante").strip()[:60] or "Motorista / Ajudante"
@@ -8067,7 +9307,7 @@ async def create_admin_diaria_person(
 async def update_admin_diaria_person(
     person_id: int,
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("edit_diarias")),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT * FROM admin_diarias_people WHERE id = ?", (person_id,)).fetchone()
@@ -8133,7 +9373,7 @@ async def update_admin_diaria_person(
 @app.delete("/api/admin/diarias/people/{person_id}")
 async def delete_admin_diaria_person(
     person_id: int,
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("delete_diarias")),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT id, full_name FROM admin_diarias_people WHERE id = ?", (person_id,)).fetchone()
@@ -8158,7 +9398,7 @@ async def delete_admin_diaria_person(
 @app.put("/api/admin/diarias/config")
 async def update_admin_diarias_config(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("edit_diarias")),
 ):
     default_daily = _normalize_diaria_amount(payload.get("defaultDailyRate"))
     raw_cargo = payload.get("defaultCargoRate")
@@ -8193,7 +9433,7 @@ async def update_admin_diarias_config(
 @app.post("/api/admin/diarias/entries", status_code=201)
 async def create_admin_diaria_entry(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("create_diarias")),
 ):
     raw_names: List[str] = []
     if isinstance(payload.get("person_names"), list):
@@ -8277,7 +9517,7 @@ async def create_admin_diaria_entry(
 async def update_admin_diaria_entry(
     entry_id: int,
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("edit_diarias")),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT * FROM admin_diarias_entries WHERE id = ?", (entry_id,)).fetchone()
@@ -8359,7 +9599,7 @@ async def update_admin_diaria_entry(
 @app.post("/api/admin/diarias/entries/settle")
 async def settle_admin_diaria_entries(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("edit_diarias")),
 ):
     raw_ids = payload.get("ids")
     ids: List[int] = []
@@ -8405,7 +9645,7 @@ async def settle_admin_diaria_entries(
 @app.delete("/api/admin/diarias/entries/{entry_id}")
 async def delete_admin_diaria_entry(
     entry_id: int,
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("delete_diarias")),
 ):
     conn = get_connection()
     existing = conn.execute(
@@ -8433,7 +9673,7 @@ async def delete_admin_diaria_entry(
 @app.post("/api/admin/diarias/notes", status_code=201)
 async def create_admin_diaria_note(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_admin),
+    user: Dict[str, Any] = Depends(require_perm("create_diarias")),
 ):
     person_name = str(payload.get("person_name") or "").strip()[:120]
     title = str(payload.get("title") or "").strip()[:140]
@@ -8463,7 +9703,7 @@ async def create_admin_diaria_note(
 async def update_admin_diaria_note(
     note_id: int,
     payload: Dict[str, Any],
-    _user: Dict[str, Any] = Depends(require_admin),
+    _user: Dict[str, Any] = Depends(require_perm("edit_diarias")),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT * FROM admin_diarias_notes WHERE id = ?", (note_id,)).fetchone()
@@ -8497,7 +9737,7 @@ async def update_admin_diaria_note(
 @app.delete("/api/admin/diarias/notes/{note_id}")
 async def delete_admin_diaria_note(
     note_id: int,
-    _user: Dict[str, Any] = Depends(require_admin),
+    _user: Dict[str, Any] = Depends(require_perm("delete_diarias")),
 ):
     conn = get_connection()
     existing = conn.execute("SELECT id FROM admin_diarias_notes WHERE id = ?", (note_id,)).fetchone()
