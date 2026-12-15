@@ -103,6 +103,27 @@ const HEADER_TO_FIELD: Record<string, keyof ParsedLogSmartRow> = {
   conectividade: 'conectividade',
 };
 
+function expandScientificNotation(s: string): string | null {
+  const m = s.match(/^([+-]?\d+)(?:[.,](\d+))?[eE]([+-]?\d+)$/);
+  if (!m) return null;
+  const sign = m[1].startsWith('-') ? '-' : '';
+  const intDigits = m[1].replace(/^[+-]/, '');
+  const fracDigits = m[2] || '';
+  const exp = Number(m[3]);
+  if (!Number.isInteger(exp) || Math.abs(exp) > 30) return null;
+  if (exp >= 0) {
+    const combined = intDigits + fracDigits;
+    const targetLen = intDigits.length + exp;
+    if (targetLen >= combined.length) {
+      return sign + combined + '0'.repeat(targetLen - combined.length);
+    }
+    const whole = combined.slice(0, targetLen);
+    const rem = combined.slice(targetLen).replace(/0+$/, '');
+    return sign + (rem ? `${whole}.${rem}` : whole);
+  }
+  return null;
+}
+
 function cleanCell(val: unknown): string {
   if (val === null || val === undefined) return '';
   if (val instanceof Date) {
@@ -126,6 +147,11 @@ function cleanCell(val: unknown): string {
   while (s.startsWith("'")) {
     s = s.slice(1).trim();
   }
+  // Expand scientific notation strings exported by Excel/CSV (e.g. 2.221927801988E+12)
+  const expanded = expandScientificNotation(s);
+  if (expanded !== null) {
+    s = expanded;
+  }
   // Strip trailing .0 from numeric strings like 2221927801988.0
   if (/^\d+\.0+$/.test(s)) {
     s = s.replace(/\.0+$/, '');
@@ -145,6 +171,16 @@ function normalizeRgLoose(rg: string): string {
   const alnum = cleanCell(rg).replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
   const stripped = alnum.replace(/^0+/, '');
   return stripped || alnum;
+}
+
+function normalizeRgBase(rg: string): string {
+  const raw = cleanCell(rg).replace(/\s+/g, '').toUpperCase();
+  const sepMatch = raw.match(/^([A-Z0-9]{5,})[-/][A-Z0-9]{1,2}$/);
+  if (sepMatch) {
+    const base = sepMatch[1].replace(/[^A-Z0-9]/g, '').replace(/^0+/, '');
+    if (base.length >= 5) return base;
+  }
+  return '';
 }
 
 function cleanNumber(val: unknown, fallback: number): number {
@@ -247,6 +283,68 @@ function parseDelimitedCsv(text: string, maxRows: number): unknown[][] {
   return rows;
 }
 
+function decodeTextEntities(input: string): string {
+  return input
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec) || 32))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16) || 32))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function parseHtmlTableMatrix(html: string, maxRows: number): unknown[][] {
+  const rows: string[][] = [];
+  const trRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let trMatch: RegExpExecArray | null;
+  while ((trMatch = trRegex.exec(html)) !== null && rows.length < maxRows) {
+    const rowHtml = trMatch[1];
+    const cells: string[] = [];
+    const tdRegex = /<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi;
+    let tdMatch: RegExpExecArray | null;
+    while ((tdMatch = tdRegex.exec(rowHtml)) !== null) {
+      cells.push(decodeTextEntities(tdMatch[1]));
+    }
+    if (cells.some((c) => c !== '')) {
+      rows.push(cells);
+    }
+  }
+  return rows;
+}
+
+function parseSpreadsheetMlMatrix(xml: string, maxRows: number): unknown[][] {
+  const rows: string[][] = [];
+  const rowRegex = /<(?:[a-zA-Z0-9_-]+:)?Row\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Row>/gi;
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowRegex.exec(xml)) !== null && rows.length < maxRows) {
+    const rowXml = rowMatch[1];
+    const cells: string[] = [];
+    const cellRegex = /<(?:[a-zA-Z0-9_-]+:)?Cell\b([^>]*)>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Cell>/gi;
+    let cellMatch: RegExpExecArray | null;
+    while ((cellMatch = cellRegex.exec(rowXml)) !== null) {
+      const attrs = cellMatch[1] || '';
+      const idxMatch = attrs.match(/(?:[a-zA-Z0-9_-]+:)?Index="(\d+)"/i);
+      if (idxMatch) {
+        const targetIdx = Math.max(0, Number(idxMatch[1]) - 1);
+        while (cells.length < targetIdx) cells.push('');
+      }
+      const inner = cellMatch[2];
+      const dataMatch = inner.match(/<(?:[a-zA-Z0-9_-]+:)?Data\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Data>/i);
+      cells.push(decodeTextEntities(dataMatch ? dataMatch[1] : inner));
+    }
+    if (cells.some((c) => c !== '')) {
+      rows.push(cells);
+    }
+  }
+  return rows;
+}
+
 export async function parseLogSmartBuffer(buffer: Buffer, filename = ''): Promise<ParsedLogSmartRow[]> {
   if (buffer.length > MAX_SPREADSHEET_BYTES) {
     throw new Error('Planilha excede o limite de segurança de 25 MB.');
@@ -270,8 +368,17 @@ export async function parseLogSmartBuffer(buffer: Buffer, filename = ''): Promis
 
   let matrix: unknown[][] = [];
   if (ext === '.csv' || ext === '.txt' || !isZipXlsx) {
-    const text = buffer.toString('utf8');
-    matrix = parseDelimitedCsv(text, MAX_SPREADSHEET_ROWS);
+    const utf8Text = buffer.toString('utf8');
+    const text = utf8Text.includes('\uFFFD') ? buffer.toString('latin1') : utf8Text;
+    const headLower = text.slice(0, 4096).toLowerCase();
+    if (headLower.includes('<table') || (headLower.includes('<html') && text.toLowerCase().includes('<tr'))) {
+      matrix = parseHtmlTableMatrix(text, MAX_SPREADSHEET_ROWS);
+    } else if (headLower.includes('<workbook') || (headLower.includes('<?xml') && headLower.includes('<row'))) {
+      matrix = parseSpreadsheetMlMatrix(text, MAX_SPREADSHEET_ROWS);
+    }
+    if (matrix.length < 2) {
+      matrix = parseDelimitedCsv(text, MAX_SPREADSHEET_ROWS);
+    }
   } else {
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(buffer as unknown as Parameters<ExcelJS.Xlsx['load']>[0]);
@@ -390,7 +497,8 @@ export async function createLogSmartImportVersion(
     .all() as Array<Record<string, unknown>>;
 
   const activeByExactRg = new Map<string, Record<string, unknown>>();
-  const activeByLooseRg = new Map<string, Record<string, unknown> | null>();
+  const activeByLooseRg = new Map<string, Array<Record<string, unknown>>>();
+  const activeByBaseRg = new Map<string, Array<Record<string, unknown>>>();
 
   for (const eq of activeRows) {
     const dbRg = String(eq.rg);
@@ -398,13 +506,44 @@ export async function createLogSmartImportVersion(
     activeByExactRg.set(normalizeRgExact(dbRg), eq);
     const loose = normalizeRgLoose(dbRg);
     if (loose) {
-      if (activeByLooseRg.has(loose)) {
-        activeByLooseRg.set(loose, null); // ambiguous
-      } else {
-        activeByLooseRg.set(loose, eq);
-      }
+      const list = activeByLooseRg.get(loose) || [];
+      list.push(eq);
+      activeByLooseRg.set(loose, list);
+    }
+    const base = normalizeRgBase(dbRg);
+    if (base && base !== loose) {
+      const baseList = activeByBaseRg.get(base) || [];
+      baseList.push(eq);
+      activeByBaseRg.set(base, baseList);
     }
   }
+
+  const pickBestCandidate = (
+    candidates: Array<Record<string, unknown>> | undefined,
+    incoming: ParsedLogSmartRow,
+    seen: Set<string>
+  ): Record<string, unknown> | undefined => {
+    if (!candidates || candidates.length === 0) return undefined;
+    const unvisited = candidates.filter((c) => !seen.has(String(c.rg)));
+    const pool = unvisited.length > 0 ? unvisited : candidates;
+    if (pool.length === 1) return pool[0];
+    const incCdd = cleanCompareValue(incoming.cdd).toUpperCase();
+    const incMod = cleanCompareValue(incoming.modelo).toUpperCase();
+    const incEtq = cleanCompareValue(incoming.etiqueta).toUpperCase();
+    let best = pool[0];
+    let bestScore = -1;
+    for (const c of pool) {
+      let score = 0;
+      if (incEtq && cleanCompareValue(c.etiqueta).toUpperCase() === incEtq) score += 3;
+      if (incCdd && cleanCompareValue(c.cdd).toUpperCase() === incCdd) score += 2;
+      if (incMod && cleanCompareValue(c.modelo).toUpperCase() === incMod) score += 1;
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+    return best;
+  };
 
   const newRgsSeen = new Set<string>();
   const diffsToInsert: Array<{
@@ -434,9 +573,22 @@ export async function createLogSmartImportVersion(
       undefined;
 
     if (!existing) {
-      const looseCandidate = activeByLooseRg.get(normalizeRgLoose(incoming.rg));
-      if (looseCandidate) {
-        existing = looseCandidate;
+      existing = pickBestCandidate(
+        activeByLooseRg.get(normalizeRgLoose(incoming.rg)),
+        incoming,
+        newRgsSeen
+      );
+    }
+
+    if (!existing) {
+      const incBase = normalizeRgBase(incoming.rg) || normalizeRgLoose(incoming.rg);
+      if (incBase && incBase.length >= 6) {
+        const baseCandidates =
+          activeByBaseRg.get(incBase) ||
+          activeByLooseRg.get(incBase);
+        if (baseCandidates && baseCandidates.length > 0) {
+          existing = pickBestCandidate(baseCandidates, incoming, newRgsSeen);
+        }
       }
     }
 

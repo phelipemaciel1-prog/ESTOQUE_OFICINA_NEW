@@ -55,7 +55,12 @@ export const BrowserNotificationsModal: React.FC<BrowserNotificationsModalProps>
     setSupport(getBrowserNotificationSupport());
     setPermission(getBrowserNotificationPermission());
     setFeedback(null);
-  }, [isOpen]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -265,6 +270,7 @@ export const BrowserNotificationsModal: React.FC<BrowserNotificationsModalProps>
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-white/15 shrink-0"
             aria-label="Fechar"
+            title="Fechar"
           >
             <X className="w-4 h-4" />
           </button>

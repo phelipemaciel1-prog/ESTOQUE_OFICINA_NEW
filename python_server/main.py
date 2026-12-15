@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -36,7 +37,30 @@ from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Re
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from auth import ALL_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, auditor_may_access_path, generate_token, hash_password, may_join_sync, resolve_permissions, verify_password
+from auth import (
+    ALL_PERMISSIONS,
+    ROLE_DEFAULT_PERMISSIONS,
+    auditor_may_access_path,
+    generate_token,
+    hash_password,
+    is_known_factory_password,
+    is_user_using_default_password,
+    may_join_sync,
+    resolve_permissions,
+    verify_password,
+)
+from security_helpers import (
+    OFICINA_UPLOAD_FORMATS,
+    SEGREGATED_UPLOAD_FORMATS,
+    STOCK_UPLOAD_FORMATS,
+    VALID_OFICINA_SLOTS,
+    assert_safe_windows_batch_path,
+    authorize_and_prepare_oficina_state,
+    filter_allowed_settings_for_user,
+    get_safe_serving_meta,
+    inspect_and_validate_upload,
+    sanitize_update_filename,
+)
 from br_time import now_br_sp, today_br_sp, today_date_sp, today_iso_sp
 from database import (
     APP_VERSION,
@@ -142,30 +166,39 @@ _ALLOWED_SETTINGS_KEYS = {
 
 @app.middleware("http")
 async def _security_headers_middleware(request: Request, call_next):
-    # CSRF Origin/Referer protection for cookie-authenticated API mutations
+    # CSRF protection for API mutations (Sec-Fetch-Site + Origin/Referer + custom header / bearer)
     if (
         request.url.path.startswith("/api/")
         and request.url.path != "/api/auth/login"
         and request.method.upper() not in ("GET", "HEAD", "OPTIONS")
     ):
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(status_code=403, content={"detail": "Requisição cross-site bloqueada."})
+
+        origin_header = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
+        allowed_hosts = set()
+        for raw_h in (request.headers.get("host", ""), request.headers.get("x-forwarded-host", "")):
+            for part in raw_h.split(","):
+                cleaned = part.strip().lower()
+                if cleaned:
+                    allowed_hosts.add(cleaned)
+        origin_matches_host = False
+        if origin_header:
+            try:
+                origin_host = (urllib.parse.urlparse(origin_header).netloc or "").lower()
+                if allowed_hosts and origin_host not in allowed_hosts:
+                    return JSONResponse(status_code=403, content={"detail": "Origem da requisição não autorizada."})
+                origin_matches_host = bool(allowed_hosts and origin_host in allowed_hosts)
+            except Exception:
+                return JSONResponse(status_code=403, content={"detail": "Origem da requisição inválida."})
+
         auth_header = request.headers.get("authorization", "")
         xhr_header = request.headers.get("x-requested-with", "").lower()
         has_cookie = bool(str(request.cookies.get("tec_session") or "").strip())
         if has_cookie and not auth_header.startswith("Bearer ") and xhr_header != "xmlhttprequest":
-            origin_header = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
-            if origin_header:
-                try:
-                    origin_host = (urllib.parse.urlparse(origin_header).netloc or "").lower()
-                    allowed_hosts = set()
-                    for raw_h in (request.headers.get("host", ""), request.headers.get("x-forwarded-host", "")):
-                        for part in raw_h.split(","):
-                            cleaned = part.strip().lower()
-                            if cleaned:
-                                allowed_hosts.add(cleaned)
-                    if allowed_hosts and origin_host not in allowed_hosts:
-                        return JSONResponse(status_code=403, content={"detail": "Origem da requisição não autorizada."})
-                except Exception:
-                    return JSONResponse(status_code=403, content={"detail": "Origem da requisição inválida."})
+            if not origin_matches_host:
+                return JSONResponse(status_code=403, content={"detail": "Validação CSRF obrigatória ausente."})
 
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -400,19 +433,17 @@ async def login(payload: Dict[str, Any], request: Request, response: Response):
     conn.close()
 
     is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
-    response.set_cookie(
-        key="tec_session",
-        value=token,
-        httponly=True,
-        max_age=86400,
-        path="/",
-        samesite="none" if is_https else "lax",
-        secure=is_https,
-    )
+    cookie_parts = [
+        f"tec_session={urllib.parse.quote(token, safe='')}",
+        "Path=/",
+        "HttpOnly",
+        "Max-Age=86400",
+        "SameSite=None; Secure; Partitioned" if is_https else "SameSite=Lax",
+    ]
+    response.headers.append("set-cookie", "; ".join(cookie_parts))
 
-    using_default_password = (
-        verify_password("tec1234", user["password_hash"]) if user["role"] == "ADMINISTRADOR" else False
-    )
+    must_change = user["must_change_password"] if "must_change_password" in user.keys() else 0
+    using_default_password = is_user_using_default_password(user["username"], user["password_hash"], must_change)
 
     return {
         "token": token,
@@ -429,25 +460,119 @@ async def login(payload: Dict[str, Any], request: Request, response: Response):
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response, user: Dict[str, Any] = Depends(get_current_user)):
+def logout(request: Request, response: Response, user: Dict[str, Any] = Depends(get_current_user)):
     conn = get_connection()
     conn.execute("DELETE FROM sessions WHERE token = ?", (user["token"],))
     conn.commit()
     conn.close()
-    response.delete_cookie("tec_session", path="/")
+    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    cookie_clear = "; ".join([
+        "tec_session=",
+        "Path=/",
+        "HttpOnly",
+        "Max-Age=0",
+        "SameSite=None; Secure; Partitioned" if is_https else "SameSite=Lax",
+    ])
+    response.headers.append("set-cookie", cookie_clear)
     return {"ok": True}
+
+
+@app.get("/api/auth/session")
+def get_auth_session(request: Request):
+    auth_header = request.headers.get("authorization", "")
+    token = auth_header[7:].strip() if auth_header.startswith("Bearer ") else str(request.cookies.get("tec_session") or "").strip()
+    if not token:
+        return {"authenticated": False, "user": None}
+    conn = get_connection()
+    row = conn.execute(
+        """
+        SELECT s.token, s.expires_at, u.id, u.username, u.full_name, u.password_hash, u.role, u.permissions_json, u.is_active, u.must_change_password
+        FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?
+        """,
+        (token,),
+    ).fetchone()
+    if not row:
+        conn.close()
+        return {"authenticated": False, "user": None}
+    try:
+        expires_at = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+        if expires_at < datetime.now(timezone.utc):
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            conn.commit()
+            conn.close()
+            return {"authenticated": False, "user": None}
+    except ValueError:
+        pass
+    conn.close()
+    if not row["is_active"]:
+        return {"authenticated": False, "user": None}
+    using_default_password = is_user_using_default_password(
+        row["username"], row["password_hash"], row["must_change_password"]
+    )
+    return {
+        "authenticated": True,
+        "token": token,
+        "user": {
+            "id": row["id"],
+            "username": row["username"],
+            "full_name": row["full_name"],
+            "role": row["role"],
+            "permissions": resolve_permissions(row["role"], row["permissions_json"]),
+            "is_active": True,
+            "usingDefaultPassword": using_default_password,
+        },
+    }
+
+
+@app.post("/api/auth/change-password")
+def change_own_password(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)):
+    current_pw = payload.get("currentPassword")
+    new_pw = payload.get("newPassword")
+    if not isinstance(current_pw, str) or not current_pw:
+        raise HTTPException(status_code=400, detail="Informe a senha atual.")
+    if not isinstance(new_pw, str) or len(new_pw) < 6 or len(new_pw) > 128:
+        raise HTTPException(status_code=400, detail="A nova senha deve ter entre 6 e 128 caracteres.")
+    if new_pw == current_pw:
+        raise HTTPException(status_code=400, detail="A nova senha precisa ser diferente da senha atual.")
+    if is_known_factory_password(new_pw):
+        raise HTTPException(status_code=400, detail="Escolha uma senha pessoal que não seja uma senha padrão de fábrica.")
+
+    conn = get_connection()
+    row = conn.execute("SELECT id, username, password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+    if not row or not verify_password(current_pw, row["password_hash"]):
+        conn.close()
+        raise HTTPException(status_code=401, detail="Senha atual incorreta.")
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?",
+        (hash_password(new_pw), now, row["id"]),
+    )
+    conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (row["id"], user.get("token", "")))
+    record_audit_log(
+        conn,
+        "USUARIOS",
+        "SENHA_ALTERADA",
+        f"Senha alterada pelo próprio usuário {row['username']}",
+        user["full_name"],
+        entity_id=str(row["id"]),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "usingDefaultPassword": False}
 
 
 @app.get("/api/auth/me")
 def me(user: Dict[str, Any] = Depends(get_current_user)):
-    using_default_password = False
-    if user.get("role") == "ADMINISTRADOR":
-        conn = get_connection()
-        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
-        conn.close()
-        if row and row["password_hash"]:
-            using_default_password = verify_password("tec1234", row["password_hash"])
-    return {"user": {**user, "usingDefaultPassword": using_default_password}}
+    conn = get_connection()
+    row = conn.execute("SELECT username, password_hash, must_change_password FROM users WHERE id = ?", (user["id"],)).fetchone()
+    conn.close()
+    using_default_password = (
+        is_user_using_default_password(row["username"], row["password_hash"], row["must_change_password"])
+        if row
+        else False
+    )
+    return {"token": user.get("token"), "user": {**user, "usingDefaultPassword": using_default_password}}
 
 
 @app.get("/api/preferences/columns")
@@ -1209,23 +1334,36 @@ async def upload_attachments(
     now = datetime.now(timezone.utc).isoformat()
     conn = get_connection()
     saved = []
+    validated_items = []
     for f in files:
         data = await f.read()
-        ext = Path(f.filename or "file").suffix.lower()
-        is_photo = category.upper() == "FOTO" or ext in (".jpg", ".jpeg", ".png")
+        orig_name = Path(f.filename or "file").name
+        try:
+            _fmt, canonical_ext, canonical_mime = inspect_and_validate_upload(
+                data, orig_name, f.content_type or "", STOCK_UPLOAD_FORMATS
+            )
+        except ValueError as exc:
+            conn.close()
+            raise HTTPException(status_code=400, detail=str(exc))
+        validated_items.append((data, orig_name, canonical_ext, canonical_mime))
+
+    for data, orig_name, ext, canonical_mime in validated_items:
+        is_photo = category.upper() == "FOTO" or ext in (".jpg", ".png")
         base_folder = Path(paths["fotografias"] if is_photo else paths["documentos"])
         prefix = "fotografias" if is_photo else "documentos"
         safe_rg = "".join(c if c.isalnum() or c in "-_" else "_" for c in decoded)
         rg_dir = base_folder / safe_rg
         rg_dir.mkdir(parents=True, exist_ok=True)
-        stored_name = f"{int(datetime.now().timestamp()*1000)}_{f.filename}"
-        (rg_dir / stored_name).write_bytes(data)
+        clean_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(orig_name).stem) or "anexo"
+        stored_name = f"{int(datetime.now().timestamp()*1000)}_{clean_stem}{ext}"
+        abs_target = resolve_safe_subpath(str(rg_dir), stored_name)
+        abs_target.write_bytes(data)
         rel_path = f"{prefix}/{safe_rg}/{stored_name}"
         cur = conn.execute(
             "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (decoded, category.upper(), f.filename, stored_name, rel_path, f.content_type or "application/octet-stream", len(data), user["full_name"], now),
+            (decoded, category.upper(), orig_name, stored_name, rel_path, canonical_mime, len(data), user["full_name"], now),
         )
-        saved.append({"id": cur.lastrowid, "original_name": f.filename, "rel_path": rel_path})
+        saved.append({"id": cur.lastrowid, "original_name": orig_name, "rel_path": rel_path})
     conn.commit()
     conn.close()
     await ws_manager.broadcast("attachments", "upload", decoded, user["full_name"])
@@ -1243,11 +1381,21 @@ def get_attachment_file(
     conn.close()
     if not row:
         raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
-    abs_path = Path(get_tec_paths()["root"]) / row["rel_path"]
+    abs_path = resolve_safe_subpath(get_tec_paths()["root"], row["rel_path"])
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="Arquivo físico ausente.")
-    disp = "attachment" if download == "1" else "inline"
-    return FileResponse(str(abs_path), media_type=row["mime_type"], headers={"Content-Disposition": f'{disp}; filename="{row["original_name"]}"'})
+    content_type, force_att = get_safe_serving_meta(row["mime_type"], row["original_name"])
+    disp = "attachment" if (download == "1" or force_att) else "inline"
+    safe_header_name = urllib.parse.quote(Path(row["original_name"]).name)
+    return FileResponse(
+        str(abs_path),
+        media_type=content_type,
+        headers={
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'{disp}; filename="{safe_header_name}"',
+        },
+    )
 
 
 @app.delete("/api/attachments/{att_id}")
@@ -1710,25 +1858,28 @@ async def upload_segregated_attachments(
     now = datetime.now(timezone.utc).isoformat()
     cat_upper = category.upper()
     saved = []
-
+    validated_items = []
     for f in files:
         orig_name = Path(f.filename or "arquivo").name
-        ext = Path(orig_name).suffix.lower()
-        if ext not in SEGREGATED_ALLOWED_EXT:
-            conn.close()
-            raise HTTPException(
-                status_code=400,
-                detail=f"Extensão não permitida ({orig_name}). Aceitos: JPG, PNG, WEBP, PDF, XML, XLSX, CSV, DOCX, TXT.",
-            )
         data = await f.read()
-        is_photo = cat_upper == "FOTO" or ext in (".jpg", ".jpeg", ".png", ".webp")
+        try:
+            _fmt, canonical_ext, canonical_mime = inspect_and_validate_upload(
+                data, orig_name, f.content_type or "", SEGREGATED_UPLOAD_FORMATS
+            )
+        except ValueError as exc:
+            conn.close()
+            raise HTTPException(status_code=400, detail=str(exc))
+        validated_items.append((data, orig_name, canonical_ext, canonical_mime))
+
+    for data, orig_name, ext, canonical_mime in validated_items:
+        is_photo = cat_upper == "FOTO" or ext in (".jpg", ".png", ".webp")
         base_folder = Path(paths["fotografias"] if is_photo else paths["documentos"])
         prefix = "fotografias" if is_photo else "documentos"
         sub_folder = f"segregado_{seg_id}"
         target_dir = _safe_subpath(base_folder, sub_folder)
         target_dir.mkdir(parents=True, exist_ok=True)
-        safe_base = "".join(c if c.isalnum() or c in "._-" else "_" for c in orig_name)
-        stored_name = f"{int(datetime.now().timestamp() * 1000)}_{safe_base}"
+        clean_stem = re.sub(r"[^a-zA-Z0-9._-]", "_", Path(orig_name).stem) or "anexo"
+        stored_name = f"{int(datetime.now().timestamp() * 1000)}_{clean_stem}{ext}"
         abs_target = _safe_subpath(target_dir, stored_name)
         abs_target.write_bytes(data)
 
@@ -1739,7 +1890,7 @@ async def upload_segregated_attachments(
               segregated_id, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (seg_id, cat_upper, orig_name, stored_name, rel_path, f.content_type or "application/octet-stream", len(data), user["full_name"], now),
+            (seg_id, cat_upper, orig_name, stored_name, rel_path, canonical_mime, len(data), user["full_name"], now),
         )
         saved.append({
             "id": cur.lastrowid,
@@ -1748,7 +1899,7 @@ async def upload_segregated_attachments(
             "original_name": orig_name,
             "stored_name": stored_name,
             "rel_path": rel_path,
-            "mime_type": f.content_type or "application/octet-stream",
+            "mime_type": canonical_mime,
             "size_bytes": len(data),
             "uploaded_by": user["full_name"],
             "created_at": now,
@@ -1775,12 +1926,17 @@ def get_segregated_attachment_file(
     abs_path = _safe_subpath(Path(get_tec_paths()["root"]), row["rel_path"])
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="Arquivo físico ausente.")
-    disp = "attachment" if download == "1" else "inline"
-    safe_header_name = urllib.parse.quote(row["original_name"])
+    content_type, force_att = get_safe_serving_meta(row["mime_type"], row["original_name"])
+    disp = "attachment" if (download == "1" or force_att) else "inline"
+    safe_header_name = urllib.parse.quote(Path(row["original_name"]).name)
     return FileResponse(
         str(abs_path),
-        media_type=row["mime_type"] or "application/octet-stream",
-        headers={"Content-Disposition": f'{disp}; filename="{safe_header_name}"'},
+        media_type=content_type,
+        headers={
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'{disp}; filename="{safe_header_name}"',
+        },
     )
 
 
@@ -1969,10 +2125,16 @@ async def batch_fiscal(
     xml_bytes = await xml_file.read() if xml_file else None
     pdf_orig = pdf_file.filename if pdf_file else ""
     xml_orig = xml_file.filename if xml_file else ""
-    if pdf_file and Path(pdf_orig).suffix.lower() != ".pdf":
-        raise HTTPException(status_code=400, detail="O anexo de PDF precisa ter extensão .pdf.")
-    if xml_file and Path(xml_orig).suffix.lower() != ".xml":
-        raise HTTPException(status_code=400, detail="O anexo de XML precisa ter extensão .xml.")
+    if pdf_file is not None and pdf_bytes is not None:
+        try:
+            inspect_and_validate_upload(pdf_bytes, pdf_orig, pdf_file.content_type or "", {"pdf"})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    if xml_file is not None and xml_bytes is not None:
+        try:
+            inspect_and_validate_upload(xml_bytes, xml_orig, xml_file.content_type or "", {"xml"})
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     paths = ensure_tec_directories()
     docs_base = Path(paths["documentos"])
@@ -2960,6 +3122,10 @@ async def commit_xml_batch(
                     raise HTTPException(status_code=400, detail=f"XML #{idx + 1} excede o limite de 5 MB.")
                 raw_xml_name = os.path.basename(str(item.get("xml_filename") or f"NF_{idx + 1}.xml").replace("\\", "/"))
                 safe_xml_orig = raw_xml_name if raw_xml_name.lower().endswith(".xml") else f"{raw_xml_name}.xml"
+                try:
+                    inspect_and_validate_upload(xml_bytes, safe_xml_orig, "application/xml", {"xml"})
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
 
             pdf_bytes: Optional[bytes] = None
             safe_pdf_orig = ""
@@ -2970,6 +3136,10 @@ async def commit_xml_batch(
                     raise HTTPException(status_code=400, detail=f"PDF do item #{idx + 1} excede o limite de 15 MB.")
                 raw_pdf_name = os.path.basename(str(item.get("pdf_filename") or f"DANFE_{idx + 1}.pdf").replace("\\", "/"))
                 safe_pdf_orig = raw_pdf_name if raw_pdf_name.lower().endswith(".pdf") else f"{raw_pdf_name}.pdf"
+                try:
+                    inspect_and_validate_upload(pdf_bytes, safe_pdf_orig, "application/pdf", {"pdf"})
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
 
             if not xml_bytes and not pdf_bytes:
                 continue
@@ -3664,6 +3834,27 @@ def _norm_header(h: str) -> str:
     return "".join(ch for ch in s.lower() if ch.isalnum())
 
 
+def _expand_scientific_notation(s: str) -> Optional[str]:
+    m = re.match(r"^([+-]?\d+)(?:[.,](\d+))?[eE]([+-]?\d+)$", s)
+    if not m:
+        return None
+    sign = "-" if m.group(1).startswith("-") else ""
+    int_digits = m.group(1).lstrip("+-")
+    frac_digits = m.group(2) or ""
+    exp = int(m.group(3))
+    if abs(exp) > 30:
+        return None
+    if exp >= 0:
+        combined = int_digits + frac_digits
+        target_len = len(int_digits) + exp
+        if target_len >= len(combined):
+            return sign + combined + ("0" * (target_len - len(combined)))
+        whole = combined[:target_len]
+        rem = combined[target_len:].rstrip("0")
+        return sign + (f"{whole}.{rem}" if rem else whole)
+    return None
+
+
 def _clean_cell(val: Any) -> str:
     if val is None:
         return ""
@@ -3678,6 +3869,9 @@ def _clean_cell(val: Any) -> str:
     s = str(val).replace("\u00a0", " ").replace("\ufeff", "").replace("\u200b", "").strip()
     while s.startswith("'"):
         s = s[1:].strip()
+    exp_val = _expand_scientific_notation(s)
+    if exp_val is not None:
+        s = exp_val
     if re.match(r"^\d+\.0+$", s):
         s = re.sub(r"\.0+$", "", s)
     return s
@@ -3694,6 +3888,16 @@ def _norm_rg_exact(rg: str) -> str:
 def _norm_rg_loose(rg: str) -> str:
     alnum = re.sub(r"[^a-zA-Z0-9]", "", _clean_cell(rg)).upper()
     return alnum.lstrip("0") or alnum
+
+
+def _norm_rg_base(rg: str) -> str:
+    raw = re.sub(r"\s+", "", _clean_cell(rg)).upper()
+    m = re.match(r"^([A-Z0-9]{5,})[-/][A-Z0-9]{1,2}$", raw)
+    if m:
+        base = re.sub(r"[^A-Z0-9]", "", m.group(1)).lstrip("0")
+        if len(base) >= 5:
+            return base
+    return ""
 
 
 class _HtmlTableParser(HTMLParser):
@@ -3876,14 +4080,43 @@ async def upload_import(file: UploadFile = File(...), user: Dict[str, Any] = Dep
     active_rows = [dict(r) for r in conn.execute("SELECT * FROM equipments WHERE is_active = 1").fetchall()]
 
     exact_map: Dict[str, Dict[str, Any]] = {}
-    loose_map: Dict[str, Optional[Dict[str, Any]]] = {}
+    loose_map: Dict[str, List[Dict[str, Any]]] = {}
+    base_map: Dict[str, List[Dict[str, Any]]] = {}
     for eq in active_rows:
         db_rg = str(eq["rg"])
         exact_map[db_rg] = eq
         exact_map[_norm_rg_exact(db_rg)] = eq
         loose = _norm_rg_loose(db_rg)
         if loose:
-            loose_map[loose] = None if loose in loose_map else eq
+            loose_map.setdefault(loose, []).append(eq)
+        base = _norm_rg_base(db_rg)
+        if base and base != loose:
+            base_map.setdefault(base, []).append(eq)
+
+    def _pick_best_cand(cands: Optional[List[Dict[str, Any]]], inc_row: Dict[str, Any], seen: Set[str]) -> Optional[Dict[str, Any]]:
+        if not cands:
+            return None
+        unvisited = [c for c in cands if str(c["rg"]) not in seen]
+        pool = unvisited or cands
+        if len(pool) == 1:
+            return pool[0]
+        inc_cdd = _clean_compare(inc_row.get("cdd", "")).upper()
+        inc_mod = _clean_compare(inc_row.get("modelo", "")).upper()
+        inc_etq = _clean_compare(inc_row.get("etiqueta", "")).upper()
+        best = pool[0]
+        best_score = -1
+        for c in pool:
+            score = 0
+            if inc_etq and _clean_compare(c.get("etiqueta", "")).upper() == inc_etq:
+                score += 3
+            if inc_cdd and _clean_compare(c.get("cdd", "")).upper() == inc_cdd:
+                score += 2
+            if inc_mod and _clean_compare(c.get("modelo", "")).upper() == inc_mod:
+                score += 1
+            if score > best_score:
+                best_score = score
+                best = c
+        return best
 
     comparable_fields = [
         ("cdd", "CDD"), ("logomarca", "Logomarca"), ("modelo", "Modelo"), ("etiqueta", "Etiqueta"),
@@ -3900,9 +4133,11 @@ async def upload_import(file: UploadFile = File(...), user: Dict[str, Any] = Dep
     for rg, inc in parsed.items():
         ex = exact_map.get(rg) or exact_map.get(_norm_rg_exact(rg))
         if not ex:
-            cand = loose_map.get(_norm_rg_loose(rg))
-            if cand:
-                ex = cand
+            ex = _pick_best_cand(loose_map.get(_norm_rg_loose(rg)), inc, seen_db_rgs)
+        if not ex:
+            inc_base = _norm_rg_base(rg) or _norm_rg_loose(rg)
+            if inc_base and len(inc_base) >= 6:
+                ex = _pick_best_cand(base_map.get(inc_base) or loose_map.get(inc_base), inc, seen_db_rgs)
         if not ex:
             novos += 1
             diffs.append((rg, "NOVO", "[]", "{}", json.dumps(inc)))
@@ -4559,11 +4794,15 @@ async def delete_catalog(cid: int, user: Dict[str, Any] = Depends(require_perm("
 
 
 @app.get("/api/settings")
-def get_settings(_user: Dict[str, Any] = Depends(get_current_user)):
+def get_settings(user: Dict[str, Any] = Depends(get_current_user)):
     conn = get_connection()
     rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
     conn.close()
-    return {"settings": {r["key"]: json.loads(r["value_json"]) for r in rows}}
+    return {
+        "settings": filter_allowed_settings_for_user(
+            rows, user.get("role", "CONSULTA"), list(user.get("permissions") or [])
+        )
+    }
 
 
 @app.put("/api/settings/{key}")
@@ -4691,7 +4930,11 @@ async def update_user_password(
     if target["role"] == "ADMINISTRADOR" and user["role"] != "ADMINISTRADOR":
         conn.close()
         raise HTTPException(status_code=403, detail="Apenas Administradores podem alterar a senha de um Administrador.")
-    conn.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", (hash_password(new_pw), now, uid))
+    must_change = 1 if is_known_factory_password(new_pw) else 0
+    conn.execute(
+        "UPDATE users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ?",
+        (hash_password(new_pw), must_change, now, uid),
+    )
     conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (uid, user.get("token", "")))
     record_audit_log(
         conn,
@@ -4768,14 +5011,20 @@ async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = 
         sets.append("is_active = ?")
         params.append(1 if payload["is_active"] else 0)
     pw = payload.get("password")
+    pw_changed = False
     if isinstance(pw, str) and len(pw) > 0:
         if len(pw) < 6 or len(pw) > 128:
             conn.close()
             raise HTTPException(status_code=400, detail="A nova senha deve ter entre 6 e 128 caracteres.")
-        sets.append("password_hash = ?")
-        params.append(hash_password(pw))
+        sets.extend(["password_hash = ?", "must_change_password = ?"])
+        params.extend([hash_password(pw), 1 if is_known_factory_password(pw) else 0])
+        pw_changed = True
     params.append(uid)
     conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", tuple(params))
+    if "is_active" in payload and not next_active:
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+    elif pw_changed:
+        conn.execute("DELETE FROM sessions WHERE user_id = ? AND token != ?", (uid, user.get("token", "")))
 
     next_perms = resolve_permissions(next_role, next_perms_json)
     added = [p for p in next_perms if p not in prev_perms]
@@ -5293,10 +5542,11 @@ def get_latest_github_release(_user: Dict[str, Any] = Depends(require_admin)):
 @app.post("/api/system/update", status_code=201)
 async def apply_system_update(file: UploadFile = File(...), user: Dict[str, Any] = Depends(require_admin)):
     raw = await file.read()
-    fname = Path(file.filename or "update.exe").name
-    ext = Path(fname).suffix.lower()
+    raw_name = Path(file.filename or "update.exe").name
+    ext = Path(raw_name).suffix.lower()
     if ext not in (".zip", ".exe"):
         raise HTTPException(status_code=400, detail="Formato inválido. Envie o instalador .exe ou pacote .zip.")
+    fname = sanitize_update_filename(raw_name, f"update{ext}")
     if len(raw) < 1024:
         raise HTTPException(status_code=400, detail="Arquivo corrompido ou vazio.")
     pkg_version = ""
@@ -5341,7 +5591,7 @@ async def apply_system_update(file: UploadFile = File(...), user: Dict[str, Any]
     stage_dir = Path(paths["updates"]) / f"stage_{stamp}"
     staged_app = stage_dir / "program_files"
     staged_app.mkdir(parents=True, exist_ok=True)
-    pkg_path = stage_dir / fname
+    pkg_path = resolve_safe_subpath(str(stage_dir), fname)
     pkg_path.write_bytes(raw)
 
     setup_exe_path: Optional[Path] = None
@@ -5358,7 +5608,8 @@ async def apply_system_update(file: UploadFile = File(...), user: Dict[str, Any]
                 _extract_bundle_zip(zf.read(nested_bundle.filename))
                 return
             if nested_setup is not None:
-                setup_target = staged_app / Path(nested_setup.filename).name
+                safe_setup = sanitize_update_filename(nested_setup.filename, "setup.exe")
+                setup_target = resolve_safe_subpath(str(staged_app), safe_setup)
                 setup_target.write_bytes(zf.read(nested_setup.filename))
                 setup_exe_path = setup_target
                 return
@@ -5505,33 +5756,54 @@ try {
 """,
             encoding="utf-8",
         )
+        safe_app_dir = assert_safe_windows_batch_path(app_dir, "app_dir")
+        safe_stage_dir = assert_safe_windows_batch_path(str(stage_dir), "stage_dir")
+        safe_staged_app = assert_safe_windows_batch_path(str(staged_app), "staged_app")
+        safe_update_log = assert_safe_windows_batch_path(update_log, "update_log")
+        safe_apply_script = assert_safe_windows_batch_path(str(apply_script), "apply_script")
+        safe_sys_exe = assert_safe_windows_batch_path(sys.executable, "python")
+        safe_main_py = assert_safe_windows_batch_path(str(Path(__file__).resolve()), "main_py")
+        safe_setup_exe = (
+            assert_safe_windows_batch_path(str(setup_exe_path), "setup_exe")
+            if setup_exe_path and setup_exe_path.exists()
+            else ""
+        )
+
         bat_header = (
             f'@echo off\r\n'
-            f'cd /d "{stage_dir}"\r\n'
-            f'set "UPDATE_LOG={update_log}"\r\n'
-            f'echo [%DATE% %TIME%] Iniciando aplicacao da atualizacao >> "%UPDATE_LOG%"\r\n'
+            f'setlocal EnableExtensions DisableDelayedExpansion\r\n'
+            f'set "TEC_STAGE_DIR={safe_stage_dir}"\r\n'
+            f'set "TEC_STAGED_APP={safe_staged_app}"\r\n'
+            f'set "TEC_APP_DIR={safe_app_dir}"\r\n'
+            f'set "TEC_APPLY_PS={safe_apply_script}"\r\n'
+            f'set "TEC_PY_EXE={safe_sys_exe}"\r\n'
+            f'set "TEC_MAIN_PY={safe_main_py}"\r\n'
+            f'set "UPDATE_LOG={safe_update_log}"\r\n'
+            + (f'set "TEC_SETUP_EXE={safe_setup_exe}"\r\n' if safe_setup_exe else "")
+            + f'cd /d "%TEC_STAGE_DIR%"\r\n'
+            + f'echo [%DATE% %TIME%] Iniciando aplicacao da atualizacao >> "%UPDATE_LOG%"\r\n'
         )
         shortcut_cmd = (
-            f'if exist "{app_dir}\\iniciar_servidor.bat" (\r\n'
-            f'  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = \'{app_dir}\\iniciar_servidor.bat\'; $s.WorkingDirectory = \'{app_dir}\'; if (Test-Path \'{app_dir}\\ControleEstoqueTEC.exe\') {{ $s.IconLocation = \'{app_dir}\\ControleEstoqueTEC.exe,0\' }}; $s.Save()" >nul 2>&1\r\n'
-            f') else if exist "{app_dir}\\ControleEstoqueTEC.exe" (\r\n'
-            f'  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = \'{app_dir}\\ControleEstoqueTEC.exe\'; $s.WorkingDirectory = \'{app_dir}\'; $s.IconLocation = \'{app_dir}\\ControleEstoqueTEC.exe,0\'; $s.Save()" >nul 2>&1\r\n'
-            f') else (\r\n'
-            f'  powershell -NoProfile -Command "$q = [char]34; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = \'{sys.executable}\'; $s.Arguments = $q + \'{Path(__file__).resolve()}\' + $q; $s.WorkingDirectory = \'{app_dir}\'; $s.Save()" >nul 2>&1\r\n'
-            f')\r\n'
+            'if exist "%TEC_APP_DIR%\\iniciar_servidor.bat" (\r\n'
+            '  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = Join-Path $env:TEC_APP_DIR \'iniciar_servidor.bat\'; $s.WorkingDirectory = $env:TEC_APP_DIR; $exe = Join-Path $env:TEC_APP_DIR \'ControleEstoqueTEC.exe\'; if (Test-Path -LiteralPath $exe) { $s.IconLocation = ($exe + \',0\') }; $s.Save()" >nul 2>&1\r\n'
+            ') else if exist "%TEC_APP_DIR%\\ControleEstoqueTEC.exe" (\r\n'
+            '  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $exe = Join-Path $env:TEC_APP_DIR \'ControleEstoqueTEC.exe\'; $s.TargetPath = $exe; $s.WorkingDirectory = $env:TEC_APP_DIR; $s.IconLocation = ($exe + \',0\'); $s.Save()" >nul 2>&1\r\n'
+            ') else (\r\n'
+            '  powershell -NoProfile -Command "$q = [char]34; $ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath(\'Desktop\') + \'\\REFRIMAXX GERENCIADOR.lnk\'); $s.TargetPath = $env:TEC_PY_EXE; $s.Arguments = $q + $env:TEC_MAIN_PY + $q; $s.WorkingDirectory = $env:TEC_APP_DIR; $s.Save()" >nul 2>&1\r\n'
+            ')\r\n'
         )
         restart_cmd = (
-            f'if exist "{app_dir}\\iniciar_servidor_silencioso.vbs" (\r\n'
-            f'  start "" wscript.exe "{app_dir}\\iniciar_servidor_silencioso.vbs"\r\n'
-            f') else if exist "{app_dir}\\iniciar_servidor.bat" (\r\n'
-            f'  start "" "{app_dir}\\iniciar_servidor.bat"\r\n'
-            f') else if exist "{app_dir}\\ControleEstoqueTEC.exe" (\r\n'
-            f'  start "" "{app_dir}\\ControleEstoqueTEC.exe"\r\n'
-            f') else (\r\n'
-            f'  start "" "{sys.executable}" "{Path(__file__).resolve()}"\r\n'
-            f')\r\n'
+            'if exist "%TEC_APP_DIR%\\iniciar_servidor_silencioso.vbs" (\r\n'
+            '  start "" wscript.exe "%TEC_APP_DIR%\\iniciar_servidor_silencioso.vbs"\r\n'
+            ') else if exist "%TEC_APP_DIR%\\iniciar_servidor.bat" (\r\n'
+            '  start "" "%TEC_APP_DIR%\\iniciar_servidor.bat"\r\n'
+            ') else if exist "%TEC_APP_DIR%\\ControleEstoqueTEC.exe" (\r\n'
+            '  start "" "%TEC_APP_DIR%\\ControleEstoqueTEC.exe"\r\n'
+            ') else (\r\n'
+            '  start "" "%TEC_PY_EXE%" "%TEC_MAIN_PY%"\r\n'
+            ')\r\n'
         )
-        if setup_exe_path and setup_exe_path.exists():
+        if safe_setup_exe:
             bat_content = (
                 bat_header +
                 f'title ESTOQUE TEC - Atualizando Sistema\r\n'
@@ -5539,7 +5811,7 @@ try {
                 f'taskkill /F /PID {pid} >> "%UPDATE_LOG%" 2>&1\r\n'
                 f'taskkill /F /IM ControleEstoqueTEC.exe >> "%UPDATE_LOG%" 2>&1\r\n'
                 f'timeout /t 2 /nobreak >nul\r\n'
-                f'start /wait "" "{setup_exe_path}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART >> "%UPDATE_LOG%" 2>&1\r\n'
+                f'start /wait "" "%TEC_SETUP_EXE%" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART >> "%UPDATE_LOG%" 2>&1\r\n'
                 f'if errorlevel 1 goto update_failed\r\n'
                 f'{shortcut_cmd}'
                 f'{restart_cmd}'
@@ -5557,7 +5829,7 @@ try {
                 f'taskkill /F /PID {pid} >> "%UPDATE_LOG%" 2>&1\r\n'
                 f'taskkill /F /IM ControleEstoqueTEC.exe >> "%UPDATE_LOG%" 2>&1\r\n'
                 f'timeout /t 2 /nobreak >nul\r\n'
-                f'powershell -NoProfile -ExecutionPolicy Bypass -File "{apply_script}" -SourceDir "{staged_app}" -DestinationDir "{app_dir}" -LogPath "%UPDATE_LOG%"\r\n'
+                f'powershell -NoProfile -ExecutionPolicy Bypass -File "%TEC_APPLY_PS%" -SourceDir "%TEC_STAGED_APP%" -DestinationDir "%TEC_APP_DIR%" -LogPath "%UPDATE_LOG%"\r\n'
                 f'if errorlevel 1 goto update_failed\r\n'
                 f'{shortcut_cmd}'
                 f'{restart_cmd}'
@@ -5734,10 +6006,23 @@ def post_audit_record(payload: Dict[str, Any], user: Dict[str, Any] = Depends(re
 
 @app.get("/api/audit/attachments/{attachment_id}")
 def get_audit_attachment(attachment_id: int, user: Dict[str, Any] = Depends(require_audit_access)):
-    attachment = get_audit_attachment_path(attachment_id)
+    try:
+        attachment = get_audit_attachment_path(attachment_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     if not attachment or not attachment[0].is_file():
         raise HTTPException(status_code=404, detail="Foto não encontrada.")
-    return FileResponse(attachment[0], media_type=attachment[2], filename=attachment[1])
+    content_type, _force = get_safe_serving_meta(attachment[2], attachment[1])
+    safe_name = urllib.parse.quote(Path(attachment[1]).name)
+    return FileResponse(
+        attachment[0],
+        media_type=content_type,
+        headers={
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+        },
+    )
 
 
 @app.get("/api/audit-logs")
@@ -7131,30 +7416,32 @@ async def upload_workshop_part_photo(
         conn.close()
         raise HTTPException(status_code=404, detail="Peça não encontrada.")
     data: Optional[bytes] = None
-    ext = ".jpg"
+    raw_name = "foto.jpg"
+    raw_mime = ""
     if file is not None:
         data = await file.read()
-        ct = str(file.content_type or "").lower()
-        if "png" in ct:
-            ext = ".png"
-        elif "webp" in ct:
-            ext = ".webp"
+        raw_name = Path(file.filename or "foto.jpg").name
+        raw_mime = str(file.content_type or "").lower()
     else:
         try:
             body = await request.json()
             durl = str(body.get("dataUrl") or "")
             m = re.match(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", durl)
             if m:
-                if "png" in m.group(1).lower():
-                    ext = ".png"
-                elif "webp" in m.group(1).lower():
-                    ext = ".webp"
+                raw_mime = m.group(1).lower()
+                mime_ext = ".png" if "png" in raw_mime else (".webp" if "webp" in raw_mime else ".jpg")
+                raw_name = f"foto{mime_ext}"
                 data = base64.b64decode(m.group(2))
         except Exception:
             data = None
     if not data:
         conn.close()
         raise HTTPException(status_code=400, detail="Envie uma imagem válida.")
+    try:
+        _fmt, ext, _cmime = inspect_and_validate_upload(data, raw_name, raw_mime, {"jpg", "png", "webp"})
+    except ValueError as exc:
+        conn.close()
+        raise HTTPException(status_code=400, detail=str(exc))
     parts_dir = Path(get_oficina_images_directory()) / "parts"
     parts_dir.mkdir(parents=True, exist_ok=True)
     fname = f"part_{part_id}_{int(datetime.now(timezone.utc).timestamp() * 1000)}{ext}"
@@ -7365,7 +7652,12 @@ def get_oficina_state(_user: Dict[str, Any] = Depends(require_any_perm(["view_of
 @app.put("/api/oficina/state")
 async def save_oficina_state(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(["create_os", "edit_os", "conclude_os", "reopen_os", "delete_os", "manage_parts", "edit_stock", "batch_edit"])),
+    user: Dict[str, Any] = Depends(
+        require_any_perm([
+            "create_os", "edit_os", "conclude_os", "reopen_os", "delete_os",
+            "import_os", "manage_parts", "create_parts", "edit_parts", "delete_parts", "manage_settings",
+        ])
+    ),
 ):
     orders = payload.get("orders")
     parts = payload.get("parts")
@@ -7375,8 +7667,35 @@ async def save_oficina_state(
     next_updated_at = int(datetime.now(timezone.utc).timestamp() * 1000)
     conn = get_connection()
     prev_orders = _read_workshop_orders(conn)
+    state_rows = {
+        r["key"]: r["value_json"]
+        for r in conn.execute("SELECT key, value_json FROM oficina_state WHERE key IN ('parts', 'config')").fetchall()
+    }
+    try:
+        prev_parts = json.loads(state_rows["parts"]) if "parts" in state_rows else []
+    except Exception:
+        prev_parts = []
+    try:
+        prev_config = json.loads(state_rows["config"]) if "config" in state_rows else None
+    except Exception:
+        prev_config = None
     allow_empty = bool(payload.get("allowEmptyOverwrite"))
-    effective_orders = prev_orders if (len(orders) == 0 and len(prev_orders) > 0 and not allow_empty) else orders
+
+    try:
+        effective_orders, effective_parts, effective_config = authorize_and_prepare_oficina_state(
+            role=user["role"],
+            permissions=list(user.get("permissions") or []),
+            prev_orders=prev_orders,
+            next_orders=orders,
+            prev_parts=prev_parts if isinstance(prev_parts, list) else [],
+            next_parts=parts,
+            prev_config=prev_config if isinstance(prev_config, dict) else None,
+            next_config=payload.get("config") if isinstance(payload.get("config"), dict) else None,
+            allow_empty_overwrite=allow_empty,
+        )
+    except PermissionError as exc:
+        conn.close()
+        raise HTTPException(status_code=403, detail=str(exc))
 
     prev_map = {str(o.get("id") or ""): o for o in prev_orders if isinstance(o, dict) and o.get("id")}
     next_map = {str(o.get("id") or ""): o for o in effective_orders if isinstance(o, dict) and o.get("id")}
@@ -7418,8 +7737,8 @@ async def save_oficina_state(
         ("initialized", True),
         ("updatedAt", next_updated_at),
         ("orders", normalized_out),
-        ("parts", parts),
-        ("config", payload.get("config")),
+        ("parts", effective_parts),
+        ("config", effective_config),
     ):
         conn.execute(
             """
@@ -8051,16 +8370,19 @@ def get_oficina_attachment_raw(
     rg: str = "",
     _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock", "edit_os"])),
 ):
+    clean_slot = slot.strip()
+    if clean_slot not in VALID_OFICINA_SLOTS:
+        raise HTTPException(status_code=400, detail="Slot de anexo da oficina inválido.")
     conn = get_connection()
     rg_norm = _norm_rg_compact(rg)
     row = conn.execute(
         "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?",
-        (order_id.strip(), slot.strip()),
+        (order_id.strip(), clean_slot),
     ).fetchone()
     if not row and rg_norm:
         row = conn.execute(
             f"SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
-            (rg_norm, slot.strip()),
+            (rg_norm, clean_slot),
         ).fetchone()
     conn.close()
     if not row:
@@ -8068,16 +8390,19 @@ def get_oficina_attachment_raw(
     abs_path = _resolve_oficina_file(row["rel_path"])
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="Arquivo físico do anexo não encontrado.")
-    disp = "attachment" if download == "1" else "inline"
+    content_type, _force = get_safe_serving_meta(row["mime_type"], row["file_name"])
+    safe_header_name = urllib.parse.quote(Path(row["file_name"]).name)
     headers = {
-        "Content-Disposition": f'{disp}; filename="{row["file_name"]}"',
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": f'attachment; filename="{safe_header_name}"',
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",
         "Expires": "0",
     }
     if row["uploaded_at"]:
         headers["X-Attachment-Uploaded-At"] = str(row["uploaded_at"])
-    return FileResponse(str(abs_path), media_type=row["mime_type"] or "application/octet-stream", headers=headers)
+    return FileResponse(str(abs_path), media_type=content_type, headers=headers)
 
 
 @app.get("/api/oficina/attachments/{order_id}/{slot}")
@@ -8087,16 +8412,19 @@ def get_oficina_attachment(
     rg: str = "",
     _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock", "edit_os"])),
 ):
+    clean_slot = slot.strip()
+    if clean_slot not in VALID_OFICINA_SLOTS:
+        raise HTTPException(status_code=400, detail="Slot de anexo da oficina inválido.")
     conn = get_connection()
     rg_norm = _norm_rg_compact(rg)
     row = conn.execute(
         "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ? AND slot = ?",
-        (order_id.strip(), slot.strip()),
+        (order_id.strip(), clean_slot),
     ).fetchone()
     if not row and rg_norm:
         row = conn.execute(
             f"SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
-            (rg_norm, slot.strip()),
+            (rg_norm, clean_slot),
         ).fetchone()
     conn.close()
     if not row:
@@ -8106,7 +8434,7 @@ def get_oficina_attachment(
         raise HTTPException(status_code=404, detail="Arquivo físico do anexo não encontrado.")
     raw = abs_path.read_bytes()
     b64 = base64.b64encode(raw).decode("ascii")
-    mime = row["mime_type"] or "application/octet-stream"
+    mime, _force = get_safe_serving_meta(row["mime_type"], row["file_name"])
     return {
         "ok": True,
         "orderId": row["order_id"],
@@ -8131,14 +8459,25 @@ def _save_oficina_attachment_to_disk(
     actor_user_id: Optional[int] = None,
     actor_role: str = "",
 ) -> Dict[str, Any]:
+    clean_slot = slot.strip()
+    if clean_slot not in VALID_OFICINA_SLOTS:
+        raise HTTPException(status_code=400, detail=f"Slot de anexo inválido ({clean_slot}).")
     if len(raw) > 25 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Anexo excede o limite máximo de 25 MB.")
-    safe_name = _sanitize_oficina_part(file_name or f"{order_id}_{slot}.bin") or "anexo.bin"
-    stored_rel = f"{_sanitize_oficina_part(order_id)}_{_sanitize_oficina_part(slot)}_{safe_name}"
+    try:
+        _fmt, canonical_ext, canonical_mime = inspect_and_validate_upload(
+            raw, file_name, mime_type, OFICINA_UPLOAD_FORMATS
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    base_stem = _sanitize_oficina_part(Path(file_name or "").stem) or f"{order_id}_{clean_slot}"
+    safe_name = f"{base_stem}{canonical_ext}"
+    stored_rel = f"{_sanitize_oficina_part(order_id)}_{_sanitize_oficina_part(clean_slot)}_{safe_name}"
     conn = get_connection()
     prev_row = conn.execute(
         "SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
-        (order_id.strip(), slot.strip()),
+        (order_id.strip(), clean_slot),
     ).fetchone()
     abs_path = _resolve_oficina_file(stored_rel)
     abs_path.write_bytes(raw)
@@ -8163,19 +8502,19 @@ def _save_oficina_attachment_to_disk(
           rg = excluded.rg,
           uploaded_by = excluded.uploaded_by
         """,
-        (order_id.strip(), slot.strip(), safe_name, mime_type or "application/octet-stream", len(raw), stored_rel, now, rg, actor_name, now),
+        (order_id.strip(), clean_slot, safe_name, canonical_mime, len(raw), stored_rel, now, rg, actor_name, now),
     )
-    record_audit_log(conn, "OFICINA", "ANEXO_OFICINA", f"Anexo salvo na Oficina ({slot}): {safe_name}", actor_name, entity_rg=rg, entity_id=order_id, user_id=actor_user_id)
+    record_audit_log(conn, "OFICINA", "ANEXO_OFICINA", f"Anexo salvo na Oficina ({clean_slot}): {safe_name}", actor_name, entity_rg=rg, entity_id=order_id, user_id=actor_user_id)
     tech_act_summary = ""
     if actor_role == "TECNICO":
-        tech_act_summary = f"{actor_name} enviou anexo ({slot})" + (f" no RG {rg}" if rg else "") + f": {safe_name}"
+        tech_act_summary = f"{actor_name} enviou anexo ({clean_slot})" + (f" no RG {rg}" if rg else "") + f": {safe_name}"
         conn.execute(
             "INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at) VALUES (?, ?, 'ANEXO', ?, ?, ?, ?, 0, ?)",
-            (actor_user_id, actor_name, order_id.strip(), rg, tech_act_summary, json.dumps({"slot": slot, "fileName": safe_name}), now),
+            (actor_user_id, actor_name, order_id.strip(), rg, tech_act_summary, json.dumps({"slot": clean_slot, "fileName": safe_name}), now),
         )
     conn.commit()
     conn.close()
-    return {"ok": True, "orderId": order_id, "slot": slot, "fileName": safe_name, "mimeType": mime_type, "size": len(raw), "uploadedAt": now, "rg": rg, "uploadedBy": actor_name, "_techActSummary": tech_act_summary}
+    return {"ok": True, "orderId": order_id, "slot": clean_slot, "fileName": safe_name, "mimeType": canonical_mime, "size": len(raw), "uploadedAt": now, "rg": rg, "uploadedBy": actor_name, "_techActSummary": tech_act_summary}
 
 
 @app.post("/api/oficina/attachments/{order_id}/{slot}/upload")
@@ -8191,7 +8530,7 @@ async def upload_oficina_attachment_multipart(
         order_id.strip(),
         slot.strip(),
         raw,
-        file.filename or f"{order_id}_{slot}.bin",
+        file.filename or "",
         file.content_type or "application/octet-stream",
         rg.strip(),
         user["full_name"],
@@ -8224,7 +8563,7 @@ async def put_oficina_attachment(
         order_id.strip(),
         slot.strip(),
         raw,
-        str(payload.get("fileName") or f"{order_id}_{slot}.bin"),
+        str(payload.get("fileName") or ""),
         str(payload.get("mimeType") or "application/octet-stream"),
         str(payload.get("rg") or "").strip(),
         user["full_name"],
@@ -8341,17 +8680,48 @@ def _upsert_pdv_from_route(conn, data: Dict[str, Any], actor_name: str, overwrit
         return
     now = datetime.now(timezone.utc).isoformat()
     existing = conn.execute("SELECT * FROM logistics_pdvs WHERE cod_pdv = ?", (cod,)).fetchone()
+    existing_keys = set(existing.keys()) if existing else set()
 
-    def pick(key: str) -> str:
-        clean = _clean_route_text(data.get(key), 250)
+    def pick(key: str, max_len: int = 250) -> str:
+        clean = _clean_route_text(data.get(key), max_len)
         if overwrite_empty:
             return clean
-        return clean or (str(existing[key]) if existing and existing[key] else "")
+        prev = existing[key] if existing and key in existing_keys and existing[key] else ""
+        return clean or str(prev)
+
+    def pick_opt_text(key: str, max_len: int = 300) -> str:
+        if key not in data or data.get(key) is None:
+            return str(existing[key]) if existing and key in existing_keys and existing[key] else ""
+        clean = _clean_route_text(data.get(key), max_len)
+        if overwrite_empty:
+            return clean
+        prev = existing[key] if existing and key in existing_keys and existing[key] else ""
+        return clean or str(prev)
+
+    def pick_coord(key: str):
+        if key not in data:
+            if existing and key in existing_keys and existing[key] is not None:
+                try:
+                    return float(existing[key])
+                except (TypeError, ValueError):
+                    return None
+            return None
+        val = data.get(key)
+        if val is None or str(val).strip() == "":
+            return None
+        try:
+            num = float(val)
+            return num if math.isfinite(num) else None
+        except (TypeError, ValueError):
+            return None
 
     conn.execute(
         """
-        INSERT INTO logistics_pdvs (cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes, updated_by, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO logistics_pdvs (
+          cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes,
+          lat, lng, place_id, formatted_address, updated_by, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(cod_pdv) DO UPDATE SET
           cliente = excluded.cliente,
           cidade_bairro = excluded.cidade_bairro,
@@ -8360,6 +8730,10 @@ def _upsert_pdv_from_route(conn, data: Dict[str, Any], actor_name: str, overwrit
           solicitante = excluded.solicitante,
           endereco = excluded.endereco,
           observacoes = excluded.observacoes,
+          lat = excluded.lat,
+          lng = excluded.lng,
+          place_id = excluded.place_id,
+          formatted_address = excluded.formatted_address,
           updated_by = excluded.updated_by,
           updated_at = excluded.updated_at
         """,
@@ -8372,6 +8746,10 @@ def _upsert_pdv_from_route(conn, data: Dict[str, Any], actor_name: str, overwrit
             pick("solicitante"),
             pick("endereco"),
             pick("observacoes"),
+            pick_coord("lat"),
+            pick_coord("lng"),
+            pick_opt_text("place_id", 180),
+            pick_opt_text("formatted_address", 300),
             actor_name,
             now,
         ),
@@ -9214,7 +9592,7 @@ def list_mural_recipients(_user: Dict[str, Any] = Depends(get_current_user)):
 @app.get("/api/mural/route-summary")
 def get_mural_route_summary(
     date: str = "",
-    _user: Dict[str, Any] = Depends(get_current_user),
+    _user: Dict[str, Any] = Depends(require_perm("view_rotas")),
 ):
     target_date = _norm_mural_date(date) or datetime.now().strftime("%Y-%m-%d")
     conn = get_connection()

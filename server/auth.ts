@@ -256,6 +256,8 @@ export interface AuthUser {
 export function auditorMayAccessPath(pathname: string): boolean {
   return (
     pathname === '/auth/me' ||
+    pathname === '/auth/session' ||
+    pathname === '/auth/change-password' ||
     pathname === '/auth/logout' ||
     pathname.startsWith('/audit/') ||
     pathname.startsWith('/preferences/')
@@ -285,6 +287,35 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   const storedBuf = Buffer.from(keyHex, 'hex');
   if (derived.length !== storedBuf.length) return false;
   return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+export const DEFAULT_ACCOUNT_PASSWORDS: Record<string, string> = {
+  admin: 'tec1234',
+  supervisor: 'sup1234',
+  operador: 'op1234',
+  consulta: 'con1234',
+};
+
+const KNOWN_FACTORY_PASSWORD_SET = new Set(Object.values(DEFAULT_ACCOUNT_PASSWORDS));
+
+export function isKnownFactoryPassword(password: string): boolean {
+  return KNOWN_FACTORY_PASSWORD_SET.has(String(password || ''));
+}
+
+export function isUserUsingDefaultPassword(
+  username: string,
+  passwordHash: string,
+  mustChangePassword?: number | boolean | null
+): boolean {
+  if (Boolean(mustChangePassword)) return true;
+  const key = String(username || '').trim().toLowerCase();
+  const defaultPw = DEFAULT_ACCOUNT_PASSWORDS[key];
+  if (!defaultPw || !passwordHash) return false;
+  try {
+    return verifyPassword(defaultPw, passwordHash);
+  } catch {
+    return false;
+  }
 }
 
 export function generateSessionToken(): string {

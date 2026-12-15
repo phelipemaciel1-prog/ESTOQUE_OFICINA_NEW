@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import AdmZip from 'adm-zip';
 import Database from 'better-sqlite3';
-import { getTecPaths } from './paths.ts';
+import { getTecPaths, resolveSafeSubpath } from './paths.ts';
 import { getTodayIsoSp } from './brTime.ts';
 
 export type AuditConfig = {
@@ -128,6 +128,36 @@ export function listAuditRecords(filters: { from?: string; to?: string; pdv?: st
   return result;
 }
 
+function detectSafeAuditFormat(bytes: Buffer): { mime: string; ext: string } | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: '.jpg' };
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return { mime: 'image/png', ext: '.png' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mime: 'image/webp', ext: '.webp' };
+  }
+  if (bytes.length >= 6) {
+    const hdr = bytes.subarray(0, 6).toString('ascii');
+    if (hdr === 'GIF87a' || hdr === 'GIF89a') {
+      return { mime: 'image/gif', ext: '.gif' };
+    }
+  }
+  if (bytes.length >= 5 && bytes.subarray(0, 16).toString('latin1').includes('%PDF-')) {
+    return { mime: 'application/pdf', ext: '.pdf' };
+  }
+  return null;
+}
+
 export function saveAuditRecord(input: any, actor: string) {
   const attachments = (input.attachments || []).filter((file: any) => file?.data && typeof file.data === 'string').map((file: any) => {
     const mimeType = String(file.type || '').toLowerCase();
@@ -136,9 +166,15 @@ export function saveAuditRecord(input: any, actor: string) {
     }
     const bytes = Buffer.from(file.data.replace(/^data:[^,]+,/, ''), 'base64');
     if (bytes.length > 10 * 1024 * 1024) throw new Error('Cada foto deve ter no máximo 10 MB.');
+    const detected = detectSafeAuditFormat(bytes);
+    if (!detected || detected.mime !== mimeType) {
+      throw new Error('O conteúdo do arquivo não corresponde a uma imagem (JPEG/PNG/WebP/GIF) ou PDF válido.');
+    }
     return {
-      bytes, mimeType, filename: String(file.name || 'foto'),
-      stored: `${crypto.randomUUID()}${path.extname(String(file.name || '').replace(/[^\w.-]/g, '_')).slice(0, 12)}`,
+      bytes,
+      mimeType: detected.mime,
+      filename: String(file.name || 'foto'),
+      stored: `${crypto.randomUUID()}${detected.ext}`,
     };
   });
   const db = openAuditDb();
@@ -161,7 +197,8 @@ export function saveAuditRecord(input: any, actor: string) {
         recordId = Number(result.lastInsertRowid);
       }
       for (const file of attachments) {
-        const filepath = path.join(directory, 'attachments', file.stored);
+        const attachmentsDir = path.join(directory, 'attachments');
+        const filepath = resolveSafeSubpath(attachmentsDir, file.stored);
         fs.writeFileSync(filepath, file.bytes, { flag: 'wx' });
         writtenFiles.push(filepath);
         db.prepare('INSERT INTO audit_attachments(record_id,filename,stored_name,mime_type) VALUES (?,?,?,?)')
@@ -178,11 +215,22 @@ export function saveAuditRecord(input: any, actor: string) {
 }
 
 export function getAuditAttachment(id: number) {
+  if (!Number.isInteger(id) || id <= 0) return null;
   const db = openAuditDb();
   const row = db.prepare('SELECT filename,stored_name,mime_type FROM audit_attachments WHERE id=?').get(id) as any;
   db.close();
-  if (!row) return null;
-  return { ...row, path: path.join(auditDirectory(), 'attachments', row.stored_name) };
+  if (!row || typeof row.stored_name !== 'string') return null;
+  const storedName = path.basename(row.stored_name.trim());
+  if (!storedName || storedName !== row.stored_name.trim() || storedName.includes('..')) {
+    return null;
+  }
+  const attachmentsDir = path.join(auditDirectory(), 'attachments');
+  try {
+    const safePath = resolveSafeSubpath(attachmentsDir, storedName);
+    return { ...row, path: safePath };
+  } catch {
+    return null;
+  }
 }
 
 export function createAuditBackup() {

@@ -410,9 +410,6 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
             <h1 className="font-display font-bold text-2xl sm:text-3xl tracking-tight text-slate-900 dark:text-white">
               Olá, {user.full_name.split(' ')[0]}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              Arraste os cartões (ou segure no celular) para organizar sua tela inicial do seu jeito.
-            </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">

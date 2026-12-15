@@ -261,6 +261,11 @@ function validateOficinaImagesDirectory(directory: string, paths: TecPaths): str
   if (containsDataRoot || isInsideBackups) {
     throw new Error('A pasta de imagens não pode conter a pasta principal de dados nem ficar dentro da pasta de backups.');
   }
+  const appRoot = path.resolve(process.cwd());
+  const publicDirs = [path.join(appRoot, 'dist'), path.join(appRoot, 'public')];
+  if (publicDirs.some((pubDir) => isWithinDirectory(pubDir, canonical) || isWithinDirectory(canonical, pubDir))) {
+    throw new Error('A pasta de imagens da oficina deve permanecer fora da pasta pública da aplicação.');
+  }
   const isInDataRoot = isWithinDirectory(paths.root, canonical);
   if (isInDataRoot && !isDefaultOficina) {
     throw new Error('Use a pasta padrão (oficina_anexos) ou uma pasta fora de C:\\TEC_Dados.');

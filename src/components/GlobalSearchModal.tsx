@@ -112,6 +112,8 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
             type="button"
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Fechar busca"
+            title="Fechar"
           >
             <X className="w-4 h-4" />
           </button>

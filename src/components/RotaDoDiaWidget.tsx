@@ -136,14 +136,20 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  const loadDayData = useCallback(async (targetDate: string) => {
-    setLoading(true);
+  const hasLoadedRef = React.useRef(false);
+  const lastSyncRef = React.useRef(syncTrigger);
+
+  const loadDayData = useCallback(async (targetDate: string, showSpinner = true) => {
+    if (showSpinner || !hasLoadedRef.current) {
+      setLoading(true);
+    }
     setErrorMsg('');
     try {
       const [routesRes, noteRes] = await Promise.all([
         apiFetch<{ routes: LogisticsRoute[] }>(`/api/routes?date=${encodeURIComponent(targetDate)}`),
         apiFetch<{ note: LogisticsDailyNote }>(`/api/routes/daily-note?date=${encodeURIComponent(targetDate)}`),
       ]);
+      hasLoadedRef.current = true;
       setStops(Array.isArray(routesRes.routes) ? routesRes.routes : []);
       const note = noteRes.note || {
         route_date: targetDate,
@@ -171,7 +177,9 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
   }, []);
 
   useEffect(() => {
-    void loadDayData(routeDate);
+    const isSyncOnly = syncTrigger !== lastSyncRef.current;
+    lastSyncRef.current = syncTrigger;
+    void loadDayData(routeDate, !isSyncOnly);
   }, [routeDate, syncTrigger, loadDayData]);
 
   const ambevStops = useMemo(() => filterAmbevOnlyRoutes(stops), [stops]);

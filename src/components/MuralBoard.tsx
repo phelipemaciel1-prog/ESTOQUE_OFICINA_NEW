@@ -206,6 +206,7 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
   const [expandedPostIds, setExpandedPostIds] = useState<number[]>([]);
 
   const isPrivileged = user.role === 'ADMINISTRADOR' || user.role === 'SUPERVISOR';
+  const canSeeRotas = user.role === 'ADMINISTRADOR' || user.permissions.includes('view_rotas');
   const todayIso = useMemo(() => localTodayIso(), []);
 
   useEffect(() => {
@@ -273,8 +274,13 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
   }, [loadPosts, loadRecipients, syncTrigger]);
 
   useEffect(() => {
+    if (!canSeeRotas || hideRouteSummary) {
+      setRouteLoading(false);
+      setRouteSummary(null);
+      return;
+    }
     void loadRouteSummary(routeDate);
-  }, [loadRouteSummary, routeDate, syncTrigger]);
+  }, [canSeeRotas, hideRouteSummary, loadRouteSummary, routeDate, syncTrigger]);
 
   const selectableRecipients = useMemo(
     () => recipients.filter((u) => u.id !== user.id),

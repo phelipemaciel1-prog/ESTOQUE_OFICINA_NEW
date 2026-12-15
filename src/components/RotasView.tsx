@@ -41,7 +41,15 @@ import {
   normalizeRouteContrato,
   renderAmbevPrintPngBlob,
 } from '../lib/routePrintPng';
-import type { AuthUser, CompanySettings, Equipment, LogisticsPdv, LogisticsProduct, LogisticsRoute } from '../types';
+import type {
+  AuthUser,
+  CompanySettings,
+  Equipment,
+  LogisticsDailyNote,
+  LogisticsPdv,
+  LogisticsProduct,
+  LogisticsRoute,
+} from '../types';
 import { RotaDiaPanel } from './RotaDiaPanel';
 
 interface RotasViewProps {
@@ -316,16 +324,20 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   const [routes, setRoutes] = useState<LogisticsRoute[]>([]);
   const [pdvs, setPdvs] = useState<LogisticsPdv[]>([]);
   const [products, setProducts] = useState<LogisticsProduct[]>([]);
+  const [dailyNotes, setDailyNotes] = useState<LogisticsDailyNote[]>([]);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const hasLoadedRef = useRef(false);
 
-  // Filters
+  // Filters & collapsible Map state (collapsed by default)
   const now = new Date();
   const [periodMode, setPeriodMode] = useState<PeriodMode>('day');
   const [selectedDay, setSelectedDay] = useState<string>(todayIso());
+  const [diaDate, setDiaDate] = useState<string>(todayIso());
   const [selectedMonth, setSelectedMonth] = useState<string>(String(now.getMonth() + 1).padStart(2, '0'));
   const [selectedYear, setSelectedYear] = useState<string>(String(now.getFullYear()));
   const [searchText, setSearchText] = useState('');
+  const [searchScope, setSearchScope] = useState<'auto' | 'period'>('auto');
   const [statusFilter, setStatusFilter] = useState('');
   const [movFilter, setMovFilter] = useState('');
   const [solicitanteFilter, setSolicitanteFilter] = useState('');
@@ -436,19 +448,24 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   // Reset pagination whenever filters change
   useEffect(() => {
     setVisibleLimit(150);
-  }, [periodMode, selectedDay, selectedMonth, selectedYear, searchText, statusFilter, movFilter, solicitanteFilter, contratoFilter, nokOnlyFilter]);
+  }, [periodMode, selectedDay, selectedMonth, selectedYear, searchText, searchScope, statusFilter, movFilter, solicitanteFilter, contratoFilter, nokOnlyFilter]);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent && !hasLoadedRef.current) {
+      setLoading(true);
+    }
     try {
-      const [routesRes, pdvsRes, prodsRes] = await Promise.all([
+      const [routesRes, pdvsRes, prodsRes, notesRes] = await Promise.all([
         apiFetch<{ routes: LogisticsRoute[] }>('/api/routes'),
         apiFetch<{ pdvs: LogisticsPdv[] }>('/api/routes/pdvs'),
         apiFetch<{ products: LogisticsProduct[] }>('/api/routes/products'),
+        apiFetch<{ notes: LogisticsDailyNote[] }>('/api/routes/daily-notes').catch(() => ({ notes: [] })),
       ]);
+      hasLoadedRef.current = true;
       setRoutes(routesRes.routes || []);
       setPdvs(pdvsRes.pdvs || []);
       setProducts(prodsRes.products || []);
+      setDailyNotes(notesRes.notes || []);
     } catch (err) {
       showBanner('error', err instanceof Error ? err.message : 'Erro ao carregar dados de rotas.');
     } finally {
@@ -457,7 +474,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   }, [showBanner]);
 
   useEffect(() => {
-    void loadData();
+    void loadData(hasLoadedRef.current);
   }, [loadData, syncTrigger]);
 
   // Fast map of PDVs by normalized cod_pdv
@@ -554,16 +571,28 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
     return Array.from(years).sort((a, b) => b.localeCompare(a));
   }, [routes]);
 
-  // Filtered routes for main view & reports (preserves user manual sort_order!)
+  const dailyNoteByDate = useMemo(() => {
+    const m = new Map<string, LogisticsDailyNote>();
+    for (const n of dailyNotes) {
+      if (n.route_date) m.set(n.route_date, n);
+    }
+    return m;
+  }, [dailyNotes]);
+
+  const isHistoricalSearchActive = Boolean(searchText.trim()) && searchScope === 'auto' && subTab === 'rotas';
+
+  // Filtered routes for main view & reports (supports historical search across dates & daily notes)
   const filteredRoutes = useMemo(() => {
     const q = searchText.trim().toLowerCase();
-    return routes.filter((r) => {
-      if (periodMode === 'day' && selectedDay) {
-        if (r.previsao !== selectedDay) return false;
-      } else if (periodMode === 'month' && selectedYear && selectedMonth) {
-        if (!r.previsao.startsWith(`${selectedYear}-${selectedMonth}`)) return false;
-      } else if (periodMode === 'year' && selectedYear) {
-        if (!r.previsao.startsWith(`${selectedYear}-`)) return false;
+    const matched = routes.filter((r) => {
+      if (!isHistoricalSearchActive) {
+        if (periodMode === 'day' && selectedDay) {
+          if (r.previsao !== selectedDay) return false;
+        } else if (periodMode === 'month' && selectedYear && selectedMonth) {
+          if (!r.previsao.startsWith(`${selectedYear}-${selectedMonth}`)) return false;
+        } else if (periodMode === 'year' && selectedYear) {
+          if (!r.previsao.startsWith(`${selectedYear}-`)) return false;
+        }
       }
 
       if (statusFilter && normalizeStatusKey(r.status) !== normalizeStatusKey(statusFilter)) return false;
@@ -576,6 +605,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       }
 
       if (q) {
+        const dayNote = r.previsao ? dailyNoteByDate.get(r.previsao) : undefined;
         const hay = [
           r.previsao,
           formatDateBr(r.previsao),
@@ -595,6 +625,10 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
           r.nf,
           r.status,
           r.is_nok ? 'nok' : '',
+          dayNote?.motorista || '',
+          dayNote?.ajudante || '',
+          dayNote?.veiculo || '',
+          dayNote?.observacao_geral || '',
         ]
           .join(' ')
           .toLowerCase();
@@ -602,7 +636,35 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       }
       return true;
     });
-  }, [routes, periodMode, selectedDay, selectedMonth, selectedYear, statusFilter, movFilter, solicitanteFilter, contratoFilter, nokOnlyFilter, searchText]);
+
+    if (isHistoricalSearchActive) {
+      return [...matched].sort((a, b) => {
+        const cmp = (b.previsao || '').localeCompare(a.previsao || '');
+        if (cmp !== 0) return cmp;
+        return (a.sort_order ?? a.id) - (b.sort_order ?? b.id);
+      });
+    }
+    return matched;
+  }, [
+    routes,
+    isHistoricalSearchActive,
+    periodMode,
+    selectedDay,
+    selectedMonth,
+    selectedYear,
+    statusFilter,
+    movFilter,
+    solicitanteFilter,
+    contratoFilter,
+    nokOnlyFilter,
+    searchText,
+    dailyNoteByDate,
+  ]);
+
+  const diaRoutes = useMemo(
+    () => routes.filter((r) => r.previsao === diaDate),
+    [routes, diaDate]
+  );
 
   const visibleRoutes = useMemo(() => filteredRoutes.slice(0, visibleLimit), [filteredRoutes, visibleLimit]);
 
@@ -1441,7 +1503,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       });
       setPdvModalOpen(false);
       showBanner('success', `PDV ${cod} salvo no cadastro permanente.`);
-      await loadData();
+      await loadData(true);
     } catch (err) {
       showBanner('error', err instanceof Error ? err.message : 'Erro ao salvar PDV.');
     } finally {
@@ -2021,7 +2083,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                 type="text"
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
-                placeholder="Pesquisa livre: nº chamado, cliente, cód. PDV, cidade/bairro, RG..."
+                placeholder="Pesquisar histórico: cliente, PDV, chamado, RG, bairro, motorista..."
                 className="w-full pl-8 pr-8 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
               />
               {searchText && (
@@ -2038,7 +2100,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs"
             >
               <option value="">Todos os Status</option>
               {ROUTE_STATUS_OPTIONS.map((st) => (
@@ -2051,7 +2113,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             <select
               value={movFilter}
               onChange={(e) => setMovFilter(e.target.value)}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs"
             >
               <option value="">Mov. (P / R)</option>
               <option value="P">P — Instalação</option>
@@ -2061,7 +2123,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             <select
               value={solicitanteFilter}
               onChange={(e) => setSolicitanteFilter(e.target.value)}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs"
             >
               <option value="">CDD (Todos)</option>
               <option value="CDD BRASILIA">ON — CDD BRASILIA</option>
@@ -2071,28 +2133,32 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             <select
               value={contratoFilter}
               onChange={(e) => setContratoFilter(e.target.value as '' | 'AMBEV' | 'LABASQUE')}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium shadow-xs"
             >
               <option value="">Contrato (Todos)</option>
               <option value="AMBEV">AMBEV (Padrão)</option>
               <option value="LABASQUE">LABASQUE</option>
             </select>
 
-            <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 text-xs font-semibold text-red-700 dark:text-red-300 cursor-pointer whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={nokOnlyFilter}
-                onChange={(e) => setNokOnlyFilter(e.target.checked)}
-                className="rounded border-red-300 accent-red-600"
-              />
-              Apenas NOK
-            </label>
+            <select
+              value={nokOnlyFilter ? '1' : ''}
+              onChange={(e) => setNokOnlyFilter(e.target.value === '1')}
+              className={`px-2.5 py-1.5 text-xs rounded-lg border font-semibold shadow-xs ${
+                nokOnlyFilter
+                  ? 'border-red-400 bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <option value="">NOK (Todos)</option>
+              <option value="1">Apenas NOK</option>
+            </select>
 
             {(searchText || statusFilter || movFilter || solicitanteFilter || contratoFilter || nokOnlyFilter) && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchText('');
+                  setSearchScope('auto');
                   setStatusFilter('');
                   setMovFilter('');
                   setSolicitanteFilter('');
@@ -2105,6 +2171,24 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
               </button>
             )}
           </div>
+
+          {searchText.trim() && subTab === 'rotas' && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800 text-[11px]">
+              <span className="font-medium text-blue-700 dark:text-blue-300">
+                {searchScope === 'auto'
+                  ? `Buscando em todo o histórico (${filteredRoutes.length} encontrado(s))`
+                  : `Buscando apenas no período selecionado (${filteredRoutes.length} encontrado(s))`}
+              </span>
+              <select
+                value={searchScope}
+                onChange={(e) => setSearchScope(e.target.value as 'auto' | 'period')}
+                className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-[11px] font-semibold shadow-xs"
+              >
+                <option value="auto">Todo o histórico</option>
+                <option value="period">Somente período selecionado</option>
+              </select>
+            </div>
+          )}
         </div>
       )}
 
@@ -2566,142 +2650,70 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 {(() => {
                                   const rowContrato = normalizeRouteContrato(row.contrato);
                                   return (
-                                    <div
-                                      role="group"
-                                      aria-label="Contrato AMBEV ou LABASQUE"
-                                      className="inline-flex items-center w-[132px] min-w-[132px] h-7 shrink-0 rounded-md border border-slate-300/90 dark:border-slate-600 bg-white/80 dark:bg-slate-900/80 p-0.5 gap-0.5"
+                                    <select
+                                      disabled={!canWrite}
+                                      aria-label="Contrato"
+                                      value={rowContrato}
+                                      onChange={(e) => {
+                                        const c = normalizeRouteContrato(e.target.value);
+                                        const patch = { contrato: c };
+                                        setInlinePatch(item.id, patch);
+                                        void commitInlineRow(item, patch);
+                                      }}
+                                      className={`w-[120px] min-w-[120px] h-7 px-2 rounded-md border text-[11px] font-bold shadow-xs cursor-pointer focus:outline-none disabled:opacity-50 ${
+                                        rowContrato === 'LABASQUE'
+                                          ? 'bg-amber-600 text-white border-amber-700'
+                                          : 'bg-white dark:bg-slate-800 text-blue-800 dark:text-blue-200 border-slate-300 dark:border-slate-600'
+                                      }`}
                                     >
-                                      {CONTRATO_OPTIONS.map((c) => {
-                                        const active = rowContrato === c;
-                                        return (
-                                          <button
-                                            key={c}
-                                            type="button"
-                                            disabled={!canWrite}
-                                            onClick={() => {
-                                              if (active) return;
-                                              const patch = { contrato: c };
-                                              setInlinePatch(item.id, patch);
-                                              void commitInlineRow(item, patch);
-                                            }}
-                                            title={
-                                              c === 'LABASQUE'
-                                                ? 'LABASQUE (não sai no Print PNG, sai na Impressão e Painel Inicial)'
-                                                : 'AMBEV (padrão — entra no Print PNG)'
-                                            }
-                                            className={`flex-1 h-full rounded text-[10px] font-extrabold leading-none transition-colors disabled:opacity-50 ${
-                                              active
-                                                ? c === 'LABASQUE'
-                                                  ? 'bg-amber-600 text-white shadow-sm'
-                                                  : 'bg-blue-700 text-white shadow-sm'
-                                                : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                            }`}
-                                          >
-                                            {c}
-                                          </button>
-                                        );
-                                      })}
-                                    </div>
+                                      {CONTRATO_OPTIONS.map((c) => (
+                                        <option key={c} value={c} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                                          {c}
+                                        </option>
+                                      ))}
+                                    </select>
                                   );
                                 })()}
                               </td>
 
                               <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800 text-center">
-                                <div
-                                  role="group"
-                                  aria-label="Canal ON ou OFF"
-                                  className="inline-flex items-center w-[84px] min-w-[84px] h-7 shrink-0 rounded-md border border-slate-300/90 dark:border-slate-600 bg-white/80 dark:bg-slate-900/80 p-0.5 gap-0.5"
+                                <select
+                                  disabled={!canWrite}
+                                  aria-label="Canal"
+                                  value={normCC.canal}
+                                  onChange={(e) => {
+                                    const nextCanal = e.target.value;
+                                    const patch = { canal: nextCanal, solicitante: canalToCdd(nextCanal) };
+                                    setInlinePatch(item.id, patch);
+                                    void commitInlineRow(item, patch);
+                                  }}
+                                  className="w-[78px] min-w-[78px] h-7 px-2 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-[11px] font-bold shadow-xs cursor-pointer focus:outline-none disabled:opacity-50"
                                 >
-                                  {CANAL_OPTIONS.map((c) => {
-                                    const active = normCC.canal === c;
-                                    return (
-                                      <button
-                                        key={c}
-                                        type="button"
-                                        disabled={!canWrite}
-                                        onClick={() => {
-                                          const nextCanal = active ? '' : c;
-                                          const nextCdd = canalToCdd(nextCanal);
-                                          const patch = { canal: nextCanal, solicitante: nextCdd };
-                                          setInlinePatch(item.id, patch);
-                                          void commitInlineRow(item, patch);
-                                        }}
-                                        title={
-                                          active
-                                            ? `Canal ${c} selecionado (clique para limpar)`
-                                            : `Definir canal ${c} (${canalToCdd(c)})`
-                                        }
-                                        className={`flex-1 h-full rounded text-[11px] font-bold leading-none transition-colors disabled:opacity-50 ${
-                                          active
-                                            ? c === 'ON'
-                                              ? 'bg-blue-600 text-white shadow-sm'
-                                              : 'bg-slate-700 dark:bg-slate-200 text-white dark:text-slate-900 shadow-sm'
-                                            : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                        }`}
-                                      >
-                                        {c}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
+                                  <option value="">—</option>
+                                  {CANAL_OPTIONS.map((c) => (
+                                    <option key={c} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                                </select>
                               </td>
 
                               <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800 text-center">
-                                {(() => {
-                                  const movVal = normalizeMovValue(row.mov);
-                                  return (
-                                    <div
-                                      role="group"
-                                      aria-label="Movimentação P ou R"
-                                      className="inline-flex items-center w-[76px] min-w-[76px] h-7 shrink-0 rounded-md border border-slate-300/90 dark:border-slate-600 bg-white/80 dark:bg-slate-900/80 p-0.5 gap-0.5"
-                                    >
-                                      <button
-                                        type="button"
-                                        disabled={!canWrite}
-                                        onClick={() => {
-                                          const nextMov = movVal === 'P' ? '' : 'P';
-                                          const patch = { mov: nextMov };
-                                          setInlinePatch(item.id, patch);
-                                          void commitInlineRow(item, patch);
-                                        }}
-                                        title={
-                                          movVal === 'P'
-                                            ? 'P — Positivação selecionado (clique para limpar)'
-                                            : 'Marcar P (Instalação / Positivação)'
-                                        }
-                                        className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors disabled:opacity-50 ${
-                                          movVal === 'P'
-                                            ? 'bg-emerald-600 text-white shadow-sm'
-                                            : 'text-slate-500 dark:text-slate-400 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/60 dark:hover:text-emerald-300'
-                                        }`}
-                                      >
-                                        P
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={!canWrite}
-                                        onClick={() => {
-                                          const nextMov = movVal === 'R' ? '' : 'R';
-                                          const patch = { mov: nextMov };
-                                          setInlinePatch(item.id, patch);
-                                          void commitInlineRow(item, patch);
-                                        }}
-                                        title={
-                                          movVal === 'R'
-                                            ? 'R — Recolha selecionado (clique para limpar)'
-                                            : 'Marcar R (Recolha)'
-                                        }
-                                        className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors disabled:opacity-50 ${
-                                          movVal === 'R'
-                                            ? 'bg-amber-500 text-white shadow-sm'
-                                            : 'text-slate-500 dark:text-slate-400 hover:bg-amber-50 hover:text-amber-700 dark:hover:bg-amber-950/60 dark:hover:text-amber-300'
-                                        }`}
-                                      >
-                                        R
-                                      </button>
-                                    </div>
-                                  );
-                                })()}
+                                <select
+                                  disabled={!canWrite}
+                                  aria-label="Movimentação"
+                                  value={normalizeMovValue(row.mov)}
+                                  onChange={(e) => {
+                                    const patch = { mov: normalizeMovValue(e.target.value) };
+                                    setInlinePatch(item.id, patch);
+                                    void commitInlineRow(item, patch);
+                                  }}
+                                  className="w-[74px] min-w-[74px] h-7 px-2 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 text-[11px] font-extrabold shadow-xs cursor-pointer focus:outline-none disabled:opacity-50"
+                                >
+                                  <option value="">—</option>
+                                  <option value="P">P</option>
+                                  <option value="R">R</option>
+                                </select>
                               </td>
 
                               <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800">
@@ -2938,18 +2950,24 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                               )}
 
                               <td className="py-1.5 px-2 text-center whitespace-nowrap">
-                                <label
-                                  className="inline-flex items-center justify-center gap-1 cursor-pointer select-none"
-                                  title="Marcar NOK (deixa toda a linha vermelha)"
+                                <select
+                                  disabled={!canWrite}
+                                  aria-label="Situação NOK"
+                                  value={isNok ? '1' : '0'}
+                                  onChange={(e) => void handleToggleNok(item, e.target.value === '1')}
+                                  className={`px-2 py-1 rounded-md border text-[11px] font-bold shadow-xs cursor-pointer focus:outline-none disabled:opacity-50 ${
+                                    isNok
+                                      ? 'bg-red-600 text-white border-red-700'
+                                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600'
+                                  }`}
                                 >
-                                  <input
-                                    type="checkbox"
-                                    disabled={!canWrite}
-                                    checked={isNok}
-                                    onChange={(e) => void handleToggleNok(item, e.target.checked)}
-                                    className="w-4 h-4 rounded border-red-400 accent-red-600 cursor-pointer"
-                                  />
-                                </label>
+                                  <option value="0" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                                    OK
+                                  </option>
+                                  <option value="1" className="bg-white dark:bg-slate-900 text-red-700 dark:text-red-300">
+                                    NOK
+                                  </option>
+                                </select>
                               </td>
                             </tr>
                           );
@@ -2992,118 +3010,56 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                               />
                             </td>
                             <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
-                              {(() => {
-                                const newContrato = normalizeRouteContrato(newRowDraft.contrato);
-                                return (
-                                  <div
-                                    role="group"
-                                    aria-label="Novo contrato AMBEV ou LABASQUE"
-                                    className="inline-flex items-center w-[132px] min-w-[132px] h-7 shrink-0 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 p-0.5 gap-0.5"
-                                  >
-                                    {CONTRATO_OPTIONS.map((c) => {
-                                      const active = newContrato === c;
-                                      return (
-                                        <button
-                                          key={c}
-                                          type="button"
-                                          onClick={() => setNewRowDraft({ ...newRowDraft, contrato: c })}
-                                          className={`flex-1 h-full rounded text-[10px] font-extrabold leading-none transition-colors ${
-                                            active
-                                              ? c === 'LABASQUE'
-                                                ? 'bg-amber-600 text-white shadow-sm'
-                                                : 'bg-blue-700 text-white shadow-sm'
-                                              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                          }`}
-                                        >
-                                          {c}
-                                        </button>
-                                      );
-                                    })}
-                                  </div>
-                                );
-                              })()}
-                            </td>
-                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
-                              <div
-                                role="group"
-                                aria-label="Novo canal ON ou OFF"
-                                className="inline-flex items-center w-[84px] min-w-[84px] h-7 shrink-0 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 p-0.5 gap-0.5"
+                              <select
+                                aria-label="Novo contrato"
+                                value={normalizeRouteContrato(newRowDraft.contrato)}
+                                onChange={(e) =>
+                                  setNewRowDraft({ ...newRowDraft, contrato: normalizeRouteContrato(e.target.value) })
+                                }
+                                className="w-[120px] min-w-[120px] h-7 px-2 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-[11px] font-bold shadow-xs cursor-pointer"
                               >
-                                {CANAL_OPTIONS.map((c) => {
-                                  const active = (newRowDraft.canal || '').trim().toUpperCase() === c;
-                                  return (
-                                    <button
-                                      key={c}
-                                      type="button"
-                                      onClick={() => {
-                                        const nextCanal = active ? '' : c;
-                                        setNewRowDraft({
-                                          ...newRowDraft,
-                                          canal: nextCanal,
-                                          solicitante: canalToCdd(nextCanal),
-                                        });
-                                      }}
-                                      title={active ? `Canal ${c} selecionado (clique para limpar)` : `Definir canal ${c}`}
-                                      className={`flex-1 h-full rounded text-[11px] font-bold leading-none transition-colors ${
-                                        active
-                                          ? c === 'ON'
-                                            ? 'bg-blue-600 text-white shadow-sm'
-                                            : 'bg-slate-700 dark:bg-slate-200 text-white dark:text-slate-900 shadow-sm'
-                                          : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                      }`}
-                                    >
-                                      {c}
-                                    </button>
-                                  );
-                                })}
-                              </div>
+                                {CONTRATO_OPTIONS.map((c) => (
+                                  <option key={c} value={c}>
+                                    {c}
+                                  </option>
+                                ))}
+                              </select>
                             </td>
                             <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
-                              {(() => {
-                                const newMovVal = normalizeMovValue(newRowDraft.mov);
-                                return (
-                                  <div
-                                    role="group"
-                                    aria-label="Nova movimentação P ou R"
-                                    className="inline-flex items-center w-[76px] min-w-[76px] h-7 shrink-0 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 p-0.5 gap-0.5"
-                                  >
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setNewRowDraft({
-                                          ...newRowDraft,
-                                          mov: newMovVal === 'P' ? '' : 'P',
-                                        })
-                                      }
-                                      title={newMovVal === 'P' ? 'P selecionado (clique para limpar)' : 'Marcar P (Positivação)'}
-                                      className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors ${
-                                        newMovVal === 'P'
-                                          ? 'bg-emerald-600 text-white shadow-sm'
-                                          : 'text-slate-500 dark:text-slate-400 hover:bg-emerald-50 hover:text-emerald-700 dark:hover:bg-emerald-950/60 dark:hover:text-emerald-300'
-                                      }`}
-                                    >
-                                      P
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setNewRowDraft({
-                                          ...newRowDraft,
-                                          mov: newMovVal === 'R' ? '' : 'R',
-                                        })
-                                      }
-                                      title={newMovVal === 'R' ? 'R selecionado (clique para limpar)' : 'Marcar R (Recolha)'}
-                                      className={`flex-1 h-full rounded text-xs font-extrabold leading-none transition-colors ${
-                                        newMovVal === 'R'
-                                          ? 'bg-amber-500 text-white shadow-sm'
-                                          : 'text-slate-500 dark:text-slate-400 hover:bg-amber-50 hover:text-amber-700 dark:hover:bg-amber-950/60 dark:hover:text-amber-300'
-                                      }`}
-                                    >
-                                      R
-                                    </button>
-                                  </div>
-                                );
-                              })()}
+                              <select
+                                aria-label="Novo canal"
+                                value={(newRowDraft.canal || '').trim().toUpperCase()}
+                                onChange={(e) => {
+                                  const nextCanal = e.target.value;
+                                  setNewRowDraft({
+                                    ...newRowDraft,
+                                    canal: nextCanal,
+                                    solicitante: canalToCdd(nextCanal),
+                                  });
+                                }}
+                                className="w-[78px] min-w-[78px] h-7 px-2 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-[11px] font-bold shadow-xs cursor-pointer"
+                              >
+                                <option value="">—</option>
+                                {CANAL_OPTIONS.map((c) => (
+                                  <option key={c} value={c}>
+                                    {c}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
+                              <select
+                                aria-label="Nova movimentação"
+                                value={normalizeMovValue(newRowDraft.mov)}
+                                onChange={(e) =>
+                                  setNewRowDraft({ ...newRowDraft, mov: normalizeMovValue(e.target.value) })
+                                }
+                                className="w-[74px] min-w-[74px] h-7 px-2 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 text-[11px] font-extrabold shadow-xs cursor-pointer"
+                              >
+                                <option value="">—</option>
+                                <option value="P">P</option>
+                                <option value="R">R</option>
+                              </select>
                             </td>
                             <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900">
                               <input
@@ -3282,13 +3238,23 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                               </button>
                             </td>
                             <td className="py-2 px-2 text-center whitespace-nowrap">
-                              <input
-                                type="checkbox"
-                                checked={Boolean(newRowDraft.is_nok)}
-                                onChange={(e) => setNewRowDraft({ ...newRowDraft, is_nok: e.target.checked ? 1 : 0 })}
-                                className="w-4 h-4 rounded border-red-400 accent-red-600 cursor-pointer"
-                                title="Marcar nova linha como NOK (vermelho)"
-                              />
+                              <select
+                                aria-label="Situação NOK nova linha"
+                                value={newRowDraft.is_nok ? '1' : '0'}
+                                onChange={(e) => setNewRowDraft({ ...newRowDraft, is_nok: e.target.value === '1' ? 1 : 0 })}
+                                className={`px-2 py-1 rounded-md border text-[11px] font-bold shadow-xs cursor-pointer focus:outline-none ${
+                                  newRowDraft.is_nok
+                                    ? 'bg-red-600 text-white border-red-700'
+                                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-emerald-300 dark:border-emerald-700'
+                                }`}
+                              >
+                                <option value="0" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                                  OK
+                                </option>
+                                <option value="1" className="bg-white dark:bg-slate-900 text-red-700 dark:text-red-300">
+                                  NOK
+                                </option>
+                              </select>
                             </td>
                           </tr>
                         )}
@@ -3579,14 +3545,24 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                               </td>
                             )}
                             <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
-                              <input
-                                type="checkbox"
+                              <select
                                 disabled={!canWrite}
-                                checked={isNok}
-                                onChange={(e) => void handleToggleNok(item, e.target.checked)}
-                                className="w-4 h-4 rounded border-red-400 accent-red-600 cursor-pointer"
-                                title="Marcar NOK (deixa toda a linha vermelha)"
-                              />
+                                aria-label="Situação NOK"
+                                value={isNok ? '1' : '0'}
+                                onChange={(e) => void handleToggleNok(item, e.target.value === '1')}
+                                className={`px-2 py-1 rounded-md border text-[11px] font-bold shadow-xs cursor-pointer focus:outline-none disabled:opacity-50 ${
+                                  isNok
+                                    ? 'bg-red-600 text-white border-red-700'
+                                    : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600'
+                                }`}
+                              >
+                                <option value="0" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                                  OK
+                                </option>
+                                <option value="1" className="bg-white dark:bg-slate-900 text-red-700 dark:text-red-300">
+                                  NOK
+                                </option>
+                              </select>
                             </td>
                           </tr>
                         );
@@ -3653,6 +3629,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             setPrintExcludedIds(new Set());
             setSubTab('print');
           }}
+          onDayDateChange={setDiaDate}
           onShowBanner={showBanner}
           syncTrigger={syncTrigger}
         />
@@ -3781,16 +3758,9 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             </div>
           </div>
 
-          <div className="no-print flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 px-1">
-            <div>
-              {printLabasqueCount > 0 && (
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 text-amber-900 dark:text-amber-200 font-semibold">
-                  {printLabasqueCount} chamado(s) LABASQUE ocultado(s) do Print PNG automático — aparecem normalmente ao clicar em Imprimir.
-                </span>
-              )}
-            </div>
+          <div className="no-print flex items-center justify-end text-[11px] text-slate-500 dark:text-slate-400 px-1">
             <span className="font-mono tabular-nums">
-              {printActiveAmbevRows.length} AMBEV (Print PNG) · {printActiveRows.length} na Impressão
+              {printActiveAmbevRows.length} AMBEV · {printActiveRows.length} Impressão
             </span>
           </div>
 
@@ -4324,33 +4294,43 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
               </div>
 
               {/* Contrato Selector (AMBEV default vs LABASQUE) */}
-              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <div className="text-xs font-bold text-slate-900 dark:text-white">Contrato da Movimentação</div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Por padrão é <strong>AMBEV</strong>. Itens <strong>LABASQUE</strong> nunca saem no Print PNG automático, mas aparecem na Impressão e no Painel Inicial.
-                  </div>
-                </div>
-                <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 p-0.5 shrink-0">
-                  {CONTRATO_OPTIONS.map((c) => {
-                    const active = normalizeRouteContrato(draft.contrato) === c;
-                    return (
-                      <button
-                        key={c}
-                        type="button"
-                        onClick={() => setDraft({ ...draft, contrato: c })}
-                        className={`px-3 py-1.5 rounded-md text-xs font-extrabold transition-colors ${
-                          active
-                            ? c === 'LABASQUE'
-                              ? 'bg-amber-600 text-white shadow-sm'
-                              : 'bg-blue-700 text-white shadow-sm'
-                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Contrato
+                  </label>
+                  <select
+                    value={normalizeRouteContrato(draft.contrato)}
+                    onChange={(e) => setDraft({ ...draft, contrato: normalizeRouteContrato(e.target.value) })}
+                    className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold shadow-xs"
+                  >
+                    {CONTRATO_OPTIONS.map((c) => (
+                      <option key={c} value={c}>
                         {c}
-                      </button>
-                    );
-                  })}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+                    Situação NOK
+                  </label>
+                  <select
+                    value={draft.is_nok ? '1' : '0'}
+                    onChange={(e) => setDraft({ ...draft, is_nok: e.target.value === '1' ? 1 : 0 })}
+                    className={`w-full px-2.5 py-2 text-xs rounded-lg border font-bold shadow-xs ${
+                      draft.is_nok
+                        ? 'border-red-500 bg-red-600 text-white'
+                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800'
+                    }`}
+                  >
+                    <option value="0" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                      OK
+                    </option>
+                    <option value="1" className="bg-white dark:bg-slate-900 text-red-700 dark:text-red-300">
+                      NOK
+                    </option>
+                  </select>
                 </div>
               </div>
 
@@ -4676,16 +4656,6 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                       className="rounded border-slate-300"
                     />
                     Salvar / atualizar Cód. PDV, Cliente e Cidade/Bairro
-                  </label>
-
-                  <label className="inline-flex items-center gap-2 text-xs font-bold text-red-700 dark:text-red-400 cursor-pointer px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(draft.is_nok)}
-                      onChange={(e) => setDraft({ ...draft, is_nok: e.target.checked ? 1 : 0 })}
-                      className="w-4 h-4 rounded border-red-400 accent-red-600"
-                    />
-                    Marcar como NOK (destacar linha em vermelho)
                   </label>
                 </div>
               </div>

@@ -624,6 +624,30 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     );
   }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, user, resolveOficinaAttachments, resolveStockAttachments]);
 
+  useEffect(() => {
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (previewPhoto) {
+        setPreviewPhoto(null);
+      } else if (finishModalOpen) {
+        setFinishModalOpen(false);
+      } else if (pauseModalOpen) {
+        setPauseModalOpen(false);
+      } else if (partsDrawerOpen) {
+        setPartsDrawerOpen(false);
+      } else if (qrModalItem) {
+        setQrModalItem(null);
+      } else if (isScannerOpen) {
+        setIsScannerOpen(false);
+      } else if (selectedItem) {
+        setSelectedItem(null);
+        setFormData(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [previewPhoto, finishModalOpen, pauseModalOpen, partsDrawerOpen, qrModalItem, isScannerOpen, selectedItem]);
+
   const isPriorityForCurrentView = useCallback(
     (item: UnifiedTechItem) => {
       if (!item.order) return false;
@@ -2208,8 +2232,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       {/* Technician Action Sheet / Modal */}
       {selectedItem && formData && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-0 sm:p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden max-w-xl w-full mx-auto border border-slate-200 dark:border-slate-800">
+        <div
+          className="fixed inset-0 z-[95] bg-slate-950/70 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-0 sm:p-4"
+          onClick={() => {
+            setSelectedItem(null);
+            setFormData(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-2xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden max-w-xl w-full mx-auto border border-slate-200 dark:border-slate-800"
+          >
             {/* Sheet Header */}
             <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50/80 dark:bg-slate-800/50">
               <div className="min-w-0">
@@ -2232,11 +2265,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => {
+                aria-label="Fechar ficha"
+                onClick={(e) => {
+                  e.stopPropagation();
                   setSelectedItem(null);
                   setFormData(null);
                 }}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-200/50"
+                className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-slate-700/70 shrink-0"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -3068,8 +3103,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       {/* Modal de Confirmação: Terminei -> Aguardando Conferência */}
       {finishModalOpen && formData && (
-        <div className="fixed inset-0 z-[75] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-emerald-300 dark:border-emerald-700">
+        <div
+          className="fixed inset-0 z-[105] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setFinishModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-emerald-300 dark:border-emerald-700"
+          >
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
@@ -3129,8 +3170,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       {/* Modal: Marcar OS como Parada com motivo obrigatório */}
       {pauseModalOpen && formData && (
-        <div className="fixed inset-0 z-[75] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-orange-300 dark:border-orange-700">
+        <div
+          className="fixed inset-0 z-[105] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setPauseModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-orange-300 dark:border-orange-700"
+          >
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
@@ -3222,7 +3269,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       {/* Drawer: Ver e Pedir Peças */}
       {partsDrawerOpen && (
         <div
-          className="fixed inset-0 z-[75] bg-slate-950/75 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-0 sm:p-4"
+          className="fixed inset-0 z-[105] bg-slate-950/75 backdrop-blur-sm flex flex-col justify-end sm:justify-center p-0 sm:p-4"
           onClick={() => setPartsDrawerOpen(false)}
         >
           <div
@@ -3375,7 +3422,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
         return (
           <div
-            className="fixed inset-0 z-[70] bg-slate-950/90 flex flex-col items-center justify-center p-2 sm:p-4"
+            className="fixed inset-0 z-[115] bg-slate-950/90 flex flex-col items-center justify-center p-2 sm:p-4"
             onClick={closePreviewPhoto}
           >
             <div
@@ -3475,8 +3522,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       {/* QR Code Modal */}
       {qrModalItem && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl border border-slate-200 dark:border-slate-800 text-center">
+        <div
+          className="fixed inset-0 z-[105] bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setQrModalItem(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl border border-slate-200 dark:border-slate-800 text-center"
+          >
             <div className="no-print flex items-center justify-between">
               <span className="font-bold text-sm text-slate-800 dark:text-slate-200">Etiqueta QR Code</span>
               <button type="button" onClick={() => setQrModalItem(null)} className="p-1 rounded-lg text-slate-400 hover:text-slate-600">
@@ -3515,8 +3568,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       {/* Scanner Modal (Câmera QR/Barras + OCR + Digitação) */}
       {isScannerOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full p-5 space-y-3 shadow-2xl border border-slate-200 dark:border-slate-800">
+        <div
+          className="fixed inset-0 z-[105] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => {
+            stopScanCamera();
+            setIsScannerOpen(false);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full p-5 space-y-3 shadow-2xl border border-slate-200 dark:border-slate-800"
+          >
             <div className="flex items-center justify-between">
               <span className="font-bold text-sm flex items-center gap-1.5 text-slate-900 dark:text-white">
                 <ScanBarcode className="w-4 h-4 text-blue-600" />

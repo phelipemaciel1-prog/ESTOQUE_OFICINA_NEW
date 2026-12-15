@@ -1,5 +1,5 @@
 import { getTodayIsoSp } from '../lib/brTime';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -185,6 +185,14 @@ export const BatchFiscalModal: React.FC<BatchFiscalModalProps> = ({
     }
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [submitting, onClose]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-2 sm:p-4">
       <form
@@ -209,6 +217,8 @@ export const BatchFiscalModal: React.FC<BatchFiscalModalProps> = ({
             type="button"
             onClick={onClose}
             className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Fechar modal de NF em lote"
+            title="Fechar"
           >
             <X className="w-5 h-5" />
           </button>

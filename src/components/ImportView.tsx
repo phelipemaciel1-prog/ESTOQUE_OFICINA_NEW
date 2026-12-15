@@ -199,9 +199,6 @@ export const ImportView: React.FC<ImportViewProps> = ({ user, syncTrigger }) => 
             <FileSpreadsheet className="w-5 h-5 text-blue-600" />
             Importação e Conferência de Planilha Log Smart (.xlsx / .xls / .csv)
           </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Envie a planilha exportada do Log Smart. O sistema compara os RGs com o estoque atual do TEC sem duplicar equipamentos já cadastrados.
-          </p>
         </div>
 
         {canImport && (

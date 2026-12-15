@@ -180,6 +180,7 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
       role TEXT NOT NULL DEFAULT 'OPERADOR',
       permissions_json TEXT,
       is_active INTEGER NOT NULL DEFAULT 1,
+      must_change_password INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -976,12 +977,37 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
   db.exec('CREATE INDEX IF NOT EXISTS idx_logistics_routes_sort ON logistics_routes(sort_order)');
   db.exec('CREATE INDEX IF NOT EXISTS idx_logistics_routes_contrato ON logistics_routes(contrato)');
 
+  // Additive migrations on logistics_pdvs (lat, lng, place_id, formatted_address)
+  const pdvCols = new Set(
+    (db.prepare('PRAGMA table_info(logistics_pdvs)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!pdvCols.has('lat')) {
+    db.exec(`ALTER TABLE logistics_pdvs ADD COLUMN lat REAL`);
+  }
+  if (!pdvCols.has('lng')) {
+    db.exec(`ALTER TABLE logistics_pdvs ADD COLUMN lng REAL`);
+  }
+  if (!pdvCols.has('place_id')) {
+    db.exec(`ALTER TABLE logistics_pdvs ADD COLUMN place_id TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!pdvCols.has('formatted_address')) {
+    db.exec(`ALTER TABLE logistics_pdvs ADD COLUMN formatted_address TEXT NOT NULL DEFAULT ''`);
+  }
+
   // Additive migration on admin_diarias_notes (person_name)
   const diariaNoteCols = new Set(
     (db.prepare('PRAGMA table_info(admin_diarias_notes)').all() as Array<{ name: string }>).map((c) => c.name)
   );
   if (!diariaNoteCols.has('person_name')) {
     db.exec(`ALTER TABLE admin_diarias_notes ADD COLUMN person_name TEXT NOT NULL DEFAULT ''`);
+  }
+
+  // Additive migration on users (must_change_password)
+  const userCols = new Set(
+    (db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!userCols.has('must_change_password')) {
+    db.exec(`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`);
   }
 
   const prefRows = db
@@ -1016,8 +1042,8 @@ export function seedInitialDatabase(db: Database.Database): void {
   const userCount = (db.prepare('SELECT COUNT(*) as c FROM users').get() as { c: number }).c;
   if (userCount === 0) {
     const insertUser = db.prepare(`
-      INSERT INTO users (username, full_name, password_hash, role, permissions_json, is_active, created_at, updated_at)
-      VALUES (?, ?, ?, ?, NULL, 1, ?, ?)
+      INSERT INTO users (username, full_name, password_hash, role, permissions_json, is_active, must_change_password, created_at, updated_at)
+      VALUES (?, ?, ?, ?, NULL, 1, 1, ?, ?)
     `);
     insertUser.run('admin', 'Administrador TEC', hashPassword('tec1234'), 'ADMINISTRADOR', now, now);
     insertUser.run('supervisor', 'Supervisor Oficina', hashPassword('sup1234'), 'SUPERVISOR', now, now);

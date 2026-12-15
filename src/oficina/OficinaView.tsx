@@ -65,7 +65,7 @@ import {
   concludeOficinaOrder,
   deleteSingleOficinaOrder,
   fetchOficinaTechnicianUsers,
-  fetchServerSyncState,
+  fetchServerSyncStateWithError,
   type OrderVersionConflict,
   pushServerSyncState,
   returnOrderToTech,
@@ -159,16 +159,6 @@ function normalizeRgKey(val: string): string {
   return String(val || '').trim().toUpperCase();
 }
 
-const SUBTAB_DESCRIPTIONS: Record<OficinaSubTab, string> = {
-  open: 'Etapa 1 · Equipamentos na fila aguardando número de OS, avaliação técnica ou andamento.',
-  evaluated: 'Etapa 2 · Equipamentos já avaliados por Técnico, Admin ou Supervisor — prontos para envio em lote à Metalfrio.',
-  budget_closed: 'Etapa 3 · Orçamentos já encerrados no Cold aguardando abertura ou finalização do reprocesso.',
-  legacy_eval: 'Avaliações antigas ou realizadas por outro técnico, separadas da fila ativa em cor diferenciada.',
-  completed: 'Etapa 4 · Histórico de Ordens de Serviço finalizadas e encerradas na Oficina.',
-  catalog: 'Catálogo de peças utilizadas nos checklists e controle de estoque interno da Oficina.',
-  dashboard: 'Visão gerencial de produtividade, tempos de atendimento e distribuição das OS.',
-};
-
 export const OficinaView: React.FC<OficinaViewProps> = ({
   user,
   syncTrigger,
@@ -209,6 +199,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [syncStatus, setSyncStatus] = useState<'checking' | 'connected' | 'local-only'>('checking');
+  const [syncErrorMsg, setSyncErrorMsg] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [lastSavedAt, setLastSavedAt] = useState<string>(() =>
     new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
@@ -316,6 +307,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const canCreateParts = isAdmin || canManageParts || user.permissions.includes('create_parts');
   const canEditParts = isAdmin || canManageParts || user.permissions.includes('edit_parts');
   const canDeleteParts = isAdmin || canManageParts || user.permissions.includes('delete_parts');
+  const canManageSettings = isAdmin || user.permissions.includes('manage_settings');
   const canEdit = canCreateOs || canEditOs || canConcludeOs || canReopenOs || canDeleteOs || canManageParts;
 
   useEffect(() => {
@@ -347,17 +339,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       if (pushTimerRef.current !== null) return;
       setIsSyncing(true);
       try {
-        const srv = await fetchServerSyncState();
-        if (!srv) {
+        const res = await fetchServerSyncStateWithError();
+        if (!res.ok) {
           setSyncStatus('local-only');
+          setSyncErrorMsg(res.error);
           return;
         }
+        const srv = res.data;
         setSyncStatus('connected');
+        setSyncErrorMsg(null);
 
         // Reenvia silenciosamente anexos locais que falharam ao subir antes
         void retryPendingAttachmentUploads().catch(() => undefined);
 
-        const maintList = srv.stockMaintenanceEquipments || [];
+        const maintList = Array.isArray(srv.stockMaintenanceEquipments) ? srv.stockMaintenanceEquipments : [];
         setStockMaintenance(maintList);
         if (Array.isArray(srv.serverAttachmentList)) {
           setServerAttachmentList(srv.serverAttachmentList);
@@ -371,13 +366,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         let workingConfig = latestStateRef.current.config;
 
         if (!srv.initialized) {
-          // Seed server strictly with existing local Oficina data (never auto-create OS from Stock)
           if (srv.stockCatalogHints) {
             workingConfig = mergeWithDefaultConfig({
               ...workingConfig,
-              cdds: Array.from(new Set([...(workingConfig.cdds || []), ...srv.stockCatalogHints.cdds])),
-              marcas: Array.from(new Set([...(workingConfig.marcas || []), ...srv.stockCatalogHints.marcas])),
-              modelos: Array.from(new Set([...(workingConfig.modelos || []), ...srv.stockCatalogHints.modelos])),
+              cdds: Array.from(new Set([...(workingConfig.cdds || []), ...(srv.stockCatalogHints.cdds || [])])),
+              marcas: Array.from(new Set([...(workingConfig.marcas || []), ...(srv.stockCatalogHints.marcas || [])])),
+              modelos: Array.from(new Set([...(workingConfig.modelos || []), ...(srv.stockCatalogHints.modelos || [])])),
             });
             isApplyingRemoteRef.current = true;
             setConfig(workingConfig);
@@ -411,10 +405,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           serverOrders.length
         );
         const isTechRole = user.role === 'TECNICO';
+        const needsLocalHydration = !initialSyncCompletedRef.current || workingOrders.length === 0;
         const serverChanged =
           !preserveLocalOrders &&
           (shouldApplyServerWorkshopState(srv.updatedAt, lastServerUpdatedAtRef.current) ||
-            (allowInitialSnapshot && srv.initialized) ||
+            ((allowInitialSnapshot || needsLocalHydration) && srv.initialized) ||
             (isTechRole && srv.initialized));
 
         if (preserveLocalOrders && canEdit) {
@@ -444,9 +439,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         if (srv.stockCatalogHints) {
           baseConfig = mergeWithDefaultConfig({
             ...baseConfig,
-            cdds: Array.from(new Set([...(baseConfig.cdds || []), ...srv.stockCatalogHints.cdds])),
-            marcas: Array.from(new Set([...(baseConfig.marcas || []), ...srv.stockCatalogHints.marcas])),
-            modelos: Array.from(new Set([...(baseConfig.modelos || []), ...srv.stockCatalogHints.modelos])),
+            cdds: Array.from(new Set([...(baseConfig.cdds || []), ...(srv.stockCatalogHints.cdds || [])])),
+            marcas: Array.from(new Set([...(baseConfig.marcas || []), ...(srv.stockCatalogHints.marcas || [])])),
+            modelos: Array.from(new Set([...(baseConfig.modelos || []), ...(srv.stockCatalogHints.modelos || [])])),
           });
         }
 
@@ -463,6 +458,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           }
         }
         initialSyncCompletedRef.current = true;
+      } catch (err) {
+        setSyncStatus('local-only');
+        setSyncErrorMsg(err instanceof Error ? err.message : 'Erro ao sincronizar Oficina.');
       } finally {
         setIsSyncing(false);
       }
@@ -2178,17 +2176,19 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                     <Archive className="w-4 h-4 text-sky-600" />
                     Backup .json da Oficina
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      setIsSettingsOpen(true);
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
-                  >
-                    <Settings className="w-4 h-4 text-slate-500" />
-                    Configurações da Oficina
-                  </button>
+                  {canManageSettings && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setIsSettingsOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    >
+                      <Settings className="w-4 h-4 text-slate-500" />
+                      Configurações da Oficina
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2228,9 +2228,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           </div>
         </div>
 
-        {/* Linha contextual explicativa da etapa selecionada */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-          <span className="hidden sm:inline">{SUBTAB_DESCRIPTIONS[subTab]}</span>
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
             <button
               type="button"
@@ -2542,6 +2540,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       </div>
       )}
 
+      {syncErrorMsg && !isTechnicianRole && (
+        <div className="no-print p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="font-medium">Falha ao carregar dados da Oficina do servidor: {syncErrorMsg}</span>
+          <button
+            type="button"
+            disabled={isSyncing}
+            onClick={() => void syncFromServer(true)}
+            className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold disabled:opacity-50"
+          >
+            {isSyncing ? 'Reconectando...' : 'Tentar novamente'}
+          </button>
+        </div>
+      )}
+
       {toastMsg && (
         <div className="no-print p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
           <span>{toastMsg}</span>
@@ -2600,7 +2612,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
       {/* Painel Enxuto Mobile do Técnico OU Sub-abas normais da Oficina */}
       {effectiveMobileTechMode ? (
-        <div className="space-y-4">
+        <div className={isTechnicianRole ? 'space-y-4' : 'fixed inset-0 z-[80] overflow-y-auto bg-slate-100 dark:bg-slate-950'}>
           <MobileTechnicianView
             orders={hydratedOrders}
             config={config}

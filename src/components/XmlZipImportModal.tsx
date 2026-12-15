@@ -1,5 +1,5 @@
 import { getTodayIsoSp } from '../lib/brTime';
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Calendar,
@@ -414,6 +414,14 @@ export const XmlZipImportModal: React.FC<XmlZipImportModalProps> = ({
     if (cardFilter === 'JA_VINCULADAS') setCardFilter('TODOS');
   };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !committing) onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [committing, onClose]);
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 backdrop-blur-xs p-2 sm:p-4">
       <div className="w-full max-w-5xl max-h-[94dvh] flex flex-col bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
@@ -435,6 +443,8 @@ export const XmlZipImportModal: React.FC<XmlZipImportModalProps> = ({
             onClick={onClose}
             disabled={committing}
             className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Fechar importador XML"
+            title="Fechar"
           >
             <X className="w-5 h-5" />
           </button>

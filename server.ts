@@ -19,6 +19,8 @@ import {
   extractTokenFromRequest,
   generateSessionToken,
   hashPassword,
+  isKnownFactoryPassword,
+  isUserUsingDefaultPassword,
   mayJoinSync,
   parseCookieValue,
   requireAdmin,
@@ -30,6 +32,18 @@ import {
   type PermissionKey,
   verifyPassword,
 } from './server/auth.ts';
+import {
+  authorizeAndPrepareOficinaState,
+  buildSafeWindowsUpdateBat,
+  filterAllowedSettingsForUser,
+  getSafeServingMeta,
+  inspectAndValidateUpload,
+  OFICINA_UPLOAD_FORMATS,
+  sanitizeUpdateFilename,
+  SEGREGATED_UPLOAD_FORMATS,
+  STOCK_UPLOAD_FORMATS,
+  VALID_OFICINA_SLOTS,
+} from './server/securityHelpers.ts';
 import { getNowBrSp, getTodayBrSp, getTodayIsoSp } from './server/brTime.ts';
 import { getWorkshopOrderRgs, normalizeOrderRgForLookup } from './src/oficina/utils/orderIntegration.ts';
 import type { ServiceOrder } from './src/oficina/types.ts';
@@ -303,36 +317,51 @@ function authenticateMiddleware(req: AuthenticatedRequest, res: express.Response
   next();
 }
 
-// CSRF Origin/Referer protection for cookie-authenticated API mutations
+// CSRF protection for API mutations (Sec-Fetch-Site + Origin/Referer + custom header / bearer)
 app.use('/api', (req, res, next) => {
   const method = req.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
   const apiPath = req.originalUrl.split('?')[0].replace(/^\/api/, '');
   if (apiPath === '/auth/login') return next();
-  const hasBearer = Boolean(req.headers.authorization && req.headers.authorization.startsWith('Bearer '));
-  const hasXhr = String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest';
-  if (hasBearer || hasXhr) return next();
-  const hasCookieSession = Boolean(parseCookieValue(req.headers.cookie, 'tec_session'));
-  if (!hasCookieSession) return next();
+
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    res.status(403).json({ error: 'Requisição cross-site bloqueada.' });
+    return;
+  }
 
   const originHeader = String(req.headers.origin || req.headers.referer || '').trim();
+  const allowedHosts = new Set(
+    [String(req.headers.host || ''), String(req.headers['x-forwarded-host'] || '')]
+      .flatMap((v) => v.split(','))
+      .map((v) => v.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  let originMatchesHost = false;
   if (originHeader) {
     try {
       const originHost = new URL(originHeader).host.toLowerCase();
-      const allowedHosts = new Set(
-        [String(req.headers.host || ''), String(req.headers['x-forwarded-host'] || '')]
-          .flatMap((v) => v.split(','))
-          .map((v) => v.trim().toLowerCase())
-          .filter(Boolean)
-      );
       if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
         res.status(403).json({ error: 'Origem da requisição não autorizada.' });
         return;
       }
+      originMatchesHost = allowedHosts.size > 0 && allowedHosts.has(originHost);
     } catch {
       res.status(403).json({ error: 'Origem da requisição inválida.' });
       return;
     }
+  }
+
+  const hasBearer = Boolean(req.headers.authorization && req.headers.authorization.startsWith('Bearer '));
+  const hasXhr = String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest';
+  if (hasBearer || hasXhr) return next();
+
+  const hasCookieSession = Boolean(parseCookieValue(req.headers.cookie, 'tec_session'));
+  if (!hasCookieSession) return next();
+
+  if (!originMatchesHost) {
+    res.status(403).json({ error: 'Validação CSRF obrigatória ausente.' });
+    return;
   }
   next();
 });
@@ -425,9 +454,21 @@ app.post('/api/audit/records', authenticateMiddleware, requireAuditWrite, (req: 
   }
 });
 app.get('/api/audit/attachments/:id', authenticateMiddleware, requireAuditAccess, (req, res) => {
-  const attachment = getAuditAttachment(Number(req.params.id));
-  if (!attachment || !fs.existsSync(attachment.path)) { res.status(404).json({ error: 'Foto não encontrada.' }); return; }
-  res.type(attachment.mime_type).sendFile(path.resolve(attachment.path));
+  try {
+    const attachment = getAuditAttachment(Number(req.params.id));
+    if (!attachment || !fs.existsSync(attachment.path)) {
+      res.status(404).json({ error: 'Foto não encontrada.' });
+      return;
+    }
+    const serving = getSafeServingMeta(attachment.mime_type, attachment.path);
+    const safeDownloadName = path.basename(attachment.path).replace(/[^a-zA-Z0-9._-]/g, '_');
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(safeDownloadName)}"`);
+    res.type(serving.contentType).sendFile(path.resolve(attachment.path));
+  } catch {
+    res.status(400).json({ error: 'Caminho de anexo inválido.' });
+  }
 });
 
 // Public bootstrap (theme + company name/logo for login screen)
@@ -478,6 +519,7 @@ app.post('/api/auth/login', (req, res) => {
         role: UserRole;
         permissions_json: string | null;
         is_active: number;
+        must_change_password?: number;
       }
     | undefined;
 
@@ -515,12 +557,15 @@ app.post('/api/auth/login', (req, res) => {
     'Path=/',
     'HttpOnly',
     'Max-Age=86400',
-    isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax',
+    isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax',
   ].join('; ');
   res.setHeader('Set-Cookie', cookieAttrs);
 
-  const usingDefaultPassword =
-    user.role === 'ADMINISTRADOR' ? verifyPassword('tec1234', user.password_hash) : false;
+  const usingDefaultPassword = isUserUsingDefaultPassword(
+    user.username,
+    user.password_hash,
+    user.must_change_password
+  );
 
   res.json({
     token,
@@ -543,22 +588,128 @@ app.post('/api/auth/logout', authenticateMiddleware, (req: AuthenticatedRequest,
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
   res.setHeader(
     'Set-Cookie',
-    `tec_session=; Path=/; HttpOnly; Max-Age=0; ${isHttps ? 'SameSite=None; Secure' : 'SameSite=Lax'}`
+    `tec_session=; Path=/; HttpOnly; Max-Age=0; ${isHttps ? 'SameSite=None; Secure; Partitioned' : 'SameSite=Lax'}`
   );
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
-  let usingDefaultPassword = false;
-  if (req.user?.role === 'ADMINISTRADOR') {
-    const row = getDb()
-      .prepare('SELECT password_hash FROM users WHERE id = ?')
-      .get(req.user.id) as { password_hash: string } | undefined;
-    if (row?.password_hash) {
-      usingDefaultPassword = verifyPassword('tec1234', row.password_hash);
-    }
+app.get('/api/auth/session', (req: AuthenticatedRequest, res) => {
+  const token = extractTokenFromRequest(req);
+  if (!token) {
+    res.json({ authenticated: false, user: null });
+    return;
   }
-  res.json({ user: { ...req.user, usingDefaultPassword } });
+  const db = getDb();
+  const row = db
+    .prepare(`
+      SELECT s.token, s.expires_at, u.id, u.username, u.full_name, u.password_hash, u.role, u.permissions_json, u.is_active, u.must_change_password
+      FROM sessions s
+      JOIN users u ON u.id = s.user_id
+      WHERE s.token = ?
+    `)
+    .get(token) as
+    | {
+        token: string;
+        expires_at: string;
+        id: number;
+        username: string;
+        full_name: string;
+        password_hash: string;
+        role: UserRole;
+        permissions_json: string | null;
+        is_active: number;
+        must_change_password?: number;
+      }
+    | undefined;
+
+  if (!row || !row.is_active || new Date(row.expires_at).getTime() < Date.now()) {
+    if (row && new Date(row.expires_at).getTime() < Date.now()) {
+      db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    }
+    res.json({ authenticated: false, user: null });
+    return;
+  }
+
+  const usingDefaultPassword = isUserUsingDefaultPassword(
+    row.username,
+    row.password_hash,
+    row.must_change_password
+  );
+
+  res.json({
+    authenticated: true,
+    token,
+    user: {
+      id: row.id,
+      username: row.username,
+      full_name: row.full_name,
+      role: row.role,
+      permissions: resolveEffectivePermissions(row.role, row.permissions_json),
+      is_active: true,
+      usingDefaultPassword,
+    },
+  });
+});
+
+app.post('/api/auth/change-password', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const { currentPassword, newPassword } = req.body as {
+    currentPassword?: unknown;
+    newPassword?: unknown;
+  };
+  if (typeof currentPassword !== 'string' || !currentPassword) {
+    res.status(400).json({ error: 'Informe a senha atual.' });
+    return;
+  }
+  if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 128) {
+    res.status(400).json({ error: 'A nova senha deve ter entre 6 e 128 caracteres.' });
+    return;
+  }
+  if (newPassword === currentPassword) {
+    res.status(400).json({ error: 'A nova senha precisa ser diferente da senha atual.' });
+    return;
+  }
+  if (isKnownFactoryPassword(newPassword)) {
+    res.status(400).json({ error: 'Escolha uma senha pessoal que não seja uma senha padrão de fábrica.' });
+    return;
+  }
+
+  const db = getDb();
+  const row = db
+    .prepare('SELECT id, username, password_hash FROM users WHERE id = ?')
+    .get(req.user!.id) as { id: number; username: string; password_hash: string } | undefined;
+  if (!row || !verifyPassword(currentPassword, row.password_hash)) {
+    res.status(401).json({ error: 'Senha atual incorreta.' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?').run(
+    hashPassword(newPassword),
+    now,
+    row.id
+  );
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(row.id, req.authToken || '');
+
+  recordAuditLog(db, {
+    module: 'USUARIOS',
+    action: 'SENHA_ALTERADA',
+    entityId: String(row.id),
+    summary: `Senha alterada pelo próprio usuário ${row.username}`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+
+  res.json({ ok: true, usingDefaultPassword: false });
+});
+
+app.get('/api/auth/me', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const row = getDb()
+    .prepare('SELECT username, password_hash, must_change_password FROM users WHERE id = ?')
+    .get(req.user!.id) as { username: string; password_hash: string; must_change_password?: number } | undefined;
+  const usingDefaultPassword = row
+    ? isUserUsingDefaultPassword(row.username, row.password_hash, row.must_change_password)
+    : false;
+  res.json({ token: req.authToken, user: { ...req.user, usingDefaultPassword } });
 });
 
 // User Preferences (Columns order, visibility, presets)
@@ -1694,28 +1845,38 @@ app.post(
       return;
     }
 
-    const allowedExt = new Set(['.jpg', '.jpeg', '.png', '.pdf', '.xml']);
     const paths = ensureTecDirectories();
     const db = getDb();
     const now = new Date().toISOString();
     const saved: Array<Record<string, unknown>> = [];
+    const validatedFiles: Array<{ file: Express.Multer.File; ext: string; mimeType: string }> = [];
 
     for (const file of files) {
-      const ext = path.extname(file.originalname).toLowerCase();
-      if (!allowedExt.has(ext)) {
-        res.status(400).json({ error: `Extensão não permitida (${file.originalname}). Aceitos: JPG, JPEG, PNG, PDF, XML.` });
+      try {
+        const checked = inspectAndValidateUpload(
+          file.buffer,
+          file.originalname,
+          file.mimetype || '',
+          STOCK_UPLOAD_FORMATS
+        );
+        validatedFiles.push({ file, ext: checked.ext, mimeType: checked.mimeType });
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : `Arquivo inválido (${file.originalname}).` });
         return;
       }
+    }
 
-      const isPhoto = category === 'FOTO' || ['.jpg', '.jpeg', '.png'].includes(ext);
+    for (const { file, ext, mimeType } of validatedFiles) {
+      const isPhoto = category === 'FOTO' || ['.jpg', '.png'].includes(ext);
       const baseFolder = isPhoto ? paths.fotografias : paths.documentos;
       const folderPrefix = isPhoto ? 'fotografias' : 'documentos';
       const safeRg = rg.replace(/[^a-zA-Z0-9_-]/g, '_');
       const rgFolder = path.join(baseFolder, safeRg);
       fs.mkdirSync(rgFolder, { recursive: true });
 
-      const storedName = `${Date.now()}_${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-      const absTarget = path.join(rgFolder, storedName);
+      const cleanBase = path.basename(file.originalname, path.extname(file.originalname)).replace(/[^a-zA-Z0-9._-]/g, '_') || 'anexo';
+      const storedName = `${Date.now()}_${cleanBase}${ext}`;
+      const absTarget = resolveSafeSubpath(rgFolder, storedName);
       fs.writeFileSync(absTarget, file.buffer);
 
       const relPath = `${folderPrefix}/${safeRg}/${storedName}`;
@@ -1727,10 +1888,10 @@ app.post(
         .run(
           rg,
           category,
-          file.originalname,
+          path.basename(file.originalname),
           storedName,
           relPath,
-          file.mimetype || 'application/octet-stream',
+          mimeType,
           file.size,
           req.user!.full_name,
           now
@@ -1740,9 +1901,9 @@ app.post(
         id: Number(info.lastInsertRowid),
         equipment_rg: rg,
         category,
-        original_name: file.originalname,
+        original_name: path.basename(file.originalname),
         rel_path: relPath,
-        mime_type: file.mimetype,
+        mime_type: mimeType,
         size_bytes: file.size,
         uploaded_by: req.user!.full_name,
         created_at: now,
@@ -1780,11 +1941,14 @@ app.get('/api/attachments/:id/file', authenticateMiddleware, requireAnyPermissio
     return;
   }
 
-  const download = req.query.download === '1';
-  res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+  const serving = getSafeServingMeta(row.mime_type, row.original_name);
+  const download = req.query.download === '1' || serving.forceAttachment;
+  res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Type', serving.contentType);
   res.setHeader(
     'Content-Disposition',
-    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.original_name)}"`
+    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(path.basename(row.original_name))}"`
   );
   fs.createReadStream(abs).pipe(res);
 });
@@ -2353,24 +2517,35 @@ app.post(
     const paths = ensureTecDirectories();
     const now = new Date().toISOString();
     const saved: Array<Record<string, unknown>> = [];
+    const validatedFiles: Array<{ file: Express.Multer.File; ext: string; mimeType: string }> = [];
 
     for (const file of files) {
-      const ext = path.extname(file.originalname).toLowerCase();
-      if (!SEGREGATED_ALLOWED_EXT.has(ext)) {
+      try {
+        const checked = inspectAndValidateUpload(
+          file.buffer,
+          file.originalname,
+          file.mimetype || '',
+          SEGREGATED_UPLOAD_FORMATS
+        );
+        validatedFiles.push({ file, ext: checked.ext, mimeType: checked.mimeType });
+      } catch (err) {
         res.status(400).json({
-          error: `Extensão não permitida (${file.originalname}). Aceitos: JPG, PNG, WEBP, PDF, XML, XLSX, CSV, DOCX, TXT.`,
+          error: err instanceof Error ? err.message : `Arquivo não permitido (${file.originalname}).`,
         });
         return;
       }
-      const isPhoto = category === 'FOTO' || ['.jpg', '.jpeg', '.png', '.webp'].includes(ext);
+    }
+
+    for (const { file, ext, mimeType } of validatedFiles) {
+      const isPhoto = category === 'FOTO' || ['.jpg', '.png', '.webp'].includes(ext);
       const baseFolder = isPhoto ? paths.fotografias : paths.documentos;
       const folderPrefix = isPhoto ? 'fotografias' : 'documentos';
       const subFolder = `segregado_${id}`;
       const targetDir = resolveSafeSubpath(baseFolder, subFolder);
       fs.mkdirSync(targetDir, { recursive: true });
 
-      const cleanBase = path.basename(file.originalname).replace(/[^a-zA-Z0-9._-]/g, '_');
-      const storedName = `${Date.now()}_${cleanBase}`;
+      const cleanStem = path.basename(file.originalname, path.extname(file.originalname)).replace(/[^a-zA-Z0-9._-]/g, '_') || 'anexo';
+      const storedName = `${Date.now()}_${cleanStem}${ext}`;
       const absTarget = resolveSafeSubpath(targetDir, storedName);
       fs.writeFileSync(absTarget, file.buffer);
 
@@ -2387,7 +2562,7 @@ app.post(
           path.basename(file.originalname),
           storedName,
           relPath,
-          file.mimetype || 'application/octet-stream',
+          mimeType,
           file.size,
           req.user!.full_name,
           now
@@ -2400,7 +2575,7 @@ app.post(
         original_name: path.basename(file.originalname),
         stored_name: storedName,
         rel_path: relPath,
-        mime_type: file.mimetype || 'application/octet-stream',
+        mime_type: mimeType,
         size_bytes: file.size,
         uploaded_by: req.user!.full_name,
         created_at: now,
@@ -2437,11 +2612,14 @@ app.get('/api/segregated/attachments/:attId/file', authenticateMiddleware, requi
     res.status(404).json({ error: 'Arquivo físico ausente no servidor.' });
     return;
   }
-  const download = req.query.download === '1';
-  res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+  const serving = getSafeServingMeta(row.mime_type, row.original_name);
+  const download = req.query.download === '1' || serving.forceAttachment;
+  res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Type', serving.contentType);
   res.setHeader(
     'Content-Disposition',
-    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.original_name)}"`
+    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(path.basename(row.original_name))}"`
   );
   fs.createReadStream(abs).pipe(res);
 });
@@ -2775,13 +2953,21 @@ app.post(
     const pdfFile = filesMap.pdf_file?.[0] || null;
     const xmlFile = filesMap.xml_file?.[0] || null;
 
-    if (pdfFile && path.extname(pdfFile.originalname).toLowerCase() !== '.pdf') {
-      res.status(400).json({ error: 'O anexo de PDF precisa ter extensão .pdf.' });
-      return;
+    if (pdfFile) {
+      try {
+        inspectAndValidateUpload(pdfFile.buffer, pdfFile.originalname, pdfFile.mimetype || '', new Set(['pdf']));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'PDF inválido.' });
+        return;
+      }
     }
-    if (xmlFile && path.extname(xmlFile.originalname).toLowerCase() !== '.xml') {
-      res.status(400).json({ error: 'O anexo de XML precisa ter extensão .xml.' });
-      return;
+    if (xmlFile) {
+      try {
+        inspectAndValidateUpload(xmlFile.buffer, xmlFile.originalname, xmlFile.mimetype || '', new Set(['xml']));
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'XML inválido.' });
+        return;
+      }
     }
 
     const nfNumber = String(body.nf_number || '').trim();
@@ -4241,6 +4427,7 @@ app.post(
             }
             const rawXmlName = path.basename(String(item.xml_filename || `NF_${idx + 1}.xml`).replace(/\\/g, '/'));
             safeXmlOriginal = rawXmlName.toLowerCase().endsWith('.xml') ? rawXmlName : `${rawXmlName}.xml`;
+            inspectAndValidateUpload(xmlBuffer, safeXmlOriginal, 'application/xml', new Set(['xml']));
           }
 
           let pdfBuffer: Buffer | null = null;
@@ -4252,6 +4439,7 @@ app.post(
             }
             const rawPdfName = path.basename(String(item.pdf_filename || `DANFE_${idx + 1}.pdf`).replace(/\\/g, '/'));
             safePdfOriginal = rawPdfName.toLowerCase().endsWith('.pdf') ? rawPdfName : `${rawPdfName}.pdf`;
+            inspectAndValidateUpload(pdfBuffer, safePdfOriginal, 'application/pdf', new Set(['pdf']));
           }
 
           if (!xmlBuffer && (!pdfBuffer || pdfBuffer.length === 0)) return;
@@ -6193,21 +6381,13 @@ app.delete('/api/catalogs/:id', authenticateMiddleware, requirePermission('manag
   res.json({ ok: true });
 });
 
-// App Settings (Company, Theme, Inventory rules, Backup config)
-app.get('/api/settings', authenticateMiddleware, (_req, res) => {
-  const rows = getDb().prepare('SELECT * FROM app_settings').all() as Array<{
+// App Settings (Filtered by user permissions; sensitive configs are never exposed)
+app.get('/api/settings', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const rows = getDb().prepare('SELECT key, value_json FROM app_settings').all() as Array<{
     key: string;
     value_json: string;
-    updated_at: string;
   }>;
-  const settings: Record<string, unknown> = {};
-  for (const r of rows) {
-    try {
-      settings[r.key] = JSON.parse(r.value_json);
-    } catch {
-      settings[r.key] = {};
-    }
-  }
+  const settings = filterAllowedSettingsForUser(rows, req.user!.role, req.user!.permissions);
   res.json({ settings });
 });
 
@@ -6368,7 +6548,13 @@ app.put('/api/users/:id/password', authenticateMiddleware, requireAnyPermission(
   }
 
   const now = new Date().toISOString();
-  db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(hashPassword(password), now, id);
+  const mustChange = isKnownFactoryPassword(password) ? 1 : 0;
+  db.prepare('UPDATE users SET password_hash = ?, must_change_password = ?, updated_at = ? WHERE id = ?').run(
+    hashPassword(password),
+    mustChange,
+    now,
+    id
+  );
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(id, req.authToken || '');
 
   recordAuditLog(db, {
@@ -6475,21 +6661,25 @@ app.put('/api/users/:id', authenticateMiddleware, requirePermission('manage_user
     sets.push('is_active = ?');
     params.push(is_active ? 1 : 0);
   }
+  let passwordChanged = false;
   if (typeof password === 'string' && password.length > 0) {
     if (password.length < 6 || password.length > 128) {
       res.status(400).json({ error: 'A nova senha deve ter entre 6 e 128 caracteres.' });
       return;
     }
-    sets.push('password_hash = ?');
-    params.push(hashPassword(password));
+    sets.push('password_hash = ?', 'must_change_password = ?');
+    params.push(hashPassword(password), isKnownFactoryPassword(password) ? 1 : 0);
+    passwordChanged = true;
   }
   params.push(id);
 
   db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params);
 
-  // If user was deactivated, revoke active sessions immediately
+  // If user was deactivated or had password replaced, revoke active sessions immediately
   if (!nextActive) {
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
+  } else if (passwordChanged) {
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(id, req.authToken || '');
   }
 
   const nextEffective = resolveEffectivePermissions(
@@ -6997,7 +7187,8 @@ app.post(
 
     try {
       fs.mkdirSync(stageDir, { recursive: true });
-      const pkgTarget = path.join(stageDir, path.basename(file.originalname));
+      const cleanPkgName = sanitizeUpdateFilename(file.originalname, `update${ext || '.zip'}`);
+      const pkgTarget = resolveSafeSubpath(stageDir, cleanPkgName);
       fs.writeFileSync(pkgTarget, file.buffer);
 
       // Extract program payload ONLY to stageDir/app (never touching paths.root TEC data!)
@@ -7010,7 +7201,8 @@ app.post(
         const rawEntries = zip.getEntries().filter((e) => !e.isDirectory);
         const nestedSetup = rawEntries.find((e) => /setup.*\.exe$/i.test(path.basename(e.entryName)));
         if (nestedSetup) {
-          setupExeTarget = path.join(stagedAppDir, path.basename(nestedSetup.entryName));
+          const safeSetupName = sanitizeUpdateFilename(nestedSetup.entryName, 'setup.exe');
+          setupExeTarget = resolveSafeSubpath(stagedAppDir, safeSetupName);
           fs.writeFileSync(setupExeTarget, nestedSetup.getData());
           return;
         }
@@ -7048,37 +7240,26 @@ app.post(
 
       if (ext === '.zip') {
         extractBundleBuffer(file.buffer);
-      } else if (/setup/i.test(file.originalname)) {
-        setupExeTarget = path.join(stagedAppDir, path.basename(file.originalname));
+      } else if (/setup/i.test(cleanPkgName)) {
+        setupExeTarget = resolveSafeSubpath(stagedAppDir, cleanPkgName);
         fs.copyFileSync(pkgTarget, setupExeTarget);
       } else {
         fs.copyFileSync(pkgTarget, path.join(stagedAppDir, 'ControleEstoqueTEC.exe'));
       }
 
-      // Generate Windows atomic swap + auto-restart script
+      // Generate Windows atomic swap + auto-restart script with sanitized environment paths
       const appDir = process.cwd();
-      const swapBat = path.join(stageDir, 'aplicar_atualizacao_e_reiniciar.bat');
-      const rollbackHint = path.join(getBackupDirectory(), backupResult.filename);
+      const swapBat = resolveSafeSubpath(stageDir, 'aplicar_atualizacao_e_reiniciar.bat');
+      const rollbackHint = path.join(getBackupDirectory(), path.basename(backupResult.filename));
       const isWin = process.platform === 'win32';
-      const shortcutCommandWin = `if exist "${appDir}\\iniciar_servidor.bat" (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = '${appDir}\\iniciar_servidor.bat'; $s.WorkingDirectory = '${appDir}'; if (Test-Path '${appDir}\\ControleEstoqueTEC.exe') { $s.IconLocation = '${appDir}\\ControleEstoqueTEC.exe,0' }; $s.Save()" >nul 2>&1
-) else if exist "${appDir}\\ControleEstoqueTEC.exe" (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = '${appDir}\\ControleEstoqueTEC.exe'; $s.WorkingDirectory = '${appDir}'; $s.IconLocation = '${appDir}\\ControleEstoqueTEC.exe,0'; $s.Save()" >nul 2>&1
-) else if exist "${appDir}\\windows_scripts\\iniciar_servidor.bat" (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = '${appDir}\\windows_scripts\\iniciar_servidor.bat'; $s.WorkingDirectory = '${appDir}'; $s.Save()" >nul 2>&1
-) else (
-  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut([Environment]::GetFolderPath('Desktop') + '\\REFRIMAXX GERENCIADOR.lnk'); $s.TargetPath = 'cmd.exe'; $s.Arguments = '/c npm run start'; $s.WorkingDirectory = '${appDir}'; $s.Save()" >nul 2>&1
-)`;
-      const restartCommandWin = `if exist "${appDir}\\iniciar_servidor.bat" (
-  start "" "${appDir}\\iniciar_servidor.bat"
-) else if exist "${appDir}\\ControleEstoqueTEC.exe" (
-  start "" "${appDir}\\ControleEstoqueTEC.exe"
-) else (
-  start "" /D "${appDir}" cmd /c "npm run start"
-)`;
-      const scriptContent = setupExeTarget
-        ? `@echo off\r\ntitle REFRIMAXX GERENCIADOR - Atualizando Sistema\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /F /PID ${process.pid} >nul 2>&1\r\ntaskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\nstart /wait "" "${setupExeTarget}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART\r\n${shortcutCommandWin}\r\n${restartCommandWin}\r\n`
-        : `@echo off\r\ntitle REFRIMAXX GERENCIADOR - Aplicando Atualizacao Segura\r\ntimeout /t 2 /nobreak >nul\r\ntaskkill /F /PID ${process.pid} >nul 2>&1\r\ntaskkill /F /IM ControleEstoqueTEC.exe >nul 2>&1\r\ntimeout /t 2 /nobreak >nul\r\necho TEST > "${appDir}\\.__write_test.tmp" 2>nul\r\nif exist "${appDir}\\.__write_test.tmp" (\r\n  del "${appDir}\\.__write_test.tmp" >nul 2>&1\r\n  xcopy /E /I /Y "${stagedAppDir}\\*" "${appDir}\\" >nul 2>&1\r\n) else (\r\n  powershell -NoProfile -Command "Start-Process cmd -Verb RunAs -Wait -ArgumentList '/c xcopy /E /I /Y \\"${stagedAppDir}\\*\\" \\"${appDir}\\\\\\"'" >nul 2>&1\r\n)\r\nif errorlevel 1 (\r\n  echo Falha ao copiar novos arquivos. Dados preservados em "${paths.root}". Backup: "${rollbackHint}".\r\n  exit /b 1\r\n)\r\n${shortcutCommandWin}\r\n${restartCommandWin}\r\n`;
+      const scriptContent = buildSafeWindowsUpdateBat({
+        pid: process.pid,
+        appDir,
+        stagedAppDir,
+        setupExeTarget,
+        tecRoot: paths.root,
+        rollbackHint,
+      });
       fs.writeFileSync(swapBat, scriptContent, 'utf8');
 
       // On non-Windows hosts, apply non-data staged files immediately
@@ -9081,18 +9262,18 @@ app.post(
       return;
     }
     let buffer: Buffer | null = null;
-    let ext = '.jpg';
+    let rawName = 'foto.jpg';
+    let rawMime = '';
     if (req.file && req.file.buffer) {
       buffer = req.file.buffer;
-      const mime = String(req.file.mimetype || '').toLowerCase();
-      if (mime.includes('png')) ext = '.png';
-      else if (mime.includes('webp')) ext = '.webp';
+      rawName = req.file.originalname || 'foto.jpg';
+      rawMime = String(req.file.mimetype || '').toLowerCase();
     } else if (req.body && typeof req.body.dataUrl === 'string') {
       const match = String(req.body.dataUrl).match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
       if (match) {
-        const mime = match[1].toLowerCase();
-        if (mime.includes('png')) ext = '.png';
-        else if (mime.includes('webp')) ext = '.webp';
+        rawMime = match[1].toLowerCase();
+        const mimeExt = rawMime.includes('png') ? '.png' : rawMime.includes('webp') ? '.webp' : '.jpg';
+        rawName = `foto${mimeExt}`;
         buffer = Buffer.from(match[2], 'base64');
       }
     }
@@ -9100,9 +9281,17 @@ app.post(
       res.status(400).json({ error: 'Envie uma imagem válida.' });
       return;
     }
+    let validatedExt = '.jpg';
+    try {
+      const validated = inspectAndValidateUpload(buffer, rawName, rawMime, new Set(['jpg', 'png', 'webp']));
+      validatedExt = validated.ext;
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Imagem inválida para peça.' });
+      return;
+    }
     const partsImgDir = path.join(getOficinaImagesDirectory(), 'parts');
     fs.mkdirSync(partsImgDir, { recursive: true });
-    const fileName = `part_${partId}_${Date.now()}${ext}`;
+    const fileName = `part_${partId}_${Date.now()}${validatedExt}`;
     const relPath = path.posix.join('parts', fileName);
     fs.writeFileSync(path.join(partsImgDir, fileName), buffer);
 
@@ -9276,7 +9465,19 @@ app.get('/api/oficina/state', authenticateMiddleware, requireAnyPermission(['vie
 app.put(
   '/api/oficina/state',
   authenticateMiddleware,
-  requireAnyPermission(['create_os', 'edit_os', 'conclude_os', 'reopen_os', 'delete_os', 'manage_parts', 'edit_stock', 'batch_edit']),
+  requireAnyPermission([
+    'create_os',
+    'edit_os',
+    'conclude_os',
+    'reopen_os',
+    'delete_os',
+    'import_os',
+    'manage_parts',
+    'create_parts',
+    'edit_parts',
+    'delete_parts',
+    'manage_settings',
+  ]),
   (req: AuthenticatedRequest, res) => {
     const body = req.body as {
       orders?: Array<Record<string, unknown>>;
@@ -9292,12 +9493,34 @@ app.put(
     const db = getDb();
     const prevState = getOficinaStateRows(db);
     const prevOrders = Array.isArray(prevState.orders) ? (prevState.orders as Array<Record<string, unknown>>) : [];
+    const prevParts = Array.isArray(prevState.parts) ? (prevState.parts as string[]) : [];
+    const prevConfig =
+      prevState.config && typeof prevState.config === 'object' ? (prevState.config as Record<string, unknown>) : null;
 
-    // Safeguard: an empty list MUST NEVER wipe existing persisted orders
-    const effectiveOrders =
-      body.orders.length === 0 && prevOrders.length > 0 && !body.allowEmptyOverwrite
-        ? prevOrders
-        : body.orders;
+    let authorized: ReturnType<typeof authorizeAndPrepareOficinaState>;
+    try {
+      authorized = authorizeAndPrepareOficinaState({
+        role: req.user!.role,
+        permissions: req.user!.permissions,
+        prevOrders,
+        nextOrders: body.orders,
+        prevParts,
+        nextParts: body.parts,
+        prevConfig,
+        nextConfig: body.config ?? null,
+        allowEmptyOverwrite: body.allowEmptyOverwrite,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Permissão insuficiente na Oficina.';
+      if (msg.startsWith('FORBIDDEN:')) {
+        res.status(403).json({ error: msg.slice('FORBIDDEN:'.length) });
+        return;
+      }
+      res.status(400).json({ error: msg });
+      return;
+    }
+
+    const effectiveOrders = authorized.effectiveOrders;
 
     const prevMap = new Map(prevOrders.map((o) => [String(o.id || ''), o]));
     const nextMap = new Map(effectiveOrders.map((o) => [String(o.id || ''), o]));
@@ -9390,8 +9613,8 @@ app.put(
       upsert.run('initialized', JSON.stringify(true), now);
       upsert.run('updatedAt', JSON.stringify(nextUpdatedAt), now);
       upsert.run('orders', JSON.stringify(normalizedOut), now);
-      upsert.run('parts', JSON.stringify(body.parts), now);
-      upsert.run('config', JSON.stringify(body.config ?? null), now);
+      upsert.run('parts', JSON.stringify(authorized.effectiveParts), now);
+      upsert.run('config', JSON.stringify(authorized.effectiveConfig), now);
     });
     tx();
 
@@ -10146,6 +10369,10 @@ app.get(
   (req, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const slot = String(req.params.slot || '').trim();
+    if (!VALID_OFICINA_SLOTS.has(slot)) {
+      res.status(400).json({ error: 'Slot de anexo da oficina inválido.' });
+      return;
+    }
     const rg = String(req.query.rg || '').trim();
     const rgNorm = normalizeRgCompact(rg);
     const db = getDb();
@@ -10171,11 +10398,13 @@ app.get(
       res.status(404).json({ error: 'Arquivo físico do anexo não encontrado.' });
       return;
     }
-    const download = req.query.download === '1';
-    res.setHeader('Content-Type', row.mime_type || 'application/octet-stream');
+    const serving = getSafeServingMeta(row.mime_type, row.file_name);
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', serving.contentType);
     res.setHeader(
       'Content-Disposition',
-      `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.file_name)}"`
+      `attachment; filename="${encodeURIComponent(path.basename(row.file_name))}"`
     );
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     res.setHeader('Pragma', 'no-cache');
@@ -10190,6 +10419,10 @@ app.get(
 app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requireAnyPermission(['view_oficina', 'view_stock', 'edit_os']), (req, res) => {
   const orderId = String(req.params.orderId || '').trim();
   const slot = String(req.params.slot || '').trim();
+  if (!VALID_OFICINA_SLOTS.has(slot)) {
+    res.status(400).json({ error: 'Slot de anexo da oficina inválido.' });
+    return;
+  }
   const rg = String(req.query.rg || '').trim();
   const rgNorm = normalizeRgCompact(rg);
   const db = getDb();
@@ -10216,13 +10449,14 @@ app.get('/api/oficina/attachments/:orderId/:slot', authenticateMiddleware, requi
     return;
   }
   const buf = fs.readFileSync(abs);
-  const dataUrl = `data:${row.mime_type || 'application/octet-stream'};base64,${buf.toString('base64')}`;
+  const serving = getSafeServingMeta(row.mime_type, row.file_name);
+  const dataUrl = `data:${serving.contentType};base64,${buf.toString('base64')}`;
   res.json({
     ok: true,
     orderId: row.order_id,
     slot: row.slot,
     fileName: row.file_name,
-    mimeType: row.mime_type,
+    mimeType: serving.contentType,
     uploadedAt: row.uploaded_at,
     rg: row.rg || '',
     uploadedBy: row.uploaded_by || 'Sistema',
@@ -10240,10 +10474,15 @@ function saveOficinaAttachmentToDisk(
   actorName: string,
   actorMeta?: { userId?: number; role?: string }
 ) {
+  if (!VALID_OFICINA_SLOTS.has(slot)) {
+    throw new Error(`Slot de anexo inválido (${slot}).`);
+  }
   if (buf.length > 25 * 1024 * 1024) {
     throw new Error('Anexo excede o limite máximo de 25 MB.');
   }
-  const safeFileName = sanitizeOficinaPart(fileName || `${orderId}_${slot}.bin`) || `${Date.now()}.bin`;
+  const validated = inspectAndValidateUpload(buf, fileName, mimeType, OFICINA_UPLOAD_FORMATS);
+  const baseStem = sanitizeOficinaPart(path.basename(fileName, path.extname(fileName))) || `${orderId}_${slot}`;
+  const safeFileName = `${baseStem}${validated.ext}`;
   const storedRel = `${sanitizeOficinaPart(orderId)}_${sanitizeOficinaPart(slot)}_${safeFileName}`;
   const oficinaImagesDir = getOficinaImagesDirectory();
   const db = getDb();
@@ -10277,7 +10516,7 @@ function saveOficinaAttachmentToDisk(
       uploaded_at = excluded.uploaded_at,
       rg = excluded.rg,
       uploaded_by = excluded.uploaded_by
-  `).run(orderId, slot, safeFileName, mimeType || 'application/octet-stream', buf.length, storedRel, now, rg, actorName, now);
+  `).run(orderId, slot, safeFileName, validated.mimeType, buf.length, storedRel, now, rg, actorName, now);
 
   recordAuditLog(db, {
     module: 'OFICINA',
@@ -10301,7 +10540,17 @@ function saveOficinaAttachmentToDisk(
   }
 
   broadcastSync('oficina', 'attachment', orderId, actorName);
-  return { ok: true, orderId, slot, fileName: safeFileName, mimeType, size: buf.length, uploadedAt: now, rg, uploadedBy: actorName };
+  return {
+    ok: true,
+    orderId,
+    slot,
+    fileName: safeFileName,
+    mimeType: validated.mimeType,
+    size: buf.length,
+    uploadedAt: now,
+    rg,
+    uploadedBy: actorName,
+  };
 }
 
 // Multipart upload (ideal for mobile camera photos without base64 JSON inflation)
@@ -10362,7 +10611,7 @@ app.put(
         orderId,
         slot,
         buf,
-        fileName || `${orderId}_${slot}.bin`,
+        fileName || '',
         mimeType || 'application/octet-stream',
         String(rg || '').trim(),
         req.user!.full_name,
@@ -10477,6 +10726,10 @@ const upsertPdvFromRoute = (
     solicitante?: string;
     endereco?: string;
     observacoes?: string;
+    lat?: number | null;
+    lng?: number | null;
+    place_id?: string;
+    formatted_address?: string;
   },
   actorName: string,
   overwriteEmpty = false
@@ -10485,16 +10738,34 @@ const upsertPdvFromRoute = (
   if (!cod || cod === 'N/A' || cod === '-' || cod === '0') return;
   const now = new Date().toISOString();
   const existing = db.prepare('SELECT * FROM logistics_pdvs WHERE cod_pdv = ?').get(cod) as
-    | Record<string, string>
+    | Record<string, string | number | null>
     | undefined;
-  const pick = (nextVal: string | undefined, prevVal: string | undefined) => {
-    const clean = cleanRouteText(nextVal ?? '', 250);
+  const pick = (nextVal: string | undefined, prevVal: string | number | null | undefined, maxLen = 250) => {
+    const clean = cleanRouteText(nextVal ?? '', maxLen);
     if (overwriteEmpty) return clean;
     return clean || String(prevVal || '');
   };
+  const pickOptText = (nextVal: string | undefined, prevVal: string | number | null | undefined, maxLen = 300) => {
+    if (nextVal === undefined) return String(prevVal || '');
+    const clean = cleanRouteText(nextVal, maxLen);
+    if (overwriteEmpty) return clean;
+    return clean || String(prevVal || '');
+  };
+  const pickCoord = (nextVal: number | null | undefined, prevVal: unknown): number | null => {
+    if (nextVal === undefined) {
+      const prevNum = typeof prevVal === 'number' ? prevVal : Number(prevVal);
+      return Number.isFinite(prevNum) && prevVal !== null && prevVal !== '' ? prevNum : null;
+    }
+    if (nextVal === null) return null;
+    const num = Number(nextVal);
+    return Number.isFinite(num) ? num : null;
+  };
   db.prepare(`
-    INSERT INTO logistics_pdvs (cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes, updated_by, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO logistics_pdvs (
+      cod_pdv, cliente, cidade_bairro, setor, canal, solicitante, endereco, observacoes,
+      lat, lng, place_id, formatted_address, updated_by, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(cod_pdv) DO UPDATE SET
       cliente = excluded.cliente,
       cidade_bairro = excluded.cidade_bairro,
@@ -10503,6 +10774,10 @@ const upsertPdvFromRoute = (
       solicitante = excluded.solicitante,
       endereco = excluded.endereco,
       observacoes = excluded.observacoes,
+      lat = excluded.lat,
+      lng = excluded.lng,
+      place_id = excluded.place_id,
+      formatted_address = excluded.formatted_address,
       updated_by = excluded.updated_by,
       updated_at = excluded.updated_at
   `).run(
@@ -10514,6 +10789,10 @@ const upsertPdvFromRoute = (
     pick(data.solicitante, existing?.solicitante),
     pick(data.endereco, existing?.endereco),
     pick(data.observacoes, existing?.observacoes),
+    pickCoord(data.lat, existing?.lat),
+    pickCoord(data.lng, existing?.lng),
+    pickOptText(data.place_id, existing?.place_id, 180),
+    pickOptText(data.formatted_address, existing?.formatted_address, 300),
     actorName,
     now
   );
@@ -10589,6 +10868,10 @@ app.put(
         solicitante: body.solicitante,
         endereco: body.endereco,
         observacoes: body.observacoes,
+        ...(body.lat !== undefined ? { lat: body.lat === null ? null : Number(body.lat) } : {}),
+        ...(body.lng !== undefined ? { lng: body.lng === null ? null : Number(body.lng) } : {}),
+        ...(body.place_id !== undefined ? { place_id: String(body.place_id ?? '') } : {}),
+        ...(body.formatted_address !== undefined ? { formatted_address: String(body.formatted_address ?? '') } : {}),
       },
       req.user!.full_name,
       true
@@ -11497,7 +11780,7 @@ app.get('/api/mural/recipients', authenticateMiddleware, (_req: AuthenticatedReq
   res.json({ users });
 });
 
-app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+app.get('/api/mural/route-summary', authenticateMiddleware, requirePermission('view_rotas'), (req: AuthenticatedRequest, res) => {
   const db = getDb();
   const requestedDate = normalizeMuralDate(req.query.date);
   const date = requestedDate || localTodayIso();

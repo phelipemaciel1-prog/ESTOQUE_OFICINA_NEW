@@ -3,7 +3,7 @@ import hmac
 import json
 import os
 import secrets
-from typing import List
+from typing import Any, List
 
 ALL_PERMISSIONS: List[str] = [
     "view_stock",
@@ -175,7 +175,7 @@ ROLE_DEFAULT_PERMISSIONS = {
 
 def auditor_may_access_path(path: str) -> bool:
     return (
-        path in ("/api/auth/me", "/api/auth/logout")
+        path in ("/api/auth/me", "/api/auth/session", "/api/auth/change-password", "/api/auth/logout")
         or path.startswith("/api/audit/")
         or path.startswith("/api/preferences/")
     )
@@ -183,6 +183,31 @@ def auditor_may_access_path(path: str) -> bool:
 
 def may_join_sync(role: str) -> bool:
     return bool(role)
+
+
+DEFAULT_ACCOUNT_PASSWORDS = {
+    "admin": "tec1234",
+    "supervisor": "sup1234",
+    "operador": "op1234",
+    "consulta": "con1234",
+}
+_KNOWN_FACTORY_PASSWORDS = set(DEFAULT_ACCOUNT_PASSWORDS.values())
+
+
+def is_known_factory_password(password: str) -> bool:
+    return str(password or "") in _KNOWN_FACTORY_PASSWORDS
+
+
+def is_user_using_default_password(username: str, password_hash: str, must_change_password: Any = 0) -> bool:
+    if bool(must_change_password):
+        return True
+    default_pw = DEFAULT_ACCOUNT_PASSWORDS.get(str(username or "").strip().lower())
+    if not default_pw or not password_hash:
+        return False
+    try:
+        return verify_password(default_pw, password_hash)
+    except Exception:
+        return False
 
 
 def hash_password(password: str) -> str:

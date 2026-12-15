@@ -42,9 +42,18 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
   browserNotifActive,
   onOpenBrowserNotifications,
 }) => {
-  if (!isOpen) return null;
-
   const [activeTab, setActiveTab] = React.useState<'pending' | 'history'>('pending');
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  if (!isOpen) return null;
 
   const techActivities = alerts?.technicianActivities || [];
   const unreadTechCount = alerts?.unreadTechnicianCount ?? techActivities.filter((a) => !a.is_read).length;
@@ -105,6 +114,7 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
               disabled={loading}
               onClick={onRefresh}
               className="p-1.5 rounded-lg hover:bg-white/15"
+              aria-label="Atualizar alertas"
               title="Atualizar alertas"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -113,6 +123,8 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
               type="button"
               onClick={onClose}
               className="p-1.5 rounded-lg hover:bg-white/15"
+              aria-label="Fechar alertas"
+              title="Fechar"
             >
               <X className="w-4 h-4" />
             </button>

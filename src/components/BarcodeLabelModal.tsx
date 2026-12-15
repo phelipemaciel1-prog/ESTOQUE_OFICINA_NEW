@@ -145,6 +145,15 @@ export const BarcodeLabelModal: React.FC<BarcodeLabelModalProps> = ({
     };
   }, [isOpen, limitedEquipments]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen || limitedEquipments.length === 0) return null;
 
   const maxStartSlot = Math.max(1, 11 - limitedEquipments.length);
@@ -373,7 +382,10 @@ export const BarcodeLabelModal: React.FC<BarcodeLabelModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-[60] flex items-center justify-center p-2 sm:p-4 overflow-y-auto print-only-root">
+    <div
+      className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm z-[60] flex items-center justify-center p-2 sm:p-4 overflow-y-auto print-only-root"
+      onClick={onClose}
+    >
       {layoutMode === 'pimaco4083' && (
         <style media="print">{`
           @page {
@@ -387,7 +399,10 @@ export const BarcodeLabelModal: React.FC<BarcodeLabelModalProps> = ({
         `}</style>
       )}
 
-      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden border border-slate-200 dark:border-slate-800 print-only-root">
+      <div
+        className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl max-h-[94vh] flex flex-col overflow-hidden border border-slate-200 dark:border-slate-800 print-only-root"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header Toolbar */}
         <div
           style={{ backgroundColor: 'var(--tec-primary)' }}
@@ -435,6 +450,8 @@ export const BarcodeLabelModal: React.FC<BarcodeLabelModalProps> = ({
               type="button"
               onClick={onClose}
               className="text-white/80 hover:text-white p-1.5 rounded-lg hover:bg-white/10"
+              aria-label="Fechar impressão de etiquetas"
+              title="Fechar"
             >
               <X className="w-5 h-5" />
             </button>

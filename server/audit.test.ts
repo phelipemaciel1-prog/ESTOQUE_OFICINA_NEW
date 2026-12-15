@@ -26,7 +26,7 @@ test('audit records remain in a separate store and support filters and attachmen
       visitDate: '2026-12-01', pdvName: 'PDV Centro',
       answers: { customerSatisfied: true, auditorReport: 'Equipamento em boas condições.' },
       attachments: [
-        { name: 'facade:loja.jpg', type: 'image/jpeg', data: Buffer.from('photo').toString('base64') },
+        { name: 'facade:loja.jpg', type: 'image/jpeg', data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64') },
         { name: 'laudo-auditoria-2026-12-01.pdf', type: 'application/pdf', data: Buffer.from('%PDF-test').toString('base64') },
       ],
     }, 'Auditor');

@@ -104,12 +104,32 @@ export function shouldAutoPushWorkshopState(
   return initialSyncCompleted && canEdit;
 }
 
-export async function fetchServerSyncState(): Promise<ServerSyncState | null> {
-  try {
-    return await apiFetch<ServerSyncState>('/api/oficina/state');
-  } catch {
-    return null;
+export async function fetchServerSyncStateWithError(): Promise<
+  | { ok: true; data: ServerSyncState }
+  | { ok: false; error: string }
+> {
+  let lastErr = 'Não foi possível carregar os dados da Oficina do servidor.';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const data = await apiFetch<ServerSyncState>('/api/oficina/state');
+      return { ok: true, data };
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      lastErr = err instanceof Error && err.message ? err.message : lastErr;
+      if (status === 401 || status === 403) {
+        return { ok: false, error: lastErr };
+      }
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    }
   }
+  return { ok: false, error: lastErr };
+}
+
+export async function fetchServerSyncState(): Promise<ServerSyncState | null> {
+  const res = await fetchServerSyncStateWithError();
+  return res.ok ? res.data : null;
 }
 
 export async function pushServerSyncState(payload: {

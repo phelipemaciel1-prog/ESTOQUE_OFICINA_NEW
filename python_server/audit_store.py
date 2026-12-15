@@ -129,20 +129,50 @@ def list_records(filters: Dict[str, str]) -> list[dict]:
     return result
 
 
+def _detect_safe_audit_format(content: bytes) -> Optional[tuple[str, str]]:
+    if len(content) >= 3 and content[:3] == b"\xff\xd8\xff":
+        return ".jpg", "image/jpeg"
+    if len(content) >= 8 and content[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png", "image/png"
+    if len(content) >= 6 and content[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif", "image/gif"
+    if len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if len(content) >= 5 and content[:32].decode("latin-1", errors="ignore").lstrip().startswith("%PDF-"):
+        return ".pdf", "application/pdf"
+    return None
+
+
+def _resolve_audit_attachment_path(base_dir: Path, stored_name: str) -> Path:
+    raw = str(stored_name or "").replace("\\", "/")
+    if not raw or raw == "." or raw == ".." or "/" in raw:
+        raise ValueError("Caminho de anexo inválido.")
+    resolved_base = base_dir.resolve()
+    candidate = (resolved_base / raw).resolve()
+    if candidate.parent != resolved_base:
+        raise ValueError("Caminho de anexo fora do diretório autorizado.")
+    return candidate
+
+
 def save_record(data: Dict[str, Any], actor: str) -> int:
     prepared = []
     for item in data.get("attachments", []):
         if not isinstance(item, dict) or not item.get("data"):
             continue
-        mime_type = str(item.get("type", "")).lower()
+        mime_type = str(item.get("type", "")).lower().split(";", 1)[0].strip()
         if mime_type not in ("image/jpeg", "image/png", "image/webp", "image/gif", "application/pdf"):
             raise ValueError("Anexe uma foto JPEG, PNG, WebP, GIF ou arquivo PDF.")
         raw = str(item["data"]).split(",", 1)[-1]
         content = base64.b64decode(raw, validate=True)
         if len(content) > 10 * 1024 * 1024:
             raise ValueError("Cada foto deve ter no máximo 10 MB.")
-        stored = uuid.uuid4().hex + Path(str(item.get("name", "foto"))).suffix[:12]
-        prepared.append((content, stored, str(item.get("name", "foto")), mime_type))
+        detected = _detect_safe_audit_format(content)
+        if not detected:
+            raise ValueError("Conteúdo real do anexo inválido para foto ou PDF.")
+        safe_ext, canonical_mime = detected
+        stored = uuid.uuid4().hex + safe_ext
+        safe_orig = Path(str(item.get("name", "foto")).replace("\\", "/")).name
+        prepared.append((content, stored, safe_orig, canonical_mime))
 
     conn = open_audit_db()
     now = datetime.now(timezone.utc).isoformat()
@@ -165,8 +195,9 @@ def save_record(data: Dict[str, Any], actor: str) -> int:
                     (*values, actor, now, now))
                 record_id = int(cursor.lastrowid)
             for content, stored, filename, mime_type in prepared:
-                (folder / stored).write_bytes(content)
-                written.append(folder / stored)
+                dest = _resolve_audit_attachment_path(folder, stored)
+                dest.write_bytes(content)
+                written.append(dest)
                 conn.execute("INSERT INTO audit_attachments(record_id,filename,stored_name,mime_type) VALUES (?,?,?,?)",
                              (record_id, filename, stored, mime_type))
         return record_id
@@ -185,7 +216,8 @@ def attachment_path(attachment_id: int) -> Optional[tuple[Path, str, str]]:
     conn.close()
     if not row:
         return None
-    return audit_directory() / "attachments" / row["stored_name"], row["filename"], row["mime_type"]
+    safe_path = _resolve_audit_attachment_path(audit_directory() / "attachments", row["stored_name"])
+    return safe_path, Path(str(row["filename"] or "anexo")).name, row["mime_type"]
 
 def create_backup() -> str:
     directory = audit_directory()

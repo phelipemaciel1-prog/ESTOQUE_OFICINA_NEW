@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -53,6 +53,7 @@ interface RotaDiaPanelProps {
   onOpenEditModal: (item: LogisticsRoute) => void;
   onOpenNewModalForDate: (dateIso: string) => void;
   onOpenPrintForDate: (dateIso: string) => void;
+  onDayDateChange?: (dateIso: string) => void;
   onShowBanner: (type: 'success' | 'error' | 'info', text: string) => void;
   syncTrigger: number;
 }
@@ -234,6 +235,7 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
   onOpenEditModal,
   onOpenNewModalForDate,
   onOpenPrintForDate,
+  onDayDateChange,
   onShowBanner,
   syncTrigger,
 }) => {
@@ -250,6 +252,16 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
   const [noteSaving, setNoteSaving] = useState(false);
   const [noteDirty, setNoteDirty] = useState(false);
   const [copiedRowId, setCopiedRowId] = useState<number | null>(null);
+  const loadedNoteDateRef = useRef<string>('');
+  const noteDirtyRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    noteDirtyRef.current = noteDirty;
+  }, [noteDirty]);
+
+  useEffect(() => {
+    onDayDateChange?.(dayDate);
+  }, [dayDate, onDayDateChange]);
 
   const handleCopyClientPdv = async (item: LogisticsRoute) => {
     const text = [(item.cliente || '').trim(), (item.cod_pdv || '').trim()].filter(Boolean).join(' ');
@@ -279,27 +291,42 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
   // Inline obs_plus drafts per stop
   const [obsEdits, setObsEdits] = useState<Record<number, string>>({});
 
-  // Load daily dispatch note whenever date changes or sync fires
-  const loadDailyNote = useCallback(async (targetDate: string) => {
-    setNoteLoading(true);
+  // Load daily dispatch note whenever date changes or sync fires (silent on background WS refresh)
+  const loadDailyNote = useCallback(async (targetDate: string, silent = false) => {
+    const isSameDate = loadedNoteDateRef.current === targetDate;
+    if (silent && isSameDate && noteDirtyRef.current) {
+      return;
+    }
+    if (!silent || !isSameDate) {
+      setNoteLoading(true);
+    }
     try {
       const res = await apiFetch<{ note: LogisticsDailyNote }>(
         `/api/routes/daily-note?date=${encodeURIComponent(targetDate)}`
       );
+      if (silent && loadedNoteDateRef.current === targetDate && noteDirtyRef.current) {
+        return;
+      }
+      loadedNoteDateRef.current = targetDate;
       setNote(res.note || EMPTY_DAILY_NOTE(targetDate));
       setNoteDirty(false);
     } catch {
-      setNote(EMPTY_DAILY_NOTE(targetDate));
-      setNoteDirty(false);
+      if (!silent || !isSameDate) {
+        setNote(EMPTY_DAILY_NOTE(targetDate));
+        setNoteDirty(false);
+      }
     } finally {
       setNoteLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadDailyNote(dayDate);
-    setSelectedIds(new Set());
-    setBulkDate(addDaysIso(dayDate, 1));
+    const isSameDate = loadedNoteDateRef.current === dayDate;
+    void loadDailyNote(dayDate, isSameDate);
+    if (!isSameDate) {
+      setSelectedIds(new Set());
+      setBulkDate(addDaysIso(dayDate, 1));
+    }
   }, [dayDate, loadDailyNote, syncTrigger]);
 
   // Stops for the selected day (preserves exact manual route order!)
@@ -1198,14 +1225,24 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
                       )}
 
                       <td className="py-2 px-2 text-center whitespace-nowrap">
-                        <input
-                          type="checkbox"
+                        <select
                           disabled={!canWrite}
-                          checked={isNok}
-                          onChange={(e) => void onToggleNok(item, e.target.checked)}
-                          className="w-4 h-4 rounded border-red-400 accent-red-600 cursor-pointer"
-                          title="Marcar NOK (deixa toda a linha vermelha)"
-                        />
+                          aria-label="Situação NOK"
+                          value={isNok ? '1' : '0'}
+                          onChange={(e) => void onToggleNok(item, e.target.value === '1')}
+                          className={`px-2 py-1 rounded-md border text-[11px] font-bold shadow-xs cursor-pointer focus:outline-none disabled:opacity-60 ${
+                            isNok
+                              ? 'bg-red-600 text-white border-red-700'
+                              : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-600'
+                          }`}
+                        >
+                          <option value="0" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                            OK
+                          </option>
+                          <option value="1" className="bg-white dark:bg-slate-900 text-red-700 dark:text-red-300">
+                            NOK
+                          </option>
+                        </select>
                       </td>
                     </tr>
                   );

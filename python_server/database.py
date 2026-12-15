@@ -536,6 +536,7 @@ def init_db() -> None:
           role TEXT NOT NULL DEFAULT 'OPERADOR',
           permissions_json TEXT,
           is_active INTEGER NOT NULL DEFAULT 1,
+          must_change_password INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
@@ -1260,6 +1261,16 @@ def init_db() -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_logistics_routes_sort ON logistics_routes(sort_order)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_logistics_routes_contrato ON logistics_routes(contrato)")
 
+    pdv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(logistics_pdvs)").fetchall()}
+    if "lat" not in pdv_cols:
+        conn.execute("ALTER TABLE logistics_pdvs ADD COLUMN lat REAL")
+    if "lng" not in pdv_cols:
+        conn.execute("ALTER TABLE logistics_pdvs ADD COLUMN lng REAL")
+    if "place_id" not in pdv_cols:
+        conn.execute("ALTER TABLE logistics_pdvs ADD COLUMN place_id TEXT NOT NULL DEFAULT ''")
+    if "formatted_address" not in pdv_cols:
+        conn.execute("ALTER TABLE logistics_pdvs ADD COLUMN formatted_address TEXT NOT NULL DEFAULT ''")
+
     inv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(inventories)").fetchall()}
     if "brand_filter" not in inv_cols:
         conn.execute("ALTER TABLE inventories ADD COLUMN brand_filter TEXT NOT NULL DEFAULT 'TODOS'")
@@ -1291,6 +1302,11 @@ def init_db() -> None:
         (json.dumps(CURRENT_SCHEMA_VERSION), now),
     )
 
+    user_cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "must_change_password" not in user_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0")
+    conn.commit()
+
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         defaults = [
             ("admin", "Administrador TEC", hash_password("tec1234"), "ADMINISTRADOR"),
@@ -1300,7 +1316,7 @@ def init_db() -> None:
         ]
         for uname, fname, phash, role in defaults:
             conn.execute(
-                "INSERT INTO users (username, full_name, password_hash, role, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
+                "INSERT INTO users (username, full_name, password_hash, role, is_active, must_change_password, created_at, updated_at) VALUES (?, ?, ?, ?, 1, 1, ?, ?)",
                 (uname, fname, phash, role, now, now),
             )
 

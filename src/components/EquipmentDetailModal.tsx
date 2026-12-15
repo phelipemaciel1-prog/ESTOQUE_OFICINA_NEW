@@ -227,6 +227,17 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     loadDetail();
   }, [loadDetail, syncTrigger]);
 
+  useEffect(() => {
+    if (!rg) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !printOptsOpen && !labelModalOpen) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [rg, printOptsOpen, labelModalOpen, onClose]);
+
   const latestRetornoRecord = useMemo(
     () => (detail?.fiscalRecords || []).find((f) => f.nf_type === 'RETORNO') || null,
     [detail?.fiscalRecords]

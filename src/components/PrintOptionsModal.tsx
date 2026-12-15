@@ -97,6 +97,15 @@ export const PrintOptionsModal: React.FC<PrintOptionsModalProps> = ({
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   const toggle = (key: keyof PrintSheetSections) => {
@@ -113,8 +122,14 @@ export const PrintOptionsModal: React.FC<PrintOptionsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4">
-      <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div
           style={{ backgroundColor: 'var(--tec-primary)' }}
           className="px-5 py-3.5 text-white flex items-center justify-between"
@@ -130,6 +145,8 @@ export const PrintOptionsModal: React.FC<PrintOptionsModalProps> = ({
             type="button"
             onClick={onClose}
             className="p-1 rounded-lg hover:bg-white/15 text-white/90"
+            aria-label="Fechar opções de impressão"
+            title="Fechar"
           >
             <X className="w-4 h-4" />
           </button>

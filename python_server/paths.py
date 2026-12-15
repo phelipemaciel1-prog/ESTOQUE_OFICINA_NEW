@@ -173,6 +173,11 @@ def _validate_oficina_images_directory(directory: str, paths: Dict[str, str]) ->
     is_inside_backups = _is_within_directory(paths["backups"], resolved)
     if contains_data_root or is_inside_backups:
         raise ValueError("A pasta de imagens não pode conter a pasta principal de dados nem ficar dentro da pasta de backups.")
+    app_base = Path(get_app_base_dir()).resolve()
+    for pub_name in ("dist", "public"):
+        pub_dir = str((app_base / pub_name).resolve())
+        if _is_within_directory(pub_dir, resolved) or _is_within_directory(resolved, pub_dir):
+            raise ValueError("A pasta de imagens da oficina deve permanecer fora da pasta pública da aplicação.")
     is_in_data_root = _is_within_directory(paths["root"], resolved)
     if is_in_data_root and not is_default:
         raise ValueError("Use a pasta padrão (oficina_anexos) ou uma pasta fora de C:\\TEC_Dados.")

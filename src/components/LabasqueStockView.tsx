@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calendar,
   Check,
@@ -99,10 +99,16 @@ export const LabasqueStockView: React.FC<LabasqueStockViewProps> = ({ user, sync
     return () => window.clearTimeout(t);
   }, [banner]);
 
-  const loadItems = useCallback(async () => {
-    setLoading(true);
+  const hasLoadedRef = useRef(false);
+  const lastSyncRef = useRef(syncTrigger);
+
+  const loadItems = useCallback(async (showSpinner = true) => {
+    if (showSpinner || !hasLoadedRef.current) {
+      setLoading(true);
+    }
     try {
       const res = await apiFetch<{ items: LabasqueStockItem[] }>('/api/labasque-stock');
+      hasLoadedRef.current = true;
       setItems(Array.isArray(res.items) ? res.items : []);
     } catch (err) {
       showBanner('error', err instanceof Error ? err.message : 'Erro ao carregar estoque Labasque.');
@@ -112,7 +118,9 @@ export const LabasqueStockView: React.FC<LabasqueStockViewProps> = ({ user, sync
   }, [showBanner]);
 
   useEffect(() => {
-    void loadItems();
+    const isSyncOnly = syncTrigger !== lastSyncRef.current;
+    lastSyncRef.current = syncTrigger;
+    void loadItems(!isSyncOnly);
   }, [loadItems, syncTrigger]);
 
   const filteredItems = useMemo(() => {
@@ -261,17 +269,9 @@ export const LabasqueStockView: React.FC<LabasqueStockViewProps> = ({ user, sync
             <Package className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="font-display font-bold text-base text-slate-900 dark:text-white">
-                Controle de Estoque — Labasque
-              </h2>
-              <span className="px-2 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-700 text-[10px] font-extrabold uppercase tracking-wide">
-                BASE SEPARADA
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Registro exclusivo para equipamentos Labasque — não se mistura ao estoque geral Ambev / Log Smart.
-            </p>
+            <h2 className="font-display font-bold text-base text-slate-900 dark:text-white">
+              Controle de Estoque — Labasque
+            </h2>
           </div>
         </div>
 

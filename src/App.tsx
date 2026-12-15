@@ -31,6 +31,7 @@ import { AlertsDrawer } from './components/AlertsDrawer';
 import { AuditLogModal } from './components/AuditLogModal';
 import { BrowserNotificationsModal } from './components/BrowserNotificationsModal';
 import { EquipmentDetailModal } from './components/EquipmentDetailModal';
+import { ForcePasswordChangeModal } from './components/ForcePasswordChangeModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { HomeHubView, type HubNavItem } from './components/HomeHubView';
 import { LoginView } from './components/LoginView';
@@ -49,44 +50,61 @@ import {
 } from './lib/browserNotifications';
 import { playTechnicianNotificationTone } from './lib/scannerAudio';
 
-// Carregamento sob demanda por módulo (Etapa 9: cada módulo carrega só quando abrir)
-const AdminDiariasView = lazy(() =>
+// Carregamento sob demanda por módulo com retentativa automática em falha transitória
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch (firstErr) {
+      await new Promise((r) => setTimeout(r, 350));
+      try {
+        return await factory();
+      } catch {
+        throw firstErr;
+      }
+    }
+  });
+}
+
+const AdminDiariasView = lazyWithRetry(() =>
   import('./components/AdminDiariasView').then((m) => ({ default: m.AdminDiariasView }))
 );
-const FieldAuditView = lazy(() =>
+const FieldAuditView = lazyWithRetry(() =>
   import('./components/FieldAuditView').then((m) => ({ default: m.FieldAuditView }))
 );
-const ExitsView = lazy(() =>
+const ExitsView = lazyWithRetry(() =>
   import('./components/ExitsView').then((m) => ({ default: m.ExitsView }))
 );
-const ImportView = lazy(() =>
+const ImportView = lazyWithRetry(() =>
   import('./components/ImportView').then((m) => ({ default: m.ImportView }))
 );
-const InventoryView = lazy(() =>
+const InventoryView = lazyWithRetry(() =>
   import('./components/InventoryView').then((m) => ({ default: m.InventoryView }))
 );
-const OficinaView = lazy(() =>
+const OficinaView = lazyWithRetry(() =>
   import('./oficina/OficinaView').then((m) => ({ default: m.OficinaView }))
 );
-const ReportsView = lazy(() =>
+const ReportsView = lazyWithRetry(() =>
   import('./components/ReportsView').then((m) => ({ default: m.ReportsView }))
 );
-const RotasView = lazy(() =>
+const RotasView = lazyWithRetry(() =>
   import('./components/RotasView').then((m) => ({ default: m.RotasView }))
 );
-const ScannerOcrView = lazy(() =>
+const ScannerOcrView = lazyWithRetry(() =>
   import('./components/ScannerOcrView').then((m) => ({ default: m.ScannerOcrView }))
 );
-const ScrapFiscalView = lazy(() =>
+const ScrapFiscalView = lazyWithRetry(() =>
   import('./components/ScrapFiscalView').then((m) => ({ default: m.ScrapFiscalView }))
 );
-const SettingsBackupView = lazy(() =>
+const SettingsBackupView = lazyWithRetry(() =>
   import('./components/SettingsBackupView').then((m) => ({ default: m.SettingsBackupView }))
 );
-const StockDashboard = lazy(() =>
+const StockDashboard = lazyWithRetry(() =>
   import('./components/StockDashboard').then((m) => ({ default: m.StockDashboard }))
 );
-const LabasqueStockView = lazy(() =>
+const LabasqueStockView = lazyWithRetry(() =>
   import('./components/LabasqueStockView').then((m) => ({ default: m.LabasqueStockView }))
 );
 
@@ -309,13 +327,16 @@ export default function App() {
 
   useEffect(() => {
     loadBootstrap();
-    const token = getAuthToken();
-    if (!token) {
-      setAuthChecked(true);
-      return;
-    }
-    apiFetch<{ user: AuthUser }>('/api/auth/me')
+    apiFetch<{ authenticated: boolean; token?: string; user: AuthUser | null }>('/api/auth/session')
       .then((res) => {
+        if (!res.authenticated || !res.user) {
+          setAuthToken(null);
+          setUser(null);
+          return;
+        }
+        if (res.token) {
+          setAuthToken(res.token);
+        }
         setUser(res.user);
         const nonAuditPerms = res.user.permissions.filter(
           (p) => !['view_audit', 'create_audit', 'edit_audit', 'delete_audit', 'report_audit'].includes(p)
@@ -380,10 +401,14 @@ export default function App() {
   }, [techToast]);
 
   const { connected: wsConnected } = useLiveSync(Boolean(user), (msg) => {
-    setSyncTrigger((n) => n + 1);
-    if (msg?.domain === 'users') {
-      apiFetch<{ user: AuthUser }>('/api/auth/me')
+    const domain = msg?.domain;
+    if (domain !== 'technician_activity') {
+      setSyncTrigger((n) => n + 1);
+    }
+    if (domain === 'users') {
+      apiFetch<{ token?: string; user: AuthUser }>('/api/auth/me')
         .then((res) => {
+          if (res.token) setAuthToken(res.token);
           setUser(res.user);
         })
         .catch(() => {
@@ -391,7 +416,7 @@ export default function App() {
           setUser(null);
         });
     }
-    if (user && user.role !== 'AUDITOR') {
+    if (user && user.role !== 'AUDITOR' && (domain === 'settings' || domain === 'catalogs' || domain === 'users')) {
       loadAuthenticatedContext();
     }
 
@@ -517,6 +542,18 @@ export default function App() {
             loadAuthenticatedContext(u.id, u.role);
           }
         }}
+      />
+    );
+  }
+
+  if (user.usingDefaultPassword) {
+    return (
+      <ForcePasswordChangeModal
+        user={user}
+        onSuccess={() => {
+          setUser((prev) => (prev ? { ...prev, usingDefaultPassword: false } : prev));
+        }}
+        onLogout={() => void handleLogout()}
       />
     );
   }
@@ -1061,11 +1098,11 @@ export default function App() {
           <Suspense fallback={<ModuleLoadingFallback />}>
           {safeActiveTab === 'estoque' && hasPerm('view_stock') && !isAuditor && (
             <div className="space-y-4">
-              <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-1">
+              <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-1 overflow-x-auto max-w-full">
                 <button
                   type="button"
                   onClick={() => setStockSubTab('principal')}
-                  className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     stockSubTab === 'principal'
                       ? 'border-blue-600 text-blue-700 dark:text-blue-400'
                       : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
@@ -1076,16 +1113,13 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setStockSubTab('labasque')}
-                  className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-2 px-3 sm:px-4 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap shrink-0 ${
                     stockSubTab === 'labasque'
                       ? 'border-amber-600 text-amber-700 dark:text-amber-400'
                       : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                   }`}
                 >
                   <span>Estoque Labasque</span>
-                  <span className="px-1.5 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-700 text-[9px] font-extrabold uppercase">
-                    SEPARADO
-                  </span>
                 </button>
               </div>
 

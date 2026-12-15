@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
@@ -217,8 +217,12 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     loadPreferences();
   }, [loadPreferences]);
 
-  const loadEquipments = useCallback(async () => {
-    setLoading(true);
+  const hasLoadedStockRef = useRef(false);
+
+  const loadEquipments = useCallback(async (showSpinner = true) => {
+    if (showSpinner || !hasLoadedStockRef.current) {
+      setLoading(true);
+    }
     setError('');
     try {
       const effectiveNfDateTo = nfRetornoDateTo || nfRetornoDateFrom;
@@ -238,6 +242,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
       if (nfRetornoDateFrom) params.set('nfRetornoDateFrom', nfRetornoDateFrom);
       if (effectiveNfDateTo) params.set('nfRetornoDateTo', effectiveNfDateTo);
       const resp = await apiFetch<EquipmentsResponse>(`/api/equipments?${params.toString()}`);
+      hasLoadedStockRef.current = true;
       setData(resp);
       if (resp.workshopScanError) {
         setWorkshopOrdersError(resp.workshopScanError);
@@ -263,8 +268,11 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     pageSize,
   ]);
 
+  const lastSyncRef = useRef(syncTrigger);
   useEffect(() => {
-    loadEquipments();
+    const isSyncOnly = syncTrigger !== lastSyncRef.current;
+    lastSyncRef.current = syncTrigger;
+    loadEquipments(!isSyncOnly);
   }, [loadEquipments, syncTrigger]);
 
   useEffect(() => {
@@ -1218,7 +1226,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             Envio NF Retorno p/ MTF:
           </span>
 
-          <div className="inline-flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 max-w-full">
             <input
               type="date"
               value={nfRetornoDateFrom}
@@ -1227,7 +1235,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                 setPage(1);
               }}
               title="Data exata de envio p/ MTF (ou início do período)"
-              className={`px-2.5 py-1.5 text-xs font-mono rounded-lg border bg-white dark:bg-slate-800 ${
+              className={`min-w-0 max-w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border bg-white dark:bg-slate-800 ${
                 nfRetornoDateFrom
                   ? 'border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
                   : 'border-slate-300 dark:border-slate-700'
@@ -1242,7 +1250,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                 setPage(1);
               }}
               title="Fim do período (opcional — deixe em branco para filtrar só o dia ao lado)"
-              className={`px-2.5 py-1.5 text-xs font-mono rounded-lg border bg-white dark:bg-slate-800 ${
+              className={`min-w-0 max-w-full px-2.5 py-1.5 text-xs font-mono rounded-lg border bg-white dark:bg-slate-800 ${
                 nfRetornoDateTo
                   ? 'border-blue-400 text-blue-800 dark:text-blue-200 font-semibold'
                   : 'border-slate-300 dark:border-slate-700'

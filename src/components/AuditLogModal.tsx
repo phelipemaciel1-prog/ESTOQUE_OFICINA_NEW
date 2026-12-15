@@ -57,11 +57,26 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
     loadLogs();
   }, [isOpen, loadLogs]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-      <div className="w-full max-w-5xl max-h-[92vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden">
+    <div
+      className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-5xl max-h-[92vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div
           style={{ backgroundColor: 'var(--tec-primary)' }}
           className="px-5 py-3.5 text-white flex items-center justify-between shrink-0"
@@ -79,6 +94,8 @@ export const AuditLogModal: React.FC<AuditLogModalProps> = ({
             type="button"
             onClick={onClose}
             className="p-1.5 rounded-lg hover:bg-white/15"
+            aria-label="Fechar histórico de auditoria"
+            title="Fechar"
           >
             <X className="w-5 h-5" />
           </button>
