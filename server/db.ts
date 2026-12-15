@@ -112,7 +112,7 @@ export function reopenDb(): Database.Database {
 export function recordAuditLog(
   db: Database.Database,
   opts: {
-    module: 'ESTOQUE' | 'OFICINA' | 'INVENTARIO' | 'IMPORTACAO' | 'FISCAL' | 'ROTAS' | 'MURAL' | 'ADMIN_DIARIAS' | 'SISTEMA' | 'USUARIOS';
+    module: 'ESTOQUE' | 'LABASQUE_ESTOQUE' | 'OFICINA' | 'INVENTARIO' | 'IMPORTACAO' | 'FISCAL' | 'ROTAS' | 'MURAL' | 'ADMIN_DIARIAS' | 'SISTEMA' | 'USUARIOS';
     action: string;
     entityRg?: string;
     entityId?: string | number;
@@ -672,6 +672,7 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
       solicitante TEXT NOT NULL DEFAULT '',
       data_venc TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'AGENDADO',
+      contrato TEXT NOT NULL DEFAULT 'AMBEV',
       is_nok INTEGER NOT NULL DEFAULT 0,
       sort_order INTEGER NOT NULL DEFAULT 0,
       created_by TEXT NOT NULL DEFAULT 'Sistema',
@@ -679,6 +680,22 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
       created_at TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL DEFAULT ''
     );
+
+    CREATE TABLE IF NOT EXISTS labasque_stock_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      rg TEXT NOT NULL DEFAULT '',
+      patrimonio TEXT NOT NULL DEFAULT '',
+      data_recolha TEXT NOT NULL DEFAULT '',
+      local_recolha TEXT NOT NULL DEFAULT '',
+      observacoes TEXT NOT NULL DEFAULT '',
+      created_by TEXT NOT NULL DEFAULT 'Sistema',
+      updated_by TEXT NOT NULL DEFAULT 'Sistema',
+      created_at TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_labasque_stock_rg ON labasque_stock_items(rg);
+    CREATE INDEX IF NOT EXISTS idx_labasque_stock_patrimonio ON labasque_stock_items(patrimonio);
+    CREATE INDEX IF NOT EXISTS idx_labasque_stock_data ON labasque_stock_items(data_recolha);
 
     CREATE TABLE IF NOT EXISTS logistics_products (
       prod_code TEXT NOT NULL,
@@ -942,7 +959,7 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     db.exec(`ALTER TABLE inventories ADD COLUMN condition_filter TEXT NOT NULL DEFAULT 'TODOS'`);
   }
 
-  // Additive migrations on logistics_routes (sort_order, is_nok)
+  // Additive migrations on logistics_routes (sort_order, is_nok, contrato)
   const routeCols = new Set(
     (db.prepare('PRAGMA table_info(logistics_routes)').all() as Array<{ name: string }>).map((c) => c.name)
   );
@@ -953,7 +970,11 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
   if (!routeCols.has('is_nok')) {
     db.exec(`ALTER TABLE logistics_routes ADD COLUMN is_nok INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!routeCols.has('contrato')) {
+    db.exec(`ALTER TABLE logistics_routes ADD COLUMN contrato TEXT NOT NULL DEFAULT 'AMBEV'`);
+  }
   db.exec('CREATE INDEX IF NOT EXISTS idx_logistics_routes_sort ON logistics_routes(sort_order)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_logistics_routes_contrato ON logistics_routes(contrato)');
 
   // Additive migration on admin_diarias_notes (person_name)
   const diariaNoteCols = new Set(

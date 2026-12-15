@@ -86,6 +86,9 @@ const SettingsBackupView = lazy(() =>
 const StockDashboard = lazy(() =>
   import('./components/StockDashboard').then((m) => ({ default: m.StockDashboard }))
 );
+const LabasqueStockView = lazy(() =>
+  import('./components/LabasqueStockView').then((m) => ({ default: m.LabasqueStockView }))
+);
 
 const ModuleLoadingFallback: React.FC = () => (
   <div className="min-h-[260px] flex flex-col items-center justify-center gap-2.5 text-slate-500 dark:text-slate-400">
@@ -140,6 +143,7 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
 
   const [activeTab, setActiveTab] = useState<NavTab>('estoque');
+  const [stockSubTab, setStockSubTab] = useState<'principal' | 'labasque'>('principal');
   const [showHomeHub, setShowHomeHub] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [hoveredSidebarTooltip, setHoveredSidebarTooltip] = useState<{ label: string; top: number } | null>(null);
@@ -1056,22 +1060,56 @@ export default function App() {
           >
           <Suspense fallback={<ModuleLoadingFallback />}>
           {safeActiveTab === 'estoque' && hasPerm('view_stock') && !isAuditor && (
-            <StockDashboard
-              user={user}
-              company={company}
-              catalogs={catalogs}
-              syncTrigger={syncTrigger}
-              stockColumnsConfig={stockColumnsConfig}
-              onRefreshSettings={() => loadAuthenticatedContext(user.id, user.role)}
-              onOpenEquipment={(rg) => {
-                setOpenRgTab('dados');
-                setOpenRg(rg);
-              }}
-              onQuickExportSelected={(rgs) => {
-                setPreselectedExportRgs(rgs);
-                setActiveTab('relatorios');
-              }}
-            />
+            <div className="space-y-4">
+              <div className="border-b border-slate-200 dark:border-slate-800 flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setStockSubTab('principal')}
+                  className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                    stockSubTab === 'principal'
+                      ? 'border-blue-600 text-blue-700 dark:text-blue-400'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  Estoque Geral (AMBEV / Log Smart)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStockSubTab('labasque')}
+                  className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
+                    stockSubTab === 'labasque'
+                      ? 'border-amber-600 text-amber-700 dark:text-amber-400'
+                      : 'border-transparent text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span>Estoque Labasque</span>
+                  <span className="px-1.5 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-700 text-[9px] font-extrabold uppercase">
+                    SEPARADO
+                  </span>
+                </button>
+              </div>
+
+              {stockSubTab === 'principal' ? (
+                <StockDashboard
+                  user={user}
+                  company={company}
+                  catalogs={catalogs}
+                  syncTrigger={syncTrigger}
+                  stockColumnsConfig={stockColumnsConfig}
+                  onRefreshSettings={() => loadAuthenticatedContext(user.id, user.role)}
+                  onOpenEquipment={(rg) => {
+                    setOpenRgTab('dados');
+                    setOpenRg(rg);
+                  }}
+                  onQuickExportSelected={(rgs) => {
+                    setPreselectedExportRgs(rgs);
+                    setActiveTab('relatorios');
+                  }}
+                />
+              ) : (
+                <LabasqueStockView user={user} syncTrigger={syncTrigger} />
+              )}
+            </div>
           )}
 
           {safeActiveTab === 'auditoria' && (isAuditor || hasPerm('view_audit') || hasPerm('create_audit') || hasPerm('edit_audit')) && <FieldAuditView user={user} />}

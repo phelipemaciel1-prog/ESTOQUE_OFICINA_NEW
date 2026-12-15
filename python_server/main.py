@@ -8309,6 +8309,13 @@ def _normalize_pdv_code(val: Any) -> str:
     return str(val if val is not None else "").strip().upper()[:60]
 
 
+def _normalize_route_contract(val: Any) -> str:
+    s = str(val if val is not None else "").strip().upper()
+    if "LABASQ" in s:
+        return "LABASQUE"
+    return "AMBEV"
+
+
 def _upsert_pdv_from_route(conn, data: Dict[str, Any], actor_name: str, overwrite_empty: bool = False) -> None:
     cod = _normalize_pdv_code(data.get("cod_pdv"))
     if not cod or cod in ("N/A", "-", "0"):
@@ -8532,6 +8539,7 @@ def list_logistics_routes(
     status: str = "",
     mov: str = "",
     solicitante: str = "",
+    contrato: str = "",
     q: str = "",
     _user: Dict[str, Any] = Depends(require_any_perm(_ROUTE_READ_PERMS)),
 ):
@@ -8560,19 +8568,26 @@ def list_logistics_routes(
     if solicitante.strip():
         clauses.append("UPPER(TRIM(solicitante)) = UPPER(TRIM(?))")
         params.append(solicitante.strip())
+    if contrato.strip():
+        target_c = _normalize_route_contract(contrato)
+        if target_c == "LABASQUE":
+            clauses.append("UPPER(TRIM(COALESCE(contrato, 'AMBEV'))) = 'LABASQUE'")
+        else:
+            clauses.append("UPPER(TRIM(COALESCE(contrato, 'AMBEV'))) != 'LABASQUE'")
     if q.strip():
         like = f"%{q.strip().lower()}%"
         clauses.append(
-            "(LOWER(num_chamado) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cod_pdv) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(prod) LIKE ? OR LOWER(descricao) LIKE ? OR LOWER(rg) LIKE ? OR LOWER(solicitante) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(obs_plus) LIKE ? OR LOWER(nf) LIKE ?)"
+            "(LOWER(num_chamado) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cod_pdv) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(prod) LIKE ? OR LOWER(descricao) LIKE ? OR LOWER(rg) LIKE ? OR LOWER(solicitante) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(obs_plus) LIKE ? OR LOWER(nf) LIKE ? OR LOWER(contrato) LIKE ?)"
         )
-        params.extend([like] * 11)
+        params.extend([like] * 12)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     conn = get_connection()
-    rows = [
-        dict(r)
-        for r in conn.execute(f"SELECT * FROM logistics_routes {where_sql} ORDER BY sort_order ASC, id ASC LIMIT 10000", tuple(params)).fetchall()
-    ]
+    rows = []
+    for r in conn.execute(f"SELECT * FROM logistics_routes {where_sql} ORDER BY sort_order ASC, id ASC LIMIT 10000", tuple(params)).fetchall():
+        d = dict(r)
+        d["contrato"] = _normalize_route_contract(d.get("contrato"))
+        rows.append(d)
     conn.close()
     return {"routes": rows}
 
@@ -8625,6 +8640,7 @@ async def import_logistics_routes(
         solicitante = _clean_route_text(raw.get("solicitante"), 120)
         data_venc = _normalize_route_date_iso(raw.get("data_venc"))
         status = _clean_route_text(raw.get("status") or "AGENDADO", 60).upper()
+        contrato = _normalize_route_contract(raw.get("contrato"))
         raw_nok = raw.get("is_nok")
         is_nok = 1 if (raw_nok in (1, True) or str(raw_nok or "").strip().upper() == "NOK") else 0
 
@@ -8642,13 +8658,13 @@ async def import_logistics_routes(
             INSERT INTO logistics_routes (
               previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
               cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
-              is_nok, sort_order, created_by, updated_by, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              contrato, is_nok, sort_order, created_by, updated_by, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
                 cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
-                is_nok, next_sort, actor, actor, now, now,
+                contrato, is_nok, next_sort, actor, actor, now, now,
             ),
         )
         next_sort += 1
@@ -8692,6 +8708,7 @@ async def create_logistics_route(
     solicitante = _clean_route_text(payload.get("solicitante"), 120)
     data_venc = _normalize_route_date_iso(payload.get("data_venc"))
     status = _clean_route_text(payload.get("status") or "AGENDADO", 60).upper()
+    contrato = _normalize_route_contract(payload.get("contrato"))
     is_nok = 1 if payload.get("is_nok") in (True, 1, "1", "SIM", "NOK") else 0
 
     if not previsao and not cliente and not num_chamado and not cod_pdv:
@@ -8707,13 +8724,13 @@ async def create_logistics_route(
         INSERT INTO logistics_routes (
           previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
           cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
-          is_nok, sort_order, created_by, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          contrato, is_nok, sort_order, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
             cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
-            is_nok, next_sort, actor, actor, now, now,
+            contrato, is_nok, next_sort, actor, actor, now, now,
         ),
     )
     new_id = cur.lastrowid
@@ -8795,10 +8812,11 @@ async def bulk_update_logistics_routes(
 
     has_previsao = payload.get("previsao") is not None and str(payload.get("previsao")).strip() != ""
     has_status = payload.get("status") is not None and str(payload.get("status")).strip() != ""
+    has_contrato = payload.get("contrato") is not None and str(payload.get("contrato")).strip() != ""
     has_nok = "is_nok" in payload and payload.get("is_nok") is not None
 
-    if not has_previsao and not has_status and not has_nok:
-        raise HTTPException(status_code=400, detail="Informe a nova data, status ou marcação NOK para aplicar em massa.")
+    if not has_previsao and not has_status and not has_contrato and not has_nok:
+        raise HTTPException(status_code=400, detail="Informe a nova data, status, contrato ou marcação NOK para aplicar em massa.")
 
     set_clauses: List[str] = []
     base_params: List[Any] = []
@@ -8816,6 +8834,11 @@ async def bulk_update_logistics_routes(
         set_clauses.append("status = ?")
         base_params.append(next_status)
         summary_parts.append(f"Status → {next_status}")
+    if has_contrato:
+        next_contrato = _normalize_route_contract(payload.get("contrato"))
+        set_clauses.append("contrato = ?")
+        base_params.append(next_contrato)
+        summary_parts.append(f"Contrato → {next_contrato}")
     if has_nok:
         next_nok = 1 if payload.get("is_nok") in (True, 1, "1", "SIM", "NOK") else 0
         set_clauses.append("is_nok = ?")
@@ -8965,6 +8988,7 @@ async def update_logistics_route(
     solicitante = _clean_route_text(payload["solicitante"], 120) if "solicitante" in payload else existing["solicitante"]
     data_venc = _normalize_route_date_iso(payload["data_venc"]) if "data_venc" in payload else existing["data_venc"]
     status = _clean_route_text(payload["status"] or "AGENDADO", 60).upper() if "status" in payload else existing["status"]
+    contrato = _normalize_route_contract(payload["contrato"]) if "contrato" in payload else _normalize_route_contract(existing["contrato"] if "contrato" in existing.keys() else "AMBEV")
     is_nok = (
         (1 if payload["is_nok"] in (True, 1, "1", "SIM", "NOK") else 0)
         if "is_nok" in payload
@@ -8978,14 +9002,14 @@ async def update_logistics_route(
         UPDATE logistics_routes SET
           previsao = ?, num_chamado = ?, canal = ?, mov = ?, cliente = ?, cod_pdv = ?,
           setor = ?, prod = ?, descricao = ?, cidade_bairro = ?, rg = ?, obs_plus = ?,
-          nf = ?, abertura = ?, solicitante = ?, data_venc = ?, status = ?, is_nok = ?,
+          nf = ?, abertura = ?, solicitante = ?, data_venc = ?, status = ?, contrato = ?, is_nok = ?,
           updated_by = ?, updated_at = ?
         WHERE id = ?
         """,
         (
             previsao, num_chamado, canal, mov, cliente, cod_pdv,
             setor, prod, descricao, cidade_bairro, rg, obs_plus,
-            nf, abertura, solicitante, data_venc, status, is_nok,
+            nf, abertura, solicitante, data_venc, status, contrato, is_nok,
             actor, now, route_id,
         ),
     )
@@ -9177,7 +9201,7 @@ def get_mural_route_summary(
     conn = get_connection()
     rows = conn.execute(
         """
-        SELECT id, cod_pdv, cliente, cidade_bairro, mov, rg, status, is_nok, canal, solicitante, num_chamado
+        SELECT id, cod_pdv, cliente, cidade_bairro, mov, rg, status, contrato, is_nok, canal, solicitante, num_chamado
         FROM logistics_routes
         WHERE previsao = ?
         ORDER BY sort_order ASC, id ASC
@@ -9191,6 +9215,8 @@ def get_mural_route_summary(
     em_rota = 0
     agendados = 0
     ocorrencias = 0
+    nok_count = 0
+    labasque_count = 0
     posicoes = 0
     retiradas = 0
     pdv_set = set()
@@ -9198,6 +9224,10 @@ def get_mural_route_summary(
     for r in rows:
         st = _norm_route_status_key(r["status"])
         is_nok = int(r["is_nok"] or 0) == 1
+        if is_nok:
+            nok_count += 1
+        if _normalize_route_contract(r["contrato"]) == "LABASQUE":
+            labasque_count += 1
         if st == "CONCLUÍDO":
             concluidos += 1
         elif is_nok or st in ("PDV FECHADO", "Ñ AUTORIZ.", "REAGENDADO", "CANCELADO"):
@@ -9251,6 +9281,8 @@ def get_mural_route_summary(
             "emRota": em_rota,
             "agendados": agendados,
             "ocorrencias": ocorrencias,
+            "nokCount": nok_count,
+            "labasqueCount": labasque_count,
             "posicoes": posicoes,
             "retiradas": retiradas,
         },
@@ -9263,6 +9295,7 @@ def get_mural_route_summary(
                 "mov": str(r["mov"] or ""),
                 "rg": str(r["rg"] or ""),
                 "status": str(r["status"] or "Agendado"),
+                "contrato": _normalize_route_contract(r["contrato"]),
                 "is_nok": int(r["is_nok"] or 0),
                 "canal": str(r["canal"] or ""),
                 "solicitante": str(r["solicitante"] or ""),
@@ -9273,6 +9306,162 @@ def get_mural_route_summary(
         "nextScheduled": {"date": str(next_row["date"]), "count": int(next_row["count"])} if next_row else None,
         "prevScheduled": {"date": str(prev_row["date"]), "count": int(prev_row["count"])} if prev_row else None,
     }
+
+
+@app.get("/api/labasque-stock")
+async def list_labasque_stock(
+    search: str = Query(""),
+    data_inicio: str = Query(""),
+    data_fim: str = Query(""),
+    user: Dict[str, Any] = Depends(require_perm("view_stock")),
+):
+    clauses: List[str] = []
+    params: List[Any] = []
+    d_ini = _normalize_route_date_iso(data_inicio)
+    d_fim = _normalize_route_date_iso(data_fim)
+    if d_ini:
+        clauses.append("data_recolha >= ?")
+        params.append(d_ini)
+    if d_fim:
+        clauses.append("data_recolha <= ?")
+        params.append(d_fim)
+    s = search.strip()
+    if s:
+        like = f"%{s}%"
+        clauses.append("(rg LIKE ? OR patrimonio LIKE ? OR local_recolha LIKE ? OR observacoes LIKE ?)")
+        params.extend([like, like, like, like])
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    conn = get_connection()
+    rows = conn.execute(
+        f"SELECT * FROM labasque_stock_items {where_sql} ORDER BY data_recolha DESC, id DESC LIMIT 3000",
+        params,
+    ).fetchall()
+    conn.close()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.post("/api/labasque-stock")
+async def create_labasque_stock(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["create_stock", "edit_stock"])),
+):
+    rg = _clean_route_text(payload.get("rg"), 80).upper()
+    patrimonio = _clean_route_text(payload.get("patrimonio"), 80).upper()
+    data_recolha = _normalize_route_date_iso(payload.get("data_recolha"))
+    local_recolha = _clean_route_text(payload.get("local_recolha"), 180)
+    observacoes = _clean_route_text(payload.get("observacoes"), 1000)
+    if not rg and not patrimonio:
+        raise HTTPException(status_code=400, detail="Informe ao menos o RG ou o Patrimônio do equipamento Labasque.")
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    conn = get_connection()
+    cur = conn.execute(
+        """
+        INSERT INTO labasque_stock_items (
+            rg, patrimonio, data_recolha, local_recolha, observacoes,
+            created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (rg, patrimonio, data_recolha, local_recolha, observacoes, actor, actor, now, now),
+    )
+    created_id = int(cur.lastrowid)
+    item = dict(conn.execute("SELECT * FROM labasque_stock_items WHERE id = ?", (created_id,)).fetchone())
+    record_audit_log(
+        conn,
+        "LABASQUE_ESTOQUE",
+        "CRIAR",
+        f"Equipamento Labasque adicionado: RG {rg or '—'} · Pat. {patrimonio or '—'}",
+        actor,
+        target_id=rg or patrimonio or str(created_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("labasque_stock", "create", str(created_id), actor)
+    return {"ok": True, "item": item}
+
+
+@app.put("/api/labasque-stock/{item_id}")
+async def update_labasque_stock(
+    item_id: int,
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["create_stock", "edit_stock"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM labasque_stock_items WHERE id = ?", (item_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Registro Labasque não encontrado.")
+    rg = _clean_route_text(payload.get("rg") if "rg" in payload else existing["rg"], 80).upper()
+    patrimonio = _clean_route_text(
+        payload.get("patrimonio") if "patrimonio" in payload else existing["patrimonio"], 80
+    ).upper()
+    data_recolha = (
+        _normalize_route_date_iso(payload.get("data_recolha"))
+        if "data_recolha" in payload
+        else str(existing["data_recolha"] or "")
+    )
+    local_recolha = _clean_route_text(
+        payload.get("local_recolha") if "local_recolha" in payload else existing["local_recolha"], 180
+    )
+    observacoes = _clean_route_text(
+        payload.get("observacoes") if "observacoes" in payload else existing["observacoes"], 1000
+    )
+    if not rg and not patrimonio:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Informe ao menos o RG ou o Patrimônio.")
+    now = datetime.now(timezone.utc).isoformat()
+    actor = user["full_name"]
+    conn.execute(
+        """
+        UPDATE labasque_stock_items
+        SET rg = ?, patrimonio = ?, data_recolha = ?, local_recolha = ?, observacoes = ?,
+            updated_by = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (rg, patrimonio, data_recolha, local_recolha, observacoes, actor, now, item_id),
+    )
+    item = dict(conn.execute("SELECT * FROM labasque_stock_items WHERE id = ?", (item_id,)).fetchone())
+    record_audit_log(
+        conn,
+        "LABASQUE_ESTOQUE",
+        "EDITAR",
+        f"Equipamento Labasque atualizado: RG {rg or '—'} · Pat. {patrimonio or '—'}",
+        actor,
+        target_id=rg or patrimonio or str(item_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("labasque_stock", "update", str(item_id), actor)
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/labasque-stock/{item_id}")
+async def delete_labasque_stock(
+    item_id: int,
+    user: Dict[str, Any] = Depends(require_any_perm(["delete_stock", "edit_stock"])),
+):
+    conn = get_connection()
+    existing = conn.execute("SELECT * FROM labasque_stock_items WHERE id = ?", (item_id,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Registro Labasque não encontrado.")
+    actor = user["full_name"]
+    conn.execute("DELETE FROM labasque_stock_items WHERE id = ?", (item_id,))
+    record_audit_log(
+        conn,
+        "LABASQUE_ESTOQUE",
+        "EXCLUIR",
+        f"Registro Labasque excluído: RG {existing['rg'] or '—'} · Pat. {existing['patrimonio'] or '—'}",
+        actor,
+        target_id=str(existing["rg"] or existing["patrimonio"] or item_id),
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("labasque_stock", "delete", str(item_id), actor)
+    return {"ok": True}
 
 
 @app.get("/api/mural")

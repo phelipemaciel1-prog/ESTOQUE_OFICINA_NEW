@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { isLabasqueRoute } from '../lib/routePrintPng';
 import type { LogisticsDailyNote, LogisticsRoute } from '../types';
 
 type RowColorMode = 'status' | 'pdv';
@@ -38,7 +39,7 @@ interface RotaDiaPanelProps {
   reordering: boolean;
   onBulkUpdate: (
     ids: number[],
-    payload: { previsao?: string; status?: string; is_nok?: number }
+    payload: { previsao?: string; status?: string; contrato?: 'AMBEV' | 'LABASQUE'; is_nok?: number }
   ) => Promise<boolean>;
   onMoveRowStep: (visibleList: LogisticsRoute[], index: number, direction: -1 | 1) => void;
   onRowDrop: (visibleList: LogisticsRoute[], targetId: number) => void;
@@ -470,9 +471,10 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
       lines.push('', '*Sequência da Rota:*');
       dayRoutes.forEach((r, idx) => {
         const mv = normalizeMov(r.mov) || '-';
+        const labTag = isLabasqueRoute(r) ? ' [LABASQUE]' : '';
         const nokTag = r.is_nok ? ' [NOK]' : '';
         lines.push(
-          `${idx + 1}. [${mv}] ${r.cliente || 'S/N'} (PDV ${r.cod_pdv || '-'}) — ${r.cidade_bairro || '-'} · ${r.descricao || r.prod || '-'} · ${normalizeStatusKey(r.status)}${nokTag}`
+          `${idx + 1}. [${mv}]${labTag} ${r.cliente || 'S/N'} (PDV ${r.cod_pdv || '-'}) — ${r.cidade_bairro || '-'} · ${r.descricao || r.prod || '-'} · ${normalizeStatusKey(r.status)}${nokTag}`
         );
       });
     }
@@ -1077,7 +1079,7 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
                       </td>
 
                       <td className="py-2 px-2.5 border-r border-slate-200/80 dark:border-slate-800 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
                           {mv ? (
                             <span
                               className={`inline-flex items-center justify-center w-5 h-5 rounded text-[10px] font-bold ${
@@ -1092,6 +1094,16 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
                           <span className="font-mono font-bold text-slate-900 dark:text-white">
                             {item.num_chamado || 'S/N'}
                           </span>
+                          {isLabasqueRoute(item) && (
+                            <span className="px-1.5 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-700 text-[9px] font-extrabold uppercase tracking-wide">
+                              LABASQUE
+                            </span>
+                          )}
+                          {isNok && (
+                            <span className="px-1.5 py-0.5 rounded border border-red-500 bg-red-600 text-white text-[9px] font-extrabold uppercase tracking-wide">
+                              NOK
+                            </span>
+                          )}
                         </div>
                         <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-0.5">
                           {norm.canal || '—'} · {norm.cdd || item.solicitante || '—'}

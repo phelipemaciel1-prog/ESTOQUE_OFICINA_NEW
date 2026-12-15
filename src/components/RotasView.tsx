@@ -36,6 +36,9 @@ import { apiFetch } from '../lib/api';
 import {
   ROUTE_PRINT_COLUMNS as PRINT_COLUMNS,
   computeRouteRowBandFlags as computeRowBandFlags,
+  filterAmbevOnlyRoutes,
+  isLabasqueRoute,
+  normalizeRouteContrato,
   renderAmbevPrintPngBlob,
 } from '../lib/routePrintPng';
 import type { AuthUser, CompanySettings, Equipment, LogisticsPdv, LogisticsProduct, LogisticsRoute } from '../types';
@@ -69,6 +72,8 @@ const MOV_OPTIONS = [
 ] as const;
 
 const CANAL_OPTIONS = ['ON', 'OFF'] as const;
+
+const CONTRATO_OPTIONS = ['AMBEV', 'LABASQUE'] as const;
 
 const CDD_OPTIONS = ['CDD BRASILIA', 'CDD GAMA'] as const;
 
@@ -286,6 +291,7 @@ const BLANK_ROUTE_DRAFT = (): RouteDraft => ({
   solicitante: '',
   data_venc: '',
   status: 'AGENDADO',
+  contrato: 'AMBEV',
   is_nok: 0,
   savePdv: true,
 });
@@ -323,6 +329,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   const [statusFilter, setStatusFilter] = useState('');
   const [movFilter, setMovFilter] = useState('');
   const [solicitanteFilter, setSolicitanteFilter] = useState('');
+  const [contratoFilter, setContratoFilter] = useState<'' | 'AMBEV' | 'LABASQUE'>('');
   const [nokOnlyFilter, setNokOnlyFilter] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState<number>(150);
 
@@ -342,6 +349,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   const [selectedRouteIds, setSelectedRouteIds] = useState<Set<number>>(new Set());
   const [bulkTargetDate, setBulkTargetDate] = useState<string>(() => addDaysIso(todayIso(), 1));
   const [bulkTargetStatus, setBulkTargetStatus] = useState<string>('');
+  const [bulkTargetContrato, setBulkTargetContrato] = useState<string>('');
   const [bulkBusy, setBulkBusy] = useState(false);
 
   // Spreadsheet inline editing state (newRowDraft starts 100% blank — never copies above row)
@@ -428,7 +436,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   // Reset pagination whenever filters change
   useEffect(() => {
     setVisibleLimit(150);
-  }, [periodMode, selectedDay, selectedMonth, selectedYear, searchText, statusFilter, movFilter, solicitanteFilter, nokOnlyFilter]);
+  }, [periodMode, selectedDay, selectedMonth, selectedYear, searchText, statusFilter, movFilter, solicitanteFilter, contratoFilter, nokOnlyFilter]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -560,6 +568,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
 
       if (statusFilter && normalizeStatusKey(r.status) !== normalizeStatusKey(statusFilter)) return false;
       if (movFilter && normalizeMovValue(r.mov) !== movFilter) return false;
+      if (contratoFilter && normalizeRouteContrato(r.contrato) !== contratoFilter) return false;
       if (nokOnlyFilter && !r.is_nok) return false;
       if (solicitanteFilter) {
         const norm = normalizeCanalAndCdd(r.canal, r.solicitante);
@@ -572,6 +581,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
           formatDateBr(r.previsao),
           r.num_chamado,
           r.canal,
+          normalizeRouteContrato(r.contrato),
           r.mov,
           r.cliente,
           r.cod_pdv,
@@ -592,14 +602,15 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       }
       return true;
     });
-  }, [routes, periodMode, selectedDay, selectedMonth, selectedYear, statusFilter, movFilter, solicitanteFilter, nokOnlyFilter, searchText]);
+  }, [routes, periodMode, selectedDay, selectedMonth, selectedYear, statusFilter, movFilter, solicitanteFilter, contratoFilter, nokOnlyFilter, searchText]);
 
   const visibleRoutes = useMemo(() => filteredRoutes.slice(0, visibleLimit), [filteredRoutes, visibleLimit]);
 
   // Band flags for Tab 1 (Programação de Rota)
   const filteredBandFlags = useMemo(() => computeRowBandFlags(visibleRoutes), [visibleRoutes]);
 
-  // Rows eligible for the 10-column Ambev Daily Print — PRESERVES EXACT USER MANUAL ORDER!
+  // Rows eligible for Print / Impressão — PRESERVES EXACT USER MANUAL ORDER!
+  // Note: LABASQUE rows are shown in DOM / window.print(), but NEVER included in automated PNG prints!
   const printCandidateRows = useMemo(() => {
     const base =
       printDateMode === 'day'
@@ -623,6 +634,13 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   const printActiveRows = useMemo(
     () => printCandidateRows.filter((r) => !printExcludedIds.has(r.id)),
     [printCandidateRows, printExcludedIds]
+  );
+
+  // Automated PNG / 10-col Ambev Excel ONLY ever sees AMBEV rows (never LABASQUE)
+  const printActiveAmbevRows = useMemo(() => filterAmbevOnlyRoutes(printActiveRows), [printActiveRows]);
+  const printLabasqueCount = useMemo(
+    () => printActiveRows.filter((r) => isLabasqueRoute(r)).length,
+    [printActiveRows]
   );
 
   // Band flags for Tab 2 (Print Preview) — computed on active rows so excluded rows don't shift colors!
@@ -733,6 +751,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
           rg: merged.rg,
           solicitante: merged.solicitante,
           status: normalizeStatusKey(merged.status),
+          contrato: normalizeRouteContrato(merged.contrato),
           is_nok: merged.is_nok ? 1 : 0,
           savePdv: true,
         }),
@@ -892,6 +911,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
           canal: norm.canal,
           solicitante: norm.solicitante,
           mov: normalizeMovValue(newRowDraft.mov),
+          contrato: normalizeRouteContrato(newRowDraft.contrato),
           is_nok: newRowDraft.is_nok ? 1 : 0,
           savePdv: true,
         }),
@@ -1059,7 +1079,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   const handleBulkUpdateRoutes = useCallback(
     async (
       ids: number[],
-      payload: { previsao?: string; status?: string; is_nok?: number }
+      payload: { previsao?: string; status?: string; contrato?: 'AMBEV' | 'LABASQUE'; is_nok?: number }
     ): Promise<boolean> => {
       if (!canWrite || ids.length === 0) return false;
       try {
@@ -1070,6 +1090,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
         const details: string[] = [];
         if (payload.previsao) details.push(`nova data ${formatDateBr(payload.previsao)}`);
         if (payload.status) details.push(`status ${payload.status}`);
+        if (payload.contrato) details.push(`contrato ${payload.contrato}`);
         if (payload.is_nok !== undefined) details.push(payload.is_nok ? 'NOK marcado' : 'NOK removido');
         showBanner('success', `${res.updated} chamado(s) atualizado(s) em massa (${details.join(' · ')}).`);
         await loadData();
@@ -1149,6 +1170,22 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
     if (ok) setSelectedRouteIds(new Set());
   };
 
+  const applyMainBulkContrato = async () => {
+    if (!bulkTargetContrato) {
+      showBanner('error', 'Selecione um contrato para aplicar em massa.');
+      return;
+    }
+    setBulkBusy(true);
+    const ok = await handleBulkUpdateRoutes(Array.from(selectedRouteIds), {
+      contrato: normalizeRouteContrato(bulkTargetContrato),
+    });
+    setBulkBusy(false);
+    if (ok) {
+      setSelectedRouteIds(new Set());
+      setBulkTargetContrato('');
+    }
+  };
+
   // Handlers: Route Modal
   const openNewRouteModal = () => {
     setDraft(BLANK_ROUTE_DRAFT());
@@ -1188,6 +1225,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       solicitante: norm.solicitante || '',
       data_venc: merged.data_venc || '',
       status: normalizeStatusKey(merged.status),
+      contrato: normalizeRouteContrato(merged.contrato),
       is_nok: merged.is_nok ? 1 : 0,
       savePdv: true,
     });
@@ -1217,6 +1255,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       solicitante: norm.solicitante || '',
       data_venc: '',
       status: 'AGENDADO',
+      contrato: normalizeRouteContrato(item.contrato),
       is_nok: 0,
       savePdv: true,
     });
@@ -1306,6 +1345,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       canal: norm.canal,
       solicitante: norm.solicitante,
       mov: normalizeMovValue(draft.mov),
+      contrato: normalizeRouteContrato(draft.contrato),
       is_nok: draft.is_nok ? 1 : 0,
     };
     setSavingRoute(true);
@@ -1413,9 +1453,13 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   const getFileSuffix = () => (printDateMode === 'day' ? printDate : `${selectedYear}-${selectedMonth}`);
 
   const handleDownloadPrintPng = async () => {
+    if (printActiveAmbevRows.length === 0) {
+      showBanner('info', 'Nenhum chamado AMBEV disponível para gerar o Print PNG (itens LABASQUE não entram no print).');
+      return;
+    }
     setExportingPng(true);
     try {
-      const blob = await renderAmbevPrintPngBlob(printActiveRows);
+      const blob = await renderAmbevPrintPngBlob(printActiveAmbevRows);
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -1424,7 +1468,12 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-      showBanner('success', `Print PNG limpo (${printActiveRows.length} chamados) baixado em alta resolução.`);
+      showBanner(
+        'success',
+        printLabasqueCount > 0
+          ? `Print PNG limpo (${printActiveAmbevRows.length} AMBEV) baixado. ${printLabasqueCount} item(ns) LABASQUE ficaram fora do print.`
+          : `Print PNG limpo (${printActiveAmbevRows.length} chamados) baixado em alta resolução.`
+      );
     } catch (err) {
       showBanner('error', err instanceof Error ? err.message : 'Erro ao gerar imagem da rota.');
     } finally {
@@ -1433,12 +1482,21 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   };
 
   const handleCopyPrintPng = async () => {
+    if (printActiveAmbevRows.length === 0) {
+      showBanner('info', 'Nenhum chamado AMBEV disponível para copiar no Print PNG (itens LABASQUE não entram no print).');
+      return;
+    }
     setExportingPng(true);
     try {
-      const blob = await renderAmbevPrintPngBlob(printActiveRows);
+      const blob = await renderAmbevPrintPngBlob(printActiveAmbevRows);
       if (navigator.clipboard && 'write' in navigator.clipboard && typeof ClipboardItem !== 'undefined') {
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-        showBanner('success', 'Print limpo copiado! Cole diretamente no WhatsApp ou E-mail (Ctrl+V).');
+        showBanner(
+          'success',
+          printLabasqueCount > 0
+            ? `Print limpo (${printActiveAmbevRows.length} AMBEV) copiado! ${printLabasqueCount} item(ns) LABASQUE foram excluídos do print.`
+            : 'Print limpo copiado! Cole diretamente no WhatsApp ou E-mail (Ctrl+V).'
+        );
       } else {
         throw new Error('Navegador não permitiu cópia direta de imagem.');
       }
@@ -1450,7 +1508,11 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   };
 
   const handleExportAmbevExcel = () => {
-    const data = printActiveRows.map((r) => ({
+    if (printActiveAmbevRows.length === 0) {
+      showBanner('info', 'Nenhum chamado AMBEV disponível para a planilha de 10 colunas.');
+      return;
+    }
+    const data = printActiveAmbevRows.map((r) => ({
       PREVISÃO: formatDateBr(r.previsao),
       'Nº CHAMADO': r.num_chamado,
       CANAL: r.canal,
@@ -1463,7 +1525,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       'CIDADE/BAIRRO': r.cidade_bairro,
     }));
     void exportJsonToXlsx(data, 'Rota Ambev', `Rota_Ambev_${getFileSuffix()}.xlsx`);
-    showBanner('success', 'Planilha de 10 colunas exportada com sucesso.');
+    showBanner('success', 'Planilha de 10 colunas AMBEV exportada com sucesso.');
   };
 
   const handleExportPlanilhaExcel = () => {
@@ -1474,6 +1536,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
     const data = filteredRoutes.map((r) => ({
       PREVISÃO: formatDateBr(r.previsao),
       'Nº CHAMADO': r.num_chamado,
+      CONTRATO: normalizeRouteContrato(r.contrato),
       CANAL: r.canal,
       'MOV.': normalizeMovValue(r.mov),
       CLIENTE: r.cliente,
@@ -1522,6 +1585,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
     const detailSheet = filteredRoutes.map((r) => ({
       PREVISÃO: formatDateBr(r.previsao),
       'Nº CHAMADO': r.num_chamado,
+      CONTRATO: normalizeRouteContrato(r.contrato),
       CANAL: r.canal,
       'MOV.': normalizeMovValue(r.mov),
       CLIENTE: r.cliente,
@@ -1601,6 +1665,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
         const iSolic = colIdx(['SOLICITANTE', 'CDD', 'UNIDADE']);
         const iVenc = colIdx(['DATAVENC', 'VENCIMENTO', 'VENC']);
         const iStat = colIdx(['STATUS', 'SITUACAO']);
+        const iContr = colIdx(['CONTRATO', 'CONTRAT']);
         const iNok = colIdx(['NOK', 'ISNOK']);
 
         let sheetAdded = 0;
@@ -1643,6 +1708,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             solicitante: normCC.solicitante || strVal(iSolic),
             data_venc: excelCellToIsoDate(val(iVenc)),
             status: normalizeStatusKey(strVal(iStat) || 'AGENDADO'),
+            contrato: normalizeRouteContrato(strVal(iContr)),
             is_nok: isNok,
           });
           sheetAdded++;
@@ -1827,7 +1893,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
           [
             { id: 'dia', label: 'Rota do Dia', icon: CalendarCheck2, count: todayRoutesCount },
             { id: 'rotas', label: 'Programação de Rota', icon: Truck, count: filteredRoutes.length },
-            { id: 'print', label: 'Print Diário Ambev (10 Col.)', icon: Camera, count: printActiveRows.length },
+            { id: 'print', label: 'Print Diário / Impressão', icon: Camera, count: printActiveAmbevRows.length },
             { id: 'pdvs', label: 'Cadastro de PDVs', icon: Building2, count: pdvs.length },
             { id: 'relatorios', label: 'Relatórios & Indicadores', icon: BarChart3 },
           ] as Array<{ id: SubTab; label: string; icon: React.ComponentType<{ className?: string }>; count?: number }>
@@ -2002,6 +2068,16 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
               <option value="CDD GAMA">OFF — CDD GAMA</option>
             </select>
 
+            <select
+              value={contratoFilter}
+              onChange={(e) => setContratoFilter(e.target.value as '' | 'AMBEV' | 'LABASQUE')}
+              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+            >
+              <option value="">Contrato (Todos)</option>
+              <option value="AMBEV">AMBEV (Padrão)</option>
+              <option value="LABASQUE">LABASQUE</option>
+            </select>
+
             <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-red-200 dark:border-red-900 bg-red-50/70 dark:bg-red-950/30 text-xs font-semibold text-red-700 dark:text-red-300 cursor-pointer whitespace-nowrap">
               <input
                 type="checkbox"
@@ -2012,7 +2088,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
               Apenas NOK
             </label>
 
-            {(searchText || statusFilter || movFilter || solicitanteFilter || nokOnlyFilter) && (
+            {(searchText || statusFilter || movFilter || solicitanteFilter || contratoFilter || nokOnlyFilter) && (
               <button
                 type="button"
                 onClick={() => {
@@ -2020,6 +2096,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                   setStatusFilter('');
                   setMovFilter('');
                   setSolicitanteFilter('');
+                  setContratoFilter('');
                   setNokOnlyFilter(false);
                 }}
                 className="text-xs text-blue-600 dark:text-blue-400 hover:underline font-medium px-1"
@@ -2262,6 +2339,29 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                   </button>
                 </div>
 
+                <div className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 p-1 rounded-lg border border-amber-200 dark:border-amber-800">
+                  <select
+                    value={bulkTargetContrato}
+                    onChange={(e) => setBulkTargetContrato(e.target.value)}
+                    className="px-1.5 py-1 text-xs bg-transparent focus:outline-none"
+                  >
+                    <option value="">Contrato em massa...</option>
+                    {CONTRATO_OPTIONS.map((c) => (
+                      <option key={c} value={c} className="bg-white dark:bg-slate-900">
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={bulkBusy || !bulkTargetContrato}
+                    onClick={() => void applyMainBulkContrato()}
+                    className="px-2 py-1 rounded text-xs font-semibold bg-amber-600 hover:bg-amber-700 text-white disabled:opacity-40"
+                  >
+                    Aplicar
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   disabled={bulkBusy}
@@ -2305,6 +2405,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                       {canWrite && <th className="py-2.5 px-2 font-semibold text-center w-20 border-r border-blue-900">Ordem</th>}
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Previsão</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Nº Chamado</th>
+                      <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Contrato</th>
                       <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Canal</th>
                       <th className="py-2.5 px-2 font-semibold text-center whitespace-nowrap border-r border-blue-900">Mov. (P / R)</th>
                       <th className="py-2.5 px-2 font-semibold whitespace-nowrap border-r border-blue-900">Cód. PDV</th>
@@ -2323,7 +2424,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                   <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                     {loading ? (
                       <tr>
-                        <td colSpan={18} className="py-12 text-center text-slate-500">
+                        <td colSpan={19} className="py-12 text-center text-slate-500">
                           <Loader2 className="w-5 h-5 animate-spin mx-auto mb-2" />
                           Carregando planilha de rotas...
                         </td>
@@ -2459,6 +2560,50 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                   placeholder="Nº"
                                   className={`${cellInputCls} w-[108px] min-w-[108px] font-mono font-semibold`}
                                 />
+                              </td>
+
+                              <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800 text-center">
+                                {(() => {
+                                  const rowContrato = normalizeRouteContrato(row.contrato);
+                                  return (
+                                    <div
+                                      role="group"
+                                      aria-label="Contrato AMBEV ou LABASQUE"
+                                      className="inline-flex items-center w-[132px] min-w-[132px] h-7 shrink-0 rounded-md border border-slate-300/90 dark:border-slate-600 bg-white/80 dark:bg-slate-900/80 p-0.5 gap-0.5"
+                                    >
+                                      {CONTRATO_OPTIONS.map((c) => {
+                                        const active = rowContrato === c;
+                                        return (
+                                          <button
+                                            key={c}
+                                            type="button"
+                                            disabled={!canWrite}
+                                            onClick={() => {
+                                              if (active) return;
+                                              const patch = { contrato: c };
+                                              setInlinePatch(item.id, patch);
+                                              void commitInlineRow(item, patch);
+                                            }}
+                                            title={
+                                              c === 'LABASQUE'
+                                                ? 'LABASQUE (não sai no Print PNG, sai na Impressão e Painel Inicial)'
+                                                : 'AMBEV (padrão — entra no Print PNG)'
+                                            }
+                                            className={`flex-1 h-full rounded text-[10px] font-extrabold leading-none transition-colors disabled:opacity-50 ${
+                                              active
+                                                ? c === 'LABASQUE'
+                                                  ? 'bg-amber-600 text-white shadow-sm'
+                                                  : 'bg-blue-700 text-white shadow-sm'
+                                                : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                            }`}
+                                          >
+                                            {c}
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  );
+                                })()}
                               </td>
 
                               <td className="py-1.5 px-1.5 border-r border-slate-200 dark:border-slate-800 text-center">
@@ -2845,6 +2990,38 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                                 placeholder="Nº Chamado"
                                 className="w-[108px] min-w-[108px] bg-white dark:bg-slate-900 px-2 py-1.5 text-xs rounded border border-emerald-300 dark:border-emerald-700 font-mono"
                               />
+                            </td>
+                            <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
+                              {(() => {
+                                const newContrato = normalizeRouteContrato(newRowDraft.contrato);
+                                return (
+                                  <div
+                                    role="group"
+                                    aria-label="Novo contrato AMBEV ou LABASQUE"
+                                    className="inline-flex items-center w-[132px] min-w-[132px] h-7 shrink-0 rounded-md border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 p-0.5 gap-0.5"
+                                  >
+                                    {CONTRATO_OPTIONS.map((c) => {
+                                      const active = newContrato === c;
+                                      return (
+                                        <button
+                                          key={c}
+                                          type="button"
+                                          onClick={() => setNewRowDraft({ ...newRowDraft, contrato: c })}
+                                          className={`flex-1 h-full rounded text-[10px] font-extrabold leading-none transition-colors ${
+                                            active
+                                              ? c === 'LABASQUE'
+                                                ? 'bg-amber-600 text-white shadow-sm'
+                                                : 'bg-blue-700 text-white shadow-sm'
+                                              : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                          }`}
+                                        >
+                                          {c}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="py-2 px-1.5 border-r border-emerald-200 dark:border-emerald-900 text-center">
                               <div
@@ -3274,7 +3451,19 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                               {formatDateBr(item.previsao)}
                             </td>
                             <td className="py-2.5 px-3 font-mono font-semibold whitespace-nowrap text-slate-900 dark:text-white">
-                              {item.num_chamado || '—'}
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span>{item.num_chamado || '—'}</span>
+                                {isLabasqueRoute(item) && (
+                                  <span className="px-1.5 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-700 text-[10px] font-extrabold uppercase tracking-wide">
+                                    LABASQUE
+                                  </span>
+                                )}
+                                {isNok && (
+                                  <span className="px-1.5 py-0.5 rounded border border-red-500 bg-red-600 text-white text-[10px] font-extrabold uppercase tracking-wide">
+                                    NOK
+                                  </span>
+                                )}
+                              </div>
                               {item.nf && (
                                 <div className="text-[10px] font-normal text-slate-500 mt-0.5">NF {item.nf}</div>
                               )}
@@ -3555,7 +3744,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={exportingPng || printActiveRows.length === 0}
+                disabled={exportingPng || printActiveAmbevRows.length === 0}
                 onClick={() => void handleDownloadPrintPng()}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 whitespace-nowrap"
               >
@@ -3564,7 +3753,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
               </button>
               <button
                 type="button"
-                disabled={exportingPng || printActiveRows.length === 0}
+                disabled={exportingPng || printActiveAmbevRows.length === 0}
                 onClick={() => void handleCopyPrintPng()}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
               >
@@ -3573,17 +3762,18 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
               </button>
               <button
                 type="button"
-                disabled={printActiveRows.length === 0}
+                disabled={printActiveAmbevRows.length === 0}
                 onClick={handleExportAmbevExcel}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
               >
                 <FileSpreadsheet className="w-3.5 h-3.5" />
                 Excel (10 col.)
               </button>
               <button
                 type="button"
+                disabled={printActiveRows.length === 0}
                 onClick={() => window.print()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
               >
                 <Printer className="w-3.5 h-3.5" />
                 Imprimir
@@ -3591,12 +3781,27 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             </div>
           </div>
 
-          <div className="no-print flex items-center justify-end text-[11px] text-slate-500 dark:text-slate-400 px-1">
-            <span className="font-mono tabular-nums">{printActiveRows.length} linha(s)</span>
+          <div className="no-print flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 px-1">
+            <div>
+              {printLabasqueCount > 0 && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 text-amber-900 dark:text-amber-200 font-semibold">
+                  {printLabasqueCount} chamado(s) LABASQUE ocultado(s) do Print PNG automático — aparecem normalmente ao clicar em Imprimir.
+                </span>
+              )}
+            </div>
+            <span className="font-mono tabular-nums">
+              {printActiveAmbevRows.length} AMBEV (Print PNG) · {printActiveRows.length} na Impressão
+            </span>
           </div>
 
-          {/* Pure 10-Column Print Sheet — ZERO Header Banner, ZERO Footer */}
+          {/* Print Sheet — AMBEV + LABASQUE in window.print(); PNG Print excludes LABASQUE automatically */}
           <div className="bg-white text-slate-900 border border-blue-900 overflow-hidden">
+            {printLabasqueCount > 0 && (
+              <div className="hidden print:flex items-center justify-between px-3 py-1.5 bg-amber-50 border-b border-amber-400 text-[11px] font-bold text-amber-950">
+                <span>ROTA COM MOVIMENTAÇÃO LABASQUE ({printLabasqueCount} item(ns) identificados abaixo)</span>
+                <span>DATA: {printDateMode === 'day' ? formatDateBr(printDate) : 'PERÍODO FILTRADO'}</span>
+              </div>
+            )}
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-[12px]">
                 <thead>
@@ -3640,6 +3845,8 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                       const isBlue = printRowBandById.get(r.id) ?? false;
                       const isDragTarget = dragOverId === r.id && draggingId !== r.id;
                       const mv = normalizeMovValue(r.mov);
+                      const isLabasque = isLabasqueRoute(r);
+                      const isNok = Boolean(r.is_nok);
 
                       return (
                         <tr
@@ -3665,6 +3872,8 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                           className={`${
                             excluded
                               ? 'no-print opacity-40 bg-slate-100 line-through'
+                              : isLabasque
+                              ? 'bg-amber-50'
                               : isBlue
                               ? 'bg-[#DBEAFE]'
                               : 'bg-white'
@@ -3709,7 +3918,12 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                             {formatDateBr(r.previsao)}
                           </td>
                           <td className="py-2 px-2.5 text-center font-mono font-bold whitespace-nowrap border-r border-slate-300">
-                            {r.num_chamado || '—'}
+                            <div>{r.num_chamado || '—'}</div>
+                            {isNok && (
+                              <span className="inline-block mt-0.5 px-1 py-0.5 rounded border border-red-600 bg-red-600 text-white text-[9px] font-extrabold uppercase">
+                                NOK
+                              </span>
+                            )}
                           </td>
                           <td className="py-2 px-2.5 text-center font-bold whitespace-nowrap border-r border-slate-300">
                             {normalizeCanalAndCdd(r.canal, r.solicitante).canal || r.canal || '—'}
@@ -3721,7 +3935,14 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                           >
                             {mv || '—'}
                           </td>
-                          <td className="py-2 px-2.5 font-medium border-r border-slate-300">{r.cliente || '—'}</td>
+                          <td className="py-2 px-2.5 font-medium border-r border-slate-300">
+                            <span>{r.cliente || '—'}</span>
+                            {isLabasque && (
+                              <span className="inline-block ml-1.5 px-1.5 py-0.5 rounded border border-amber-500 bg-amber-100 text-amber-950 text-[10px] font-extrabold uppercase tracking-wide">
+                                LABASQUE
+                              </span>
+                            )}
+                          </td>
                           <td className="py-2 px-2.5 text-center font-mono font-bold whitespace-nowrap border-r border-slate-300">
                             {r.cod_pdv || '—'}
                           </td>
@@ -4100,6 +4321,37 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                 {rgMatchInfo && (
                   <div className="text-[11px] font-medium text-blue-700 dark:text-blue-300">{rgMatchInfo}</div>
                 )}
+              </div>
+
+              {/* Contrato Selector (AMBEV default vs LABASQUE) */}
+              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+                <div>
+                  <div className="text-xs font-bold text-slate-900 dark:text-white">Contrato da Movimentação</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Por padrão é <strong>AMBEV</strong>. Itens <strong>LABASQUE</strong> nunca saem no Print PNG automático, mas aparecem na Impressão e no Painel Inicial.
+                  </div>
+                </div>
+                <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 p-0.5 shrink-0">
+                  {CONTRATO_OPTIONS.map((c) => {
+                    const active = normalizeRouteContrato(draft.contrato) === c;
+                    return (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setDraft({ ...draft, contrato: c })}
+                        className={`px-3 py-1.5 rounded-md text-xs font-extrabold transition-colors ${
+                          active
+                            ? c === 'LABASQUE'
+                              ? 'bg-amber-600 text-white shadow-sm'
+                              : 'bg-blue-700 text-white shadow-sm'
+                            : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {c}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Section 1: 10 Ambev Print Fields */}

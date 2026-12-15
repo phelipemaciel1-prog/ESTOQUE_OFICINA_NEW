@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { getTodayIsoSp } from '../lib/brTime';
+import { isLabasqueRoute } from '../lib/routePrintPng';
 import type {
   AuthUser,
   MuralPost,
@@ -594,10 +595,20 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
 
               {/* Progress bar + movement breakdown */}
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                   <span>
                     {routeStats.pdvCount} PDV{routeStats.pdvCount === 1 ? '' : 's'} · {routeStats.posicoes} Posição ·{' '}
                     {routeStats.retiradas} Retirada
+                    {(routeStats as { labasqueCount?: number }).labasqueCount ? (
+                      <span className="ml-1.5 font-bold text-amber-700 dark:text-amber-300">
+                        · {(routeStats as { labasqueCount?: number }).labasqueCount} LABASQUE
+                      </span>
+                    ) : null}
+                    {(routeStats as { nokCount?: number }).nokCount ? (
+                      <span className="ml-1.5 font-bold text-red-600 dark:text-red-400">
+                        · {(routeStats as { nokCount?: number }).nokCount} NOK
+                      </span>
+                    ) : null}
                   </span>
                   <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
                     {routeCompletionPct}% concluído
@@ -658,10 +669,25 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
               {/* Compact list of stops */}
               <div className="pt-2 border-t border-slate-100 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800/80 max-h-56 overflow-y-auto">
                 {previewStops.map((stop) => (
-                  <div key={stop.id} className="py-2 first:pt-0 last:pb-0 flex items-start justify-between gap-2.5 text-xs">
+                  <div
+                    key={stop.id}
+                    className={`py-2 first:pt-0 last:pb-0 flex items-start justify-between gap-2.5 text-xs ${
+                      stop.is_nok === 1 ? 'bg-red-50/70 dark:bg-red-950/25 px-1.5 rounded' : ''
+                    }`}
+                  >
                     <div className="min-w-0 flex-1">
-                      <div className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                        {stop.cliente || stop.cod_pdv || 'PDV sem nome'}
+                      <div className="font-medium text-slate-800 dark:text-slate-200 flex items-center gap-1.5 flex-wrap">
+                        <span className="truncate">{stop.cliente || stop.cod_pdv || 'PDV sem nome'}</span>
+                        {isLabasqueRoute(stop) && (
+                          <span className="px-1 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-950 dark:bg-amber-950/70 dark:text-amber-200 dark:border-amber-700 text-[9px] font-extrabold uppercase">
+                            LABASQUE
+                          </span>
+                        )}
+                        {stop.is_nok === 1 && (
+                          <span className="px-1 py-0.5 rounded border border-red-600 bg-red-600 text-white text-[9px] font-extrabold uppercase">
+                            NOK
+                          </span>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-1.5 text-[11px] text-slate-500 dark:text-slate-400">
                         {stop.cidade_bairro && (

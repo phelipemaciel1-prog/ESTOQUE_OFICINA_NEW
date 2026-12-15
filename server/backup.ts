@@ -138,6 +138,7 @@ export function createSyncSnapshotBackup(
     logisticsPdvs: safeCount('SELECT COUNT(*) as c FROM logistics_pdvs'),
     logisticsProducts: safeCount('SELECT COUNT(*) as c FROM logistics_products'),
     logisticsDailyNotes: safeCount('SELECT COUNT(*) as c FROM logistics_daily_notes'),
+    labasqueStockItems: safeCount('SELECT COUNT(*) as c FROM labasque_stock_items'),
     muralPosts: safeCount('SELECT COUNT(*) as c FROM mural_posts'),
     auditRecords,
   };
@@ -194,6 +195,7 @@ export async function createFullBackup(
     logisticsPdvs: safeCount('SELECT COUNT(*) as c FROM logistics_pdvs'),
     logisticsProducts: safeCount('SELECT COUNT(*) as c FROM logistics_products'),
     logisticsDailyNotes: safeCount('SELECT COUNT(*) as c FROM logistics_daily_notes'),
+    labasqueStockItems: safeCount('SELECT COUNT(*) as c FROM labasque_stock_items'),
     muralPosts: safeCount('SELECT COUNT(*) as c FROM mural_posts'),
     auditRecords: 0,
   };

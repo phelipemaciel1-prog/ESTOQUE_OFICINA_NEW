@@ -1,5 +1,19 @@
 import type { LogisticsRoute } from '../types';
 
+export function normalizeRouteContrato(raw?: string | null): 'AMBEV' | 'LABASQUE' {
+  const s = String(raw ?? '').trim().toUpperCase();
+  if (s === 'LABASQUE' || s.includes('LABASQ')) return 'LABASQUE';
+  return 'AMBEV';
+}
+
+export function isLabasqueRoute(route?: { contrato?: string | null } | null): boolean {
+  return normalizeRouteContrato(route?.contrato) === 'LABASQUE';
+}
+
+export function filterAmbevOnlyRoutes<T extends { contrato?: string | null }>(rows: T[]): T[] {
+  return rows.filter((r) => !isLabasqueRoute(r));
+}
+
 export const ROUTE_PRINT_COLUMNS: Array<{
   key: keyof Pick<
     LogisticsRoute,
@@ -100,9 +114,15 @@ function wrapCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: n
 /**
  * Generate a pure, crisp 2x retina PNG of ONLY the 10-column Ambev Daily Route table.
  * ZERO top banner/title, ZERO footer/date/program name.
+ * LABASQUE items are NEVER included in automated PNG prints.
  * Alternating White (#FFFFFF) and Light Blue (#DBEAFE) keeping same color for identical COD. PDV.
  */
 export async function renderAmbevPrintPngBlob(rows: LogisticsRoute[]): Promise<Blob> {
+  const ambevRows = filterAmbevOnlyRoutes(rows);
+  if (rows.length > 0 && ambevRows.length === 0) {
+    throw new Error('Nenhum chamado AMBEV disponível para gerar o Print PNG (itens LABASQUE não entram no print).');
+  }
+
   const scale = 2;
   const tableHeaderH = 34;
   const totalTableW = ROUTE_PRINT_COLUMNS.reduce((acc, c) => acc + c.width, 0);
@@ -112,8 +132,8 @@ export async function renderAmbevPrintPngBlob(rows: LogisticsRoute[]): Promise<B
   const mCtx = measureCanvas.getContext('2d')!;
   mCtx.font = '500 12px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
 
-  const bandFlags = computeRouteRowBandFlags(rows);
-  const rowLayouts = rows.map((row, idx) => {
+  const bandFlags = computeRouteRowBandFlags(ambevRows);
+  const rowLayouts = ambevRows.map((row, idx) => {
     const cellLines = ROUTE_PRINT_COLUMNS.map((col) => {
       const rawVal = col.key === 'previsao' ? formatDateBrCell(row.previsao) : String(row[col.key] || '');
       return wrapCanvasText(mCtx, rawVal || '—', col.width - 14, 2);
@@ -240,7 +260,11 @@ export async function copyOrShareRoutePrintPng(
   rows: LogisticsRoute[],
   fileSuffix: string
 ): Promise<'copied' | 'shared' | 'downloaded'> {
-  const blob = await renderAmbevPrintPngBlob(rows);
+  const ambevRows = filterAmbevOnlyRoutes(rows);
+  if (ambevRows.length === 0) {
+    throw new Error('Nenhum chamado AMBEV disponível para gerar o Print PNG (itens LABASQUE não entram no print).');
+  }
+  const blob = await renderAmbevPrintPngBlob(ambevRows);
   const filename = `Rota_Ambev_${fileSuffix}.png`;
 
   if (navigator.clipboard && 'write' in navigator.clipboard && typeof ClipboardItem !== 'undefined') {

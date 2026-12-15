@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { getRelativeIsoSp, getTodayIsoSp } from '../lib/brTime';
-import { copyOrShareRoutePrintPng } from '../lib/routePrintPng';
+import { copyOrShareRoutePrintPng, filterAmbevOnlyRoutes, isLabasqueRoute } from '../lib/routePrintPng';
 import type { AuthUser, LogisticsDailyNote, LogisticsRoute } from '../types';
 
 const ROUTE_STATUS_OPTIONS = [
@@ -174,15 +174,21 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
     void loadDayData(routeDate);
   }, [routeDate, syncTrigger, loadDayData]);
 
+  const ambevStops = useMemo(() => filterAmbevOnlyRoutes(stops), [stops]);
+
   const stats = useMemo(() => {
     let instalacoes = 0;
     let recolhas = 0;
     let concluidas = 0;
     let ocorrencias = 0;
+    let nokCount = 0;
+    let labasqueCount = 0;
     for (const s of stops) {
       const mov = String(s.mov || '').trim().toUpperCase();
       if (mov.startsWith('P') || mov.includes('INST')) instalacoes += 1;
       else if (mov.startsWith('R') || mov.includes('REC') || mov.includes('RET')) recolhas += 1;
+      if (Number(s.is_nok || 0) === 1) nokCount += 1;
+      if (isLabasqueRoute(s)) labasqueCount += 1;
       const st = normalizeStatusKey(s.status);
       if (st.includes('CONCLU')) concluidas += 1;
       else if (s.is_nok === 1 || st.includes('FECHADO') || st.includes('CANCEL') || st.includes('REAGEND') || st.includes('AUTORIZ')) {
@@ -191,7 +197,7 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
     }
     const total = stops.length;
     const pct = total > 0 ? Math.round((concluidas / total) * 100) : 0;
-    return { total, instalacoes, recolhas, concluidas, ocorrencias, pct };
+    return { total, instalacoes, recolhas, concluidas, ocorrencias, nokCount, labasqueCount, pct };
   }, [stops]);
 
   const handleSaveDispatch = async () => {
@@ -327,20 +333,26 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
 
   const handleCopyWhatsApp = async () => {
     if (stops.length === 0 || exportingPrint) return;
+    if (ambevStops.length === 0) {
+      setErrorMsg('Nenhum chamado AMBEV nesta data para gerar o print automático (itens LABASQUE não entram no print).');
+      return;
+    }
     setExportingPrint(true);
     setErrorMsg('');
     try {
-      const nonCancelled = stops.filter((s) => !normalizeStatusKey(s.status).includes('CANCEL'));
-      const rowsForPrint = nonCancelled.length > 0 ? nonCancelled : stops;
+      const nonCancelled = ambevStops.filter((s) => !normalizeStatusKey(s.status).includes('CANCEL'));
+      const rowsForPrint = nonCancelled.length > 0 ? nonCancelled : ambevStops;
       const outcome = await copyOrShareRoutePrintPng(rowsForPrint, routeDate);
       setCopiedWpp(true);
       window.setTimeout(() => setCopiedWpp(false), 2500);
+      const labasqueHint =
+        stats.labasqueCount > 0 ? ` (${stats.labasqueCount} LABASQUE fora do print)` : '';
       if (outcome === 'copied') {
-        setFeedback('Print da planilha copiado! Cole diretamente no WhatsApp (Ctrl+V).');
+        setFeedback(`Print da planilha copiado! Cole no WhatsApp (Ctrl+V).${labasqueHint}`);
       } else if (outcome === 'shared') {
-        setFeedback('Imagem da planilha pronta para enviar no WhatsApp.');
+        setFeedback(`Imagem da planilha pronta para enviar no WhatsApp.${labasqueHint}`);
       } else {
-        setFeedback('Imagem PNG da planilha baixada (pronta para enviar no WhatsApp).');
+        setFeedback(`Imagem PNG da planilha baixada (pronta para WhatsApp).${labasqueHint}`);
       }
       window.setTimeout(() => setFeedback(''), 3500);
     } catch (err) {
@@ -407,9 +419,13 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
           </label>
           <button
             type="button"
-            disabled={exportingPrint || stops.length === 0}
+            disabled={exportingPrint || ambevStops.length === 0}
             onClick={() => void handleCopyWhatsApp()}
-            title="Copia a imagem PNG da planilha de 10 colunas para colar direto no WhatsApp"
+            title={
+              ambevStops.length === 0 && stops.length > 0
+                ? 'Sem chamados AMBEV para print automático (itens LABASQUE não entram no print)'
+                : 'Copia a imagem PNG da planilha AMBEV para colar direto no WhatsApp'
+            }
             className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white transition-colors"
           >
             {exportingPrint ? (
@@ -476,6 +492,21 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
             </div>
           </div>
         </div>
+
+        {(stats.labasqueCount > 0 || stats.nokCount > 0) && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {stats.labasqueCount > 0 && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 text-amber-900 dark:text-amber-200 font-bold">
+                <span>LABASQUE NA ROTA: {stats.labasqueCount}</span>
+              </div>
+            )}
+            {stats.nokCount > 0 && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-red-300 bg-red-50 dark:bg-red-950/50 dark:border-red-800 text-red-700 dark:text-red-300 font-bold">
+                <span>MARCADOS COMO NOK: {stats.nokCount}</span>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Dispatch / Day Info + Day Note (shared with Rotas) */}
         <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3">
@@ -610,6 +641,8 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
             {stops.map((stop, idx) => {
               const isEditingNote = editingStopId === stop.id;
               const isOver = dragOverStopId === stop.id && dragStopId !== stop.id;
+              const isNok = Number(stop.is_nok || 0) === 1;
+              const isLabasque = isLabasqueRoute(stop);
               return (
                 <div
                   key={stop.id}
@@ -638,6 +671,10 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
                   className={`rounded-xl border p-3 transition-all ${
                     isOver
                       ? 'border-[#140F5E] bg-blue-50/60 dark:bg-blue-950/30 ring-1 ring-[#140F5E]'
+                      : isNok
+                      ? 'border-red-300 dark:border-red-800 bg-red-50/80 dark:bg-red-950/35'
+                      : isLabasque
+                      ? 'border-amber-300 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/25'
                       : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80 hover:border-slate-300 dark:hover:border-slate-700'
                   }`}
                 >
@@ -681,6 +718,16 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
                           {stop.mov && (
                             <span className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
                               {stop.mov}
+                            </span>
+                          )}
+                          {isLabasque && (
+                            <span className="px-1.5 py-0.5 rounded border border-amber-400 bg-amber-100 text-amber-950 dark:bg-amber-950/80 dark:text-amber-200 dark:border-amber-700 text-[10px] font-extrabold uppercase tracking-wide">
+                              LABASQUE
+                            </span>
+                          )}
+                          {isNok && (
+                            <span className="px-1.5 py-0.5 rounded border border-red-600 bg-red-600 text-white text-[10px] font-extrabold uppercase tracking-wide">
+                              NOK
                             </span>
                           )}
                           <span className="font-semibold text-sm text-slate-900 dark:text-white break-words">

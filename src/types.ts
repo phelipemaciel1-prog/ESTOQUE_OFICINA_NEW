@@ -603,8 +603,22 @@ export interface LogisticsRoute {
   solicitante: string;
   data_venc: string;
   status: string;
+  contrato?: 'AMBEV' | 'LABASQUE' | string;
   is_nok?: number;
   sort_order?: number;
+  created_by: string;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LabasqueStockItem {
+  id: number;
+  rg: string;
+  patrimonio: string;
+  data_recolha: string;
+  local_recolha: string;
+  observacoes: string;
   created_by: string;
   updated_by: string;
   created_at: string;
@@ -670,6 +684,7 @@ export interface MuralRouteStopSummary {
   mov: string;
   rg: string;
   status: string;
+  contrato?: 'AMBEV' | 'LABASQUE' | string;
   is_nok: number;
   canal: string;
   solicitante: string;

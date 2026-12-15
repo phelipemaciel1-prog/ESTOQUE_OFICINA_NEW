@@ -10440,6 +10440,12 @@ const normalizeRouteDateIso = (val: unknown): string => {
 const normalizePdvCode = (val: unknown): string =>
   String(val ?? '').trim().toUpperCase().slice(0, 60);
 
+const normalizeRouteContract = (val: unknown): 'AMBEV' | 'LABASQUE' => {
+  const s = String(val ?? '').trim().toUpperCase();
+  if (s.includes('LABASQ')) return 'LABASQUE';
+  return 'AMBEV';
+};
+
 const upsertPdvFromRoute = (
   db: ReturnType<typeof getDb>,
   data: {
@@ -10698,6 +10704,7 @@ app.get(
     const status = String(req.query.status || '').trim();
     const mov = String(req.query.mov || '').trim().toUpperCase();
     const solicitante = String(req.query.solicitante || '').trim();
+    const contratoRaw = String(req.query.contrato || '').trim().toUpperCase();
     const q = String(req.query.q || '').trim().toLowerCase();
 
     const clauses: string[] = [];
@@ -10727,12 +10734,20 @@ app.get(
       clauses.push('UPPER(TRIM(solicitante)) = UPPER(TRIM(?))');
       params.push(solicitante);
     }
+    if (contratoRaw) {
+      const targetContrato = normalizeRouteContract(contratoRaw);
+      if (targetContrato === 'LABASQUE') {
+        clauses.push("UPPER(TRIM(COALESCE(contrato, 'AMBEV'))) = 'LABASQUE'");
+      } else {
+        clauses.push("UPPER(TRIM(COALESCE(contrato, 'AMBEV'))) != 'LABASQUE'");
+      }
+    }
     if (q) {
       const like = `%${q}%`;
       clauses.push(
-        '(LOWER(num_chamado) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cod_pdv) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(prod) LIKE ? OR LOWER(descricao) LIKE ? OR LOWER(rg) LIKE ? OR LOWER(solicitante) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(obs_plus) LIKE ? OR LOWER(nf) LIKE ?)'
+        '(LOWER(num_chamado) LIKE ? OR LOWER(cliente) LIKE ? OR LOWER(cod_pdv) LIKE ? OR LOWER(cidade_bairro) LIKE ? OR LOWER(prod) LIKE ? OR LOWER(descricao) LIKE ? OR LOWER(rg) LIKE ? OR LOWER(solicitante) LIKE ? OR LOWER(setor) LIKE ? OR LOWER(obs_plus) LIKE ? OR LOWER(nf) LIKE ? OR LOWER(contrato) LIKE ?)'
       );
-      params.push(like, like, like, like, like, like, like, like, like, like, like);
+      params.push(like, like, like, like, like, like, like, like, like, like, like, like);
     }
 
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -10740,7 +10755,12 @@ app.get(
     const rows = db
       .prepare(`SELECT * FROM logistics_routes ${whereSql} ORDER BY sort_order ASC, id ASC LIMIT 10000`)
       .all(...params) as Array<Record<string, unknown>>;
-    res.json({ routes: rows });
+    res.json({
+      routes: rows.map((r) => ({
+        ...r,
+        contrato: normalizeRouteContract(r.contrato),
+      })),
+    });
   }
 );
 
@@ -10779,8 +10799,8 @@ app.post(
       INSERT INTO logistics_routes (
         previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
         cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
-        is_nok, sort_order, created_by, updated_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        contrato, is_nok, sort_order, created_by, updated_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     const tx = db.transaction(() => {
@@ -10811,6 +10831,7 @@ app.post(
         const solicitante = cleanRouteText(r.solicitante, 120);
         const data_venc = normalizeRouteDateIso(r.data_venc);
         const status = cleanRouteText(r.status || 'AGENDADO', 60).toUpperCase();
+        const contrato = normalizeRouteContract(r.contrato);
         const is_nok = r.is_nok === 1 || r.is_nok === true || String(r.is_nok || '').trim().toUpperCase() === 'NOK' ? 1 : 0;
 
         if (!cliente && !num_chamado && !cod_pdv && !previsao) {
@@ -10842,6 +10863,7 @@ app.post(
           solicitante,
           data_venc,
           status,
+          contrato,
           is_nok,
           nextSort++,
           actor,
@@ -10901,6 +10923,7 @@ app.post(
     const solicitante = cleanRouteText(b.solicitante, 120);
     const data_venc = normalizeRouteDateIso(b.data_venc);
     const status = cleanRouteText(b.status || 'AGENDADO', 60).toUpperCase();
+    const contrato = normalizeRouteContract(b.contrato);
     const is_nok = b.is_nok ? 1 : 0;
 
     if (!previsao && !cliente && !num_chamado && !cod_pdv) {
@@ -10920,8 +10943,8 @@ app.post(
         INSERT INTO logistics_routes (
           previsao, num_chamado, canal, mov, cliente, cod_pdv, setor, prod, descricao,
           cidade_bairro, rg, obs_plus, nf, abertura, solicitante, data_venc, status,
-          is_nok, sort_order, created_by, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          contrato, is_nok, sort_order, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         previsao,
@@ -10941,6 +10964,7 @@ app.post(
         solicitante,
         data_venc,
         status,
+        contrato,
         is_nok,
         nextSort,
         actor,
@@ -11033,10 +11057,11 @@ app.put(
 
     const hasPrevisao = req.body?.previsao !== undefined && req.body?.previsao !== null && String(req.body.previsao).trim() !== '';
     const hasStatus = req.body?.status !== undefined && req.body?.status !== null && String(req.body.status).trim() !== '';
+    const hasContrato = req.body?.contrato !== undefined && req.body?.contrato !== null && String(req.body.contrato).trim() !== '';
     const hasNok = req.body?.is_nok !== undefined && req.body?.is_nok !== null;
 
-    if (!hasPrevisao && !hasStatus && !hasNok) {
-      res.status(400).json({ error: 'Informe a nova data, status ou marcação NOK para aplicar em massa.' });
+    if (!hasPrevisao && !hasStatus && !hasContrato && !hasNok) {
+      res.status(400).json({ error: 'Informe a nova data, status, contrato ou marcação NOK para aplicar em massa.' });
       return;
     }
 
@@ -11046,6 +11071,7 @@ app.put(
       return;
     }
     const nextStatus = hasStatus ? cleanRouteText(req.body.status, 60).toUpperCase() : '';
+    const nextContrato = hasContrato ? normalizeRouteContract(req.body.contrato) : '';
     const nextNok = hasNok
       ? req.body.is_nok === true || req.body.is_nok === 1 || req.body.is_nok === '1'
         ? 1
@@ -11065,6 +11091,11 @@ app.put(
       setClauses.push('status = ?');
       baseParams.push(nextStatus);
       summaryParts.push(`Status → ${nextStatus}`);
+    }
+    if (hasContrato) {
+      setClauses.push('contrato = ?');
+      baseParams.push(nextContrato);
+      summaryParts.push(`Contrato → ${nextContrato}`);
     }
     if (hasNok && nextNok !== null) {
       setClauses.push('is_nok = ?');
@@ -11228,6 +11259,7 @@ app.put(
     const solicitante = b.solicitante !== undefined ? cleanRouteText(b.solicitante, 120) : String(existing.solicitante || '');
     const data_venc = b.data_venc !== undefined ? normalizeRouteDateIso(b.data_venc) : String(existing.data_venc || '');
     const status = b.status !== undefined ? cleanRouteText(b.status || 'AGENDADO', 60).toUpperCase() : String(existing.status || 'AGENDADO');
+    const contrato = b.contrato !== undefined ? normalizeRouteContract(b.contrato) : normalizeRouteContract(existing.contrato);
     const is_nok = b.is_nok !== undefined ? (b.is_nok ? 1 : 0) : Number(existing.is_nok || 0);
 
     const now = new Date().toISOString();
@@ -11236,7 +11268,7 @@ app.put(
       UPDATE logistics_routes SET
         previsao = ?, num_chamado = ?, canal = ?, mov = ?, cliente = ?, cod_pdv = ?,
         setor = ?, prod = ?, descricao = ?, cidade_bairro = ?, rg = ?, obs_plus = ?,
-        nf = ?, abertura = ?, solicitante = ?, data_venc = ?, status = ?, is_nok = ?,
+        nf = ?, abertura = ?, solicitante = ?, data_venc = ?, status = ?, contrato = ?, is_nok = ?,
         updated_by = ?, updated_at = ?
       WHERE id = ?
     `).run(
@@ -11257,6 +11289,7 @@ app.put(
       solicitante,
       data_venc,
       status,
+      contrato,
       is_nok,
       actor,
       now,
@@ -11451,7 +11484,7 @@ app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedR
 
   const rows = db
     .prepare(`
-      SELECT id, cod_pdv, cliente, cidade_bairro, mov, rg, status, is_nok, canal, solicitante, num_chamado
+      SELECT id, cod_pdv, cliente, cidade_bairro, mov, rg, status, contrato, is_nok, canal, solicitante, num_chamado
       FROM logistics_routes
       WHERE previsao = ?
       ORDER BY sort_order ASC, id ASC
@@ -11468,6 +11501,8 @@ app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedR
   let emRota = 0;
   let agendados = 0;
   let ocorrencias = 0;
+  let nokCount = 0;
+  let labasqueCount = 0;
   let posicoes = 0;
   let retiradas = 0;
   const pdvSet = new Set<string>();
@@ -11475,6 +11510,8 @@ app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedR
   for (const r of rows) {
     const st = normalizeRouteStatusKey(r.status);
     const isNok = Number(r.is_nok || 0) === 1;
+    if (isNok) nokCount++;
+    if (normalizeRouteContract(r.contrato) === 'LABASQUE') labasqueCount++;
     if (st === 'CONCLUÍDO') {
       concluidos++;
     } else if (isNok || st === 'PDV FECHADO' || st === 'Ñ AUTORIZ.' || st === 'REAGENDADO' || st === 'CANCELADO') {
@@ -11525,6 +11562,8 @@ app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedR
       emRota,
       agendados,
       ocorrencias,
+      nokCount,
+      labasqueCount,
       posicoes,
       retiradas,
     },
@@ -11536,6 +11575,7 @@ app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedR
       mov: String(r.mov ?? ''),
       rg: String(r.rg ?? ''),
       status: String(r.status ?? 'Agendado'),
+      contrato: normalizeRouteContract(r.contrato),
       is_nok: Number(r.is_nok || 0),
       canal: String(r.canal ?? ''),
       solicitante: String(r.solicitante ?? ''),
@@ -11545,6 +11585,186 @@ app.get('/api/mural/route-summary', authenticateMiddleware, (req: AuthenticatedR
     prevScheduled: prevRow ? { date: String(prevRow.date), count: Number(prevRow.count) } : null,
   });
 });
+
+// ==================== ESTOQUE LABASQUE (ISOLADO DO ESTOQUE PRINCIPAL) ====================
+app.get(
+  '/api/labasque-stock',
+  authenticateMiddleware,
+  requirePermission('view_stock'),
+  (req: AuthenticatedRequest, res) => {
+    const search = String(req.query.search ?? '').trim();
+    const dataInicio = normalizeRouteDateIso(req.query.data_inicio);
+    const dataFim = normalizeRouteDateIso(req.query.data_fim);
+
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (dataInicio) {
+      clauses.push('data_recolha >= ?');
+      params.push(dataInicio);
+    }
+    if (dataFim) {
+      clauses.push('data_recolha <= ?');
+      params.push(dataFim);
+    }
+    if (search) {
+      const like = `%${search}%`;
+      clauses.push(
+        '(rg LIKE ? OR patrimonio LIKE ? OR local_recolha LIKE ? OR observacoes LIKE ?)'
+      );
+      params.push(like, like, like, like);
+    }
+
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const db = getDb();
+    const items = db
+      .prepare(`SELECT * FROM labasque_stock_items ${whereSql} ORDER BY data_recolha DESC, id DESC LIMIT 3000`)
+      .all(...params);
+    res.json({ items });
+  }
+);
+
+app.post(
+  '/api/labasque-stock',
+  authenticateMiddleware,
+  requireAnyPermission(['create_stock', 'edit_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const b = (req.body || {}) as Record<string, unknown>;
+    const rg = cleanRouteText(b.rg, 80).toUpperCase();
+    const patrimonio = cleanRouteText(b.patrimonio, 80).toUpperCase();
+    const data_recolha = normalizeRouteDateIso(b.data_recolha);
+    const local_recolha = cleanRouteText(b.local_recolha, 180);
+    const observacoes = cleanRouteText(b.observacoes, 1000);
+
+    if (!rg && !patrimonio) {
+      res.status(400).json({ error: 'Informe ao menos o RG ou o Patrimônio do equipamento Labasque.' });
+      return;
+    }
+
+    const db = getDb();
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+    const info = db
+      .prepare(`
+        INSERT INTO labasque_stock_items (
+          rg, patrimonio, data_recolha, local_recolha, observacoes,
+          created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(rg, patrimonio, data_recolha, local_recolha, observacoes, actor, actor, now, now);
+
+    const createdId = Number(info.lastInsertRowid);
+    const item = db.prepare('SELECT * FROM labasque_stock_items WHERE id = ?').get(createdId);
+    recordAuditLog(db, {
+      module: 'LABASQUE_ESTOQUE',
+      action: 'CRIAR',
+      entityRg: rg,
+      entityId: String(createdId),
+      summary: `Equipamento Labasque adicionado: RG ${rg || '—'} · Pat. ${patrimonio || '—'}`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+    broadcastSync('labasque_stock', 'create', String(createdId), actor);
+    res.json({ ok: true, item });
+  }
+);
+
+app.put(
+  '/api/labasque-stock/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['create_stock', 'edit_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT * FROM labasque_stock_items WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Registro Labasque não encontrado.' });
+      return;
+    }
+
+    const b = (req.body || {}) as Record<string, unknown>;
+    const rg = cleanRouteText(b.rg !== undefined ? b.rg : existing.rg, 80).toUpperCase();
+    const patrimonio = cleanRouteText(b.patrimonio !== undefined ? b.patrimonio : existing.patrimonio, 80).toUpperCase();
+    const data_recolha =
+      b.data_recolha !== undefined ? normalizeRouteDateIso(b.data_recolha) : String(existing.data_recolha || '');
+    const local_recolha = cleanRouteText(
+      b.local_recolha !== undefined ? b.local_recolha : existing.local_recolha,
+      180
+    );
+    const observacoes = cleanRouteText(
+      b.observacoes !== undefined ? b.observacoes : existing.observacoes,
+      1000
+    );
+
+    if (!rg && !patrimonio) {
+      res.status(400).json({ error: 'Informe ao menos o RG ou o Patrimônio.' });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const actor = req.user!.full_name;
+    db.prepare(`
+      UPDATE labasque_stock_items
+      SET rg = ?, patrimonio = ?, data_recolha = ?, local_recolha = ?, observacoes = ?,
+          updated_by = ?, updated_at = ?
+      WHERE id = ?
+    `).run(rg, patrimonio, data_recolha, local_recolha, observacoes, actor, now, id);
+
+    const item = db.prepare('SELECT * FROM labasque_stock_items WHERE id = ?').get(id);
+    recordAuditLog(db, {
+      module: 'LABASQUE_ESTOQUE',
+      action: 'EDITAR',
+      entityRg: rg,
+      entityId: String(id),
+      summary: `Equipamento Labasque atualizado: RG ${rg || '—'} · Pat. ${patrimonio || '—'}`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+    broadcastSync('labasque_stock', 'update', String(id), actor);
+    res.json({ ok: true, item });
+  }
+);
+
+app.delete(
+  '/api/labasque-stock/:id',
+  authenticateMiddleware,
+  requireAnyPermission(['delete_stock', 'edit_stock']),
+  (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id) || id <= 0) {
+      res.status(400).json({ error: 'ID inválido.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db.prepare('SELECT * FROM labasque_stock_items WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'Registro Labasque não encontrado.' });
+      return;
+    }
+
+    const actor = req.user!.full_name;
+    db.prepare('DELETE FROM labasque_stock_items WHERE id = ?').run(id);
+    recordAuditLog(db, {
+      module: 'LABASQUE_ESTOQUE',
+      action: 'EXCLUIR',
+      entityRg: String(existing.rg || ''),
+      entityId: String(id),
+      summary: `Registro Labasque excluído: RG ${existing.rg || '—'} · Pat. ${existing.patrimonio || '—'}`,
+      userId: req.user!.id,
+      userName: actor,
+    });
+    broadcastSync('labasque_stock', 'delete', String(id), actor);
+    res.json({ ok: true });
+  }
+);
 
 app.get('/api/mural', authenticateMiddleware, requireAnyPermission(['view_mural', 'create_mural', 'edit_mural']), (req: AuthenticatedRequest, res) => {
   const db = getDb();

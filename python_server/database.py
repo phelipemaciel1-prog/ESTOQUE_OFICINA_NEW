@@ -311,6 +311,7 @@ def create_full_backup(
                 "logisticsPdvs": _safe_count("SELECT COUNT(*) FROM logistics_pdvs"),
                 "logisticsProducts": _safe_count("SELECT COUNT(*) FROM logistics_products"),
                 "logisticsDailyNotes": _safe_count("SELECT COUNT(*) FROM logistics_daily_notes"),
+                "labasqueStockItems": _safe_count("SELECT COUNT(*) FROM labasque_stock_items"),
                 "muralPosts": _safe_count("SELECT COUNT(*) FROM mural_posts"),
                 "auditRecords": audit_records,
             }
@@ -1002,6 +1003,7 @@ def init_db() -> None:
           solicitante TEXT NOT NULL DEFAULT '',
           data_venc TEXT NOT NULL DEFAULT '',
           status TEXT NOT NULL DEFAULT 'AGENDADO',
+          contrato TEXT NOT NULL DEFAULT 'AMBEV',
           is_nok INTEGER NOT NULL DEFAULT 0,
           sort_order INTEGER NOT NULL DEFAULT 0,
           created_by TEXT NOT NULL DEFAULT 'Sistema',
@@ -1009,6 +1011,22 @@ def init_db() -> None:
           created_at TEXT NOT NULL DEFAULT '',
           updated_at TEXT NOT NULL DEFAULT ''
         );
+
+        CREATE TABLE IF NOT EXISTS labasque_stock_items (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          rg TEXT NOT NULL DEFAULT '',
+          patrimonio TEXT NOT NULL DEFAULT '',
+          data_recolha TEXT NOT NULL DEFAULT '',
+          local_recolha TEXT NOT NULL DEFAULT '',
+          observacoes TEXT NOT NULL DEFAULT '',
+          created_by TEXT NOT NULL DEFAULT 'Sistema',
+          updated_by TEXT NOT NULL DEFAULT 'Sistema',
+          created_at TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_labasque_stock_rg ON labasque_stock_items(rg);
+        CREATE INDEX IF NOT EXISTS idx_labasque_stock_patrimonio ON labasque_stock_items(patrimonio);
+        CREATE INDEX IF NOT EXISTS idx_labasque_stock_data ON labasque_stock_items(data_recolha);
 
         CREATE TABLE IF NOT EXISTS logistics_products (
           prod_code TEXT NOT NULL,
@@ -1237,7 +1255,10 @@ def init_db() -> None:
         conn.execute("UPDATE logistics_routes SET sort_order = id WHERE sort_order = 0")
     if "is_nok" not in route_cols:
         conn.execute("ALTER TABLE logistics_routes ADD COLUMN is_nok INTEGER NOT NULL DEFAULT 0")
+    if "contrato" not in route_cols:
+        conn.execute("ALTER TABLE logistics_routes ADD COLUMN contrato TEXT NOT NULL DEFAULT 'AMBEV'")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_logistics_routes_sort ON logistics_routes(sort_order)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_logistics_routes_contrato ON logistics_routes(contrato)")
 
     inv_cols = {r["name"] for r in conn.execute("PRAGMA table_info(inventories)").fetchall()}
     if "brand_filter" not in inv_cols:
