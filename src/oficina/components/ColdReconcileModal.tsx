@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
+import { readSpreadsheetSheets } from '../../lib/excelSafe';
 import { ServiceOrder, getOrderUnifiedStatus, isOrderCompleted } from '../types';
 import { normalizeOrderRg } from '../utils/orderIntegration';
 import { X, Upload, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
@@ -231,12 +231,11 @@ export const ColdReconcileModal: React.FC<ColdReconcileModalProps> = ({
     setFileName(file.name);
     try {
       const buf = await file.arrayBuffer();
-      const wb = XLSX.read(buf, { type: 'array' });
-      const firstSheet = wb.SheetNames[0];
-      const matrix = XLSX.utils.sheet_to_json<unknown[]>(wb.Sheets[firstSheet], { header: 1 });
+      const sheets = await readSpreadsheetSheets(buf, file.name);
+      const matrix = sheets[0]?.rows || [];
       processMatrix(matrix);
-    } catch {
-      setErrorMsg('Erro ao ler a planilha do Cold.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error && err.message ? err.message : 'Erro ao ler a planilha do Cold.');
     }
     e.target.value = '';
   };

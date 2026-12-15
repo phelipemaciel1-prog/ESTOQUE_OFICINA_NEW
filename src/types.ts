@@ -70,6 +70,7 @@ export interface AuthUser {
   role: UserRole;
   permissions: PermissionKey[];
   is_active: boolean;
+  usingDefaultPassword?: boolean;
 }
 
 export interface Equipment {

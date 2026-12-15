@@ -198,7 +198,7 @@ export function createAuditBackup() {
   const attachments = path.join(directory, 'attachments');
   if (fs.existsSync(attachments)) archive.addLocalFolder(attachments, 'attachments');
   archive.writeZip(path.join(backupDirectory, filename));
-  return { filename, path: backupDirectory };
+  return { filename, directory: backupDirectory, path: backupDirectory };
 }
 
 export function moveAuditDirectory(newDirectory: string) {

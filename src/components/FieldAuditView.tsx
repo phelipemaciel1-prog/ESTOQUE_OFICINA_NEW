@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Download, FileSpreadsheet, ImagePlus, MapPin, Save, Settings2, ShieldCheck } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import * as XLSX from 'xlsx';
+import { exportJsonToXlsx } from '../lib/excelSafe';
 import { apiFetch, buildAuthenticatedFileUrl } from '../lib/api';
 import {
   createAuditPdf,
@@ -321,9 +321,7 @@ export const FieldAuditView: React.FC<{ user: AuthUser }> = ({ user }) => {
         .map((attachment) => attachment.filename.slice('document:'.length)).join(', '),
       [config.labels.auditor]: r.createdBy,
     }));
-    const book = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(book, XLSX.utils.json_to_sheet(rows), 'Auditorias');
-    XLSX.writeFile(book, 'auditoria-campo-refrimaxx.xlsx');
+    void exportJsonToXlsx(rows, 'Auditorias', 'auditoria-campo-refrimaxx.xlsx');
   };
 
   const exportPdf = () => {
@@ -448,8 +446,13 @@ export const FieldAuditView: React.FC<{ user: AuthUser }> = ({ user }) => {
           `Backup único completo criado (Estoque, Oficina + Fotos, Rotas, Mural e Auditoria de Campo): ${result.filename}`
         );
       } else {
-        const result = await apiFetch<{ filename: string }>('/api/audit/backup', { method: 'POST' });
-        setMessage(`Backup da auditoria criado: ${result.filename}`);
+        const result = await apiFetch<{ filename: string; directory?: string; path?: string }>('/api/audit/backup', {
+          method: 'POST',
+        });
+        const savedDir = result.directory || result.path || '';
+        setMessage(
+          `Backup da auditoria criado: ${result.filename}${savedDir ? ` (salvo em ${savedDir})` : ''}`
+        );
       }
     } catch (error) { setMessage(error instanceof Error ? error.message : 'Falha ao criar backup.'); }
   };

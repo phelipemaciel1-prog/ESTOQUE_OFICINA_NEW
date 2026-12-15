@@ -1,26 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
 import type { SyncMessage } from '../types';
 
-const TOKEN_STORAGE_KEY = 'tec_auth_token';
+const LEGACY_TOKEN_STORAGE_KEY = 'tec_auth_token';
+let inMemoryAuthToken: string | null = null;
 
-export function getAuthToken(): string | null {
+function clearLegacyStoredToken(): void {
   try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function setAuthToken(token: string | null): void {
-  try {
-    if (token) {
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    } else {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    }
+    sessionStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
+  try {
+    localStorage.removeItem(LEGACY_TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+clearLegacyStoredToken();
+
+export function getAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token ? String(token).trim() || null : null;
+  clearLegacyStoredToken();
 }
 
 export class ApiError extends Error {
@@ -38,6 +43,7 @@ export class ApiError extends Error {
 export async function apiFetch<T = unknown>(url: string, options: RequestInit = {}): Promise<T> {
   const token = getAuthToken();
   const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'XMLHttpRequest');
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }

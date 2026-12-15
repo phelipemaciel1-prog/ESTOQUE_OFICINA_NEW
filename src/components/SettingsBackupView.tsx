@@ -501,7 +501,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   const [tunnelFixedUrlInput, setTunnelFixedUrlInput] = useState('');
 
   // System Updates (Admin only)
-  const [currentVersion, setCurrentVersion] = useState('3.0.0');
+  const [currentVersion, setCurrentVersion] = useState('3.1.0');
   const [dataDirectory, setDataDirectory] = useState('C:\\TEC_Dados');
   const [updatesHistory, setUpdatesHistory] = useState<SystemUpdateEntry[]>([]);
   const [releaseLoading, setReleaseLoading] = useState(false);
@@ -626,7 +626,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
           dataDirectory: string;
           updates: SystemUpdateEntry[];
         }>('/api/system/updates');
-        setCurrentVersion(updRes.currentVersion || '3.0.0');
+        setCurrentVersion(updRes.currentVersion || '3.1.0');
         setDataDirectory(updRes.dataDirectory || 'C:\\TEC_Dados');
         setUpdatesHistory(updRes.updates || []);
       } catch {
@@ -1224,7 +1224,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
   const handleApplySystemUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!updateFile) {
-      setErrorMsg('Selecione o instalador .exe (ex.: RefrimaXX_Gerenciador_Setup_v3.0.0.exe) ou pacote .zip.');
+      setErrorMsg('Selecione o instalador .exe (ex.: RefrimaXX_Gerenciador_Setup_v3.1.0.exe) ou pacote .zip.');
       return;
     }
     setErrorMsg('');
@@ -2971,7 +2971,7 @@ export const SettingsBackupView: React.FC<SettingsBackupViewProps> = ({
             <form onSubmit={handleApplySystemUpdate} className="space-y-3 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30">
               <div className="font-semibold text-sm">Ou enviar instalador local (.exe) por este painel</div>
               <p className="text-[11px] text-slate-500">
-                Envie o instalador <code>RefrimaXX_Gerenciador_Setup_v3.0.0.exe</code> (ou <code>ControleEstoqueTEC.exe</code> / pacote <code>.zip</code>). Não envie “Source code (zip)”.
+                Envie o instalador <code>RefrimaXX_Gerenciador_Setup_v3.1.0.exe</code> (ou <code>ControleEstoqueTEC.exe</code> / pacote <code>.zip</code>). Não envie “Source code (zip)”.
               </p>
               <div className="flex flex-wrap items-center gap-3">
                 <input

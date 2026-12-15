@@ -303,6 +303,40 @@ function authenticateMiddleware(req: AuthenticatedRequest, res: express.Response
   next();
 }
 
+// CSRF Origin/Referer protection for cookie-authenticated API mutations
+app.use('/api', (req, res, next) => {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
+  const apiPath = req.originalUrl.split('?')[0].replace(/^\/api/, '');
+  if (apiPath === '/auth/login') return next();
+  const hasBearer = Boolean(req.headers.authorization && req.headers.authorization.startsWith('Bearer '));
+  const hasXhr = String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest';
+  if (hasBearer || hasXhr) return next();
+  const hasCookieSession = Boolean(parseCookieValue(req.headers.cookie, 'tec_session'));
+  if (!hasCookieSession) return next();
+
+  const originHeader = String(req.headers.origin || req.headers.referer || '').trim();
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const allowedHosts = new Set(
+        [String(req.headers.host || ''), String(req.headers['x-forwarded-host'] || '')]
+          .flatMap((v) => v.split(','))
+          .map((v) => v.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
+        res.status(403).json({ error: 'Origem da requisição não autorizada.' });
+        return;
+      }
+    } catch {
+      res.status(403).json({ error: 'Origem da requisição inválida.' });
+      return;
+    }
+  }
+  next();
+});
+
 app.use('/api', (req, res, next) => {
   const apiPath = req.originalUrl.split('?')[0].replace(/^\/api/, '');
   if (apiPath === '/auth/login' || apiPath === '/settings/bootstrap') return next();
@@ -330,9 +364,23 @@ function requireAuditAccess(req: AuthenticatedRequest, res: express.Response, ne
     (req.user.role !== 'ADMINISTRADOR' &&
       !req.user.permissions.includes('view_audit') &&
       !req.user.permissions.includes('create_audit') &&
-      !req.user.permissions.includes('edit_audit'))
+      !req.user.permissions.includes('edit_audit') &&
+      !req.user.permissions.includes('report_audit'))
   ) {
     res.status(403).json({ error: 'Permissão insuficiente para acessar Auditoria Campo.' });
+    return;
+  }
+  next();
+}
+
+function requireAuditWrite(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+  if (
+    !req.user ||
+    (req.user.role !== 'ADMINISTRADOR' &&
+      !req.user.permissions.includes('create_audit') &&
+      !req.user.permissions.includes('edit_audit'))
+  ) {
+    res.status(403).json({ error: 'Permissão insuficiente para criar ou editar auditorias.' });
     return;
   }
   next();
@@ -368,7 +416,7 @@ app.post('/api/audit/backup', authenticateMiddleware, requireAuditAccess, (req: 
   try { res.status(201).json(createAuditBackup()); }
   catch (error) { res.status(500).json({ error: error instanceof Error ? error.message : 'Falha no backup.' }); }
 });
-app.post('/api/audit/records', authenticateMiddleware, requireAuditAccess, (req: AuthenticatedRequest, res) => {
+app.post('/api/audit/records', authenticateMiddleware, requireAuditWrite, (req: AuthenticatedRequest, res) => {
   try {
     const id = saveAuditRecord(req.body, req.user!.full_name);
     res.status(201).json({ id });
@@ -471,6 +519,9 @@ app.post('/api/auth/login', (req, res) => {
   ].join('; ');
   res.setHeader('Set-Cookie', cookieAttrs);
 
+  const usingDefaultPassword =
+    user.role === 'ADMINISTRADOR' ? verifyPassword('tec1234', user.password_hash) : false;
+
   res.json({
     token,
     user: {
@@ -480,6 +531,7 @@ app.post('/api/auth/login', (req, res) => {
       role: user.role,
       permissions: resolveEffectivePermissions(user.role, user.permissions_json),
       is_active: true,
+      usingDefaultPassword,
     },
   });
 });
@@ -497,7 +549,16 @@ app.post('/api/auth/logout', authenticateMiddleware, (req: AuthenticatedRequest,
 });
 
 app.get('/api/auth/me', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
-  res.json({ user: req.user });
+  let usingDefaultPassword = false;
+  if (req.user?.role === 'ADMINISTRADOR') {
+    const row = getDb()
+      .prepare('SELECT password_hash FROM users WHERE id = ?')
+      .get(req.user.id) as { password_hash: string } | undefined;
+    if (row?.password_hash) {
+      usingDefaultPassword = verifyPassword('tec1234', row.password_hash);
+    }
+  }
+  res.json({ user: { ...req.user, usingDefaultPassword } });
 });
 
 // User Preferences (Columns order, visibility, presets)
@@ -581,19 +642,38 @@ app.put('/api/preferences/theme', authenticateMiddleware, (req: AuthenticatedReq
 });
 
 app.get('/api/preferences/home-layout', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
-  const row = getDb()
+  const db = getDb();
+  const row = db
     .prepare("SELECT value_json FROM user_preferences WHERE user_id = ? AND pref_key = 'home_layout'")
     .get(req.user!.id) as { value_json: string } | undefined;
-  if (!row) {
-    res.json({ order: null });
-    return;
+  if (row) {
+    try {
+      const parsed = JSON.parse(row.value_json);
+      const personalOrder = Array.isArray(parsed?.order) ? parsed.order : Array.isArray(parsed) ? parsed : null;
+      if (personalOrder && personalOrder.length > 0) {
+        res.json({ order: personalOrder, isDefault: false });
+        return;
+      }
+    } catch {
+      // fall back to global default
+    }
   }
-  try {
-    const parsed = JSON.parse(row.value_json);
-    res.json({ order: Array.isArray(parsed?.order) ? parsed.order : Array.isArray(parsed) ? parsed : null });
-  } catch {
-    res.json({ order: null });
+  const defaultRow = db
+    .prepare("SELECT value_json FROM app_settings WHERE key = 'default_home_layout'")
+    .get() as { value_json: string } | undefined;
+  if (defaultRow) {
+    try {
+      const parsed = JSON.parse(defaultRow.value_json);
+      const defaultOrder = Array.isArray(parsed?.order) ? parsed.order : Array.isArray(parsed) ? parsed : null;
+      if (defaultOrder && defaultOrder.length > 0) {
+        res.json({ order: defaultOrder, isDefault: true });
+        return;
+      }
+    } catch {
+      // ignore invalid default
+    }
   }
+  res.json({ order: null, isDefault: false });
 });
 
 app.put('/api/preferences/home-layout', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
@@ -616,6 +696,77 @@ app.put('/api/preferences/home-layout', authenticateMiddleware, (req: Authentica
     `)
     .run(req.user!.id, JSON.stringify({ order: cleanOrder }), now);
   res.json({ ok: true, order: cleanOrder });
+});
+
+app.put('/api/preferences/home-layout/default', authenticateMiddleware, requireAdmin, (req: AuthenticatedRequest, res) => {
+  const rawOrder = Array.isArray(req.body?.order) ? req.body.order : null;
+  const cleanOrder = rawOrder
+    ? Array.from(
+        new Set(
+          rawOrder
+            .map((v: unknown) => String(v ?? '').trim().slice(0, 60))
+            .filter(Boolean)
+        )
+      ).slice(0, 50)
+    : [];
+  const now = new Date().toISOString();
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO app_settings (key, value_json, updated_at)
+    VALUES ('default_home_layout', ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+  `).run(JSON.stringify({ order: cleanOrder }), now);
+  recordAuditLog(db, {
+    module: 'SISTEMA',
+    action: 'HOME_LAYOUT_PADRAO',
+    summary: `Ordem padrão dos cartões da Tela Inicial atualizada (${cleanOrder.length} módulos).`,
+    userId: req.user!.id,
+    userName: req.user!.full_name,
+  });
+  broadcastSync('settings', 'home_layout_default', 'default_home_layout', req.user!.full_name);
+  res.json({ ok: true, order: cleanOrder });
+});
+
+app.get('/api/preferences/notifications', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const row = getDb()
+    .prepare("SELECT value_json FROM user_preferences WHERE user_id = ? AND pref_key = 'browser_notifications'")
+    .get(req.user!.id) as { value_json: string } | undefined;
+  if (!row) {
+    res.json({ preferences: null });
+    return;
+  }
+  try {
+    res.json({ preferences: JSON.parse(row.value_json) });
+  } catch {
+    res.json({ preferences: null });
+  }
+});
+
+app.put('/api/preferences/notifications', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const raw = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+  const rawEvents = raw.events && typeof raw.events === 'object' ? (raw.events as Record<string, unknown>) : {};
+  const cleanEvents: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(rawEvents)) {
+    const cleanKey = String(k || '').trim().slice(0, 64);
+    if (cleanKey && typeof v === 'boolean') {
+      cleanEvents[cleanKey] = v;
+    }
+  }
+  const cleanPayload = {
+    enabled: Boolean(raw.enabled),
+    notifyWhenVisible: raw.notifyWhenVisible !== false,
+    playSound: raw.playSound !== false,
+    events: cleanEvents,
+  };
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(`
+      INSERT INTO user_preferences (user_id, pref_key, value_json, updated_at)
+      VALUES (?, 'browser_notifications', ?, ?)
+      ON CONFLICT(user_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+    `)
+    .run(req.user!.id, JSON.stringify(cleanPayload), now);
+  res.json({ ok: true, preferences: cleanPayload });
 });
 
 // Equipments listing, KPIs & search
@@ -5153,7 +5304,7 @@ app.post(
   authenticateMiddleware,
   requirePermission('import_logsmart'),
   uploadMemory.single('file'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const file = req.file;
     if (!file) {
       res.status(400).json({ error: 'Selecione uma planilha .xlsx, .xls ou .csv do Log Smart.' });
@@ -5167,7 +5318,7 @@ app.post(
         req.user!.full_name,
         `Backup automático pré-importação (${file.originalname})`
       );
-      const result = createLogSmartImportVersion(db, file.buffer, file.originalname, req.user!.full_name);
+      const result = await createLogSmartImportVersion(db, file.buffer, file.originalname, req.user!.full_name);
       recordAuditLog(db, {
         module: 'IMPORTACAO',
         action: 'IMPORTACAO_PLANILHA',
@@ -7352,7 +7503,7 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
   });
 });
 
-app.post('/api/alerts/technician-read', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req: AuthenticatedRequest, res) => {
+app.post('/api/alerts/technician-read', authenticateMiddleware, requireAnyPermission(['edit_os', 'create_os', 'edit_stock', 'manage_settings']), (req: AuthenticatedRequest, res) => {
   const { id, all } = (req.body || {}) as { id?: number; all?: boolean };
   const db = getDb();
   if (all) {
@@ -7364,7 +7515,7 @@ app.post('/api/alerts/technician-read', authenticateMiddleware, requireAnyPermis
   res.json({ ok: true });
 });
 
-app.delete('/api/alerts/technician-log/:id', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req: AuthenticatedRequest, res) => {
+app.delete('/api/alerts/technician-log/:id', authenticateMiddleware, requireAnyPermission(['edit_os', 'create_os', 'edit_stock', 'manage_settings']), (req: AuthenticatedRequest, res) => {
   const id = Number(req.params.id);
   const db = getDb();
   db.prepare('DELETE FROM technician_activity_logs WHERE id = ?').run(id);
@@ -7372,7 +7523,7 @@ app.delete('/api/alerts/technician-log/:id', authenticateMiddleware, requireAnyP
   res.json({ ok: true });
 });
 
-app.delete('/api/alerts/technician-log', authenticateMiddleware, requireAnyPermission(['view_stock', 'view_oficina']), (req: AuthenticatedRequest, res) => {
+app.delete('/api/alerts/technician-log', authenticateMiddleware, requireAnyPermission(['edit_os', 'create_os', 'edit_stock', 'manage_settings']), (req: AuthenticatedRequest, res) => {
   const mode = String(req.query.mode || 'read');
   const db = getDb();
   if (mode === 'all') {
@@ -7665,6 +7816,65 @@ app.get('/api/oficina/orders', authenticateMiddleware, requireAnyPermission(['vi
   res.json({ orders: state.orders, updatedAt: state.updatedAt });
 });
 
+function formatPrioritySealLabel(raw: unknown): string {
+  const s = String(raw || '').trim().toUpperCase();
+  if (s === 'URGENTE') return 'URGENTE';
+  if (s === 'ANALISE_ANTIGOS') return 'ANÁLISE ANTIGOS';
+  return 'PRIORIDADE';
+}
+
+function buildPriorityAssignedPayload(
+  prevOrder: Record<string, unknown> | null | undefined,
+  nextOrder: Record<string, unknown>,
+  actor: { id: number; username: string; full_name: string }
+): { summary: string; details: Record<string, unknown> } | null {
+  const nextActive = Boolean(nextOrder.prioridadeTecnico) && !Boolean(nextOrder.concluidoManual);
+  if (!nextActive) return null;
+  const prevActive = Boolean(prevOrder?.prioridadeTecnico) && !Boolean(prevOrder?.concluidoManual);
+  const nextSeal = String(nextOrder.prioridadeTecnicoSelo || '').trim().toUpperCase();
+  const prevSeal = String(prevOrder?.prioridadeTecnicoSelo || '').trim().toUpperCase();
+  const nextTargetId = nextOrder.prioridadeTecnicoUserId ?? null;
+  const prevTargetId = prevOrder?.prioridadeTecnicoUserId ?? null;
+  const nextTargetUser = String(nextOrder.prioridadeTecnicoUsername || '').trim();
+  const prevTargetUser = String(prevOrder?.prioridadeTecnicoUsername || '').trim();
+  const nextTargetName = String(nextOrder.prioridadeTecnicoNome || '').trim();
+  const prevTargetName = String(prevOrder?.prioridadeTecnicoNome || '').trim();
+  const nextObs = String(nextOrder.prioridadeTecnicoObs || '').trim();
+  const prevObs = String(prevOrder?.prioridadeTecnicoObs || '').trim();
+
+  const changed =
+    !prevActive ||
+    nextSeal !== prevSeal ||
+    String(nextTargetId ?? '') !== String(prevTargetId ?? '') ||
+    nextTargetUser !== prevTargetUser ||
+    nextTargetName !== prevTargetName ||
+    nextObs !== prevObs;
+  if (!changed) return null;
+
+  const orderId = String(nextOrder.id || '').trim();
+  const rg = String(nextOrder.rg || '').trim();
+  const osOrcamento = String(nextOrder.osOrcamento || '').trim();
+  const sealLabel = formatPrioritySealLabel(nextSeal);
+  const refParts = [rg ? `RG ${rg}` : '', osOrcamento ? `OS ${osOrcamento}` : ''].filter(Boolean).join(' · ');
+  const summary = `${refParts ? `${refParts} — ` : ''}Prioridade (${sealLabel}) enviada por ${actor.full_name}${nextObs ? `: ${nextObs}` : ''}`;
+  return {
+    summary,
+    details: {
+      orderId,
+      rg,
+      osOrcamento,
+      seal: nextSeal || 'PRIORIDADE',
+      sealLabel,
+      obs: nextObs,
+      targetUserId: nextTargetId,
+      targetUsername: nextTargetUser,
+      targetName: nextTargetName,
+      actorId: actor.id,
+      actorUsername: actor.username,
+    },
+  };
+}
+
 app.post(
   '/api/oficina/orders',
   authenticateMiddleware,
@@ -7694,6 +7904,8 @@ app.post(
     }
     const now = new Date().toISOString();
     const savedOrder: Record<string, unknown> = { ...rawOrder, id: oid, version: 1 };
+    const rg = String(savedOrder.rg || '').trim();
+    const osLabel = String(savedOrder.osOrcamento || oid);
     let nextUpdatedAt = Date.now();
     const tx = db.transaction(() => {
       db.prepare(`
@@ -7701,8 +7913,6 @@ app.post(
         VALUES (?, 1, ?, ?, ?)
       `).run(oid, JSON.stringify(savedOrder), req.user!.full_name, now);
       nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
-      const rg = String(savedOrder.rg || '').trim();
-      const osLabel = String(savedOrder.osOrcamento || oid);
       recordAuditLog(db, {
         module: 'OFICINA',
         action: 'OS_CRIADA',
@@ -7714,7 +7924,20 @@ app.post(
       });
     });
     tx();
-    broadcastSync('oficina', 'create_order', oid, req.user!.full_name);
+    broadcastSync('oficina', 'create_order', oid, req.user!.full_name, {
+      summary: `OS ${osLabel}${rg ? ` (RG ${rg})` : ''} cadastrada por ${req.user!.full_name}`,
+      details: {
+        orderId: oid,
+        osOrcamento: osLabel,
+        rg,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
+    const priorityPayload = buildPriorityAssignedPayload(null, savedOrder, req.user!);
+    if (priorityPayload) {
+      broadcastSync('oficina', 'priority_assigned', oid, req.user!.full_name, priorityPayload);
+    }
     res.status(201).json({ ok: true, order: savedOrder, version: 1, updatedAt: nextUpdatedAt });
   }
 );
@@ -7809,6 +8032,10 @@ app.put(
     });
     tx();
     broadcastSync('oficina', 'update_order', oid, req.user!.full_name);
+    const priorityPayload = buildPriorityAssignedPayload(prevParsed, savedOrder, req.user!);
+    if (priorityPayload) {
+      broadcastSync('oficina', 'priority_assigned', oid, req.user!.full_name, priorityPayload);
+    }
     res.json({ ok: true, order: savedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
   }
 );
@@ -7860,7 +8087,7 @@ app.delete(
 app.post(
   '/api/oficina/orders/:id/tech-finish',
   authenticateMiddleware,
-  requireAnyPermission(['edit_os', 'view_oficina']),
+  requireAnyPermission(['edit_os', 'create_os']),
   (req: AuthenticatedRequest, res) => {
     const oid = String(req.params.id || '').trim();
     const body = (req.body || {}) as { obs?: string; order?: Record<string, unknown> };
@@ -7985,7 +8212,14 @@ app.post(
     broadcastSync('oficina', 'conference_ready', oid, req.user!.full_name);
     broadcastSync('technician_activity', 'conference_ready', Number(techLogId) || oid, req.user!.full_name, {
       summary: summaryText,
-      details: { orderId: oid, rg, actionType: 'CONFERENCIA' },
+      details: {
+        orderId: oid,
+        osOrcamento: osLabel,
+        rg,
+        actionType: 'CONFERENCIA',
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
     });
     res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
   }
@@ -7994,7 +8228,7 @@ app.post(
 app.post(
   '/api/oficina/orders/:id/tech-undo',
   authenticateMiddleware,
-  requireAnyPermission(['edit_os', 'view_oficina']),
+  requireAnyPermission(['edit_os', 'create_os']),
   (req: AuthenticatedRequest, res) => {
     const oid = String(req.params.id || '').trim();
     const db = getDb();
@@ -8050,7 +8284,18 @@ app.post(
       });
     });
     tx();
-    broadcastSync('oficina', 'tech_undo', oid, req.user!.full_name);
+    const undoRg = String(updatedOrder.rg || '').trim();
+    const undoOs = String(updatedOrder.osOrcamento || oid);
+    broadcastSync('oficina', 'tech_undo', oid, req.user!.full_name, {
+      summary: `${req.user!.full_name} desfez o envio para conferência da OS ${undoOs}${undoRg ? ` (RG ${undoRg})` : ''}`,
+      details: {
+        orderId: oid,
+        osOrcamento: undoOs,
+        rg: undoRg,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
     res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
   }
 );
@@ -8111,7 +8356,26 @@ app.post(
       });
     });
     tx();
-    broadcastSync('oficina', 'conclude_order', oid, req.user!.full_name);
+    const conclRg = String(updatedOrder.rg || '').trim();
+    const conclOs = String(updatedOrder.osOrcamento || oid);
+    broadcastSync('oficina', 'conclude_order', oid, req.user!.full_name, {
+      summary: `OS ${conclOs}${conclRg ? ` (RG ${conclRg})` : ''} aprovada e concluída por ${req.user!.full_name}`,
+      details: {
+        orderId: oid,
+        osOrcamento: conclOs,
+        rg: conclRg,
+        targetUserId: updatedOrder.prioridadeTecnicoUserId ?? null,
+        targetUsername: String(updatedOrder.prioridadeTecnicoUsername || '').trim(),
+        targetName: String(
+          updatedOrder.aguardandoConferenciaPor ||
+            updatedOrder.prioridadeTecnicoNome ||
+            updatedOrder.tecnicoResponsavel ||
+            ''
+        ).trim(),
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
     res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
   }
 );
@@ -8178,7 +8442,27 @@ app.post(
       });
     });
     tx();
-    broadcastSync('oficina', 'return_to_tech', oid, req.user!.full_name);
+    const retRg = String(updatedOrder.rg || '').trim();
+    const retOs = String(updatedOrder.osOrcamento || oid);
+    broadcastSync('oficina', 'return_to_tech', oid, req.user!.full_name, {
+      summary: `OS ${retOs}${retRg ? ` (RG ${retRg})` : ''} devolvida ao técnico por ${req.user!.full_name}: ${motivo}`,
+      details: {
+        orderId: oid,
+        osOrcamento: retOs,
+        rg: retRg,
+        motivo,
+        targetUserId: updatedOrder.prioridadeTecnicoUserId ?? null,
+        targetUsername: String(updatedOrder.prioridadeTecnicoUsername || '').trim(),
+        targetName: String(
+          current.aguardandoConferenciaPor ||
+            updatedOrder.prioridadeTecnicoNome ||
+            updatedOrder.tecnicoResponsavel ||
+            ''
+        ).trim(),
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
     res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
   }
 );
@@ -8423,7 +8707,7 @@ app.get(
 app.post(
   '/api/oficina/parts/requests',
   authenticateMiddleware,
-  requireAnyPermission(['view_parts', 'view_oficina', 'edit_os', 'create_parts', 'manage_parts']),
+  requireAnyPermission(['edit_os', 'create_os', 'create_parts', 'manage_parts']),
   (req: AuthenticatedRequest, res) => {
     const db = getDb();
     const b = (req.body || {}) as Record<string, unknown>;
@@ -8467,7 +8751,22 @@ app.post(
     );
 
     const created = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(newId);
-    broadcastSync('oficina_parts', 'request_created', newId, req.user!.full_name);
+    const reqSummary = `${req.user!.full_name} pediu ${qty}x ${partName}${osCode ? ` (OS ${osCode})` : ''}${rg ? ` · RG ${rg}` : ''}`;
+    broadcastSync('oficina_parts', 'request_created', newId, req.user!.full_name, {
+      summary: reqSummary,
+      details: {
+        requestId: newId,
+        partId,
+        partName,
+        quantity: qty,
+        osId,
+        osCode,
+        rg,
+        notes,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
     res.status(201).json({ ok: true, request: created });
   }
 );
@@ -8536,7 +8835,25 @@ app.put(
     `).run(status, req.user!.full_name, stamp, b.notes !== undefined ? String(b.notes) : null, reqId);
 
     const updated = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(reqId);
-    broadcastSync('oficina_parts', 'request_updated', reqId, req.user!.full_name);
+    const reqPartName = String(existing.part_name || 'peça');
+    const reqQtyNum = Math.max(1, Number(existing.quantity || 1));
+    const reqRg = String(existing.rg || '').trim();
+    const reqOsCode = String(existing.os_code || '').trim();
+    const reqBy = String(existing.requested_by || '').trim();
+    broadcastSync('oficina_parts', 'request_updated', reqId, req.user!.full_name, {
+      summary: `Pedido de ${reqQtyNum}x ${reqPartName}${reqRg ? ` (RG ${reqRg})` : ''} marcado como ${status} por ${req.user!.full_name}`,
+      details: {
+        requestId: reqId,
+        partName: reqPartName,
+        quantity: reqQtyNum,
+        status,
+        rg: reqRg,
+        osCode: reqOsCode,
+        requestedBy: reqBy,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
     res.json({ ok: true, request: updated });
   }
 );
@@ -9079,6 +9396,13 @@ app.put(
     tx();
 
     broadcastSync('oficina', 'update', 'state', req.user!.full_name);
+    for (const [oid, nextO] of nextMap.entries()) {
+      if (!oid) continue;
+      const priorityPayload = buildPriorityAssignedPayload(prevMap.get(oid), { ...nextO, id: oid }, req.user!);
+      if (priorityPayload) {
+        broadcastSync('oficina', 'priority_assigned', oid, req.user!.full_name, priorityPayload);
+      }
+    }
     res.json({ ok: true, updatedAt: nextUpdatedAt });
   }
 );
@@ -9362,7 +9686,7 @@ app.post(
       });
       broadcastSync('technician_activity', 'entry', loggedId, userName, {
         summary,
-        details: { actionType: 'ENTRADA', userName },
+        details: { actionType: 'ENTRADA', userName, actorId: req.user!.id, actorUsername: req.user!.username },
       });
     }
     res.json({ ok: true, id: loggedId });
@@ -9372,7 +9696,7 @@ app.post(
 app.post(
   '/api/oficina/technician-update',
   authenticateMiddleware,
-  requireAnyPermission(['edit_os', 'create_os', 'view_oficina']),
+  requireAnyPermission(['edit_os', 'create_os']),
   (req: AuthenticatedRequest, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const cleanOrderId = String(body.orderId || '').trim();
@@ -9651,7 +9975,15 @@ app.post(
     broadcastSync('oficina', 'update', finalOrderId, req.user!.full_name);
     broadcastSync('technician_activity', 'update', finalOrderId, req.user!.full_name, {
       summary: actSummary,
-      details: { orderId: finalOrderId, rg: finalRg, actionType: 'ATUALIZACAO', checklistDone },
+      details: {
+        orderId: finalOrderId,
+        rg: finalRg,
+        osOrcamento: String(updatedOrder.osOrcamento || '').trim(),
+        actionType: 'ATUALIZACAO',
+        checklistDone,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
     });
     res.json({ ok: true, updatedAt: nextUpdatedAt, order: updatedOrder });
   }
@@ -9944,7 +10276,7 @@ function saveOficinaAttachmentToDisk(
     ).run(actorMeta.userId ?? null, actorName, 'ANEXO', orderId, rg, actSummary, JSON.stringify({ slot, fileName: safeFileName }), now);
     broadcastSync('technician_activity', 'attachment', orderId, actorName, {
       summary: actSummary,
-      details: { orderId, rg, slot, actionType: 'ANEXO' },
+      details: { orderId, rg, slot, actionType: 'ANEXO', actorId: actorMeta.userId },
     });
   }
 

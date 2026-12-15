@@ -1,6 +1,6 @@
 import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useState, useMemo, useEffect } from 'react';
-import * as XLSX from 'xlsx';
+import { exportJsonToXlsx } from '../../lib/excelSafe';
 import {
   ServiceOrder,
   AppConfig,
@@ -287,6 +287,10 @@ export const TableView: React.FC<TableViewProps> = ({
   >('ALL');
   const [statusFocusFilter, setStatusFocusFilter] = useState<StatusFocusFilter>('ALL');
   const [metalfrioFilter, setMetalfrioFilter] = useState<'ALL' | 'SENT' | 'PENDING'>('ALL');
+  const [prioritySealFilter, setPrioritySealFilter] = useState<
+    'ALL' | 'ANY_SEAL' | 'PRIORIDADE' | 'URGENTE' | 'ANALISE_ANTIGOS'
+  >('ALL');
+  const [priorityTechFilter, setPriorityTechFilter] = useState('');
   const [showExtraFilters, setShowExtraFilters] = useState(false);
   const [compactView, setCompactView] = useState(false);
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
@@ -496,8 +500,25 @@ export const TableView: React.FC<TableViewProps> = ({
       statusList: collect(config.statusList, o => o.statusOS),
       situacoes: collect([...CANONICAL_OFICINA_SITUATIONS, ...config.situacoes], o => getOrderUnifiedStatus(o)),
       tecnicos: collect(config.technicians || DEFAULT_TECHNICIANS, o => o.tecnicoResponsavel || ''),
+      priorityTechs: collect([], o => o.prioridadeTecnicoNome || ''),
     };
   }, [activeOrders, config]);
+
+  const prioritySealCounts = useMemo(() => {
+    let anySeal = 0;
+    let prioridade = 0;
+    let urgente = 0;
+    let analiseAntigos = 0;
+    for (const o of activeOrders) {
+      if (!isTechPriorityOrder(o)) continue;
+      anySeal += 1;
+      const sealVal = getTechPrioritySealMeta(o).value;
+      if (sealVal === 'PRIORIDADE') prioridade += 1;
+      if (sealVal === 'URGENTE') urgente += 1;
+      if (sealVal === 'ANALISE_ANTIGOS') analiseAntigos += 1;
+    }
+    return { anySeal, prioridade, urgente, analiseAntigos };
+  }, [activeOrders]);
 
   const hasActiveFilters = Boolean(
     searchQuery ||
@@ -517,7 +538,9 @@ export const TableView: React.FC<TableViewProps> = ({
       onlyWithoutOs ||
       quickFilter !== 'ALL' ||
       statusFocusFilter !== 'ALL' ||
-      metalfrioFilter !== 'ALL'
+      metalfrioFilter !== 'ALL' ||
+      prioritySealFilter !== 'ALL' ||
+      priorityTechFilter
   );
 
   const clearAllFilters = () => {
@@ -539,6 +562,8 @@ export const TableView: React.FC<TableViewProps> = ({
     setQuickFilter('ALL');
     setStatusFocusFilter('ALL');
     setMetalfrioFilter('ALL');
+    setPrioritySealFilter('ALL');
+    setPriorityTechFilter('');
     setCurrentPage(1);
   };
 
@@ -617,6 +642,18 @@ export const TableView: React.FC<TableViewProps> = ({
           ? Boolean(o.enviadoMetalfrio)
           : !o.id.startsWith('stock-virtual-') && !o.enviadoMetalfrio;
 
+      const hasTechPriority = isTechPriorityOrder(o);
+      const matchesPrioritySeal =
+        prioritySealFilter === 'ALL'
+          ? true
+          : prioritySealFilter === 'ANY_SEAL'
+          ? hasTechPriority
+          : hasTechPriority && getTechPrioritySealMeta(o).value === prioritySealFilter;
+
+      const matchesPriorityTech =
+        !priorityTechFilter ||
+        String(o.prioridadeTecnicoNome || '').trim().toLowerCase() === priorityTechFilter.trim().toLowerCase();
+
       return (
         matchesGlobal &&
         matchesData &&
@@ -635,7 +672,9 @@ export const TableView: React.FC<TableViewProps> = ({
         matchesWithoutOs &&
         matchesQuick &&
         matchesFocus &&
-        matchesMetalfrio
+        matchesMetalfrio &&
+        matchesPrioritySeal &&
+        matchesPriorityTech
       );
     });
   }, [
@@ -658,6 +697,8 @@ export const TableView: React.FC<TableViewProps> = ({
     quickFilter,
     statusFocusFilter,
     metalfrioFilter,
+    prioritySealFilter,
+    priorityTechFilter,
     slaWarn,
   ]);
 
@@ -1156,6 +1197,53 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
+            {prioritySealCounts.anySeal > 0 && (
+              <select
+                value={prioritySealFilter}
+                onChange={(e) => {
+                  setPrioritySealFilter(
+                    e.target.value as 'ALL' | 'ANY_SEAL' | 'PRIORIDADE' | 'URGENTE' | 'ANALISE_ANTIGOS'
+                  );
+                  setCurrentPage(1);
+                }}
+                className={`px-2.5 py-1 text-xs font-bold rounded-lg border transition ${
+                  prioritySealFilter !== 'ALL'
+                    ? 'bg-amber-600 text-white border-amber-700'
+                    : 'bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-800'
+                }`}
+                title="Filtrar por Selo de Prioridade"
+              >
+                <option value="ALL">Selo Prioridade: Todos</option>
+                <option value="ANY_SEAL">Com Prioridade / Selo ({prioritySealCounts.anySeal})</option>
+                <option value="URGENTE">Urgente ({prioritySealCounts.urgente})</option>
+                <option value="PRIORIDADE">Prioridade ({prioritySealCounts.prioridade})</option>
+                <option value="ANALISE_ANTIGOS">Análise Antigos ({prioritySealCounts.analiseAntigos})</option>
+              </select>
+            )}
+
+            {uniqueValues.priorityTechs.length > 0 && (
+              <select
+                value={priorityTechFilter}
+                onChange={(e) => {
+                  setPriorityTechFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                className={`px-2.5 py-1 text-xs font-bold rounded-lg border transition ${
+                  priorityTechFilter
+                    ? 'bg-orange-600 text-white border-orange-700'
+                    : 'bg-orange-50 dark:bg-orange-950/30 text-orange-800 dark:text-orange-200 border-orange-300 dark:border-orange-800'
+                }`}
+                title="Filtrar pelo Técnico designado na prioridade"
+              >
+                <option value="">Téc. Prioridade: Todos</option>
+                {uniqueValues.priorityTechs.map((tech) => (
+                  <option key={tech} value={tech}>
+                    {tech}
+                  </option>
+                ))}
+              </select>
+            )}
+
             {hasActiveFilters && (
               <button
                 type="button"
@@ -1576,10 +1664,7 @@ export const TableView: React.FC<TableViewProps> = ({
                   row['Concluído'] = isOrderCompleted(o) ? 'SIM' : 'NÃO';
                   return row;
                 });
-                const ws = XLSX.utils.json_to_sheet(rows);
-                const wb = XLSX.utils.book_new();
-                XLSX.utils.book_append_sheet(wb, ws, 'Oficina_Abertas');
-                XLSX.writeFile(wb, `Oficina_Selecao_${getTodayIsoSp()}.xlsx`);
+                void exportJsonToXlsx(rows, 'Oficina_Abertas', `Oficina_Selecao_${getTodayIsoSp()}.xlsx`);
               }}
               className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
               title="Baixar planilha Excel (.xlsx) apenas com os itens selecionados"

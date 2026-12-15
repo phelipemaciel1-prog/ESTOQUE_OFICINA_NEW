@@ -2,12 +2,14 @@ import React from 'react';
 import {
   AlertTriangle,
   Bell,
+  BellRing,
   CheckCheck,
   ClipboardCheck,
   Clock,
   FileSpreadsheet,
   Package,
   RefreshCw,
+  SlidersHorizontal,
   UserCheck,
   Wrench,
   X,
@@ -24,6 +26,8 @@ interface AlertsDrawerProps {
   onOpenEquipment: (rg: string) => void;
   onOpenOficina: (rg: string) => void;
   onNavigate: (tab: 'inventario' | 'importar' | 'oficina') => void;
+  browserNotifActive?: boolean;
+  onOpenBrowserNotifications?: () => void;
 }
 
 export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
@@ -35,6 +39,8 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
   onOpenEquipment,
   onOpenOficina,
   onNavigate,
+  browserNotifActive,
+  onOpenBrowserNotifications,
 }) => {
   if (!isOpen) return null;
 
@@ -114,6 +120,47 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+          {onOpenBrowserNotifications && (
+            <div
+              className={`p-3 rounded-xl border flex items-center justify-between gap-2.5 ${
+                browserNotifActive
+                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30'
+                  : 'border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <BellRing
+                  className={`w-4 h-4 shrink-0 ${
+                    browserNotifActive
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-indigo-600 dark:text-indigo-400'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="font-bold text-slate-900 dark:text-slate-100 truncate">
+                    Notificações no Navegador
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
+                    {browserNotifActive
+                      ? 'Ativas fora do programa · clique para escolher eventos'
+                      : 'Desativadas · receba alertas direto no Windows/celular'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenBrowserNotifications();
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] inline-flex items-center gap-1 shrink-0"
+              >
+                <SlidersHorizontal className="w-3 h-3" />
+                {browserNotifActive ? 'Configurar' : 'Ativar'}
+              </button>
+            </div>
+          )}
+
           {!alerts && loading && (
             <div className="py-10 text-center text-slate-500">Verificando alertas do servidor...</div>
           )}

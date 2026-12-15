@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   Bell,
+  BellRing,
   ClipboardCheck,
   ClipboardList,
   FileClock,
@@ -17,6 +18,7 @@ import {
   ScanBarcode,
   Search,
   Settings,
+  ShieldAlert,
   Sun,
   Truck,
   Wallet,
@@ -27,12 +29,24 @@ import {
 } from 'lucide-react';
 import { AlertsDrawer } from './components/AlertsDrawer';
 import { AuditLogModal } from './components/AuditLogModal';
+import { BrowserNotificationsModal } from './components/BrowserNotificationsModal';
 import { EquipmentDetailModal } from './components/EquipmentDetailModal';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { HomeHubView, type HubNavItem } from './components/HomeHubView';
 import { LoginView } from './components/LoginView';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
 import { apiFetch, getAuthToken, setAuthToken, useLiveSync } from './lib/api';
+import {
+  buildDefaultNotificationPreferences,
+  dispatchNativeBrowserNotification,
+  getBrowserNotificationPermission,
+  getBrowserNotificationSupport,
+  loadLocalNotificationPreferences,
+  mergeNotificationPreferences,
+  resolveBrowserNotificationForSync,
+  saveLocalNotificationPreferences,
+  type BrowserNotificationPreferences,
+} from './lib/browserNotifications';
 import { playTechnicianNotificationTone } from './lib/scannerAudio';
 
 // Carregamento sob demanda por módulo (Etapa 9: cada módulo carrega só quando abrir)
@@ -154,6 +168,51 @@ export default function App() {
     summary: string;
     rg?: string;
   } | null>(null);
+  const [dismissedDefaultPwBanner, setDismissedDefaultPwBanner] = useState(false);
+  const [browserNotifModalOpen, setBrowserNotifModalOpen] = useState(false);
+  const [browserNotifPrefs, setBrowserNotifPrefs] = useState<BrowserNotificationPreferences>(() =>
+    buildDefaultNotificationPreferences('OPERADOR')
+  );
+
+  // Load user's browser notification preferences from local cache + server
+  useEffect(() => {
+    if (!user) return;
+    const localPrefs = loadLocalNotificationPreferences(user.id, user.role);
+    setBrowserNotifPrefs(localPrefs);
+    let cancelled = false;
+    apiFetch<{ preferences: Partial<BrowserNotificationPreferences> | null }>(
+      '/api/preferences/notifications'
+    )
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.preferences && typeof res.preferences === 'object') {
+          const merged = mergeNotificationPreferences(user.role, res.preferences);
+          setBrowserNotifPrefs(merged);
+          saveLocalNotificationPreferences(user.id, merged);
+        }
+      })
+      .catch(() => {
+        // keep local cache if offline
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, user?.role]);
+
+  const handleChangeBrowserNotifPrefs = useCallback(
+    (next: BrowserNotificationPreferences) => {
+      setBrowserNotifPrefs(next);
+      if (!user) return;
+      saveLocalNotificationPreferences(user.id, next);
+      apiFetch('/api/preferences/notifications', {
+        method: 'PUT',
+        body: JSON.stringify(next),
+      }).catch(() => {
+        // ignore transient offline failure
+      });
+    },
+    [user]
+  );
 
   // Apply theme CSS variables and dark mode class
   useEffect(() => {
@@ -331,16 +390,50 @@ export default function App() {
     if (user && user.role !== 'AUDITOR') {
       loadAuthenticatedContext();
     }
+
+    let playedTone = false;
+    if (user && user.role !== 'AUDITOR') {
+      const resolved = resolveBrowserNotificationForSync(msg, user, browserNotifPrefs);
+      if (resolved) {
+        if (browserNotifPrefs.playSound) {
+          playTechnicianNotificationTone();
+          playedTone = true;
+        }
+        void dispatchNativeBrowserNotification({
+          title: resolved.title,
+          body: resolved.body,
+          tag: resolved.tag,
+          icon: company.logoDataUrl || '/assets/refrimaxx-logo.png',
+          requireInteraction: resolved.requireInteraction,
+          notifyWhenVisible: browserNotifPrefs.notifyWhenVisible,
+          onClick: () => {
+            setShowHomeHub(false);
+            if (resolved.rg) {
+              setFocusedOficinaRg(resolved.rg);
+            }
+            setActiveTab('oficina');
+          },
+        });
+      }
+    }
+
     if (
       msg?.domain === 'technician_activity' &&
       msg.action !== 'read' &&
+      msg.action !== 'delete' &&
+      msg.action !== 'clear' &&
       user &&
       user.role !== 'TECNICO'
     ) {
-      playTechnicianNotificationTone();
+      if (!playedTone) {
+        playTechnicianNotificationTone();
+      }
       const details = (msg.details || {}) as Record<string, unknown>;
       setTechToast({
-        title: msg.action === 'presence' ? 'Técnico entrou na Oficina' : 'Atualização do Técnico',
+        title:
+          msg.action === 'presence' || msg.action === 'entry'
+            ? 'Técnico entrou na Oficina'
+            : 'Atualização do Técnico',
         summary: msg.summary || 'Atividade registrada na área do técnico.',
         rg: typeof details.rg === 'string' && details.rg.trim() ? details.rg.trim() : undefined,
       });
@@ -587,6 +680,51 @@ export default function App() {
   };
   const hideSidebarTooltip = () => setHoveredSidebarTooltip(null);
 
+  const showDefaultAdminPasswordBanner = Boolean(
+    user.role === 'ADMINISTRADOR' && user.usingDefaultPassword && !dismissedDefaultPwBanner
+  );
+
+  const renderDefaultPasswordBanner = () =>
+    showDefaultAdminPasswordBanner ? (
+      <div className="no-print bg-amber-50 dark:bg-amber-950/60 border-b border-amber-300 dark:border-amber-800 px-4 py-2.5 text-xs text-amber-950 dark:text-amber-100">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <ShieldAlert className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span className="font-semibold">
+              Aviso de segurança: sua conta de Administrador ainda usa a senha padrão inicial. Recomendamos trocá-la em Configurações → Usuários.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('configuracoes');
+                setShowHomeHub(false);
+                setSidebarCollapsed(true);
+              }}
+              className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold transition-colors"
+            >
+              Alterar senha
+            </button>
+            <button
+              type="button"
+              onClick={() => setDismissedDefaultPwBanner(true)}
+              className="p-1 rounded-lg text-amber-700 dark:text-amber-300 hover:bg-amber-200/60 dark:hover:bg-amber-900/50"
+              aria-label="Dispensar aviso"
+              title="Lembrar depois"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
+
+  const browserNotifActive =
+    browserNotifPrefs.enabled &&
+    getBrowserNotificationSupport() === 'supported' &&
+    getBrowserNotificationPermission() === 'granted';
+
   if (showHomeHub && navItems.length > 1) {
     const hubItems: HubNavItem[] = navItems.map((n) => ({
       id: n.id,
@@ -598,20 +736,31 @@ export default function App() {
     }));
     return (
       <ModuleErrorBoundary moduleName="Tela Inicial">
-      <HomeHubView
-        user={user}
-        company={company}
-        theme={theme}
-        items={hubItems}
-        syncTrigger={syncTrigger}
-        onSelectModule={(id) => {
-          setActiveTab(id as NavTab);
-          setShowHomeHub(false);
-          setSidebarCollapsed(true);
-        }}
-        onToggleTheme={() => void toggleQuickDarkMode()}
-        onLogout={() => void handleLogout()}
-      />
+        {renderDefaultPasswordBanner()}
+        <HomeHubView
+          user={user}
+          company={company}
+          theme={theme}
+          items={hubItems}
+          syncTrigger={syncTrigger}
+          onSelectModule={(id) => {
+            setActiveTab(id as NavTab);
+            setShowHomeHub(false);
+            setSidebarCollapsed(true);
+          }}
+          onToggleTheme={() => void toggleQuickDarkMode()}
+          onLogout={() => void handleLogout()}
+          browserNotifActive={browserNotifActive}
+          onOpenBrowserNotifications={() => setBrowserNotifModalOpen(true)}
+        />
+        <BrowserNotificationsModal
+          isOpen={browserNotifModalOpen}
+          onClose={() => setBrowserNotifModalOpen(false)}
+          user={user}
+          company={company}
+          prefs={browserNotifPrefs}
+          onChangePrefs={handleChangeBrowserNotifPrefs}
+        />
       </ModuleErrorBoundary>
     );
   }
@@ -853,6 +1002,28 @@ export default function App() {
 
                 <button
                   type="button"
+                  onClick={() => setBrowserNotifModalOpen(true)}
+                  className={`relative p-2 rounded-lg border transition-colors ${
+                    browserNotifActive
+                      ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/50'
+                      : 'border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                  title={
+                    browserNotifActive
+                      ? 'Notificações no navegador: ATIVAS (clique para configurar)'
+                      : 'Configurar notificações no navegador'
+                  }
+                >
+                  <BellRing className="w-4 h-4" />
+                  <span
+                    className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-slate-900 ${
+                      browserNotifActive ? 'bg-emerald-500' : 'bg-amber-400'
+                    }`}
+                  />
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setAuditModalOpen(true)}
                   className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
                   title="Histórico de Alterações & Auditoria"
@@ -874,6 +1045,8 @@ export default function App() {
             </div>
           </div>
         </header>
+
+        {renderDefaultPasswordBanner()}
 
         <main className="flex-1 p-3 sm:p-5 max-w-[1600px] w-full mx-auto">
           <ModuleErrorBoundary
@@ -916,6 +1089,9 @@ export default function App() {
                 setOpenRg(rg);
               }}
               onStockUpdated={() => setSyncTrigger((n) => n + 1)}
+              browserNotifActive={browserNotifActive}
+              browserNotifPrefs={browserNotifPrefs}
+              onOpenBrowserNotifications={() => setBrowserNotifModalOpen(true)}
             />
           )}
 
@@ -1250,6 +1426,17 @@ export default function App() {
           setActiveTab('oficina');
         }}
         onNavigate={(tab) => setActiveTab(tab)}
+        browserNotifActive={browserNotifActive}
+        onOpenBrowserNotifications={() => setBrowserNotifModalOpen(true)}
+      />
+
+      <BrowserNotificationsModal
+        isOpen={browserNotifModalOpen}
+        onClose={() => setBrowserNotifModalOpen(false)}
+        user={user}
+        company={company}
+        prefs={browserNotifPrefs}
+        onChangePrefs={handleChangeBrowserNotifPrefs}
       />
 
       <AuditLogModal

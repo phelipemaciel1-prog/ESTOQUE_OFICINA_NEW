@@ -121,6 +121,8 @@ import { MobileTechnicianView } from './components/MobileTechnicianView';
 import { MetalfrioBatchModal } from './components/MetalfrioBatchModal';
 import { ColdReconcileModal, type ColdReconcilePatch } from './components/ColdReconcileModal';
 
+import type { BrowserNotificationPreferences } from '../lib/browserNotifications';
+
 interface OficinaViewProps {
   user: AuthUser;
   syncTrigger: number;
@@ -130,6 +132,9 @@ interface OficinaViewProps {
   onClearFocusedRg?: () => void;
   company?: CompanySettings;
   catalogs?: CatalogItem[];
+  browserNotifActive?: boolean;
+  browserNotifPrefs?: BrowserNotificationPreferences;
+  onOpenBrowserNotifications?: () => void;
 }
 
 type OficinaSubTab =
@@ -250,6 +255,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   onClearFocusedRg,
   company,
   catalogs = [],
+  browserNotifActive,
+  browserNotifPrefs,
+  onOpenBrowserNotifications,
 }) => {
   const [subTab, setSubTab] = useState<OficinaSubTab>('open');
   const [isMobileTechMode, setIsMobileTechMode] = useState<boolean>(() => user.role === 'TECNICO');
@@ -2681,6 +2689,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             onSaveOrder={handleSaveOrder}
             onRefresh={() => void syncFromServer(true)}
             onExitToFullView={isTechnicianRole ? undefined : () => setIsMobileTechMode(false)}
+            browserNotifActive={browserNotifActive}
+            browserNotifPrefs={browserNotifPrefs}
+            onOpenBrowserNotifications={onOpenBrowserNotifications}
           />
         </div>
       ) : (

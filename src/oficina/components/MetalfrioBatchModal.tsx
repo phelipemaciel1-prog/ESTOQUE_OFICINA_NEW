@@ -1,6 +1,6 @@
 import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useEffect, useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
+import { exportJsonToXlsx } from '../../lib/excelSafe';
 import {
   ServiceOrder,
   getOrderEvaluatorName,
@@ -121,10 +121,7 @@ export const MetalfrioBatchModal: React.FC<MetalfrioBatchModalProps> = ({
       'Técnico Avaliador': getOrderEvaluatorName(o) || '',
       Observações: o.observacoes || '',
     }));
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Lote_Metalfrio');
-    XLSX.writeFile(wb, `Lote_Metalfrio_${getTodayIsoSp()}.xlsx`);
+    void exportJsonToXlsx(rows, 'Lote_Metalfrio', `Lote_Metalfrio_${getTodayIsoSp()}.xlsx`);
 
     if (andMarkSent) {
       onConfirmMarkSent(selectedOrders.map((o) => o.id));

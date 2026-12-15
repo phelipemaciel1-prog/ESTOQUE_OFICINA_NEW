@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import * as XLSX from 'xlsx';
+import { exportJsonSheetsToXlsx, exportJsonToXlsx, readSpreadsheetSheets } from '../lib/excelSafe';
 import {
   ArrowDown,
   ArrowUp,
@@ -1462,10 +1462,7 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       DESCRIÇÃO: r.descricao,
       'CIDADE/BAIRRO': r.cidade_bairro,
     }));
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Rota Ambev');
-    XLSX.writeFile(wb, `Rota_Ambev_${getFileSuffix()}.xlsx`);
+    void exportJsonToXlsx(data, 'Rota Ambev', `Rota_Ambev_${getFileSuffix()}.xlsx`);
     showBanner('success', 'Planilha de 10 colunas exportada com sucesso.');
   };
 
@@ -1494,9 +1491,6 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       STATUS: normalizeStatusKey(r.status),
       NOK: r.is_nok ? 'NOK' : '',
     }));
-    const ws = XLSX.utils.json_to_sheet(data);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Rotas');
     const periodLabel =
       periodMode === 'day'
         ? selectedDay
@@ -1505,12 +1499,11 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
         : periodMode === 'year'
         ? selectedYear
         : 'COMPLETO';
-    XLSX.writeFile(wb, `Planilha_Rotas_${periodLabel}.xlsx`);
+    void exportJsonToXlsx(data, 'Rotas', `Planilha_Rotas_${periodLabel}.xlsx`);
     showBanner('success', `Planilha Excel exportada com ${filteredRoutes.length} chamados.`);
   };
 
   const handleExportFullReportExcel = () => {
-    const wb = XLSX.utils.book_new();
     const monthlySheet = monthlyReport.rows.map((m) => ({
       MÊS: `${m.label} ${selectedYear}`,
       CONCLUÍDO: m.concluido,
@@ -1546,9 +1539,13 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
       STATUS: normalizeStatusKey(r.status),
       NOK: r.is_nok ? 'NOK' : '',
     }));
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(monthlySheet), 'Resumo Mensal');
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detailSheet), 'Chamados Filtrados');
-    XLSX.writeFile(wb, `Relatorio_Rotas_${selectedYear}.xlsx`);
+    void exportJsonSheetsToXlsx(
+      [
+        { name: 'Resumo Mensal', rows: monthlySheet },
+        { name: 'Chamados Filtrados', rows: detailSheet },
+      ],
+      `Relatorio_Rotas_${selectedYear}.xlsx`
+    );
     showBanner('success', 'Relatório gerencial Excel baixado.');
   };
 
@@ -1558,16 +1555,16 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
     if (!file) return;
     try {
       const buf = await file.arrayBuffer();
-      const wb = XLSX.read(buf, { type: 'array' });
+      const sheets = await readSpreadsheetSheets(buf, file.name);
       const parsedRows: Array<Record<string, string | number>> = [];
       const usedSheets: string[] = [];
 
-      for (const sheetName of wb.SheetNames) {
+      for (const sheet of sheets) {
+        const sheetName = sheet.name;
         const upName = sheetName.toUpperCase().trim();
         if (upName.includes('DASHBOARD') || upName.includes('RESUMO') || upName.includes('INDICE')) continue;
 
-        const ws = wb.Sheets[sheetName];
-        const matrix = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, raw: true, defval: '' });
+        const matrix = sheet.rows;
         if (!matrix || matrix.length < 2) continue;
 
         let headerRowIdx = -1;

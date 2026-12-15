@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { syncEquipmentCatalogs } from './db.ts';
 import { ensureTecDirectories, writeSystemLog } from './paths.ts';
 
@@ -179,24 +179,118 @@ const MAX_SPREADSHEET_BYTES = 25 * 1024 * 1024;
 const MAX_SPREADSHEET_ROWS = 100_000;
 const FORBIDDEN_RAW_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-export function parseLogSmartBuffer(buffer: Buffer, filename = ''): ParsedLogSmartRow[] {
+function unwrapExcelCell(value: ExcelJS.CellValue): unknown {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date) return value;
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'object') {
+    const obj = value as unknown as Record<string, unknown>;
+    if ('result' in obj) return unwrapExcelCell(obj.result as ExcelJS.CellValue);
+    if (Array.isArray(obj.richText)) {
+      return obj.richText.map((part) => String((part as { text?: unknown })?.text ?? '')).join('');
+    }
+    if (typeof obj.text === 'string') return obj.text;
+    if ('error' in obj) return '';
+  }
+  return String(value);
+}
+
+function parseDelimitedCsv(text: string, maxRows: number): unknown[][] {
+  const cleaned = text.replace(/^\uFEFF/, '');
+  const firstLine = cleaned.split(/\r?\n/, 1)[0] || '';
+  const delimiter = firstLine.includes('\t') ? '\t' : firstLine.includes(';') ? ';' : ',';
+  const rows: string[][] = [];
+  let currentRow: string[] = [];
+  let currentCell = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    const next = cleaned[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        currentCell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        currentCell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      currentRow.push(currentCell.trim());
+      currentCell = '';
+    } else if (ch === '\r' && next === '\n') {
+      currentRow.push(currentCell.trim());
+      if (currentRow.some((c) => c !== '')) rows.push(currentRow);
+      if (rows.length >= maxRows) break;
+      currentRow = [];
+      currentCell = '';
+      i++;
+    } else if (ch === '\n' || ch === '\r') {
+      currentRow.push(currentCell.trim());
+      if (currentRow.some((c) => c !== '')) rows.push(currentRow);
+      if (rows.length >= maxRows) break;
+      currentRow = [];
+      currentCell = '';
+    } else {
+      currentCell += ch;
+    }
+  }
+  if (rows.length < maxRows) {
+    currentRow.push(currentCell.trim());
+    if (currentRow.some((c) => c !== '')) rows.push(currentRow);
+  }
+  return rows;
+}
+
+export async function parseLogSmartBuffer(buffer: Buffer, filename = ''): Promise<ParsedLogSmartRow[]> {
   if (buffer.length > MAX_SPREADSHEET_BYTES) {
     throw new Error('Planilha excede o limite de segurança de 25 MB.');
   }
-  let wb: XLSX.WorkBook;
   const ext = path.extname(filename).toLowerCase();
-  if (ext === '.csv') {
-    const text = buffer.toString('utf8').replace(/^\uFEFF/, '');
-    wb = XLSX.read(text, { type: 'string', cellDates: true, sheetRows: MAX_SPREADSHEET_ROWS });
+  const isOle2 =
+    buffer.length >= 4 &&
+    buffer[0] === 0xd0 &&
+    buffer[1] === 0xcf &&
+    buffer[2] === 0x11 &&
+    buffer[3] === 0xe0;
+  if (isOle2) {
+    throw new Error('Formato .xls antigo não suportado. Salve a planilha como .xlsx ou .csv no Excel e tente novamente.');
+  }
+
+  const isZipXlsx =
+    buffer.length >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07);
+
+  let matrix: unknown[][] = [];
+  if (ext === '.csv' || ext === '.txt' || !isZipXlsx) {
+    const text = buffer.toString('utf8');
+    matrix = parseDelimitedCsv(text, MAX_SPREADSHEET_ROWS);
   } else {
-    wb = XLSX.read(buffer, { type: 'buffer', cellDates: true, sheetRows: MAX_SPREADSHEET_ROWS });
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer as unknown as Parameters<ExcelJS.Xlsx['load']>[0]);
+    const ws = wb.worksheets[0];
+    if (!ws) {
+      throw new Error('Planilha sem abas válidas.');
+    }
+    const colCount = Math.max(ws.actualColumnCount, ws.columnCount || 0);
+    ws.eachRow({ includeEmpty: false }, (row) => {
+      if (matrix.length >= MAX_SPREADSHEET_ROWS) return;
+      const arr: unknown[] = [];
+      const rowCols = Math.max(colCount, row.cellCount);
+      for (let c = 1; c <= rowCols; c++) {
+        arr.push(unwrapExcelCell(row.getCell(c).value));
+      }
+      matrix.push(arr);
+    });
   }
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) {
-    throw new Error('Planilha sem abas válidas.');
-  }
-  const sheet = wb.Sheets[sheetName];
-  const matrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: true });
+
   if (matrix.length < 2) {
     throw new Error('Planilha vazia ou sem linhas de dados.');
   }
@@ -270,14 +364,14 @@ export function parseLogSmartBuffer(buffer: Buffer, filename = ''): ParsedLogSma
   return rows;
 }
 
-export function createLogSmartImportVersion(
+export async function createLogSmartImportVersion(
   db: Database.Database,
   fileBuffer: Buffer,
   originalFilename: string,
   actorName: string
 ) {
   const paths = ensureTecDirectories();
-  const parsedRows = parseLogSmartBuffer(fileBuffer, originalFilename);
+  const parsedRows = await parseLogSmartBuffer(fileBuffer, originalFilename);
   const now = new Date().toISOString();
 
   const lastVersionRow = db

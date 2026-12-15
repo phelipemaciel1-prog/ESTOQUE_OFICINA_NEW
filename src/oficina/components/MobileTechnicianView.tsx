@@ -4,6 +4,8 @@ import { BarcodeFormat, DecodeHintType } from '@zxing/library';
 import QRCode from 'qrcode';
 import {
   AlertTriangle,
+  Bell,
+  BellRing,
   Camera,
   Check,
   CheckCircle2,
@@ -51,6 +53,10 @@ import {
   type CameraHttpsSuggestion,
 } from '../../lib/cameraAccess';
 import { playScannerTone, unlockScannerAudio } from '../../lib/scannerAudio';
+import {
+  dispatchNativeBrowserNotification,
+  type BrowserNotificationPreferences,
+} from '../../lib/browserNotifications';
 import type { AuthUser, CatalogItem } from '../../types';
 import {
   ATTACHMENT_SLOTS,
@@ -121,6 +127,9 @@ interface MobileTechnicianViewProps {
   onRefresh: () => void;
   onExitToFullView?: () => void;
   onLogout?: () => void;
+  browserNotifActive?: boolean;
+  browserNotifPrefs?: BrowserNotificationPreferences;
+  onOpenBrowserNotifications?: () => void;
 }
 
 type ResolvedAttachmentMeta = OrderAttachmentMeta & {
@@ -182,6 +191,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   onRefresh,
   onExitToFullView,
   onLogout,
+  browserNotifActive,
+  browserNotifPrefs,
+  onOpenBrowserNotifications,
 }) => {
   const isRestrictedTech = user.role === 'TECNICO';
   const canConcludeHere =
@@ -373,6 +385,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const [qrModalItem, setQrModalItem] = useState<UnifiedTechItem | null>(null);
   const [qrCodeUrl, setQrCodeUrl] = useState('');
+  const [newPriorityAlert, setNewPriorityAlert] = useState<{ count: number; label: string } | null>(null);
+  const knownPriorityKeysRef = useRef<Set<string> | null>(null);
 
   useEffect(() => {
     if (qrModalItem) {
@@ -383,6 +397,24 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         .catch(() => setQrCodeUrl(''));
     }
   }, [qrModalItem]);
+
+  const handlePrintQrSafe = useCallback(() => {
+    if (!qrModalItem || !qrCodeUrl) return;
+    playScannerTone('valid');
+    document.body.classList.add('printing-single-qr');
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      document.body.classList.remove('printing-single-qr');
+      window.removeEventListener('afterprint', cleanup);
+    };
+    window.addEventListener('afterprint', cleanup);
+    window.setTimeout(() => {
+      window.print();
+      window.setTimeout(cleanup, 1500);
+    }, 60);
+  }, [qrModalItem, qrCodeUrl]);
 
   const stopScanCamera = useCallback(() => {
     try {
@@ -698,6 +730,57 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       }
     }
   }, [baseItems.length, isRestrictedTech, priorityCount, myOsCount]);
+
+  // Real-time visual + audio alert whenever a new Priority OS is assigned to this technician
+  useEffect(() => {
+    const currentPriorityItems = baseItems.filter((item) => isPriorityForCurrentView(item));
+    const currentKeys = new Set(currentPriorityItems.map((i) => i.key));
+    if (knownPriorityKeysRef.current === null) {
+      if (baseItems.length > 0) {
+        knownPriorityKeysRef.current = currentKeys;
+      }
+      return;
+    }
+    const arrived = currentPriorityItems.filter((item) => !knownPriorityKeysRef.current!.has(item.key));
+    knownPriorityKeysRef.current = currentKeys;
+    if (arrived.length > 0) {
+      playScannerTone('valid');
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate([120, 60, 120]);
+        }
+      } catch {
+        // ignore vibration error
+      }
+      const first = arrived[0];
+      const sealLabel = first.order ? getTechPrioritySealMeta(first.order).label : 'PRIORIDADE';
+      const label =
+        arrived.length === 1
+          ? `Nova prioridade (${sealLabel}): RG ${first.rg}${first.osNumber ? ` · OS ${first.osNumber}` : ''}`
+          : `${arrived.length} novas OS prioritárias chegaram para você!`;
+      setNewPriorityAlert({ count: arrived.length, label });
+      if (browserNotifPrefs?.enabled && browserNotifPrefs?.events?.admin_priority_sent) {
+        const orderIdTag = first.order?.id || first.rg || first.key;
+        void dispatchNativeBrowserNotification({
+          title: arrived.length === 1 ? `Nova Prioridade (${sealLabel})` : `${arrived.length} Novas OS Prioritárias`,
+          body:
+            arrived.length === 1
+              ? `RG ${first.rg}${first.osNumber ? ` · OS ${first.osNumber}` : ''}${first.order?.prioridadeTecnicoObs ? ` — ${first.order.prioridadeTecnicoObs}` : ''}`
+              : `RG ${first.rg} e mais ${arrived.length - 1} equipamento(s) marcados como prioridade.`,
+          tag: `priority-${orderIdTag}`,
+          requireInteraction: true,
+          notifyWhenVisible: browserNotifPrefs.notifyWhenVisible,
+          onClick: () => selectFilterMode('PRIORIDADES'),
+        });
+      }
+    }
+  }, [baseItems, isPriorityForCurrentView, browserNotifPrefs, selectFilterMode]);
+
+  useEffect(() => {
+    if (!newPriorityAlert) return;
+    const timer = window.setTimeout(() => setNewPriorityAlert(null), 12000);
+    return () => window.clearTimeout(timer);
+  }, [newPriorityAlert]);
 
   useEffect(() => {
     if (!partsDrawerOpen) return;
@@ -1591,6 +1674,29 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenBrowserNotifications && (
+              <button
+                type="button"
+                onClick={onOpenBrowserNotifications}
+                className={`relative p-2 rounded-lg border transition-colors ${
+                  browserNotifActive
+                    ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100'
+                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100'
+                }`}
+                title={
+                  browserNotifActive
+                    ? 'Notificações no navegador: ATIVAS (clique para configurar)'
+                    : 'Ativar notificações no navegador'
+                }
+              >
+                {browserNotifActive ? <BellRing className="w-4 h-4" /> : <Bell className="w-4 h-4" />}
+                <span
+                  className={`absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-slate-900 ${
+                    browserNotifActive ? 'bg-emerald-500' : 'bg-amber-400'
+                  }`}
+                />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setPartsDrawerOpen(true)}
@@ -1665,6 +1771,35 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             </button>
           )}
         </div>
+
+        {newPriorityAlert && (
+          <div className="mt-2.5 flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-rose-600 text-white shadow-md">
+            <div className="flex items-center gap-2 min-w-0 text-xs font-bold">
+              <Flame className="w-4 h-4 shrink-0 animate-bounce" />
+              <span className="truncate">{newPriorityAlert.label}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  selectFilterMode('PRIORIDADES');
+                  setNewPriorityAlert(null);
+                }}
+                className="px-2.5 py-1 rounded-lg bg-white text-rose-700 text-[11px] font-extrabold hover:bg-rose-50 transition"
+              >
+                Ver
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewPriorityAlert(null)}
+                className="p-1 rounded-lg hover:bg-white/15"
+                aria-label="Fechar aviso"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Filter chips */}
         <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
@@ -3301,35 +3436,33 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       {qrModalItem && (
         <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl border border-slate-200 dark:border-slate-800 text-center">
-            <div className="flex items-center justify-between">
+            <div className="no-print flex items-center justify-between">
               <span className="font-bold text-sm text-slate-800 dark:text-slate-200">Etiqueta QR Code</span>
               <button type="button" onClick={() => setQrModalItem(null)} className="p-1 rounded-lg text-slate-400 hover:text-slate-600">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="bg-white p-4 rounded-xl border border-slate-200 inline-block mx-auto">
-              {qrCodeUrl ? (
-                <img src={qrCodeUrl} alt="QR Code" className="w-48 h-48 object-contain mx-auto" />
-              ) : (
-                <div className="w-48 h-48 flex items-center justify-center text-xs text-slate-400">Gerando QR...</div>
-              )}
+            <div id="tech-qr-print-sheet" className="space-y-3">
+              <div className="bg-white p-4 rounded-xl border border-slate-200 inline-block mx-auto">
+                {qrCodeUrl ? (
+                  <img src={qrCodeUrl} alt={`QR Code RG ${qrModalItem.rg}`} className="w-48 h-48 object-contain mx-auto" />
+                ) : (
+                  <div className="w-48 h-48 flex items-center justify-center text-xs text-slate-400">Gerando QR...</div>
+                )}
+              </div>
+              <div>
+                <div className="font-mono font-bold text-base text-slate-900 dark:text-white">RG {qrModalItem.rg}</div>
+                <div className="text-xs text-slate-500">
+                  {qrModalItem.marca} · {qrModalItem.modelo} {qrModalItem.osNumber && `· OS ${qrModalItem.osNumber}`}
+                </div>
+              </div>
             </div>
-            <div>
-              <div className="font-mono font-bold text-base text-slate-900 dark:text-white">RG {qrModalItem.rg}</div>
-              <div className="text-xs text-slate-500">{qrModalItem.marca} · {qrModalItem.modelo} {qrModalItem.osNumber && `· OS ${qrModalItem.osNumber}`}</div>
-            </div>
-            <div className="flex gap-2">
+            <div className="no-print flex gap-2">
               <button
                 type="button"
-                onClick={() => {
-                  playScannerTone('valid');
-                  const win = window.open('', '_blank');
-                  if (win) {
-                    win.document.write(`<html><head><title>QR RG ${qrModalItem.rg}</title></head><body style="text-align:center;font-family:sans-serif;padding:30px;"><img src="${qrCodeUrl}" style="width:300px;height:300px;"/><h2 style="font-family:monospace;">RG: ${qrModalItem.rg}</h2><p>${qrModalItem.marca} - ${qrModalItem.modelo}</p><script>window.print();</script></body></html>`);
-                    win.document.close();
-                  }
-                }}
-                className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow"
+                disabled={!qrCodeUrl}
+                onClick={handlePrintQrSafe}
+                className="flex-1 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow"
               >
                 <Printer className="w-4 h-4" />
                 <span>Imprimir / PDF</span>

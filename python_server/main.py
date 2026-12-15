@@ -142,6 +142,31 @@ _ALLOWED_SETTINGS_KEYS = {
 
 @app.middleware("http")
 async def _security_headers_middleware(request: Request, call_next):
+    # CSRF Origin/Referer protection for cookie-authenticated API mutations
+    if (
+        request.url.path.startswith("/api/")
+        and request.url.path != "/api/auth/login"
+        and request.method.upper() not in ("GET", "HEAD", "OPTIONS")
+    ):
+        auth_header = request.headers.get("authorization", "")
+        xhr_header = request.headers.get("x-requested-with", "").lower()
+        has_cookie = bool(str(request.cookies.get("tec_session") or "").strip())
+        if has_cookie and not auth_header.startswith("Bearer ") and xhr_header != "xmlhttprequest":
+            origin_header = (request.headers.get("origin") or request.headers.get("referer") or "").strip()
+            if origin_header:
+                try:
+                    origin_host = (urllib.parse.urlparse(origin_header).netloc or "").lower()
+                    allowed_hosts = set()
+                    for raw_h in (request.headers.get("host", ""), request.headers.get("x-forwarded-host", "")):
+                        for part in raw_h.split(","):
+                            cleaned = part.strip().lower()
+                            if cleaned:
+                                allowed_hosts.add(cleaned)
+                    if allowed_hosts and origin_host not in allowed_hosts:
+                        return JSONResponse(status_code=403, content={"detail": "Origem da requisição não autorizada."})
+                except Exception:
+                    return JSONResponse(status_code=403, content={"detail": "Origem da requisição inválida."})
+
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -385,6 +410,10 @@ async def login(payload: Dict[str, Any], request: Request, response: Response):
         secure=is_https,
     )
 
+    using_default_password = (
+        verify_password("tec1234", user["password_hash"]) if user["role"] == "ADMINISTRADOR" else False
+    )
+
     return {
         "token": token,
         "user": {
@@ -394,6 +423,7 @@ async def login(payload: Dict[str, Any], request: Request, response: Response):
             "role": user["role"],
             "permissions": resolve_permissions(user["role"], user["permissions_json"]),
             "is_active": True,
+            "usingDefaultPassword": using_default_password,
         },
     }
 
@@ -410,7 +440,14 @@ def logout(response: Response, user: Dict[str, Any] = Depends(get_current_user))
 
 @app.get("/api/auth/me")
 def me(user: Dict[str, Any] = Depends(get_current_user)):
-    return {"user": user}
+    using_default_password = False
+    if user.get("role") == "ADMINISTRADOR":
+        conn = get_connection()
+        row = conn.execute("SELECT password_hash FROM users WHERE id = ?", (user["id"],)).fetchone()
+        conn.close()
+        if row and row["password_hash"]:
+            using_default_password = verify_password("tec1234", row["password_hash"])
+    return {"user": {**user, "usingDefaultPassword": using_default_password}}
 
 
 @app.get("/api/preferences/columns")
@@ -487,18 +524,28 @@ def get_home_layout_pref(user: Dict[str, Any] = Depends(get_current_user)):
         "SELECT value_json FROM user_preferences WHERE user_id = ? AND pref_key = 'home_layout'",
         (user["id"],),
     ).fetchone()
+    if row:
+        try:
+            parsed = json.loads(row["value_json"])
+            personal_order = parsed["order"] if isinstance(parsed, dict) and isinstance(parsed.get("order"), list) else (parsed if isinstance(parsed, list) else None)
+            if personal_order:
+                conn.close()
+                return {"order": personal_order, "isDefault": False}
+        except Exception:
+            pass
+    default_row = conn.execute(
+        "SELECT value_json FROM app_settings WHERE key = 'default_home_layout'"
+    ).fetchone()
     conn.close()
-    if not row:
-        return {"order": None}
-    try:
-        parsed = json.loads(row["value_json"])
-        if isinstance(parsed, dict) and isinstance(parsed.get("order"), list):
-            return {"order": parsed["order"]}
-        if isinstance(parsed, list):
-            return {"order": parsed}
-        return {"order": None}
-    except Exception:
-        return {"order": None}
+    if default_row:
+        try:
+            parsed = json.loads(default_row["value_json"])
+            default_order = parsed["order"] if isinstance(parsed, dict) and isinstance(parsed.get("order"), list) else (parsed if isinstance(parsed, list) else None)
+            if default_order:
+                return {"order": default_order, "isDefault": True}
+        except Exception:
+            pass
+    return {"order": None, "isDefault": False}
 
 
 @app.put("/api/preferences/home-layout")
@@ -525,6 +572,86 @@ def put_home_layout_pref(payload: Dict[str, Any], user: Dict[str, Any] = Depends
     conn.commit()
     conn.close()
     return {"ok": True, "order": clean_order}
+
+
+@app.put("/api/preferences/home-layout/default")
+async def put_default_home_layout(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_admin)):
+    raw_order = payload.get("order") if isinstance(payload, dict) and isinstance(payload.get("order"), list) else []
+    clean_order: List[str] = []
+    seen: Set[str] = set()
+    for item in raw_order:
+        s = str(item or "").strip()[:60]
+        if s and s not in seen:
+            seen.add(s)
+            clean_order.append(s)
+            if len(clean_order) >= 50:
+                break
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    conn.execute(
+        """
+        INSERT INTO app_settings (key, value_json, updated_at) VALUES ('default_home_layout', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (json.dumps({"order": clean_order}), now),
+    )
+    record_audit_log(
+        conn,
+        "SISTEMA",
+        "HOME_LAYOUT_PADRAO",
+        f"Ordem padrão dos cartões da Tela Inicial atualizada ({len(clean_order)} módulos).",
+        user["full_name"],
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("settings", "home_layout_default", "default_home_layout", user["full_name"])
+    return {"ok": True, "order": clean_order}
+
+
+@app.get("/api/preferences/notifications")
+def get_notification_prefs(user: Dict[str, Any] = Depends(get_current_user)):
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT value_json FROM user_preferences WHERE user_id = ? AND pref_key = 'browser_notifications'",
+        (user["id"],),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return {"preferences": None}
+    try:
+        return {"preferences": json.loads(row["value_json"])}
+    except Exception:
+        return {"preferences": None}
+
+
+@app.put("/api/preferences/notifications")
+def put_notification_prefs(payload: Dict[str, Any], user: Dict[str, Any] = Depends(get_current_user)):
+    raw = payload if isinstance(payload, dict) else {}
+    raw_events = raw.get("events") if isinstance(raw.get("events"), dict) else {}
+    clean_events: Dict[str, bool] = {}
+    for k, v in raw_events.items():
+        clean_key = str(k or "").strip()[:64]
+        if clean_key and isinstance(v, bool):
+            clean_events[clean_key] = v
+    clean_payload = {
+        "enabled": bool(raw.get("enabled")),
+        "notifyWhenVisible": raw.get("notifyWhenVisible") is not False,
+        "playSound": raw.get("playSound") is not False,
+        "events": clean_events,
+    }
+    now = datetime.now(timezone.utc).isoformat()
+    conn = get_connection()
+    conn.execute(
+        """
+        INSERT INTO user_preferences (user_id, pref_key, value_json, updated_at) VALUES (?, 'browser_notifications', ?, ?)
+        ON CONFLICT(user_id, pref_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+        """,
+        (user["id"], json.dumps(clean_payload), now),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "preferences": clean_payload}
 
 
 @app.get("/api/equipments")
@@ -5544,9 +5671,17 @@ async def rollback_system_update(uid: int, user: Dict[str, Any] = Depends(requir
 
 def require_audit_access(user: Dict[str, Any] = Depends(get_current_user)):
     if user["role"] != "ADMINISTRADOR" and not any(
-        p in user["permissions"] for p in ("view_audit", "create_audit", "edit_audit", "delete_audit")
+        p in user["permissions"] for p in ("view_audit", "create_audit", "edit_audit", "delete_audit", "report_audit")
     ):
         raise HTTPException(status_code=403, detail="Permissão insuficiente para acessar Auditoria Campo.")
+    return user
+
+
+def require_audit_write(user: Dict[str, Any] = Depends(get_current_user)):
+    if user["role"] != "ADMINISTRADOR" and not any(
+        p in user["permissions"] for p in ("create_audit", "edit_audit")
+    ):
+        raise HTTPException(status_code=403, detail="Permissão insuficiente para criar ou editar auditorias.")
     return user
 
 
@@ -5583,13 +5718,14 @@ def post_audit_backup(user: Dict[str, Any] = Depends(require_audit_access)):
     if user["role"] not in ("ADMINISTRADOR", "SUPERVISOR"):
         raise HTTPException(status_code=403, detail="Somente Administrador ou Supervisor pode criar backups.")
     try:
-        return {"filename": create_audit_backup(), "directory": str(audit_directory() / "backups")}
+        backup_dir = str(audit_directory() / "backups")
+        return {"filename": create_audit_backup(), "directory": backup_dir, "path": backup_dir}
     except (OSError, sqlite3.Error) as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/audit/records", status_code=201)
-def post_audit_record(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_audit_access)):
+def post_audit_record(payload: Dict[str, Any], user: Dict[str, Any] = Depends(require_audit_write)):
     try:
         return {"id": save_audit_record(payload, user["full_name"])}
     except (ValueError, OSError) as exc:
@@ -5768,7 +5904,7 @@ def get_operational_alerts(_user: Dict[str, Any] = Depends(require_any_perm(["vi
 @app.post("/api/alerts/technician-read")
 async def mark_technician_alerts_read(
     payload: Dict[str, Any] = None,
-    user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "edit_stock", "manage_settings"])),
 ):
     body = payload or {}
     mark_all = bool(body.get("all"))
@@ -5787,7 +5923,7 @@ async def mark_technician_alerts_read(
 @app.delete("/api/alerts/technician-log/{log_id}")
 async def delete_technician_log_item(
     log_id: int,
-    user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "edit_stock", "manage_settings"])),
 ):
     conn = get_connection()
     conn.execute("DELETE FROM technician_activity_logs WHERE id = ?", (int(log_id),))
@@ -5800,7 +5936,7 @@ async def delete_technician_log_item(
 @app.delete("/api/alerts/technician-log")
 async def clear_technician_logs(
     mode: str = "read",
-    user: Dict[str, Any] = Depends(require_any_perm(["view_stock", "view_oficina"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "edit_stock", "manage_settings"])),
 ):
     conn = get_connection()
     if mode == "all":
@@ -6025,6 +6161,70 @@ def list_oficina_orders(_user: Dict[str, Any] = Depends(require_any_perm(["view_
     return {"orders": orders, "updatedAt": updated_at}
 
 
+def _format_priority_seal_label(raw: Any) -> str:
+    s = str(raw or "").strip().upper()
+    if s == "URGENTE":
+        return "URGENTE"
+    if s == "ANALISE_ANTIGOS":
+        return "ANÁLISE ANTIGOS"
+    return "PRIORIDADE"
+
+
+def _build_priority_assigned_payload(
+    prev_order: Optional[Dict[str, Any]],
+    next_order: Dict[str, Any],
+    actor: Dict[str, Any],
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    next_active = bool(next_order.get("prioridadeTecnico")) and not bool(next_order.get("concluidoManual"))
+    if not next_active:
+        return None
+    prev_active = bool(prev_order and prev_order.get("prioridadeTecnico")) and not bool(prev_order and prev_order.get("concluidoManual"))
+    next_seal = str(next_order.get("prioridadeTecnicoSelo") or "").strip().upper()
+    prev_seal = str((prev_order or {}).get("prioridadeTecnicoSelo") or "").strip().upper()
+    next_target_id = next_order.get("prioridadeTecnicoUserId")
+    prev_target_id = (prev_order or {}).get("prioridadeTecnicoUserId")
+    next_target_user = str(next_order.get("prioridadeTecnicoUsername") or "").strip()
+    prev_target_user = str((prev_order or {}).get("prioridadeTecnicoUsername") or "").strip()
+    next_target_name = str(next_order.get("prioridadeTecnicoNome") or "").strip()
+    prev_target_name = str((prev_order or {}).get("prioridadeTecnicoNome") or "").strip()
+    next_obs = str(next_order.get("prioridadeTecnicoObs") or "").strip()
+    prev_obs = str((prev_order or {}).get("prioridadeTecnicoObs") or "").strip()
+
+    changed = (
+        (not prev_active)
+        or next_seal != prev_seal
+        or str(next_target_id or "") != str(prev_target_id or "")
+        or next_target_user != prev_target_user
+        or next_target_name != prev_target_name
+        or next_obs != prev_obs
+    )
+    if not changed:
+        return None
+
+    oid = str(next_order.get("id") or "").strip()
+    rg = str(next_order.get("rg") or "").strip()
+    os_code = str(next_order.get("osOrcamento") or "").strip()
+    seal_label = _format_priority_seal_label(next_seal)
+    ref_parts = " · ".join([p for p in [f"RG {rg}" if rg else "", f"OS {os_code}" if os_code else ""] if p])
+    summary = f"{ref_parts + ' — ' if ref_parts else ''}Prioridade ({seal_label}) enviada por {actor['full_name']}" + (f": {next_obs}" if next_obs else "")
+    return (
+        summary,
+        {
+            "orderId": oid,
+            "rg": rg,
+            "osOrcamento": os_code,
+            "seal": next_seal or "PRIORIDADE",
+            "sealLabel": seal_label,
+            "obs": next_obs,
+            "targetUserId": next_target_id,
+            "targetUsername": next_target_user,
+            "targetName": next_target_name,
+            "actorId": actor["id"],
+            "actorUsername": actor.get("username", ""),
+        },
+    )
+
+
 @app.post("/api/oficina/orders", status_code=201)
 async def create_oficina_order(
     payload: Dict[str, Any],
@@ -6069,7 +6269,17 @@ async def create_oficina_order(
     record_audit_log(conn, "OFICINA", "OS_CRIADA", f"OS {os_label} criada na Oficina" + (f" (RG {rg})" if rg else ""), user["full_name"], entity_rg=rg, entity_id=oid, user_id=user["id"])
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("oficina", "create_order", oid, user["full_name"])
+    await ws_manager.broadcast(
+        "oficina",
+        "create_order",
+        oid,
+        user["full_name"],
+        summary=f"OS {os_label}" + (f" (RG {rg})" if rg else "") + f" cadastrada por {user['full_name']}",
+        details={"orderId": oid, "osOrcamento": os_label, "rg": rg, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
+    prio_info = _build_priority_assigned_payload(None, saved_order, user)
+    if prio_info:
+        await ws_manager.broadcast("oficina", "priority_assigned", oid, user["full_name"], summary=prio_info[0], details=prio_info[1])
     return {"ok": True, "order": saved_order, "version": 1, "updatedAt": next_updated_at}
 
 
@@ -6157,6 +6367,9 @@ async def update_oficina_order(
     conn.commit()
     conn.close()
     await ws_manager.broadcast("oficina", "update_order", clean_oid, user["full_name"])
+    prio_info = _build_priority_assigned_payload(prev_parsed, saved_order, user)
+    if prio_info:
+        await ws_manager.broadcast("oficina", "priority_assigned", clean_oid, user["full_name"], summary=prio_info[0], details=prio_info[1])
     return {"ok": True, "order": saved_order, "version": next_ver, "updatedAt": next_updated_at}
 
 
@@ -6198,7 +6411,7 @@ async def delete_oficina_order(
 async def tech_finish_oficina_order(
     oid: str,
     payload: Dict[str, Any] = Body(default={}),
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "view_oficina"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os"])),
 ):
     clean_oid = str(oid or "").strip()
     obs = str((payload or {}).get("obs") or "").strip()
@@ -6299,14 +6512,21 @@ async def tech_finish_oficina_order(
     conn.commit()
     conn.close()
     await ws_manager.broadcast("oficina", "conference_ready", clean_oid, user["full_name"])
-    await ws_manager.broadcast("technician_activity", "conference_ready", tech_log_id or clean_oid, user["full_name"], summary=summary_text, details={"orderId": clean_oid, "rg": rg, "actionType": "CONFERENCIA"})
+    await ws_manager.broadcast(
+        "technician_activity",
+        "conference_ready",
+        tech_log_id or clean_oid,
+        user["full_name"],
+        summary=summary_text,
+        details={"orderId": clean_oid, "osOrcamento": os_label, "rg": rg, "actionType": "CONFERENCIA", "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
     return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
 
 
 @app.post("/api/oficina/orders/{oid}/tech-undo")
 async def tech_undo_oficina_order(
     oid: str,
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "view_oficina"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os"])),
 ):
     clean_oid = str(oid or "").strip()
     conn = get_connection()
@@ -6345,7 +6565,16 @@ async def tech_undo_oficina_order(
     record_audit_log(conn, "OFICINA", "TECNICO_DESFEZ_TERMINEI", f"OS {updated_order.get('osOrcamento') or clean_oid} retornada para EM CONSERTO por {user['full_name']}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("oficina", "tech_undo", clean_oid, user["full_name"])
+    undo_rg = str(updated_order.get("rg") or "").strip()
+    undo_os = str(updated_order.get("osOrcamento") or clean_oid)
+    await ws_manager.broadcast(
+        "oficina",
+        "tech_undo",
+        clean_oid,
+        user["full_name"],
+        summary=f"{user['full_name']} desfez o envio para conferência da OS {undo_os}" + (f" (RG {undo_rg})" if undo_rg else ""),
+        details={"orderId": clean_oid, "osOrcamento": undo_os, "rg": undo_rg, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
     return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
 
 
@@ -6389,7 +6618,25 @@ async def conclude_oficina_order(
     record_audit_log(conn, "OFICINA", "OS_CONCLUIDA", f"OS {updated_order.get('osOrcamento') or clean_oid} concluída por {user['full_name']}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("oficina", "conclude_order", clean_oid, user["full_name"])
+    concl_rg = str(updated_order.get("rg") or "").strip()
+    concl_os = str(updated_order.get("osOrcamento") or clean_oid)
+    await ws_manager.broadcast(
+        "oficina",
+        "conclude_order",
+        clean_oid,
+        user["full_name"],
+        summary=f"OS {concl_os}" + (f" (RG {concl_rg})" if concl_rg else "") + f" aprovada e concluída por {user['full_name']}",
+        details={
+            "orderId": clean_oid,
+            "osOrcamento": concl_os,
+            "rg": concl_rg,
+            "targetUserId": updated_order.get("prioridadeTecnicoUserId"),
+            "targetUsername": str(updated_order.get("prioridadeTecnicoUsername") or "").strip(),
+            "targetName": str(updated_order.get("aguardandoConferenciaPor") or updated_order.get("prioridadeTecnicoNome") or updated_order.get("tecnicoResponsavel") or "").strip(),
+            "actorId": user["id"],
+            "actorUsername": user.get("username", ""),
+        },
+    )
     return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
 
 
@@ -6438,7 +6685,26 @@ async def return_oficina_order_to_tech(
     record_audit_log(conn, "OFICINA", "OS_DEVOLVIDA_TECNICO", f"OS {updated_order.get('osOrcamento') or clean_oid} devolvida ao técnico por {user['full_name']}: {motivo}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("oficina", "return_to_tech", clean_oid, user["full_name"])
+    ret_rg = str(updated_order.get("rg") or "").strip()
+    ret_os = str(updated_order.get("osOrcamento") or clean_oid)
+    await ws_manager.broadcast(
+        "oficina",
+        "return_to_tech",
+        clean_oid,
+        user["full_name"],
+        summary=f"OS {ret_os}" + (f" (RG {ret_rg})" if ret_rg else "") + f" devolvida ao técnico por {user['full_name']}: {motivo}",
+        details={
+            "orderId": clean_oid,
+            "osOrcamento": ret_os,
+            "rg": ret_rg,
+            "motivo": motivo,
+            "targetUserId": updated_order.get("prioridadeTecnicoUserId"),
+            "targetUsername": str(updated_order.get("prioridadeTecnicoUsername") or "").strip(),
+            "targetName": str(current.get("aguardandoConferenciaPor") or updated_order.get("prioridadeTecnicoNome") or updated_order.get("tecnicoResponsavel") or "").strip(),
+            "actorId": user["id"],
+            "actorUsername": user.get("username", ""),
+        },
+    )
     return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
 
 
@@ -6613,7 +6879,7 @@ def list_workshop_part_requests(
 @app.post("/api/oficina/parts/requests", status_code=201)
 async def create_workshop_part_request(
     body: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "edit_os", "create_parts", "manage_parts"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "create_parts", "manage_parts"])),
 ):
     conn = get_connection()
     part_id = int(body["part_id"]) if body.get("part_id") else None
@@ -6643,7 +6909,15 @@ async def create_workshop_part_request(
     created = conn.execute("SELECT * FROM workshop_part_requests WHERE id = ?", (new_id,)).fetchone()
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("oficina_parts", "request_created", new_id, user["full_name"])
+    req_summary = f"{user['full_name']} pediu {qty}x {part_name}" + (f" (OS {os_code})" if os_code else "") + (f" · RG {rg}" if rg else "")
+    await ws_manager.broadcast(
+        "oficina_parts",
+        "request_created",
+        new_id,
+        user["full_name"],
+        summary=req_summary,
+        details={"requestId": new_id, "partId": part_id, "partName": part_name, "quantity": qty, "osId": os_id, "osCode": os_code, "rg": rg, "notes": notes, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
     return {"ok": True, "request": dict(created)}
 
 
@@ -6685,7 +6959,19 @@ async def update_workshop_part_request(
     updated = conn.execute("SELECT * FROM workshop_part_requests WHERE id = ?", (req_id,)).fetchone()
     conn.commit()
     conn.close()
-    await ws_manager.broadcast("oficina_parts", "request_updated", req_id, user["full_name"])
+    req_part_name = str(existing["part_name"] or "peça")
+    req_qty_num = max(1, int(existing["quantity"] or 1))
+    req_rg = str(existing["rg"] or "").strip()
+    req_os_code = str(existing["os_code"] or "").strip()
+    req_by = str(existing["requested_by"] or "").strip()
+    await ws_manager.broadcast(
+        "oficina_parts",
+        "request_updated",
+        req_id,
+        user["full_name"],
+        summary=f"Pedido de {req_qty_num}x {req_part_name}" + (f" (RG {req_rg})" if req_rg else "") + f" marcado como {status} por {user['full_name']}",
+        details={"requestId": req_id, "partName": req_part_name, "quantity": req_qty_num, "status": status, "rg": req_rg, "osCode": req_os_code, "requestedBy": req_by, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
     return {"ok": True, "request": dict(updated)}
 
 
@@ -7146,6 +7432,10 @@ async def save_oficina_state(
     conn.commit()
     conn.close()
     await ws_manager.broadcast("oficina", "update", "state", user["full_name"])
+    for oid, next_o in next_map.items():
+        prio_info = _build_priority_assigned_payload(prev_map.get(oid), {**next_o, "id": oid}, user)
+        if prio_info:
+            await ws_manager.broadcast("oficina", "priority_assigned", oid, user["full_name"], summary=prio_info[0], details=prio_info[1])
     return {"ok": True, "updatedAt": next_updated_at}
 
 
@@ -7370,7 +7660,7 @@ async def notify_technician_presence(
             logged_id,
             user_name,
             summary=summary,
-            details={"actionType": "ENTRADA", "userName": user_name},
+            details={"actionType": "ENTRADA", "userName": user_name, "actorId": user["id"], "actorUsername": user.get("username", "")},
         )
     return {"ok": True, "id": logged_id}
 
@@ -7378,7 +7668,7 @@ async def notify_technician_presence(
 @app.post("/api/oficina/technician-update")
 async def technician_update_order(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "view_oficina"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os"])),
 ):
     clean_order_id = str(payload.get("orderId") or "").strip()
     clean_rg = str(payload.get("rg") or "").strip()
@@ -7617,7 +7907,7 @@ async def technician_update_order(
         final_order_id,
         user["full_name"],
         summary=act_summary,
-        details={"orderId": final_order_id, "rg": final_rg, "actionType": "ATUALIZACAO", "checklistDone": checklist_done},
+        details={"orderId": final_order_id, "rg": final_rg, "osOrcamento": str(updated_order.get("osOrcamento") or "").strip(), "actionType": "ATUALIZACAO", "checklistDone": checklist_done, "actorId": user["id"], "actorUsername": user.get("username", "")},
     )
     return {"ok": True, "updatedAt": next_updated_at, "order": updated_order}
 

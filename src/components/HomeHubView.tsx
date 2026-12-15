@@ -4,6 +4,10 @@ import {
   ArrowRight,
   ArrowUp,
   ArrowUpToLine,
+  Bell,
+  BellRing,
+  Check,
+  Globe,
   GripVertical,
   LogOut,
   Moon,
@@ -35,6 +39,8 @@ interface HomeHubViewProps {
   onSelectModule: (id: string) => void;
   onToggleTheme: () => void;
   onLogout: () => void;
+  browserNotifActive?: boolean;
+  onOpenBrowserNotifications?: () => void;
 }
 
 const ROTA_CARD_ID = 'widget:rota_do_dia';
@@ -49,6 +55,8 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
   onSelectModule,
   onToggleTheme,
   onLogout,
+  browserNotifActive,
+  onOpenBrowserNotifications,
 }) => {
   const isAdmin = user.role === 'ADMINISTRADOR';
   const canSeeRotas = isAdmin || user.permissions.includes('view_rotas');
@@ -92,6 +100,8 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
   });
 
   const [organizeMode, setOrganizeMode] = useState(false);
+  const [savingDefaultLayout, setSavingDefaultLayout] = useState(false);
+  const [defaultLayoutNotice, setDefaultLayoutNotice] = useState<string | null>(null);
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [touchDraggingId, setTouchDraggingId] = useState<string | null>(null);
@@ -188,6 +198,26 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
 
   const handleResetDefault = () => {
     persistOrder(defaultOrder);
+  };
+
+  const handleSaveAsGlobalDefault = async () => {
+    if (user.role !== 'ADMINISTRADOR') return;
+    setSavingDefaultLayout(true);
+    setDefaultLayoutNotice(null);
+    try {
+      await apiFetch('/api/preferences/home-layout/default', {
+        method: 'PUT',
+        body: JSON.stringify({ order: orderedIds }),
+      });
+      setDefaultLayoutNotice('Ordem padrão salva para todos os novos usuários.');
+      window.setTimeout(() => setDefaultLayoutNotice(null), 5000);
+    } catch (err) {
+      setDefaultLayoutNotice(
+        err instanceof Error ? err.message : 'Não foi possível salvar a ordem padrão.'
+      );
+    } finally {
+      setSavingDefaultLayout(false);
+    }
   };
 
   // Mobile long-press drag support
@@ -326,6 +356,29 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
             <span className="hidden md:inline text-xs text-slate-200 whitespace-nowrap">
               {user.full_name}
             </span>
+            {onOpenBrowserNotifications && (
+              <button
+                type="button"
+                onClick={onOpenBrowserNotifications}
+                className="relative min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-white/15 bg-white/[0.06] hover:bg-white/15 text-slate-100 transition-colors"
+                title={
+                  browserNotifActive
+                    ? 'Notificações no navegador: ATIVAS (clique para configurar)'
+                    : 'Ativar notificações no navegador'
+                }
+              >
+                {browserNotifActive ? (
+                  <BellRing className="w-4 h-4 text-emerald-300" />
+                ) : (
+                  <Bell className="w-4 h-4" />
+                )}
+                <span
+                  className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
+                    browserNotifActive ? 'bg-emerald-400' : 'bg-amber-400'
+                  }`}
+                />
+              </button>
+            )}
             <button
               type="button"
               onClick={onToggleTheme}
@@ -385,8 +438,28 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
               <RotateCcw className="w-4 h-4" />
               <span>Restaurar padrão</span>
             </button>
+
+            {organizeMode && user.role === 'ADMINISTRADOR' && (
+              <button
+                type="button"
+                disabled={savingDefaultLayout}
+                onClick={() => void handleSaveAsGlobalDefault()}
+                className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-emerald-600 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white transition-colors"
+                title="Aplica esta ordem como padrão inicial para usuários que ainda não personalizaram a tela"
+              >
+                <Globe className="w-4 h-4" />
+                <span>{savingDefaultLayout ? 'Salvando...' : 'Salvar padrão p/ equipe'}</span>
+              </button>
+            )}
           </div>
         </div>
+
+        {defaultLayoutNotice && (
+          <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800 px-4 py-2.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+            <Check className="w-4 h-4 shrink-0" />
+            <span>{defaultLayoutNotice}</span>
+          </div>
+        )}
 
         {touchDraggingId && (
           <div className="rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-300 dark:border-blue-800 px-4 py-2.5 text-xs font-medium text-blue-800 dark:text-blue-200">

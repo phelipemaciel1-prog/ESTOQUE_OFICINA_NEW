@@ -55,4 +55,23 @@
     background: #ffffff !important;
     color: #0f172a !important;
   }
+  body.printing-single-qr * {
+    visibility: hidden !important;
+  }
+  body.printing-single-qr #tech-qr-print-sheet,
+  body.printing-single-qr #tech-qr-print-sheet * {
+    visibility: visible !important;
+  }
+  body.printing-single-qr #tech-qr-print-sheet {
+    position: fixed !important;
+    inset: 0 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    padding: 24px !important;
+    z-index: 99999 !important;
+  }
 }

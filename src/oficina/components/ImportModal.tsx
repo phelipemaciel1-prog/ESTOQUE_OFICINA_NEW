@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import * as XLSX from 'xlsx';
+import { exportAoaSheetsToXlsx, readSpreadsheetSheets } from '../../lib/excelSafe';
 import { ServiceOrder, AppConfig, getTodayFormatted, formatDateDDMMYYYY, isOrderCompleted } from '../types';
 import { X, Upload, Download, FileSpreadsheet, Check, AlertCircle } from 'lucide-react';
 import {
@@ -71,8 +71,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   if (!isOpen) return null;
 
   const handleDownloadTemplate = () => {
-    const wb = XLSX.utils.book_new();
-
     const templateHeaders = [
       'Data Avaliação',
       'Data Finalização',
@@ -130,10 +128,6 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       'Equipamento finalizado e testado',
     ];
 
-    const wsOrders = XLSX.utils.aoa_to_sheet([templateHeaders, sampleRow1, sampleRow2]);
-    wsOrders['!cols'] = templateHeaders.map(() => ({ wch: 22 }));
-    XLSX.utils.book_append_sheet(wb, wsOrders, 'Controle de OS');
-
     const maxLen = Math.max(
       config.cdds.length,
       config.pareceres.length,
@@ -158,19 +152,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         partsList[i] || '',
       ]);
     }
-    const wsRef = XLSX.utils.aoa_to_sheet(refRows);
-    wsRef['!cols'] = [
-      { wch: 18 },
-      { wch: 28 },
-      { wch: 24 },
-      { wch: 22 },
-      { wch: 24 },
-      { wch: 26 },
-      { wch: 42 },
-    ];
-    XLSX.utils.book_append_sheet(wb, wsRef, 'Opções e Peças');
 
-    XLSX.writeFile(wb, 'modelo_controle_oficina_tec_mov.xlsx');
+    void exportAoaSheetsToXlsx(
+      [
+        {
+          name: 'Controle de OS',
+          rows: [templateHeaders, sampleRow1, sampleRow2],
+          colWidths: templateHeaders.map(() => 22),
+        },
+        {
+          name: 'Opções e Peças',
+          rows: refRows,
+          colWidths: [18, 28, 24, 22, 24, 26, 42],
+        },
+      ],
+      'modelo_controle_oficina_tec_mov.xlsx'
+    );
   };
 
   const rowsToOrders = (
@@ -351,36 +348,30 @@ export const ImportModal: React.FC<ImportModalProps> = ({
     }
   };
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     setErrorMsg('');
     setSuccessMsg('');
     setFileName(file.name);
 
-    const reader = new FileReader();
-    reader.onload = event => {
-      try {
-        const data = event.target?.result;
-        if (!data) {
-          setErrorMsg('Não foi possível ler o arquivo selecionado.');
-          return;
-        }
-        const workbook = XLSX.read(data, { type: 'array', cellDates: true });
-        const firstSheetName = workbook.SheetNames[0];
-        const worksheet = workbook.Sheets[firstSheetName];
-        const rows = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, defval: '' });
-        setLastRawRows(rows);
-        applyRows(rows, importMode);
-      } catch (err) {
-        console.error(err);
-        setErrorMsg('Erro ao ler a planilha XLSX/CSV. Verifique se o arquivo não está corrompido.');
-        setParsedOrders([]);
-        setDuplicateRows([]);
-        setDuplicateDecisions({});
-      }
-    };
-    reader.readAsArrayBuffer(file);
+    try {
+      const buf = await file.arrayBuffer();
+      const sheets = await readSpreadsheetSheets(buf, file.name);
+      const rows = sheets[0]?.rows || [];
+      setLastRawRows(rows);
+      applyRows(rows, importMode);
+    } catch (err) {
+      console.error(err);
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Erro ao ler a planilha XLSX/CSV. Verifique se o arquivo não está corrompido.'
+      );
+      setParsedOrders([]);
+      setDuplicateRows([]);
+      setDuplicateDecisions({});
+    }
   };
 
   const handleTextChange = (text: string) => {

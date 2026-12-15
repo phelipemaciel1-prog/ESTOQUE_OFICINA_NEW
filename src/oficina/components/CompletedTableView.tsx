@@ -1,6 +1,6 @@
 import { getTodayIsoSp } from '../../lib/brTime';
 import React, { useState, useMemo, useEffect } from 'react';
-import * as XLSX from 'xlsx';
+import { exportJsonToXlsx } from '../../lib/excelSafe';
 import {
   ServiceOrder,
   AppConfig,
@@ -852,10 +852,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                   row['Enviado Metalfrio'] = o.enviadoMetalfrio ? 'SIM' : 'NÃO';
                   return row;
                 });
-                const ws = XLSX.utils.json_to_sheet(rows);
-                const wb = XLSX.utils.book_new();
-                XLSX.utils.book_append_sheet(wb, ws, 'Oficina_Concluidas');
-                XLSX.writeFile(wb, `Oficina_Concluidas_Selecao_${getTodayIsoSp()}.xlsx`);
+                void exportJsonToXlsx(rows, 'Oficina_Concluidas', `Oficina_Concluidas_Selecao_${getTodayIsoSp()}.xlsx`);
               }}
               className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
               title="Baixar planilha Excel (.xlsx) apenas com os itens selecionados"

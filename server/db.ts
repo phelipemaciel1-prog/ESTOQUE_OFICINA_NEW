@@ -5,7 +5,7 @@ import { hashPassword } from './auth.ts';
 import { createSyncSnapshotBackup } from './backup.ts';
 import { ensureTecDirectories, writeSystemLog } from './paths.ts';
 
-export const APP_VERSION = '3.0.0';
+export const APP_VERSION = '3.1.0';
 export const CURRENT_SCHEMA_VERSION = 3;
 
 export interface LogSmartSeedRecord {

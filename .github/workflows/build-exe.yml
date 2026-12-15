@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Tag para publicar o instalador .exe direto em GitHub Releases (ex: v3.0.0)"
+        description: "Tag para publicar o instalador .exe direto em GitHub Releases (ex: v3.1.0)"
         required: false
-        default: "v3.0.0"
+        default: "v3.1.0"
 
 permissions:
   contents: write
@@ -53,6 +53,9 @@ jobs:
         working-directory: python_server
       - name: Testar sincronização de RGs da Oficina com o Estoque
         run: python -m unittest test_workshop_markers
+        working-directory: python_server
+      - name: Testar permissões, parecer técnico e sincronização da Oficina
+        run: python -m unittest test_oficina_security_and_sync
         working-directory: python_server
       - name: Verificar importação completa do servidor Python (main.py)
         env:
@@ -124,8 +127,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'v3.0.0') || github.ref_name }}
-          name: "REFRIMAXX GERENCIADOR ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'v3.0.0') || github.ref_name }} (Instalador Direto .EXE)"
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'v3.1.0') || github.ref_name }}
+          name: "REFRIMAXX GERENCIADOR ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'v3.1.0') || github.ref_name }} (Instalador Direto .EXE)"
           make_latest: "true"
           files: |
             dist_installer/*Setup*.exe

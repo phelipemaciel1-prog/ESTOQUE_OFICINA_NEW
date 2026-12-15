@@ -20,7 +20,7 @@ from paths import (
     get_oficina_images_directory,
 )
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 CURRENT_SCHEMA_VERSION = 3
 
 DEFAULT_USER_COLUMNS = ["cdd", "rg", "logomarca", "modelo", "etiqueta", "status", "condicao", "data_estoque"]
