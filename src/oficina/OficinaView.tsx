@@ -36,6 +36,7 @@ import {
   getWeeklyWorkshopSummary,
   hasOrderBeenTouched,
   isBudgetClosedInCold,
+  isLegacyEvaluationOrder,
   isOrderAwaitingConference,
   isOrderAwaitingParts,
   isOrderCompleted,
@@ -124,7 +125,14 @@ interface OficinaViewProps {
   catalogs?: CatalogItem[];
 }
 
-type OficinaSubTab = 'open' | 'evaluated' | 'budget_closed' | 'completed' | 'catalog' | 'dashboard';
+type OficinaSubTab =
+  | 'open'
+  | 'evaluated'
+  | 'budget_closed'
+  | 'legacy_eval'
+  | 'completed'
+  | 'catalog'
+  | 'dashboard';
 
 const SYNC_TS_KEY = 'c_oficina_server_updated_at';
 
@@ -220,6 +228,7 @@ const SUBTAB_DESCRIPTIONS: Record<OficinaSubTab, string> = {
   open: 'Etapa 1 · Equipamentos na fila aguardando número de OS, avaliação técnica ou andamento.',
   evaluated: 'Etapa 2 · Equipamentos já avaliados por Técnico, Admin ou Supervisor — prontos para envio em lote à Metalfrio.',
   budget_closed: 'Etapa 3 · Orçamentos já encerrados no Cold aguardando abertura ou finalização do reprocesso.',
+  legacy_eval: 'Avaliações antigas ou realizadas por outro técnico, separadas da fila ativa em cor diferenciada.',
   completed: 'Etapa 4 · Histórico de Ordens de Serviço finalizadas e encerradas na Oficina.',
   catalog: 'Catálogo de peças utilizadas nos checklists e controle de estoque interno da Oficina.',
   dashboard: 'Visão gerencial de produtividade, tempos de atendimento e distribuição das OS.',
@@ -557,21 +566,40 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [orders, serverAttachmentList]
   );
 
+  const legacyEvalOrders = useMemo(
+    () => hydratedOrders.filter((o) => isLegacyEvaluationOrder(o)),
+    [hydratedOrders]
+  );
+  const legacyEvalCount = legacyEvalOrders.length;
+
   const openOrders = useMemo(
-    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && !isBudgetClosedInCold(o)),
+    () =>
+      hydratedOrders.filter(
+        (o) => !isOrderCompleted(o) && !isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o)
+      ),
     [hydratedOrders]
   );
   const openOrdersCount = openOrders.length;
   const evaluatedOrdersCount = useMemo(
-    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && hasOrderBeenTouched(o)).length,
+    () =>
+      hydratedOrders.filter(
+        (o) => !isOrderCompleted(o) && !isLegacyEvaluationOrder(o) && hasOrderBeenTouched(o)
+      ).length,
     [hydratedOrders]
   );
   const metalfrioPendingCount = useMemo(
-    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && hasOrderBeenTouched(o) && !o.enviadoMetalfrio).length,
+    () =>
+      hydratedOrders.filter(
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isLegacyEvaluationOrder(o) &&
+          hasOrderBeenTouched(o) &&
+          !o.enviadoMetalfrio
+      ).length,
     [hydratedOrders]
   );
   const budgetClosedOrders = useMemo(
-    () => hydratedOrders.filter((o) => isBudgetClosedInCold(o)),
+    () => hydratedOrders.filter((o) => isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o)),
     [hydratedOrders]
   );
   const budgetClosedCount = budgetClosedOrders.length;
@@ -618,10 +646,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [openOrders]
   );
 
-  const awaitingConferenceCount = useMemo(
-    () => openOrders.filter((o) => isOrderAwaitingConference(o)).length,
-    [openOrders]
+  // Conta TODAS as OS não concluídas marcadas como "Terminei" / Aguardando Conferência (inclusive em reprocesso / orçamento encerrado)
+  const awaitingConferenceOrders = useMemo(
+    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o)),
+    [hydratedOrders]
   );
+  const awaitingConferenceCount = awaitingConferenceOrders.length;
 
   const weeklySummary = useMemo(
     () => getWeeklyWorkshopSummary(hydratedOrders),
@@ -630,16 +660,16 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const openTableOrders = useMemo(() => {
     if (!kpiQuickFilter) return hydratedOrders;
+    if (kpiQuickFilter === 'awaiting_conference') return awaitingConferenceOrders;
     return hydratedOrders.filter((o) => {
-      if (isOrderCompleted(o) || isBudgetClosedInCold(o)) return false;
+      if (isOrderCompleted(o) || isBudgetClosedInCold(o) || isLegacyEvaluationOrder(o)) return false;
       if (kpiQuickFilter === 'awaiting_return') return isOrderAwaitingReturn(o);
       if (kpiQuickFilter === 'overdue') return isOrderOverdue(o);
       if (kpiQuickFilter === 'no_tech') return !(o.tecnicoResponsavel || '').trim();
       if (kpiQuickFilter === 'awaiting_parts') return isOrderAwaitingParts(o);
-      if (kpiQuickFilter === 'awaiting_conference') return isOrderAwaitingConference(o);
       return true;
     });
-  }, [hydratedOrders, kpiQuickFilter, isOrderAwaitingReturn, isOrderOverdue]);
+  }, [hydratedOrders, kpiQuickFilter, awaitingConferenceOrders, isOrderAwaitingReturn, isOrderOverdue]);
 
   const resolvedEditingOrder = useMemo(() => {
     if (!editingOrder) return null;
@@ -759,7 +789,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
   };
 
-  const handleSaveOrder = (order: ServiceOrder) => {
+  const handleSaveOrder = (
+    order: ServiceOrder,
+    opts?: { alreadySavedOnServer?: boolean; updatedAt?: number }
+  ) => {
+    if (opts?.alreadySavedOnServer) {
+      isApplyingRemoteRef.current = true;
+      setOrders((prev) => {
+        const has = prev.some((o) => o.id === order.id);
+        return has ? prev.map((o) => (o.id === order.id ? order : o)) : [order, ...prev];
+      });
+      if (opts.updatedAt) {
+        lastServerUpdatedAtRef.current = opts.updatedAt;
+        try {
+          localStorage.setItem(SYNC_TS_KEY, String(opts.updatedAt));
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+
     const exists = orders.some((o) => o.id === order.id);
     if (exists && !canEditOs) return;
     if (!exists && !canCreateOs && !(user.role === 'TECNICO' && order.stockOrigin)) return;
@@ -1120,10 +1170,24 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       field === 'parecerTecnico' && !isPlaceholderParecer(value) && canRoleEvaluateOrder(user.role);
     const nextList = orders.map((o) => {
       if (o.id !== orderId) return o;
+      const clearingConference =
+        (field === 'situacaoAtual' || field === 'statusOS') &&
+        !String(value || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase()
+          .includes('CONFERENCIA');
       const updated: ServiceOrder = {
         ...o,
         [field]: value,
         ...(field === 'situacaoAtual' ? { statusOS: value } : {}),
+        ...(clearingConference
+          ? {
+              aguardandoConferenciaPor: '',
+              aguardandoConferenciaEm: '',
+              aguardandoConferenciaObs: '',
+            }
+          : {}),
         concluidoManual: typeof o.concluidoManual === 'boolean' ? o.concluidoManual : isOrderCompleted(o),
         ...(isEvalChange
           ? {
@@ -1290,17 +1354,56 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   };
 
   const handleBulkUpdate = (ids: string[], updates: Partial<ServiceOrder>) => {
-    if (!canEditOs) return;
+    if (!canEditOs || ids.length === 0) return;
     const idSet = new Set(ids);
     const stamp = getNowTimestampPtBr();
+    const sitVal = updates.situacaoAtual ?? updates.statusOS;
+    const clearingConference =
+      sitVal !== undefined &&
+      !String(sitVal || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .includes('CONFERENCIA');
+    const enrichedUpdates: Partial<ServiceOrder> = {
+      ...updates,
+      ...(clearingConference
+        ? {
+            aguardandoConferenciaPor: '',
+            aguardandoConferenciaEm: '',
+            aguardandoConferenciaObs: '',
+          }
+        : {}),
+      ...(updates.avaliacaoAntiga === true
+        ? {
+            avaliacaoAntigaPor: updates.avaliacaoAntigaPor || user.full_name,
+            avaliacaoAntigaEm: updates.avaliacaoAntigaEm || stamp,
+          }
+        : updates.avaliacaoAntiga === false
+        ? {
+            avaliacaoAntigaPor: '',
+            avaliacaoAntigaEm: '',
+            avaliacaoAntigaNota: '',
+          }
+        : {}),
+    };
+    const actionLabel =
+      updates.prioridade !== undefined
+        ? `Prioridade alterada em massa para ${updates.prioridade} (${user.full_name})`
+        : updates.avaliacaoAntiga === true
+        ? `Marcada como Avaliação Antiga / Outro Técnico (${user.full_name})`
+        : updates.avaliacaoAntiga === false
+        ? `Restaurada para fila ativa (${user.full_name})`
+        : `Edição em massa (${user.full_name})`;
+
     const nextList = orders.map((o) => {
       if (!idSet.has(o.id)) return o;
       const merged = {
         ...o,
-        ...updates,
+        ...enrichedUpdates,
         concluidoManual:
-          updates.concluidoManual !== undefined
-            ? updates.concluidoManual
+          enrichedUpdates.concluidoManual !== undefined
+            ? enrichedUpdates.concluidoManual
             : typeof o.concluidoManual === 'boolean'
             ? o.concluidoManual
             : isOrderCompleted(o),
@@ -1308,12 +1411,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       if (isOrderCompleted(merged) && !merged.dataFinalizacao) {
         merged.dataFinalizacao = getTodayFormatted();
       }
-      merged.historico = [...(o.historico || []), { at: stamp, action: `Edição em massa (${user.full_name})` }];
+      merged.historico = [...(o.historico || []), { at: stamp, action: actionLabel }];
       return merged;
     });
     const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
     setOrders(updatedOrders);
     if (updatedConfig !== config) setConfig(updatedConfig);
+
+    if (updates.prioridade !== undefined) {
+      setToastMsg(`Prioridade de ${ids.length} OS alterada para ${updates.prioridade}.`);
+    } else if (updates.avaliacaoAntiga === true) {
+      setToastMsg(`${ids.length} OS movida(s) para "Antigas / Outro Téc.".`);
+    } else if (updates.avaliacaoAntiga === false) {
+      setToastMsg(`${ids.length} OS restaurada(s) para a fila ativa.`);
+    }
   };
 
   const handleBulkConclude = (ids: string[]) => {
@@ -1726,6 +1837,26 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <span className="text-[10px] font-mono opacity-75">4.</span>
               <span>Concluídas</span>
               <span className="font-mono tabular-nums text-[11px] opacity-85">({completedOrdersCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSubTab('legacy_eval');
+                setKpiQuickFilter(null);
+              }}
+              title="Avaliações antigas ou feitas por outro técnico, separadas da fila ativa"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'legacy_eval'
+                  ? 'bg-amber-700 text-white shadow-sm'
+                  : legacyEvalCount > 0
+                  ? 'border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>Antigas / Outro Téc.</span>
+              <span className="font-mono tabular-nums text-[11px] opacity-85">({legacyEvalCount})</span>
             </button>
 
             <span className="hidden sm:inline-block h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
@@ -2391,9 +2522,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             <TableView
               orders={openTableOrders}
               config={config}
-              tableMode="open"
+              tableMode={kpiQuickFilter === 'awaiting_conference' ? 'awaiting_conference' : 'open'}
               focusedRg={focusedRg}
-              stockMaintenanceEquipments={stockMaintWithoutOs}
+              stockMaintenanceEquipments={kpiQuickFilter === 'awaiting_conference' ? [] : stockMaintWithoutOs}
               onOpenOrCreateForStockEq={handleOpenOrCreateOrderForStockEq}
               canEdit={canEditOs}
               canConclude={canConcludeOs}
@@ -2447,6 +2578,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               stockMaintenanceEquipments={[]}
               canEdit={canEditOs}
               canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
               onEdit={(order) => {
                 setEditingOrder(order);
@@ -2458,6 +2590,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setIsSummaryOpen(true);
               }}
               onConclude={handleConcludeOrder}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason('');
+              }}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -2475,6 +2611,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenRgHistory={(rg, currentOrderId) =>
                 setRgHistoryState({ isOpen: true, rg, currentOrderId })
               }
+              onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
             />
@@ -2489,6 +2626,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               stockMaintenanceEquipments={[]}
               canEdit={canEditOs}
               canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
               onEdit={(order) => {
                 setEditingOrder(order);
@@ -2500,6 +2638,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setIsSummaryOpen(true);
               }}
               onConclude={handleConcludeOrder}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason('');
+              }}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -2517,6 +2659,55 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenRgHistory={(rg, currentOrderId) =>
                 setRgHistoryState({ isOpen: true, rg, currentOrderId })
               }
+              onOpenPartsTab={() => setSubTab('catalog')}
+              onOpenQrLabel={(order) => setQrLabelOrders([order])}
+              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+            />
+          )}
+
+          {subTab === 'legacy_eval' && (
+            <TableView
+              orders={hydratedOrders}
+              config={config}
+              tableMode="legacy_eval"
+              focusedRg={focusedRg}
+              stockMaintenanceEquipments={[]}
+              canEdit={canEditOs}
+              canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
+              canDelete={canDeleteOs}
+              onEdit={(order) => {
+                setEditingOrder(order);
+                setIsOrderModalOpen(true);
+              }}
+              onDelete={handleDeleteOrder}
+              onViewSummary={(order) => {
+                setSummaryOrder(order);
+                setIsSummaryOpen(true);
+              }}
+              onConclude={handleConcludeOrder}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason('');
+              }}
+              onToggleConcludeManual={handleToggleConcludeManual}
+              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
+              onToggleColdFlag={handleToggleColdFlag}
+              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
+              onInlineUpdate={handleInlineUpdate}
+              onBulkUpdate={handleBulkUpdate}
+              onBulkConclude={handleBulkConclude}
+              onBulkDelete={handleBulkDelete}
+              onPrintSelected={(selected) => setPrintOrders(selected)}
+              tableZoom={tableZoom}
+              onChangeZoom={(z) => {
+                setTableZoom(z);
+                setConfig((prev) => ({ ...prev, tableZoom: z }));
+              }}
+              onOpenRgHistory={(rg, currentOrderId) =>
+                setRgHistoryState({ isOpen: true, rg, currentOrderId })
+              }
+              onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
             />

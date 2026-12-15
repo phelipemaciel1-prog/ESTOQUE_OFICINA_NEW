@@ -285,6 +285,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     avaliado: false,
     enviadoMetalfrio: false,
     concluidoManual: false,
+    avaliacaoAntiga: false,
+    avaliacaoAntigaNota: '',
     checklistPdfData: {
       fabricante: config.checklistPdfConfig?.fabricanteDefault || '',
       tipoPorta: config.checklistPdfConfig?.tipoPortaDefault || '',
@@ -563,11 +565,20 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   const handleSituacaoChange = (newSit: string) => {
     const needsPause = situationRequiresPauseReason(newSit);
-    const isPartsSit = newSit.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().includes('PECA');
+    const normNewSit = newSit.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+    const isPartsSit = normNewSit.includes('PECA');
+    const isConfSit = normNewSit.includes('CONFERENCIA');
     setFormData(prev => ({
       ...prev,
       situacaoAtual: newSit,
       statusOS: newSit,
+      ...(!isConfSit
+        ? {
+            aguardandoConferenciaPor: '',
+            aguardandoConferenciaEm: '',
+            aguardandoConferenciaObs: '',
+          }
+        : {}),
       ...(needsPause
         ? {
             motivoParada: prev.motivoParada || (isPartsSit ? 'PECA' : ''),
@@ -1710,6 +1721,58 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         </div>
                       </div>
                     </label>
+
+                    <div
+                      className={`p-2.5 rounded-lg border transition-colors ${
+                        formData.avaliacaoAntiga
+                          ? 'border-amber-500 dark:border-amber-600 bg-amber-50/70 dark:bg-amber-950/30'
+                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
+                      } ${!canEdit ? 'opacity-70' : ''}`}
+                    >
+                      <label className={`flex items-start gap-2.5 ${canEdit ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
+                        <input
+                          type="checkbox"
+                          disabled={!canEdit}
+                          checked={Boolean(formData.avaliacaoAntiga)}
+                          onChange={e =>
+                            setFormData({
+                              ...formData,
+                              avaliacaoAntiga: e.target.checked,
+                              avaliacaoAntigaPor: e.target.checked
+                                ? formData.avaliacaoAntigaPor || currentUserName || ''
+                                : '',
+                              avaliacaoAntigaEm: e.target.checked
+                                ? formData.avaliacaoAntigaEm || getNowTimestampPtBr()
+                                : '',
+                              avaliacaoAntigaNota: e.target.checked
+                                ? formData.avaliacaoAntigaNota || ''
+                                : '',
+                            })
+                          }
+                          className="mt-0.5 accent-amber-700 w-4 h-4 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold text-amber-950 dark:text-amber-200">
+                            Avaliação Antiga / Outro Téc.
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Muda a cor e move para a aba Antigas / Outro Téc.
+                          </div>
+                        </div>
+                      </label>
+                      {formData.avaliacaoAntiga && (
+                        <input
+                          type="text"
+                          disabled={!canEdit}
+                          value={formData.avaliacaoAntigaNota || ''}
+                          onChange={e =>
+                            setFormData({ ...formData, avaliacaoAntigaNota: e.target.value })
+                          }
+                          placeholder="Etiqueta opcional (ex: Outro técnico)"
+                          className="mt-2 w-full px-2.5 py-1.5 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 text-[11px] text-amber-950 dark:text-amber-100 focus:outline-none"
+                        />
+                      )}
+                    </div>
                   </div>
                 </div>
               </div>

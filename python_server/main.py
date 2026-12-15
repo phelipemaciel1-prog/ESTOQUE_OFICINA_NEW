@@ -5711,9 +5711,9 @@ def get_operational_alerts(_user: Dict[str, Any] = Depends(require_any_perm(["vi
         for ord_item in _read_workshop_orders(conn):
             if ord_item.get("concluidoManual"):
                 continue
-            raw_sit = str(ord_item.get("situacaoAtual") or ord_item.get("statusOS") or "")
+            raw_sit = f"{ord_item.get('situacaoAtual') or ''} {ord_item.get('statusOS') or ''}"
             norm_sit = "".join(c for c in _ud.normalize("NFD", raw_sit) if _ud.category(c) != "Mn").upper()
-            if "CONFERENCIA" in norm_sit:
+            if "CONFERENCIA" in norm_sit or bool(str(ord_item.get("aguardandoConferenciaEm") or "").strip()):
                 awaiting_conf_orders.append(
                     {
                         "id": str(ord_item.get("id") or ""),

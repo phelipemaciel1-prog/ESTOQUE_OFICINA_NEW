@@ -72,6 +72,7 @@ import {
   getTodayFormatted,
   hasOrderBeenTouched,
   isChecklistDone,
+  isLegacyEvaluationOrder,
   isOrderAwaitingConference,
   isOrderCompleted,
   isOrderPaused,
@@ -108,7 +109,10 @@ interface MobileTechnicianViewProps {
   stockAttachmentList?: StockAttachmentListItem[];
   config: AppConfig;
   catalogs: CatalogItem[];
-  onSaveOrder: (order: ServiceOrder) => void;
+  onSaveOrder: (
+    order: ServiceOrder,
+    opts?: { alreadySavedOnServer?: boolean; updatedAt?: number }
+  ) => void;
   onRefresh: () => void;
   onExitToFullView?: () => void;
   onLogout?: () => void;
@@ -399,8 +403,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     ]).map((name) => ({ name, color: '#10B981' }));
   }, [catalogs, config.situacoes]);
 
-  // Unified items in maintenance
-  const openOrders = useMemo(() => orders.filter((o) => !isOrderCompleted(o)), [orders]);
+  // Unified items in maintenance (ocultando avaliações antigas / outro técnico, salvo se já em conferência)
+  const openOrders = useMemo(
+    () =>
+      orders.filter(
+        (o) => !isOrderCompleted(o) && (!isLegacyEvaluationOrder(o) || isOrderAwaitingConference(o))
+      ),
+    [orders]
+  );
 
   const openOrderRgSet = useMemo(() => {
     const set = new Set<string>();
@@ -1220,7 +1230,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       });
 
       const finalSaved = syncRes.ok && syncRes.order ? { ...updatedOrder, ...syncRes.order } : updatedOrder;
-      onSaveOrder(finalSaved);
+      onSaveOrder(
+        finalSaved,
+        syncRes.ok ? { alreadySavedOnServer: true } : undefined
+      );
       playScannerTone('valid');
       setToastMsg('Parecer, peças e fotos salvos e sincronizados!');
       setTimeout(() => {
@@ -1257,16 +1270,22 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       };
 
       // Save current form edits first so parecer/fotos/peças are preserved
-      await syncTechnicianFullUpdate({
+      const syncRes = await syncTechnicianFullUpdate({
         orderId: preparedOrder.id,
         rg: preparedOrder.rg,
         patch: preparedOrder,
         summary: `RG ${preparedOrder.rg}: Dados salvos antes de enviar para conferência`,
       });
+      const resolvedId =
+        syncRes.ok && syncRes.order?.id ? String(syncRes.order.id) : preparedOrder.id;
+      const targetOrder: ServiceOrder =
+        syncRes.ok && syncRes.order
+          ? { ...preparedOrder, ...syncRes.order, id: resolvedId }
+          : { ...preparedOrder, id: resolvedId };
 
-      const res = await techFinishOrder(preparedOrder.id, {
+      const res = await techFinishOrder(resolvedId, {
         obs: finishObs.trim(),
-        order: preparedOrder,
+        order: targetOrder,
       });
 
       if (!res.ok || !res.order) {
@@ -1276,7 +1295,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       }
 
       setFormData(res.order);
-      onSaveOrder(res.order);
+      onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
       setFinishModalOpen(false);
       setFinishObs('');
       playScannerTone('valid');
@@ -1301,7 +1320,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         return;
       }
       setFormData(res.order);
-      onSaveOrder(res.order);
+      onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
       playScannerTone('valid');
       setToastMsg('Terminei desfeito! OS retornou para EM CONSERTO.');
       setTimeout(() => setToastMsg(''), 3000);
@@ -1330,6 +1349,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         situacaoAtual: nextSit,
         statusOS: nextSit,
         concluidoManual: false,
+        aguardandoConferenciaPor: '',
+        aguardandoConferenciaEm: '',
+        aguardandoConferenciaObs: '',
         motivoParada: pauseReason,
         motivoParadaDetalhe: detailTxt,
         motivoParadaPecaNome: partTxt,

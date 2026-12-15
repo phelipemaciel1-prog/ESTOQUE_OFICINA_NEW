@@ -2,6 +2,8 @@ import {
   ServiceOrder,
   AppConfig,
   ChecklistPdfData,
+  OrderPriority,
+  OrderPauseReason,
   DEFAULT_CHECKLIST_PDF_CONFIG,
   DEFAULT_CONFIG,
   INITIAL_PARTS,
@@ -91,11 +93,29 @@ export function normalizeOrderRecord(
       : isLegacyOrderCompleted({ situacaoAtual, statusOS });
   const rawAvaliado = value('avaliado');
   const avaliado = typeof rawAvaliado === 'boolean' ? rawAvaliado : undefined;
+  const rawVersion = value('version');
+  const version =
+    typeof rawVersion === 'number' && Number.isFinite(rawVersion) && rawVersion >= 1
+      ? Math.floor(rawVersion)
+      : undefined;
+  const rawPriority = text('prioridade').trim().toUpperCase();
+  const prioridade: OrderPriority | undefined =
+    rawPriority === 'URGENTE' || rawPriority === 'ALTA' || rawPriority === 'NORMAL' || rawPriority === 'BAIXA'
+      ? (rawPriority as OrderPriority)
+      : undefined;
+  const rawPause = text('motivoParada').trim().toUpperCase();
+  const motivoParada: OrderPauseReason | '' =
+    rawPause === 'PECA' || rawPause === 'TECNICO' || rawPause === 'METALFRIO' || rawPause === 'OUTRO'
+      ? (rawPause as OrderPauseReason)
+      : '';
 
   return {
     id: text('id') || `migrated-${Date.now()}-${idx}`,
+    ...(version !== undefined ? { version } : {}),
     dataAvaliacao: text('dataAvaliacao'),
+    dataPrevista: text('dataPrevista'),
     dataFinalizacao: text('dataFinalizacao'),
+    ...(prioridade ? { prioridade } : {}),
     cdd: text('cdd'),
     osOrcamento: text('osOrcamento'),
     rg: text('rg'),
@@ -111,6 +131,17 @@ export function normalizeOrderRecord(
     resumoPecas: text('resumoPecas'),
     observacoes: text('observacoes'),
     situacaoAtual,
+    motivoParada,
+    motivoParadaDetalhe: text('motivoParadaDetalhe'),
+    motivoParadaPecaNome: text('motivoParadaPecaNome'),
+    motivoParadaEm: text('motivoParadaEm'),
+    motivoParadaPor: text('motivoParadaPor'),
+    aguardandoConferenciaPor: text('aguardandoConferenciaPor'),
+    aguardandoConferenciaEm: text('aguardandoConferenciaEm'),
+    aguardandoConferenciaObs: text('aguardandoConferenciaObs'),
+    devolvidoAoTecnicoPor: text('devolvidoAoTecnicoPor'),
+    devolvidoAoTecnicoEm: text('devolvidoAoTecnicoEm'),
+    devolvidoAoTecnicoMotivo: text('devolvidoAoTecnicoMotivo'),
     anexos: array<NonNullable<ServiceOrder['anexos']>[number]>('anexos'),
     tecnicoResponsavel: text('tecnicoResponsavel'),
     checklistTecnico: array<string>('checklistTecnico'),
@@ -156,6 +187,10 @@ export function normalizeOrderRecord(
     concluidoManual,
     concluidoEm: text('concluidoEm'),
     concluidoPor: text('concluidoPor'),
+    avaliacaoAntiga: Boolean(value('avaliacaoAntiga')),
+    avaliacaoAntigaPor: text('avaliacaoAntigaPor'),
+    avaliacaoAntigaEm: text('avaliacaoAntigaEm'),
+    avaliacaoAntigaNota: text('avaliacaoAntigaNota'),
     checklistPdfData:
       value('checklistPdfData') && typeof value('checklistPdfData') === 'object'
         ? (value('checklistPdfData') as ChecklistPdfData)

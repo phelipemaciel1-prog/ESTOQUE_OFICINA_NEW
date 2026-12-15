@@ -7297,11 +7297,11 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
     for (const rawOrd of state.orders) {
       const o = rawOrd as Record<string, unknown>;
       if (o.concluidoManual) continue;
-      const sit = String(o.situacaoAtual || o.statusOS || '')
+      const sit = `${String(o.situacaoAtual || '')} ${String(o.statusOS || '')}`
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .toUpperCase();
-      if (sit.includes('CONFERENCIA')) {
+      if (sit.includes('CONFERENCIA') || Boolean(String(o.aguardandoConferenciaEm || '').trim())) {
         awaitingConferenceOrders.push({
           id: String(o.id || ''),
           osOrcamento: String(o.osOrcamento || ''),

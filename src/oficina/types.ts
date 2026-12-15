@@ -224,6 +224,10 @@ export interface ServiceOrder {
   concluidoManual?: boolean;
   concluidoEm?: string;
   concluidoPor?: string;
+  avaliacaoAntiga?: boolean;
+  avaliacaoAntigaPor?: string;
+  avaliacaoAntigaEm?: string;
+  avaliacaoAntigaNota?: string;
   checklistPdfData?: ChecklistPdfData;
 }
 
@@ -259,6 +263,7 @@ export interface SituationColorsConfig {
   reprocesso: SituationColorPair;
   teste?: SituationColorPair;
   conferencia?: SituationColorPair;
+  antiga?: SituationColorPair;
   concluido: SituationColorPair;
   sucata: SituationColorPair;
 }
@@ -367,6 +372,7 @@ export const DEFAULT_SITUATION_COLORS: SituationColorsConfig = {
   reprocesso: { bg: '#e0e7ff', border: '#4f46e5', text: '#3730a3' },
   teste: { bg: '#ccfbf1', border: '#0d9488', text: '#115e59' },
   conferencia: { bg: '#f3e8ff', border: '#9333ea', text: '#6b21a8' },
+  antiga: { bg: '#f5efe2', border: '#b45309', text: '#78350f' },
   concluido: { bg: '#d1fae5', border: '#10b981', text: '#065f46' },
   sucata: { bg: '#ffe4e6', border: '#f43f5e', text: '#9f1239' },
 };
@@ -398,6 +404,10 @@ export function isOrderCompleted(order: ServiceOrder): boolean {
 
 export function isBudgetClosedInCold(order: ServiceOrder): boolean {
   return Boolean(order.encerradoColdOrcamento) && !isOrderCompleted(order);
+}
+
+export function isLegacyEvaluationOrder(order: ServiceOrder): boolean {
+  return Boolean(order.avaliacaoAntiga) && !isOrderCompleted(order);
 }
 
 export function getOrderUnifiedStatus(
@@ -568,11 +578,17 @@ function normOficinaText(val?: string | null): string {
     .toUpperCase();
 }
 
-export function isOrderAwaitingConference(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'concluidoManual'>): boolean {
+export function isOrderAwaitingConference(
+  order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'concluidoManual' | 'aguardandoConferenciaEm'>
+): boolean {
   if (order.concluidoManual) return false;
   const sit = normOficinaText(order.situacaoAtual);
   const st = normOficinaText(order.statusOS);
-  return sit.includes('CONFERENCIA') || st.includes('CONFERENCIA');
+  return (
+    sit.includes('CONFERENCIA') ||
+    st.includes('CONFERENCIA') ||
+    Boolean((order.aguardandoConferenciaEm || '').trim())
+  );
 }
 
 export function isOrderAwaitingParts(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'motivoParada'>): boolean {
@@ -814,6 +830,11 @@ export function getRowSituationStyle(
   ) {
     key = 'conferencia';
     label = 'Aguardando Conferência';
+  } else if (
+    isLegacyEvaluationOrder(order)
+  ) {
+    key = 'antiga';
+    label = (order.avaliacaoAntigaNota || '').trim() || 'Antiga / Outro Técnico';
   } else if (
     isOrderCompleted(order) ||
     isLegacyOrderCompleted(order) ||

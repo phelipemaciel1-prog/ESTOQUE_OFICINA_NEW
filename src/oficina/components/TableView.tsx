@@ -10,9 +10,11 @@ import {
   DEFAULT_TECHNICIANS,
   DEFAULT_OFICINA_COLUMNS,
   CANONICAL_OFICINA_SITUATIONS,
+  ORDER_PRIORITIES,
   OficinaColumnConfig,
   isOrderCompleted,
   isBudgetClosedInCold,
+  isLegacyEvaluationOrder,
   isChecklistDone,
   isOrderAwaitingConference,
   isOrderOverdueEffective,
@@ -64,13 +66,15 @@ import {
   Send,
   UserCheck,
   Columns3,
+  Archive,
+  RotateCcw,
 } from 'lucide-react';
 import type { StockMaintenanceEquipment } from '../utils/networkSync';
 
 interface TableViewProps {
   orders: ServiceOrder[];
   config: AppConfig;
-  tableMode?: 'open' | 'evaluated' | 'budget_closed';
+  tableMode?: 'open' | 'evaluated' | 'budget_closed' | 'legacy_eval' | 'awaiting_conference';
   onEdit: (order: ServiceOrder) => void;
   onDelete: (id: string) => void;
   onViewSummary: (order: ServiceOrder) => void;
@@ -362,15 +366,25 @@ export const TableView: React.FC<TableViewProps> = ({
       }));
   }, [stockMaintenanceEquipments, rgsWithOsSet]);
 
-  // COMBINED: open (not completed and not budget-closed in Cold), evaluated (touched & not completed), or budget_closed
+  // COMBINED: open, evaluated, budget_closed, legacy_eval (antigas / outro técnico), or awaiting_conference
   const activeOrders = useMemo(() => {
+    if (tableMode === 'awaiting_conference') {
+      return orders.filter((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o));
+    }
+    if (tableMode === 'legacy_eval') {
+      return orders.filter((o) => isLegacyEvaluationOrder(o));
+    }
     if (tableMode === 'budget_closed') {
-      return orders.filter((o) => isBudgetClosedInCold(o));
+      return orders.filter((o) => isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o));
     }
     if (tableMode === 'evaluated') {
-      return orders.filter((o) => !isOrderCompleted(o) && hasOrderBeenTouched(o));
+      return orders.filter(
+        (o) => !isOrderCompleted(o) && !isLegacyEvaluationOrder(o) && hasOrderBeenTouched(o)
+      );
     }
-    const openOficina = orders.filter((o) => !isOrderCompleted(o) && !isBudgetClosedInCold(o));
+    const openOficina = orders.filter(
+      (o) => !isOrderCompleted(o) && !isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o)
+    );
     return [...openOficina, ...virtualStockOrders];
   }, [orders, virtualStockOrders, tableMode]);
   const situationColors = config.situationColors || DEFAULT_SITUATION_COLORS;
@@ -718,6 +732,8 @@ export const TableView: React.FC<TableViewProps> = ({
 
   const renderSelectOptionsForBulk = (): string[] | null => {
     switch (bulkField) {
+      case 'prioridade':
+        return ORDER_PRIORITIES.map((p) => p.value);
       case 'cdd':
         return config.cdds;
       case 'parecerTecnico':
@@ -1368,6 +1384,7 @@ export const TableView: React.FC<TableViewProps> = ({
                   className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold focus:outline-none"
                 >
                   <option value="situacaoAtual">Situação / Status</option>
+                  <option value="prioridade">Prioridade da Fila</option>
                   <option value="parecerTecnico">Parecer Técnico</option>
                   <option value="statusChecklist">Checklist</option>
                   <option value="statusOS">Status OS (Legado)</option>
@@ -1387,11 +1404,17 @@ export const TableView: React.FC<TableViewProps> = ({
                     className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold max-w-[200px] focus:outline-none"
                   >
                     <option value="">Escolha o novo valor...</option>
-                    {bulkOptions.map(opt => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
+                    {bulkOptions.map(opt => {
+                      const prioLabel =
+                        bulkField === 'prioridade'
+                          ? ORDER_PRIORITIES.find((p) => p.value === opt)?.label || opt
+                          : opt;
+                      return (
+                        <option key={opt} value={opt}>
+                          {prioLabel}
+                        </option>
+                      );
+                    })}
                   </select>
                 ) : bulkField === 'dataAvaliacao' ? (
                   <div className="w-36">
@@ -1416,6 +1439,39 @@ export const TableView: React.FC<TableViewProps> = ({
                   Aplicar
                 </button>
               </>
+            )}
+
+            {canEdit && (
+              tableMode === 'legacy_eval' ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBulkUpdate(selectedIds, { avaliacaoAntiga: false });
+                    setSelectedIds([]);
+                  }}
+                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+                  title="Remover a marcação de avaliação antiga e devolver as OS selecionadas para a fila ativa"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Voltar p/ Fila Ativa</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBulkUpdate(selectedIds, {
+                      avaliacaoAntiga: true,
+                      avaliacaoAntigaEm: getNowTimestampPtBr(),
+                    });
+                    setSelectedIds([]);
+                  }}
+                  className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+                  title="Marcar as OS selecionadas como avaliação antiga / outro técnico (muda a cor e move para a aba Antigas / Outro Téc.)"
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>Antiga / Outro Téc.</span>
+                </button>
+              )
             )}
 
             {canEdit && (
@@ -1586,6 +1642,11 @@ export const TableView: React.FC<TableViewProps> = ({
                     />
                     <div>
                       <div className="flex flex-wrap items-center gap-1.5">
+                        {order.avaliacaoAntiga && (
+                          <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-800 text-amber-50">
+                            {order.avaliacaoAntigaNota?.trim() || 'Antiga / Outro Téc.'}
+                          </span>
+                        )}
                         {order.prioridade && order.prioridade !== 'NORMAL' && (
                           <span
                             className={`text-[10px] font-black px-1.5 py-0.5 rounded ${
@@ -2109,6 +2170,14 @@ export const TableView: React.FC<TableViewProps> = ({
                         </span>
                       )}
                     </div>
+                    {order.avaliacaoAntiga && (
+                      <span
+                        title={order.avaliacaoAntigaPor ? `Marcada por ${order.avaliacaoAntigaPor}${order.avaliacaoAntigaEm ? ` em ${order.avaliacaoAntigaEm}` : ''}` : 'Avaliação antiga / outro técnico'}
+                        className="text-[9px] font-black px-1.5 py-0.5 rounded bg-amber-800 text-amber-50 w-fit"
+                      >
+                        {order.avaliacaoAntigaNota?.trim() || 'Antiga / Outro Téc.'}
+                      </span>
+                    )}
                     {order.dataPrevista && (
                       <span
                         className={`text-[10px] font-bold ${
@@ -2530,6 +2599,14 @@ export const TableView: React.FC<TableViewProps> = ({
                   <div className="text-[11px] font-semibold text-slate-600">
                     {renderInlineInput(order, 'dataAvaliacao', <span>{order.dataAvaliacao || '-'}</span>, 'w-20')}
                   </div>
+                  {order.avaliacaoAntiga && (
+                    <span
+                      title={order.avaliacaoAntigaPor ? `Marcada por ${order.avaliacaoAntigaPor}${order.avaliacaoAntigaEm ? ` em ${order.avaliacaoAntigaEm}` : ''}` : 'Avaliação antiga / outro técnico'}
+                      className="text-[9px] font-black px-1.5 py-0.5 rounded bg-amber-800 text-amber-50 w-fit leading-tight"
+                    >
+                      {order.avaliacaoAntigaNota?.trim() || 'Antiga / Outro Téc.'}
+                    </span>
+                  )}
                   {order.dataPrevista && (() => {
                     const dueOverdue = getOrderOverdueDays(order);
                     return (
