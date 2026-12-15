@@ -63,6 +63,14 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
 
   const defaultOrder = useMemo(() => {
     const ids: string[] = [];
+    if (canSeeMural) ids.push(MURAL_CARD_ID);
+    if (canSeeRotas) ids.push(ROTA_CARD_ID);
+    for (const item of items) ids.push(item.id);
+    return ids;
+  }, [canSeeRotas, canSeeMural, items]);
+
+  const legacyDefaultOrder = useMemo(() => {
+    const ids: string[] = [];
     if (canSeeRotas) ids.push(ROTA_CARD_ID);
     for (const item of items) ids.push(item.id);
     if (canSeeMural) ids.push(MURAL_CARD_ID);
@@ -121,8 +129,12 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
     for (const id of defaultOrder) {
       if (!merged.includes(id)) merged.push(id);
     }
+    const matchesLegacyDefault =
+      merged.length === legacyDefaultOrder.length &&
+      merged.every((id, idx) => id === legacyDefaultOrder[idx]);
+    if (matchesLegacyDefault) return defaultOrder;
     return merged;
-  }, [savedOrder, defaultOrder]);
+  }, [savedOrder, defaultOrder, legacyDefaultOrder]);
 
   const persistOrder = useCallback(
     (nextOrder: string[]) => {
@@ -427,7 +439,7 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
                 >
                   <div className="flex items-center justify-between gap-2 px-1">
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Destaque · Rota do Dia (movível)
+                      Rota do Dia
                     </span>
                     {renderReorderToolbar(cardId, idx, false)}
                   </div>
@@ -451,7 +463,7 @@ export const HomeHubView: React.FC<HomeHubViewProps> = ({
                 >
                   <div className="flex items-center justify-between gap-2 px-1">
                     <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                      Mural da Equipe (movível)
+                      Mural &amp; Mensagens
                     </span>
                     {renderReorderToolbar(cardId, idx, false)}
                   </div>

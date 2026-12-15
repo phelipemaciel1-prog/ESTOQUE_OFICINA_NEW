@@ -4,12 +4,14 @@ import {
   ArrowRight,
   ArrowUp,
   Calendar,
+  Camera,
   Check,
   CheckCircle2,
   Clock,
   Copy,
   Edit3,
   GripVertical,
+  Loader2,
   MapPin,
   RefreshCw,
   Save,
@@ -17,10 +19,38 @@ import {
   User as UserIcon,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { getRelativeIsoSp, getTodayIsoSp } from '../lib/brTime';
+import { copyOrShareRoutePrintPng } from '../lib/routePrintPng';
 import type { AuthUser, LogisticsDailyNote, LogisticsRoute } from '../types';
+
+const ROUTE_STATUS_OPTIONS = [
+  'AGENDADO',
+  'EM ROTA',
+  'EM ANDAMENTO',
+  'CONCLUÍDO',
+  'REAGENDADO',
+  'PDV FECHADO',
+  'Ñ AUTORIZ.',
+  'CANCELADO',
+] as const;
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+  }
+}
 
 interface RotaDoDiaWidgetProps {
   user: AuthUser;
@@ -101,6 +131,8 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
   const [dragStopId, setDragStopId] = useState<number | null>(null);
   const [dragOverStopId, setDragOverStopId] = useState<number | null>(null);
   const [copiedWpp, setCopiedWpp] = useState(false);
+  const [exportingPrint, setExportingPrint] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -192,7 +224,7 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
     try {
       await apiFetch(`/api/routes/${stop.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ obs_plus: stopNoteDraft.trim() }),
+        body: JSON.stringify({ obs_plus: stopNoteDraft.trim(), savePdv: false }),
       });
       setStops((prev) => prev.map((s) => (s.id === stop.id ? { ...s, obs_plus: stopNoteDraft.trim() } : s)));
       setEditingStopId(null);
@@ -203,6 +235,55 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
     } finally {
       setSavingStopId(null);
     }
+  };
+
+  const handleUpdateStopStatus = async (stop: LogisticsRoute, nextStatus: string) => {
+    if (!canEditRoutes || !nextStatus) return;
+    const prevStops = stops;
+    const norm = normalizeStatusKey(nextStatus);
+    const nextIsNok =
+      norm.includes('CONCLU') || norm.includes('AGEND') || norm.includes('ROTA') || norm.includes('ANDAMENTO')
+        ? 0
+        : Number(stop.is_nok || 0);
+
+    setSavingStopId(stop.id);
+    setErrorMsg('');
+    setStops((prev) =>
+      prev.map((s) => (s.id === stop.id ? { ...s, status: nextStatus, is_nok: nextIsNok } : s))
+    );
+    try {
+      await apiFetch(`/api/routes/${stop.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          status: nextStatus,
+          is_nok: nextIsNok,
+          savePdv: false,
+        }),
+      });
+      setFeedback(`Parada atualizada para ${nextStatus}.`);
+      window.setTimeout(() => setFeedback(''), 2500);
+    } catch (err) {
+      setStops(prevStops);
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao atualizar status da parada.');
+    } finally {
+      setSavingStopId(null);
+    }
+  };
+
+  const handleCopyPdv = async (stop: LogisticsRoute, mode: 'full' | 'code') => {
+    const cliente = (stop.cliente || '').trim();
+    const cod = (stop.cod_pdv || '').trim();
+    const text =
+      mode === 'code'
+        ? cod
+        : [cliente, cod ? `PDV ${cod}` : ''].filter(Boolean).join(' - ') || 'Cliente não informado';
+    if (!text) return;
+    await copyTextToClipboard(text);
+    const key = `${mode}-${stop.id}`;
+    setCopiedKey(key);
+    window.setTimeout(() => {
+      setCopiedKey((curr) => (curr === key ? null : curr));
+    }, 2000);
   };
 
   const persistStopOrder = async (nextStops: LogisticsRoute[]) => {
@@ -245,42 +326,27 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
   };
 
   const handleCopyWhatsApp = async () => {
-    const lines: string[] = [];
-    lines.push(`*ROTA DO DIA — ${formatDateWithWeekday(routeDate)}*`);
-    if (dailyNote.motorista) lines.push(`Motorista: ${dailyNote.motorista}`);
-    if (dailyNote.ajudante) lines.push(`Ajudante: ${dailyNote.ajudante}`);
-    if (dailyNote.veiculo) lines.push(`Veículo: ${dailyNote.veiculo}`);
-    if (dailyNote.hora_saida) lines.push(`Saída: ${dailyNote.hora_saida}`);
-    lines.push(
-      `Resumo: ${stats.total} parada(s) | ${stats.instalacoes} inst. | ${stats.recolhas} rec. | ${stats.concluidas} concluída(s) (${stats.pct}%)`
-    );
-    if (dailyNote.observacao_geral?.trim()) {
-      lines.push(`Obs. do dia: ${dailyNote.observacao_geral.trim()}`);
-    }
-    lines.push('');
-    stops.forEach((s, idx) => {
-      const movTag = s.mov ? `[${s.mov}] ` : '';
-      const equip = [s.descricao || s.prod, s.rg ? `RG ${s.rg}` : ''].filter(Boolean).join(' · ');
-      lines.push(`${idx + 1}. ${movTag}${s.cliente || 'Cliente S/N'}${s.cod_pdv ? ` (PDV ${s.cod_pdv})` : ''}`);
-      if (s.cidade_bairro) lines.push(`   Local: ${s.cidade_bairro}`);
-      if (equip) lines.push(`   Equip.: ${equip}`);
-      lines.push(`   Chamado: ${s.num_chamado || '-'} | Status: ${s.status || 'AGENDADO'}`);
-      if (s.obs_plus?.trim()) lines.push(`   Obs.: ${s.obs_plus.trim()}`);
-    });
-    const text = lines.join('\n');
+    if (stops.length === 0 || exportingPrint) return;
+    setExportingPrint(true);
+    setErrorMsg('');
     try {
-      await navigator.clipboard.writeText(text);
+      const nonCancelled = stops.filter((s) => !normalizeStatusKey(s.status).includes('CANCEL'));
+      const rowsForPrint = nonCancelled.length > 0 ? nonCancelled : stops;
+      const outcome = await copyOrShareRoutePrintPng(rowsForPrint, routeDate);
       setCopiedWpp(true);
       window.setTimeout(() => setCopiedWpp(false), 2500);
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      setCopiedWpp(true);
-      window.setTimeout(() => setCopiedWpp(false), 2500);
+      if (outcome === 'copied') {
+        setFeedback('Print da planilha copiado! Cole diretamente no WhatsApp (Ctrl+V).');
+      } else if (outcome === 'shared') {
+        setFeedback('Imagem da planilha pronta para enviar no WhatsApp.');
+      } else {
+        setFeedback('Imagem PNG da planilha baixada (pronta para enviar no WhatsApp).');
+      }
+      window.setTimeout(() => setFeedback(''), 3500);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao gerar print da planilha.');
+    } finally {
+      setExportingPrint(false);
     }
   };
 
@@ -341,11 +407,21 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
           </label>
           <button
             type="button"
+            disabled={exportingPrint || stops.length === 0}
             onClick={() => void handleCopyWhatsApp()}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+            title="Copia a imagem PNG da planilha de 10 colunas para colar direto no WhatsApp"
+            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white transition-colors"
           >
-            {copiedWpp ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-            <span>{copiedWpp ? 'Copiado!' : 'Copiar p/ WhatsApp'}</span>
+            {exportingPrint ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : copiedWpp ? (
+              <Check className="w-3.5 h-3.5" />
+            ) : (
+              <Camera className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {exportingPrint ? 'Gerando print...' : copiedWpp ? 'Print copiado!' : 'Copiar print p/ WhatsApp'}
+            </span>
           </button>
           {onOpenRotas && (
             <button
@@ -538,18 +614,24 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
                 <div
                   key={stop.id}
                   draggable={canEditRoutes}
-                  onDragStart={() => setDragStopId(stop.id)}
+                  onDragStart={(e) => {
+                    e.stopPropagation();
+                    setDragStopId(stop.id);
+                  }}
                   onDragOver={(e) => {
                     if (!canEditRoutes) return;
                     e.preventDefault();
+                    e.stopPropagation();
                     setDragOverStopId(stop.id);
                   }}
                   onDragLeave={() => setDragOverStopId(null)}
                   onDrop={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
                     handleStopDrop(stop.id);
                   }}
-                  onDragEnd={() => {
+                  onDragEnd={(e) => {
+                    e.stopPropagation();
                     setDragStopId(null);
                     setDragOverStopId(null);
                   }}
@@ -567,7 +649,10 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
                           <button
                             type="button"
                             disabled={idx === 0}
-                            onClick={() => moveStopByDelta(idx, -1)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              moveStopByDelta(idx, -1);
+                            }}
                             title="Subir parada"
                             className="p-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
                           >
@@ -576,7 +661,10 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
                           <button
                             type="button"
                             disabled={idx === stops.length - 1}
-                            onClick={() => moveStopByDelta(idx, 1)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              moveStopByDelta(idx, 1);
+                            }}
                             title="Descer parada"
                             className="p-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
                           >
@@ -586,30 +674,131 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
                       </div>
                     )}
 
-                    <div className="min-w-0 flex-1 space-y-1">
+                    <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                           <span className="text-xs font-bold text-slate-400 tabular-nums">{idx + 1}.</span>
                           {stop.mov && (
                             <span className="px-1.5 py-0.5 rounded text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200">
                               {stop.mov}
                             </span>
                           )}
-                          <span className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                          <span className="font-semibold text-sm text-slate-900 dark:text-white break-words">
                             {stop.cliente || 'Cliente não informado'}
                           </span>
                           {stop.cod_pdv && (
-                            <span className="text-xs font-mono text-slate-500">PDV {stop.cod_pdv}</span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCopyPdv(stop, 'code');
+                              }}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              title="Clique para copiar o código do PDV"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-xs font-mono bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition-colors"
+                            >
+                              <span>PDV {stop.cod_pdv}</span>
+                              {copiedKey === `code-${stop.id}` ? (
+                                <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3 h-3 opacity-60" />
+                              )}
+                            </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCopyPdv(stop, 'full');
+                            }}
+                            onMouseDown={(e) => e.stopPropagation()}
+                            title="Copiar nome do cliente e código do PDV"
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium border transition-colors ${
+                              copiedKey === `full-${stop.id}`
+                                ? 'bg-emerald-50 border-emerald-300 text-emerald-700 dark:bg-emerald-950/40 dark:border-emerald-700 dark:text-emerald-300'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-[#140F5E] dark:hover:border-[#F5D400] hover:text-[#140F5E] dark:hover:text-[#F5D400]'
+                            }`}
+                          >
+                            {copiedKey === `full-${stop.id}` ? (
+                              <>
+                                <Check className="w-3 h-3" />
+                                <span>Copiado</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copiar PDV</span>
+                              </>
+                            )}
+                          </button>
                         </div>
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border ${statusBadgeClass(
-                            stop.status,
-                            Number(stop.is_nok || 0)
-                          )}`}
-                        >
-                          {stop.status || 'AGENDADO'}
-                        </span>
+
+                        {canEditRoutes ? (
+                          <div
+                            className="flex flex-wrap items-center gap-1.5 shrink-0"
+                            onClick={(e) => e.stopPropagation()}
+                            onMouseDown={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              disabled={savingStopId === stop.id}
+                              onClick={() => void handleUpdateStopStatus(stop, 'CONCLUÍDO')}
+                              title="Marcar como Concluído"
+                              className={`min-h-[30px] inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-50 ${
+                                normalizeStatusKey(stop.status).includes('CONCLU')
+                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                  : 'bg-white dark:bg-slate-900 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Concluído</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingStopId === stop.id}
+                              onClick={() => void handleUpdateStopStatus(stop, 'CANCELADO')}
+                              title="Marcar como Cancelado"
+                              className={`min-h-[30px] inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-semibold border transition-colors disabled:opacity-50 ${
+                                normalizeStatusKey(stop.status).includes('CANCEL')
+                                  ? 'bg-red-600 text-white border-red-600'
+                                  : 'bg-white dark:bg-slate-900 border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-950/40'
+                              }`}
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span className="hidden sm:inline">Cancelado</span>
+                            </button>
+                            <select
+                              aria-label={`Status da parada ${stop.cliente || stop.cod_pdv || idx + 1}`}
+                              value={stop.status || 'AGENDADO'}
+                              disabled={savingStopId === stop.id}
+                              onChange={(e) => void handleUpdateStopStatus(stop, e.target.value)}
+                              className={`min-h-[30px] px-2 py-1 rounded-lg text-xs font-semibold border cursor-pointer disabled:opacity-50 ${statusBadgeClass(
+                                stop.status,
+                                Number(stop.is_nok || 0)
+                              )}`}
+                            >
+                              {!ROUTE_STATUS_OPTIONS.includes(
+                                (stop.status || 'AGENDADO') as (typeof ROUTE_STATUS_OPTIONS)[number]
+                              ) && (
+                                <option value={stop.status || 'AGENDADO'}>{stop.status || 'AGENDADO'}</option>
+                              )}
+                              {ROUTE_STATUS_OPTIONS.map((opt) => (
+                                <option key={opt} value={opt} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                                  {opt}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        ) : (
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-xs font-semibold border ${statusBadgeClass(
+                              stop.status,
+                              Number(stop.is_nok || 0)
+                            )}`}
+                          >
+                            {stop.status || 'AGENDADO'}
+                          </span>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">

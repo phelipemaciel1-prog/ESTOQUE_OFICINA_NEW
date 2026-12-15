@@ -12,12 +12,15 @@ import {
   ChevronUp,
   ClipboardList,
   Clock,
+  LayoutGrid,
+  List,
   Lock,
   MapPin,
   MessageSquare,
   Plus,
   Reply,
   Send,
+  SlidersHorizontal,
   Trash2,
   Truck,
   User as UserIcon,
@@ -25,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
+import { getTodayIsoSp } from '../lib/brTime';
 import type {
   AuthUser,
   MuralPost,
@@ -58,12 +62,45 @@ const PRIORITY_OPTIONS: Array<{ id: MuralPriority; label: string }> = [
 
 const WEEKDAYS_SHORT = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
 
+type MuralLayoutMode = 'AUTO' | 'GRID' | 'LIST';
+
+interface MuralLayoutConfig {
+  mode: MuralLayoutMode;
+  columns: 2 | 3 | 4;
+  autoThreshold: number;
+}
+
+const DEFAULT_MURAL_LAYOUT: MuralLayoutConfig = {
+  mode: 'AUTO',
+  columns: 3,
+  autoThreshold: 3,
+};
+
+function loadMuralLayoutConfig(userId: number): MuralLayoutConfig {
+  try {
+    const raw = localStorage.getItem(`tec_mural_layout_cfg_v1_${userId}`);
+    if (!raw) return DEFAULT_MURAL_LAYOUT;
+    const parsed = JSON.parse(raw) as Partial<MuralLayoutConfig>;
+    const mode: MuralLayoutMode =
+      parsed.mode === 'GRID' || parsed.mode === 'LIST' || parsed.mode === 'AUTO'
+        ? parsed.mode
+        : DEFAULT_MURAL_LAYOUT.mode;
+    const columns: 2 | 3 | 4 =
+      parsed.columns === 2 || parsed.columns === 3 || parsed.columns === 4
+        ? parsed.columns
+        : DEFAULT_MURAL_LAYOUT.columns;
+    const autoThreshold =
+      typeof parsed.autoThreshold === 'number' && parsed.autoThreshold >= 2 && parsed.autoThreshold <= 10
+        ? Math.round(parsed.autoThreshold)
+        : DEFAULT_MURAL_LAYOUT.autoThreshold;
+    return { mode, columns, autoThreshold };
+  } catch {
+    return DEFAULT_MURAL_LAYOUT;
+  }
+}
+
 function localTodayIso(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${y}-${m}-${day}`;
+  return getTodayIsoSp();
 }
 
 function addDaysIso(iso: string, delta: number): string {
@@ -163,9 +200,37 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
+  const [layoutConfig, setLayoutConfig] = useState<MuralLayoutConfig>(() => loadMuralLayoutConfig(user.id));
+  const [layoutConfigOpen, setLayoutConfigOpen] = useState(false);
+  const [expandedPostIds, setExpandedPostIds] = useState<number[]>([]);
 
   const isPrivileged = user.role === 'ADMINISTRADOR' || user.role === 'SUPERVISOR';
   const todayIso = useMemo(() => localTodayIso(), []);
+
+  useEffect(() => {
+    setLayoutConfig(loadMuralLayoutConfig(user.id));
+  }, [user.id]);
+
+  const updateLayoutConfig = useCallback(
+    (patch: Partial<MuralLayoutConfig>) => {
+      setLayoutConfig((prev) => {
+        const next = { ...prev, ...patch };
+        try {
+          localStorage.setItem(`tec_mural_layout_cfg_v1_${user.id}`, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    [user.id]
+  );
+
+  const toggleExpandPost = (postId: number) => {
+    setExpandedPostIds((prev) =>
+      prev.includes(postId) ? prev.filter((id) => id !== postId) : [...prev, postId]
+    );
+  };
 
   const loadPosts = useCallback(async () => {
     try {
@@ -347,6 +412,17 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
       return true;
     });
   }, [posts, filter, user.id]);
+
+  const isCompactGrid =
+    layoutConfig.mode === 'GRID' ||
+    (layoutConfig.mode === 'AUTO' && visiblePosts.length >= layoutConfig.autoThreshold);
+
+  const gridColumnsClass =
+    layoutConfig.columns === 2
+      ? 'grid-cols-1 sm:grid-cols-2'
+      : layoutConfig.columns === 4
+      ? 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4'
+      : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3';
 
   const insertEmojiIntoText = (em: string) => {
     setEmoji(em);
@@ -655,10 +731,10 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
       {/* 2. MURAL DE RECADOS & MENSAGENS DIRETAS */}
       <section className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col overflow-hidden">
         {/* Header */}
-        <div className="px-4 sm:px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+        <div className="px-4 sm:px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h2 className="font-display font-bold text-base text-slate-900 dark:text-white">
-              Mural & Mensagens
+              Mural &amp; Mensagens
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
               {openCount} {openCount === 1 ? 'pendente' : 'pendentes'}
@@ -666,15 +742,116 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
               {attentionCount > 0 ? ` · ${attentionCount} atenção` : ''}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setComposerOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#140F5E] hover:bg-[#1C1678] dark:bg-[#F5D400] dark:hover:bg-[#E5C500] text-white dark:text-[#140F5E] transition-colors whitespace-nowrap shrink-0"
-          >
-            {composerOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
-            <span>{composerOpen ? 'Fechar' : 'Nova mensagem'}</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setLayoutConfigOpen((v) => !v)}
+              title="Configurar exibição das mensagens (quadrinhos ou lista)"
+              className={`min-h-[34px] inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap ${
+                layoutConfigOpen
+                  ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-100 dark:text-slate-900 dark:border-slate-100'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              {isCompactGrid ? <LayoutGrid className="w-3.5 h-3.5" /> : <List className="w-3.5 h-3.5" />}
+              <span className="hidden sm:inline">Exibição</span>
+              <SlidersHorizontal className="w-3 h-3 opacity-70" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setComposerOpen((v) => !v)}
+              className="min-h-[34px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#140F5E] hover:bg-[#1C1678] dark:bg-[#F5D400] dark:hover:bg-[#E5C500] text-white dark:text-[#140F5E] transition-colors whitespace-nowrap shrink-0"
+            >
+              {composerOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              <span>{composerOpen ? 'Fechar' : 'Nova mensagem'}</span>
+            </button>
+          </div>
         </div>
+
+        {/* Configurable Layout Strip */}
+        {layoutConfigOpen && (
+          <div className="px-4 sm:px-5 py-3 bg-slate-50/80 dark:bg-slate-950/50 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">Formato:</span>
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                  {(
+                    [
+                      { id: 'AUTO', label: 'Automático' },
+                      { id: 'GRID', label: 'Quadrinhos' },
+                      { id: 'LIST', label: 'Lista' },
+                    ] as Array<{ id: MuralLayoutMode; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => updateLayoutConfig({ mode: opt.id })}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                        layoutConfig.mode === opt.id
+                          ? 'bg-[#140F5E] text-white dark:bg-[#F5D400] dark:text-[#140F5E]'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {layoutConfig.mode !== 'LIST' && (
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">Por linha:</span>
+                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                    {([2, 3, 4] as const).map((cols) => (
+                      <button
+                        key={cols}
+                        type="button"
+                        onClick={() => updateLayoutConfig({ columns: cols })}
+                        className={`px-2 py-1 rounded-md text-xs font-semibold tabular-nums transition-colors ${
+                          layoutConfig.columns === cols
+                            ? 'bg-[#140F5E] text-white dark:bg-[#F5D400] dark:text-[#140F5E]'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {cols}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {layoutConfig.mode === 'AUTO' && (
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-slate-600 dark:text-slate-300">Virar quadrinhos com:</span>
+                  <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                    {[2, 3, 4, 6].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => updateLayoutConfig({ autoThreshold: n })}
+                        className={`px-2 py-1 rounded-md text-xs font-semibold tabular-nums transition-colors ${
+                          layoutConfig.autoThreshold === n
+                            ? 'bg-[#140F5E] text-white dark:bg-[#F5D400] dark:text-[#140F5E]'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        {n}+
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              {isCompactGrid
+                ? `Exibindo em quadrinhos (${layoutConfig.columns} por linha no computador)`
+                : layoutConfig.mode === 'AUTO'
+                ? `Em lista — muda para quadrinhos a partir de ${layoutConfig.autoThreshold} mensagens`
+                : 'Exibindo em lista completa'}
+            </span>
+          </div>
+        )}
 
         {/* Composer */}
         {composerOpen && (
@@ -944,8 +1121,8 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
           ))}
         </div>
 
-        {/* Posts List */}
-        <div className="p-4 space-y-2.5 max-h-[460px] overflow-y-auto">
+        {/* Posts List / Compact Grid Tiles */}
+        <div className="p-4 max-h-[520px] overflow-y-auto">
           {loading ? (
             <div className="py-10 text-center text-xs text-slate-400">Carregando mural...</div>
           ) : visiblePosts.length === 0 ? (
@@ -975,169 +1152,313 @@ export const MuralBoard: React.FC<MuralBoardProps> = ({ user, syncTrigger, onOpe
               )}
             </div>
           ) : (
-            visiblePosts.map((post) => {
-              const canDelete = isPrivileged || post.author_id === user.id;
-              const isDirect = post.recipient_scope === 'USER';
-              const isSentToMe =
-                isDirect && Array.isArray(post.recipient_ids) && post.recipient_ids.includes(user.id);
-              const isUrgent = !post.is_done && post.priority === 'URGENTE';
-              const isAttention = !post.is_done && (post.needs_attention === 1 || post.priority === 'ATENCAO');
-              const cardTone = post.is_done
-                ? 'bg-slate-50/70 dark:bg-slate-950/40 border-slate-200/80 dark:border-slate-800/80 opacity-75'
-                : isUrgent
-                ? 'bg-rose-50/70 dark:bg-rose-950/25 border-rose-300 dark:border-rose-800/80'
-                : isAttention
-                ? 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-300 dark:border-amber-800/80'
-                : isDirect
-                ? 'bg-indigo-50/50 dark:bg-indigo-950/20 border-indigo-200 dark:border-indigo-900/70'
-                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800';
+            <div className={isCompactGrid ? `grid gap-2.5 ${gridColumnsClass}` : 'space-y-2.5'}>
+              {visiblePosts.map((post) => {
+                const canDelete = isPrivileged || post.author_id === user.id;
+                const isDirect = post.recipient_scope === 'USER';
+                const isSentToMe =
+                  isDirect && Array.isArray(post.recipient_ids) && post.recipient_ids.includes(user.id);
+                const isUrgent = !post.is_done && post.priority === 'URGENTE';
+                const isAttention = !post.is_done && (post.needs_attention === 1 || post.priority === 'ATENCAO');
+                const cardTone = post.is_done
+                  ? 'bg-slate-50/70 dark:bg-slate-950/40 border-slate-200/80 dark:border-slate-800/80 opacity-75'
+                  : isUrgent
+                  ? 'bg-rose-50/70 dark:bg-rose-950/25 border-rose-300 dark:border-rose-800/80'
+                  : isAttention
+                  ? 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-300 dark:border-amber-800/80'
+                  : isDirect
+                  ? 'bg-indigo-50/50 dark:bg-indigo-950/20 border-indigo-200 dark:border-indigo-900/70'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800';
 
-              const kindLabel =
-                post.kind === 'LEMBRETE' ? 'Lembrete' : post.kind === 'MENSAGEM' ? 'Mensagem' : 'Tarefa';
+                const kindLabel =
+                  post.kind === 'LEMBRETE' ? 'Lembrete' : post.kind === 'MENSAGEM' ? 'Mensagem' : 'Tarefa';
 
-              const recipientText = isDirect
-                ? post.recipient_names.length > 0
-                  ? post.recipient_names.join(', ')
-                  : 'Usuário específico'
-                : 'Todos';
+                const recipientText = isDirect
+                  ? post.recipient_names.length > 0
+                    ? post.recipient_names.join(', ')
+                    : 'Usuário específico'
+                  : 'Todos';
 
-              return (
-                <article
-                  key={post.id}
-                  className={`rounded-xl border p-3.5 transition-colors ${cardTone}`}
-                >
-                  <div className="flex items-start gap-3">
-                    <button
-                      type="button"
-                      onClick={() => void handleToggleDone(post)}
-                      aria-label={post.is_done ? 'Reabrir item' : 'Marcar como concluído'}
-                      className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
-                        post.is_done
-                          ? 'bg-emerald-600 border-emerald-600 text-white'
-                          : 'border-slate-300 dark:border-slate-600 hover:border-[#140F5E] dark:hover:border-[#F5D400] bg-white dark:bg-slate-950'
-                      }`}
+                const isExpanded = expandedPostIds.includes(post.id);
+                const hasLongBody = Boolean(post.content && (post.content.length > 105 || post.content.includes('\n')));
+
+                if (isCompactGrid) {
+                  return (
+                    <article
+                      key={post.id}
+                      className={`rounded-xl border p-3 flex flex-col justify-between gap-2 transition-colors shadow-[0_1px_2px_rgba(0,0,0,0.03)] ${cardTone}`}
                     >
-                      {post.is_done ? <Check className="w-3.5 h-3.5" /> : null}
-                    </button>
-
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="text-base leading-none shrink-0">{post.emoji || '📌'}</span>
-                          <h3
-                            className={`text-sm font-semibold leading-snug break-words ${
-                              post.is_done
-                                ? 'line-through text-slate-500 dark:text-slate-400'
-                                : 'text-slate-900 dark:text-white'
-                            }`}
-                          >
-                            {post.title || post.content}
-                          </h3>
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          {isDirect && post.author_id && post.author_id !== user.id && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2 min-w-0">
                             <button
                               type="button"
-                              onClick={() => handleReplyDirect(post)}
-                              className="p-1 rounded-md text-slate-400 hover:text-[#140F5E] dark:hover:text-[#F5D400] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                              title={`Responder para ${post.author_name}`}
+                              onClick={() => void handleToggleDone(post)}
+                              aria-label={post.is_done ? 'Reabrir item' : 'Marcar como concluído'}
+                              className={`mt-0.5 w-4 h-4 rounded border flex items-center justify-center shrink-0 transition-colors ${
+                                post.is_done
+                                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                                  : 'border-slate-300 dark:border-slate-600 hover:border-[#140F5E] dark:hover:border-[#F5D400] bg-white dark:bg-slate-950'
+                              }`}
                             >
-                              <Reply className="w-3.5 h-3.5" />
+                              {post.is_done ? <Check className="w-3 h-3" /> : null}
                             </button>
-                          )}
-                          {canDelete &&
-                            (confirmDeleteId === post.id ? (
-                              <div className="flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleDelete(post)}
-                                  className="px-2 py-0.5 text-[11px] font-semibold rounded bg-red-600 hover:bg-red-700 text-white"
-                                >
-                                  Excluir
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteId(null)}
-                                  className="px-1.5 py-0.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300"
-                                >
-                                  Não
-                                </button>
-                              </div>
-                            ) : (
+                            <div className="min-w-0 flex items-start gap-1">
+                              <span className="text-sm leading-snug shrink-0">{post.emoji || '📌'}</span>
+                              <h3
+                                className={`text-xs font-semibold leading-snug break-words ${
+                                  !isExpanded ? 'line-clamp-2' : ''
+                                } ${
+                                  post.is_done
+                                    ? 'line-through text-slate-500 dark:text-slate-400'
+                                    : 'text-slate-900 dark:text-white'
+                                }`}
+                              >
+                                {post.title || post.content}
+                              </h3>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {isDirect && post.author_id && post.author_id !== user.id && (
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeleteId(post.id)}
-                                className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
-                                title="Excluir do mural"
+                                onClick={() => handleReplyDirect(post)}
+                                className="p-1 rounded-md text-slate-400 hover:text-[#140F5E] dark:hover:text-[#F5D400] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                title={`Responder para ${post.author_name}`}
                               >
-                                <Trash2 className="w-3.5 h-3.5" />
+                                <Reply className="w-3.5 h-3.5" />
                               </button>
-                            ))}
+                            )}
+                            {canDelete &&
+                              (confirmDeleteId === post.id ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDelete(post)}
+                                    className="px-1.5 py-0.5 text-[11px] font-semibold rounded bg-red-600 hover:bg-red-700 text-white"
+                                  >
+                                    Excluir
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="px-1.5 py-0.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                                  >
+                                    Não
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(post.id)}
+                                  className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+                                  title="Excluir do mural"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              ))}
+                          </div>
                         </div>
+
+                        {post.title && post.content && (
+                          <div className="pl-6 space-y-1">
+                            <p
+                              className={`text-xs leading-snug whitespace-pre-wrap break-words ${
+                                !isExpanded ? 'line-clamp-3' : ''
+                              } ${
+                                post.is_done ? 'text-slate-400 dark:text-slate-500' : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {post.content}
+                            </p>
+                            {hasLongBody && (
+                              <button
+                                type="button"
+                                onClick={() => toggleExpandPost(post.id)}
+                                className="text-[11px] font-semibold text-[#140F5E] dark:text-[#F5D400] hover:underline"
+                              >
+                                {isExpanded ? 'Mostrar menos' : 'Ver tudo'}
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
 
-                      {post.title && post.content && (
-                        <p
-                          className={`text-xs leading-relaxed whitespace-pre-wrap break-words ${
-                            post.is_done ? 'text-slate-400 dark:text-slate-500' : 'text-slate-600 dark:text-slate-300'
-                          }`}
-                        >
-                          {post.content}
-                        </p>
-                      )}
+                      <div className="pt-2 border-t border-black/5 dark:border-white/5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                          <span className="font-medium text-slate-700 dark:text-slate-300 truncate max-w-[110px]">
+                            {post.author_name}
+                          </span>
+                          <span>→</span>
+                          <span
+                            className={`inline-flex items-center gap-0.5 truncate max-w-[120px] ${
+                              isDirect
+                                ? 'font-semibold text-indigo-700 dark:text-indigo-300'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            {isDirect ? <Lock className="w-2.5 h-2.5 shrink-0" /> : <Users className="w-2.5 h-2.5 shrink-0" />}
+                            <span className="truncate">
+                              {isSentToMe && post.recipient_names.length === 1 ? 'Você' : recipientText}
+                            </span>
+                          </span>
+                          {post.priority === 'URGENTE' && !post.is_done && (
+                            <span className="font-bold text-rose-700 dark:text-rose-400">· Urgente</span>
+                          )}
+                          {(post.needs_attention === 1 || post.priority === 'ATENCAO') &&
+                            post.priority !== 'URGENTE' &&
+                            !post.is_done && (
+                              <span className="font-semibold text-amber-700 dark:text-amber-400">· Atenção</span>
+                            )}
+                          {post.due_date && (
+                            <span className="font-mono tabular-nums">· {formatDateBr(post.due_date)}</span>
+                          )}
+                        </div>
+                        <span className="font-mono tabular-nums shrink-0">{formatDateTime(post.created_at)}</span>
+                      </div>
+                    </article>
+                  );
+                }
 
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                        <span className="font-medium text-slate-700 dark:text-slate-300">{post.author_name}</span>
-                        <span>→</span>
-                        <span
-                          className={`inline-flex items-center gap-1 ${
-                            isDirect
-                              ? 'font-semibold text-indigo-700 dark:text-indigo-300'
-                              : 'text-slate-600 dark:text-slate-400'
-                          }`}
-                        >
-                          {isDirect ? <Lock className="w-3 h-3 shrink-0" /> : <Users className="w-3 h-3 shrink-0" />}
-                          <span>{isSentToMe && post.recipient_names.length === 1 ? 'Você (Direta)' : recipientText}</span>
-                        </span>
-                        <span>·</span>
-                        <span>{kindLabel}</span>
-                        {post.priority === 'URGENTE' && !post.is_done && (
-                          <>
-                            <span>·</span>
-                            <span className="font-bold text-rose-700 dark:text-rose-400">Urgente</span>
-                          </>
+                return (
+                  <article
+                    key={post.id}
+                    className={`rounded-xl border p-3.5 transition-colors ${cardTone}`}
+                  >
+                    <div className="flex items-start gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleDone(post)}
+                        aria-label={post.is_done ? 'Reabrir item' : 'Marcar como concluído'}
+                        className={`mt-0.5 w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                          post.is_done
+                            ? 'bg-emerald-600 border-emerald-600 text-white'
+                            : 'border-slate-300 dark:border-slate-600 hover:border-[#140F5E] dark:hover:border-[#F5D400] bg-white dark:bg-slate-950'
+                        }`}
+                      >
+                        {post.is_done ? <Check className="w-3.5 h-3.5" /> : null}
+                      </button>
+
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-base leading-none shrink-0">{post.emoji || '📌'}</span>
+                            <h3
+                              className={`text-sm font-semibold leading-snug break-words ${
+                                post.is_done
+                                  ? 'line-through text-slate-500 dark:text-slate-400'
+                                  : 'text-slate-900 dark:text-white'
+                              }`}
+                            >
+                              {post.title || post.content}
+                            </h3>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            {isDirect && post.author_id && post.author_id !== user.id && (
+                              <button
+                                type="button"
+                                onClick={() => handleReplyDirect(post)}
+                                className="p-1 rounded-md text-slate-400 hover:text-[#140F5E] dark:hover:text-[#F5D400] hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                                title={`Responder para ${post.author_name}`}
+                              >
+                                <Reply className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {canDelete &&
+                              (confirmDeleteId === post.id ? (
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDelete(post)}
+                                    className="px-2 py-0.5 text-[11px] font-semibold rounded bg-red-600 hover:bg-red-700 text-white"
+                                  >
+                                    Excluir
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="px-1.5 py-0.5 text-[11px] font-medium rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300"
+                                  >
+                                    Não
+                                  </button>
+                                </div>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(post.id)}
+                                  className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+                                  title="Excluir do mural"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              ))}
+                          </div>
+                        </div>
+
+                        {post.title && post.content && (
+                          <p
+                            className={`text-xs leading-relaxed whitespace-pre-wrap break-words ${
+                              post.is_done ? 'text-slate-400 dark:text-slate-500' : 'text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {post.content}
+                          </p>
                         )}
-                        {(post.needs_attention === 1 || post.priority === 'ATENCAO') &&
-                          post.priority !== 'URGENTE' &&
-                          !post.is_done && (
+
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-medium text-slate-700 dark:text-slate-300">{post.author_name}</span>
+                          <span>→</span>
+                          <span
+                            className={`inline-flex items-center gap-1 ${
+                              isDirect
+                                ? 'font-semibold text-indigo-700 dark:text-indigo-300'
+                                : 'text-slate-600 dark:text-slate-400'
+                            }`}
+                          >
+                            {isDirect ? <Lock className="w-3 h-3 shrink-0" /> : <Users className="w-3 h-3 shrink-0" />}
+                            <span>{isSentToMe && post.recipient_names.length === 1 ? 'Você (Direta)' : recipientText}</span>
+                          </span>
+                          <span>·</span>
+                          <span>{kindLabel}</span>
+                          {post.priority === 'URGENTE' && !post.is_done && (
                             <>
                               <span>·</span>
-                              <span className="font-semibold text-amber-700 dark:text-amber-400">Atenção</span>
+                              <span className="font-bold text-rose-700 dark:text-rose-400">Urgente</span>
                             </>
                           )}
-                        {post.due_date && (
-                          <>
-                            <span>·</span>
-                            <span className="font-mono tabular-nums">Prazo {formatDateBr(post.due_date)}</span>
-                          </>
-                        )}
-                        <span>·</span>
-                        <span className="font-mono tabular-nums">{formatDateTime(post.created_at)}</span>
-                        {post.is_done === 1 && post.completed_by && (
-                          <>
-                            <span>·</span>
-                            <span className="text-emerald-700 dark:text-emerald-400">
-                              Feito por {post.completed_by}
-                            </span>
-                          </>
-                        )}
+                          {(post.needs_attention === 1 || post.priority === 'ATENCAO') &&
+                            post.priority !== 'URGENTE' &&
+                            !post.is_done && (
+                              <>
+                                <span>·</span>
+                                <span className="font-semibold text-amber-700 dark:text-amber-400">Atenção</span>
+                              </>
+                            )}
+                          {post.due_date && (
+                            <>
+                              <span>·</span>
+                              <span className="font-mono tabular-nums">Prazo {formatDateBr(post.due_date)}</span>
+                            </>
+                          )}
+                          <span>·</span>
+                          <span className="font-mono tabular-nums">{formatDateTime(post.created_at)}</span>
+                          {post.is_done === 1 && post.completed_by && (
+                            <>
+                              <span>·</span>
+                              <span className="text-emerald-700 dark:text-emerald-400">
+                                Feito por {post.completed_by}
+                              </span>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </article>
-              );
-            })
+                  </article>
+                );
+              })}
+            </div>
           )}
         </div>
       </section>
