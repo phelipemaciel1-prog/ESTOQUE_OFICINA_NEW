@@ -32,7 +32,7 @@ except Exception:
     xlrd = None
 import qrcode
 import uvicorn
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -4507,7 +4507,7 @@ async def create_user(payload: Dict[str, Any], user: Dict[str, Any] = Depends(re
         (uname, fname, hash_password(pw), role, perms_json, now, now),
     )
     uid = cur.lastrowid
-    effective_perms = resolve_effective_permissions(role, perms_json)
+    effective_perms = resolve_permissions(role, perms_json)
     record_audit_log(
         conn,
         "USUARIOS",
@@ -4595,7 +4595,7 @@ async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = 
                 detail="Sempre deve existir pelo menos um Administrador ativo no sistema.",
             )
 
-    prev_perms = resolve_effective_permissions(target["role"], target["permissions_json"])
+    prev_perms = resolve_permissions(target["role"], target["permissions_json"])
     sets = ["updated_at = ?"]
     params: List[Any] = [now]
     if isinstance(payload.get("full_name"), str) and payload["full_name"].strip():
@@ -4628,7 +4628,7 @@ async def update_user(uid: int, payload: Dict[str, Any], user: Dict[str, Any] = 
     params.append(uid)
     conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", tuple(params))
 
-    next_perms = resolve_effective_permissions(next_role, next_perms_json)
+    next_perms = resolve_permissions(next_role, next_perms_json)
     added = [p for p in next_perms if p not in prev_perms]
     removed = [p for p in prev_perms if p not in next_perms]
     if added or removed or next_role != target["role"] or next_active != int(target["is_active"]):

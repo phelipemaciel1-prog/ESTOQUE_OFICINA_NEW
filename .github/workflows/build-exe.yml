@@ -54,6 +54,11 @@ jobs:
       - name: Testar sincronização de RGs da Oficina com o Estoque
         run: python -m unittest test_workshop_markers
         working-directory: python_server
+      - name: Verificar importação completa do servidor Python (main.py)
+        env:
+          TEC_DATA_DIR: ${{ runner.temp }}\tec_smoke_data
+        run: python -c "import main; assert main.app is not None; print('MAIN_IMPORT_OK', len(main.app.routes))"
+        working-directory: python_server
 
       - name: Gerar ControleEstoqueTEC.exe com PyInstaller (sem UPX + ícone + metadados)
         run: |
