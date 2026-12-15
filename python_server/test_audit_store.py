@@ -2,7 +2,10 @@ import base64
 import os
 import shutil
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from audit_store import create_backup, get_config, list_records, move_directory, save_config, save_record
 from auth import ALL_PERMISSIONS, ROLE_DEFAULT_PERMISSIONS, auditor_may_access_path, may_join_sync, resolve_permissions
@@ -42,11 +45,11 @@ class AuditStorageTests(unittest.TestCase):
             "attachments": [
                 {
                     "name": "facade:loja.jpg", "type": "image/jpeg",
-                    "data": base64.b64encode(b"photo").decode("ascii"),
+                    "data": base64.b64encode(b"\xff\xd8\xff\xe0\x00\x10").decode("ascii"),
                 },
                 {
                     "name": "laudo-auditoria-2026-12-01.pdf", "type": "application/pdf",
-                    "data": base64.b64encode(b"%PDF-test").decode("ascii"),
+                    "data": base64.b64encode(b"%PDF-1.4 test").decode("ascii"),
                 },
             ],
         }, "Auditor")
