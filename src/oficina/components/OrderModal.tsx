@@ -31,6 +31,7 @@ import {
   hasOrderBeenTouched,
   isChecklistDone,
   isPlaceholderParecer,
+  isParecerEmpty,
   parseBrDateToDate,
   isOrderCompleted,
   situationRequiresPauseReason,
@@ -400,10 +401,18 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   const cddOptions = useMemo(() => mergeOptions(config.cdds, formData.cdd), [config.cdds, formData.cdd]);
   const marcaOptions = useMemo(() => mergeOptions(config.marcas, formData.marca), [config.marcas, formData.marca]);
-  const parecerOptions = useMemo(
-    () => mergeOptions(config.pareceres, formData.parecerTecnico),
-    [config.pareceres, formData.parecerTecnico]
-  );
+  const parecerOptions = useMemo(() => {
+    const merged = mergeOptions(config.pareceres, formData.parecerTecnico);
+    const hasEmAnalise = merged.some(
+      (item) =>
+        item
+          .trim()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase() === 'EM ANALISE'
+    );
+    return hasEmAnalise ? merged : ['EM ANÁLISE', ...merged];
+  }, [config.pareceres, formData.parecerTecnico]);
   const checklistOptions = useMemo(
     () => mergeOptions(config.statusChecklistList, formData.statusChecklist),
     [config.statusChecklistList, formData.statusChecklist]
@@ -798,9 +807,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       setErrorMsg('Quando a OS estiver parada ou aguardando peça, selecione o motivo obrigatório de parada antes de salvar.');
       return;
     }
-    if (canRoleEvaluateOrder(userRole) && isPlaceholderParecer(formData.parecerTecnico)) {
+    if (canRoleEvaluateOrder(userRole) && isParecerEmpty(formData.parecerTecnico)) {
       setModalTab('avaliacao');
-      setErrorMsg('Obrigatório: informe o Parecer Técnico na aba "2. Avaliação & Peças" antes de salvar.');
+      setErrorMsg('Obrigatório: selecione o Parecer Técnico (pode ser "EM ANÁLISE") na aba "2. Avaliação & Peças" antes de salvar.');
       return;
     }
     const order = buildFinalOrder(false);

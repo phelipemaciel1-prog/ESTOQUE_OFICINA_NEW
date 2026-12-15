@@ -417,7 +417,7 @@ export async function syncTechnicianFullUpdate(payload: {
   patch: Partial<ServiceOrder>;
   summary?: string;
   historyEntry?: { at: string; action: string; detail?: string };
-}): Promise<{ ok: boolean; updatedAt?: number; order?: ServiceOrder }> {
+}): Promise<{ ok: boolean; updatedAt?: number; order?: ServiceOrder; error?: string }> {
   try {
     return await apiFetch<{ ok: boolean; updatedAt?: number; order?: ServiceOrder }>(
       '/api/oficina/technician-update',
@@ -428,7 +428,10 @@ export async function syncTechnicianFullUpdate(payload: {
     );
   } catch (err) {
     console.warn('Falha ao salvar atualização técnica no servidor:', err);
-    return { ok: false };
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao salvar atualização no servidor.',
+    };
   }
 }
 

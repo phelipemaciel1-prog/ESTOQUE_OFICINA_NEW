@@ -576,6 +576,14 @@ export function isPlaceholderParecer(val?: string | null): boolean {
   );
 }
 
+/**
+ * Valida se o Parecer Técnico está vazio (nada preenchido/marcado).
+ * Permite explicitamente "EM ANÁLISE" e qualquer outro parecer escolhido pelo técnico.
+ */
+export function isParecerEmpty(val?: string | null): boolean {
+  return !String(val || '').trim();
+}
+
 export function getOrderEvaluatorName(order: ServiceOrder): string {
   if (order.avaliadoPorPerfil && !canRoleEvaluateOrder(order.avaliadoPorPerfil)) {
     return '';
@@ -1079,6 +1087,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   cdds: [],
   technicianPermissions: DEFAULT_TECHNICIAN_PERMISSIONS,
   pareceres: [
+    'EM ANÁLISE',
     'AGUARDANDO AVALIAÇÃO',
     'HIGIENIZAÇÃO',
     'TROCA DE PEÇA',

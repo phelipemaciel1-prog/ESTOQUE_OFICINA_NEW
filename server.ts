@@ -7877,6 +7877,28 @@ app.post(
       } catch {
         current = { id: oid };
       }
+      if (body.order && typeof body.order === 'object') {
+        const mergeFields = [
+          'parecerTecnico',
+          'observacoes',
+          'temperaturaFinal',
+          'pecasSelecionadas',
+          'pecasQuantidades',
+          'pecasObservacoesMapa',
+          'resumoPecas',
+          'pecasObservacao',
+          'checklistTecnico',
+          'statusChecklist',
+          'checklistPdfData',
+          'anexos',
+        ];
+        for (const f of mergeFields) {
+          if (body.order[f] !== undefined) {
+            if (f === 'anexos' && !Array.isArray(body.order[f])) continue;
+            current[f] = body.order[f];
+          }
+        }
+      }
     } else if (body.order && typeof body.order === 'object') {
       current = { ...body.order, id: oid };
     }
@@ -7885,19 +7907,9 @@ app.post(
       return;
     }
 
-    const parecerNorm = String(current.parecerTecnico || '')
-      .trim()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toUpperCase();
-    const isMissingParecer =
-      !parecerNorm ||
-      parecerNorm.startsWith('AGUARDANDO') ||
-      parecerNorm === 'PENDENTE' ||
-      parecerNorm === 'EM MANUTENCAO' ||
-      parecerNorm === 'ABERTA / ENTRADA';
-    if (isMissingParecer) {
-      res.status(400).json({ error: 'Obrigatório: informe o Parecer Técnico antes de salvar ou finalizar.' });
+    const parecerRaw = String(current.parecerTecnico || '').trim();
+    if (!parecerRaw) {
+      res.status(400).json({ error: 'Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar ou finalizar.' });
       return;
     }
 
@@ -9480,6 +9492,12 @@ app.post(
     }
 
     const canEvaluate = String(req.user!.role || '').trim().toUpperCase() === 'TECNICO';
+    if (canEvaluate && !String(updatedOrder.parecerTecnico || '').trim()) {
+      res.status(400).json({
+        error: 'Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar.',
+      });
+      return;
+    }
     if (canEvaluate && patch.avaliado !== false) {
       updatedOrder.avaliado = true;
       updatedOrder.avaliadoPor = String(patch.avaliadoPor || req.user!.full_name);
@@ -9518,19 +9536,32 @@ app.post(
       updatedOrder.historico = [histEntry, ...prevHist].slice(0, 80);
     }
 
+    const finalOrderId = String(updatedOrder.id || cleanOrderId);
+    const existingOrderRow = db
+      .prepare('SELECT version FROM workshop_orders WHERE id = ?')
+      .get(finalOrderId) as { version: number } | undefined;
+    const nextVersion = existingOrderRow
+      ? Number(existingOrderRow.version) + 1
+      : Math.max(1, Number(updatedOrder.version || 1));
+    updatedOrder.id = finalOrderId;
+    updatedOrder.version = nextVersion;
+
     if (idx >= 0) {
       orders[idx] = updatedOrder;
     } else {
       orders.unshift(updatedOrder);
     }
 
-    const nextUpdatedAt = Date.now();
-    const upsert = db.prepare(`
-      INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+    const upsertOrderRow = db.prepare(`
+      INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        version = excluded.version,
+        data_json = excluded.data_json,
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at
     `);
 
-    const finalOrderId = String(updatedOrder.id || cleanOrderId);
     const finalRg = String(updatedOrder.rg || cleanRg).trim();
     const cleanParecer = String(updatedOrder.parecerTecnico || '').trim();
     const cleanObs = String(updatedOrder.observacoes || '').trim();
@@ -9541,10 +9572,20 @@ app.post(
       summaryText ||
       `${req.user!.full_name} atualizou RG ${finalRg || '-'}${cleanParecer ? ` · ${cleanParecer}` : ''}${cleanPartsSummary ? ` · Peças: ${cleanPartsSummary}` : ''}${checklistDone ? ' · CHECKLIST FEITO' : ''}`;
 
+    let nextUpdatedAt = Date.now();
     const tx = db.transaction(() => {
-      upsert.run('initialized', JSON.stringify(true), now);
-      upsert.run('updatedAt', JSON.stringify(nextUpdatedAt), now);
-      upsert.run('orders', JSON.stringify(orders), now);
+      const existingCountRow = db.prepare('SELECT COUNT(*) as c FROM workshop_orders').get() as { c: number };
+      if (Number(existingCountRow?.c || 0) === 0 && orders.length > 0) {
+        for (const ord of orders) {
+          const oid = String(ord.id || '').trim();
+          if (!oid) continue;
+          const ver = Math.max(1, Number(ord.version || 1));
+          upsertOrderRow.run(oid, ver, JSON.stringify({ ...ord, id: oid, version: ver }), req.user!.full_name, now);
+        }
+      } else {
+        upsertOrderRow.run(finalOrderId, nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, now);
+      }
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
 
       if (finalRg) {
         const eq = db.prepare('SELECT id, rg, tag_comment FROM equipments WHERE rg = ? AND is_active = 1').get(finalRg) as

@@ -78,7 +78,7 @@ import {
   isOrderAwaitingConference,
   isOrderCompleted,
   isOrderPaused,
-  isPlaceholderParecer,
+  isParecerEmpty,
   isTechPriorityAssignedToUser,
   isTechPriorityOrder,
   DEFAULT_TECHNICIAN_PERMISSIONS,
@@ -202,6 +202,26 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     | 'SEM_OS'
   >('TODOS');
   const didInitTechFilterRef = useRef(false);
+  const userChangedFilterRef = useRef(false);
+  const selectFilterMode = useCallback(
+    (
+      mode:
+        | 'PRIORIDADES'
+        | 'MINHAS_OS'
+        | 'TODOS'
+        | 'AGUARDANDO_CONF'
+        | 'PARADAS'
+        | 'PENDENTES'
+        | 'AVALIADO'
+        | 'CHECKLIST_FEITO'
+        | 'COM_OS'
+        | 'SEM_OS'
+    ) => {
+      userChangedFilterRef.current = true;
+      setFilterMode(mode);
+    },
+    []
+  );
   const [partSearch, setPartSearch] = useState('');
   const [showPartsSection, setShowPartsSection] = useState(true);
   const [selectedItem, setSelectedItem] = useState<{
@@ -387,20 +407,30 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const [formData, setFormData] = useState<ServiceOrder | null>(null);
   const [originalOs, setOriginalOs] = useState('');
 
-  // Optional quick suggestions for Parecer Técnico
+  // Optional quick suggestions for Parecer Técnico (sempre garantindo "EM ANÁLISE")
   const parecerCatalog = useMemo(() => {
     const fromCat = catalogs
       .filter((c) => c.catalog_type === 'OFICINA_PARECER' && c.is_active)
       .map((c) => ({ name: c.name, color: c.color }));
-    if (fromCat.length > 0) return fromCat;
-    return (config.pareceres || [
-      'AGUARDANDO AVALIAÇÃO',
-      'HIGIENIZAÇÃO',
-      'TROCA DE PEÇA',
-      'PINTURA',
-      'REFRIGERAÇÃO / GÁS',
-      'SUCATA',
-    ]).map((name) => ({ name, color: '#3B82F6' }));
+    const base =
+      fromCat.length > 0
+        ? fromCat
+        : (config.pareceres || [
+            'EM ANÁLISE',
+            'HIGIENIZAÇÃO',
+            'TROCA DE PEÇA',
+            'PINTURA',
+            'REFRIGERAÇÃO / GÁS',
+            'SUCATA',
+          ]).map((name) => ({ name, color: '#3B82F6' }));
+    const norm = (s: string) =>
+      String(s || '')
+        .trim()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+    const hasEmAnalise = base.some((p) => norm(p.name) === 'EM ANALISE');
+    return hasEmAnalise ? base : [{ name: 'EM ANÁLISE', color: '#2563EB' }, ...base];
   }, [catalogs, config.pareceres]);
 
   const situacaoCatalog = useMemo(() => {
@@ -595,8 +625,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
 
     if (!adminRgFilterSet) return list;
-    return list.filter((item) => adminRgFilterSet.has(item.rg.trim().toUpperCase()));
-  }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, resolveOficinaAttachments, resolveStockAttachments]);
+    return list.filter(
+      (item) =>
+        adminRgFilterSet.has(item.rg.trim().toUpperCase()) ||
+        (item.order ? isTechPriorityAssignedToUser(item.order, user) : false)
+    );
+  }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, user, resolveOficinaAttachments, resolveStockAttachments]);
 
   const isPriorityForCurrentView = useCallback(
     (item: UnifiedTechItem) => {
@@ -652,11 +686,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const pendingTouchCount = useMemo(() => baseItems.filter((i) => !i.touched).length, [baseItems]);
 
   useEffect(() => {
+    if (isRestrictedTech && priorityCount > 0 && !userChangedFilterRef.current) {
+      didInitTechFilterRef.current = true;
+      setFilterMode('PRIORIDADES');
+      return;
+    }
     if (!didInitTechFilterRef.current && baseItems.length > 0) {
       didInitTechFilterRef.current = true;
-      if (isRestrictedTech && priorityCount > 0) {
-        setFilterMode('PRIORIDADES');
-      } else if (isRestrictedTech && myOsCount > 0) {
+      if (isRestrictedTech && myOsCount > 0 && !userChangedFilterRef.current) {
         setFilterMode('MINHAS_OS');
       }
     }
@@ -1126,8 +1163,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const validateParecerBeforeSave = (): boolean => {
     if (!formData) return false;
-    if (isPlaceholderParecer(formData.parecerTecnico)) {
-      const msg = 'Obrigatório: preencha o Parecer Técnico antes de salvar.';
+    if (isParecerEmpty(formData.parecerTecnico)) {
+      const msg = 'Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar.';
       setParecerError(msg);
       setToastMsg(msg);
       playScannerTone('not_found');
@@ -1297,11 +1334,22 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         historyEntry,
       });
 
-      const finalSaved = syncRes.ok && syncRes.order ? { ...updatedOrder, ...syncRes.order } : updatedOrder;
-      onSaveOrder(
-        finalSaved,
-        syncRes.ok ? { alreadySavedOnServer: true } : undefined
-      );
+      if (!syncRes.ok) {
+        const errMsg = syncRes.error || 'Erro ao salvar atualização no servidor.';
+        if (errMsg.toLowerCase().includes('parecer')) {
+          setParecerError(errMsg);
+        }
+        playScannerTone('not_found');
+        setToastMsg(errMsg);
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+
+      const finalSaved = syncRes.order ? { ...updatedOrder, ...syncRes.order } : updatedOrder;
+      onSaveOrder(finalSaved, {
+        alreadySavedOnServer: true,
+        updatedAt: syncRes.updatedAt,
+      });
       playScannerTone('valid');
       setToastMsg('Parecer, peças e fotos salvos e sincronizados!');
       setTimeout(() => {
@@ -1622,7 +1670,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
           <button
             type="button"
-            onClick={() => setFilterMode('PRIORIDADES')}
+            onClick={() => selectFilterMode('PRIORIDADES')}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'PRIORIDADES'
                 ? 'bg-rose-600 text-white shadow-sm'
@@ -1639,7 +1687,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('MINHAS_OS')}
+            onClick={() => selectFilterMode('MINHAS_OS')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'MINHAS_OS'
                 ? 'bg-blue-700 text-white shadow-sm'
@@ -1650,7 +1698,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('TODOS')}
+            onClick={() => selectFilterMode('TODOS')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'TODOS'
                 ? 'bg-slate-800 text-white shadow-sm'
@@ -1661,7 +1709,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('AGUARDANDO_CONF')}
+            onClick={() => selectFilterMode('AGUARDANDO_CONF')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'AGUARDANDO_CONF'
                 ? 'bg-purple-600 text-white shadow-sm'
@@ -1672,7 +1720,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('PARADAS')}
+            onClick={() => selectFilterMode('PARADAS')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'PARADAS'
                 ? 'bg-orange-600 text-white shadow-sm'
@@ -1683,7 +1731,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('PENDENTES')}
+            onClick={() => selectFilterMode('PENDENTES')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'PENDENTES'
                 ? 'bg-amber-600 text-white shadow-sm'
@@ -1694,7 +1742,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('AVALIADO')}
+            onClick={() => selectFilterMode('AVALIADO')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'AVALIADO'
                 ? 'bg-indigo-600 text-white shadow-sm'
@@ -1705,7 +1753,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('CHECKLIST_FEITO')}
+            onClick={() => selectFilterMode('CHECKLIST_FEITO')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'CHECKLIST_FEITO'
                 ? 'bg-emerald-600 text-white shadow-sm'
@@ -1716,7 +1764,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('COM_OS')}
+            onClick={() => selectFilterMode('COM_OS')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'COM_OS'
                 ? 'bg-blue-600 text-white shadow-sm'
@@ -1727,7 +1775,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setFilterMode('SEM_OS')}
+            onClick={() => selectFilterMode('SEM_OS')}
             className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
               filterMode === 'SEM_OS'
                 ? 'bg-amber-600 text-white shadow-sm'
@@ -2190,13 +2238,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 )}
               </div>
 
-              {/* Parecer Técnico: obrigatório antes de salvar ou concluir */}
+              {/* Parecer Técnico: obrigatório antes de salvar ou concluir (permite EM ANÁLISE; só não permite vazio) */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label className="block font-bold text-slate-700 dark:text-slate-300 uppercase">
                     Parecer Técnico <span className="text-rose-600">*</span>
                   </label>
-                  {isPlaceholderParecer(formData.parecerTecnico) ? (
+                  {isParecerEmpty(formData.parecerTecnico) ? (
                     <span className="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-extrabold text-[10px] uppercase">
                       Obrigatório p/ salvar
                     </span>
@@ -2213,11 +2261,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   onChange={(e) => {
                     const nextVal = e.target.value;
                     setFormData({ ...formData, parecerTecnico: nextVal });
-                    if (parecerError && !isPlaceholderParecer(nextVal)) {
+                    if (parecerError && !isParecerEmpty(nextVal)) {
                       setParecerError('');
                     }
                   }}
-                  placeholder="Obrigatório: digite aqui o parecer técnico do equipamento antes de salvar..."
+                  placeholder='Obrigatório: marque um atalho (ex.: EM ANÁLISE) ou digite o parecer antes de salvar...'
                   className={`w-full px-3 py-2 text-sm rounded-xl border bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 ${
                     parecerError
                       ? 'border-rose-500 ring-2 ring-rose-300 dark:ring-rose-800 focus:ring-rose-500'
@@ -2230,34 +2278,32 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <span>{parecerError}</span>
                   </div>
                 )}
-                {parecerCatalog.filter((p) => !isPlaceholderParecer(p.name)).length > 0 && (
+                {parecerCatalog.length > 0 && (
                   <div className="pt-0.5">
                     <span className="text-[10px] text-slate-400 uppercase font-semibold block mb-1">
                       Atalhos rápidos:
                     </span>
                     <div className="flex flex-wrap gap-1.5">
-                      {parecerCatalog
-                        .filter((p) => !isPlaceholderParecer(p.name))
-                        .map((p) => {
-                          const active = formData.parecerTecnico === p.name;
-                          return (
-                            <button
-                              key={p.name}
-                              type="button"
-                              onClick={() => {
-                                setFormData({ ...formData, parecerTecnico: p.name });
-                                setParecerError('');
-                              }}
-                              className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition border ${
-                                active
-                                  ? 'bg-blue-600 text-white border-blue-600'
-                                  : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                              }`}
-                            >
-                              {p.name}
-                            </button>
-                          );
-                        })}
+                      {parecerCatalog.map((p) => {
+                        const active = formData.parecerTecnico === p.name;
+                        return (
+                          <button
+                            key={p.name}
+                            type="button"
+                            onClick={() => {
+                              setFormData({ ...formData, parecerTecnico: p.name });
+                              setParecerError('');
+                            }}
+                            className={`px-2 py-1 rounded-lg text-[11px] font-semibold transition border ${
+                              active
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {p.name}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}

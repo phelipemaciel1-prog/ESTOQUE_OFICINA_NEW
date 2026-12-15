@@ -479,10 +479,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           workingOrders.length,
           serverOrders.length
         );
+        const isTechRole = user.role === 'TECNICO';
         const serverChanged =
           !preserveLocalOrders &&
           (shouldApplyServerWorkshopState(srv.updatedAt, lastServerUpdatedAtRef.current) ||
-            (allowInitialSnapshot && srv.initialized));
+            (allowInitialSnapshot && srv.initialized) ||
+            (isTechRole && srv.initialized));
 
         if (preserveLocalOrders && canEdit) {
           const pushed = await pushServerSyncState({
@@ -534,17 +536,41 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         setIsSyncing(false);
       }
     },
-    [canEdit]
+    [canEdit, user.role]
   );
 
   useEffect(() => {
-    const forceInitialSync = shouldForceInitialWorkshopSync(
-      initialSyncStartedRef.current,
-      latestStateRef.current.orders.length
-    );
+    const forceInitialSync =
+      user.role === 'TECNICO' ||
+      shouldForceInitialWorkshopSync(
+        initialSyncStartedRef.current,
+        latestStateRef.current.orders.length
+      );
     initialSyncStartedRef.current = true;
     void syncFromServer(forceInitialSync);
-  }, [syncFromServer, syncTrigger]);
+  }, [syncFromServer, syncTrigger, user.role]);
+
+  // Garante que o Painel do Técnico (inclusive em celulares com WebSocket dormindo) puxe prioridades novas ao focar a aba ou periodicamente
+  useEffect(() => {
+    if (user.role !== 'TECNICO' && !isMobileTechMode) return;
+    const handleWakeSync = () => {
+      if (document.visibilityState === 'visible') {
+        void syncFromServer(true);
+      }
+    };
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncFromServer(user.role === 'TECNICO');
+      }
+    }, 15000);
+    window.addEventListener('focus', handleWakeSync);
+    document.addEventListener('visibilitychange', handleWakeSync);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleWakeSync);
+      document.removeEventListener('visibilitychange', handleWakeSync);
+    };
+  }, [user.role, isMobileTechMode, syncFromServer]);
 
   // Persist locally & debounce push to shared server
   useEffect(() => {
@@ -929,6 +955,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         return;
       }
       if ('ok' in res && res.ok) {
+        if (pushTimerRef.current !== null && updatedConfig === config) {
+          window.clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = null;
+        }
         lastServerUpdatedAtRef.current = res.updatedAt;
         try {
           localStorage.setItem(SYNC_TS_KEY, String(res.updatedAt));
@@ -939,6 +969,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         setOrders((prev) =>
           prev.map((o) => (o.id === res.order.id ? { ...o, version: res.version } : o))
         );
+      } else if ('error' in res && res.error) {
+        setToastMsg(res.error);
       }
     });
 
@@ -1448,22 +1480,48 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       return merged;
     });
     const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    isApplyingRemoteRef.current = true;
     setOrders(updatedOrders);
     if (updatedConfig !== config) setConfig(updatedConfig);
 
-    if (updates.prioridadeTecnico === true) {
-      setToastMsg(
-        `${ids.length} OS enviada(s) com selo "${sealLabel}" para ${updates.prioridadeTecnicoNome || 'Técnico'}.`
-      );
-    } else if (updates.prioridadeTecnico === false) {
-      setToastMsg(`Prioridade removida de ${ids.length} OS.`);
-    } else if (updates.prioridade !== undefined) {
-      setToastMsg(`Prioridade de ${ids.length} OS alterada para ${updates.prioridade}.`);
-    } else if (updates.avaliacaoAntiga === true) {
-      setToastMsg(`${ids.length} OS movida(s) para "Antigas / Outro Téc.".`);
-    } else if (updates.avaliacaoAntiga === false) {
-      setToastMsg(`${ids.length} OS restaurada(s) para a fila ativa.`);
+    const successToast =
+      updates.prioridadeTecnico === true
+        ? `${ids.length} OS enviada(s) com selo "${sealLabel}" para ${updates.prioridadeTecnicoNome || 'Técnico'}.`
+        : updates.prioridadeTecnico === false
+        ? `Prioridade removida de ${ids.length} OS.`
+        : updates.prioridade !== undefined
+        ? `Prioridade de ${ids.length} OS alterada para ${updates.prioridade}.`
+        : updates.avaliacaoAntiga === true
+        ? `${ids.length} OS movida(s) para "Antigas / Outro Téc.".`
+        : updates.avaliacaoAntiga === false
+        ? `${ids.length} OS restaurada(s) para a fila ativa.`
+        : '';
+
+    if (successToast) {
+      setToastMsg(successToast);
     }
+
+    // Grava imediatamente no servidor (sem depender do debounce de 500ms) para chegar na hora ao Painel do Técnico
+    void pushServerSyncState({
+      orders: updatedOrders,
+      parts,
+      config: updatedConfig,
+    }).then((pushed) => {
+      if (pushed?.ok) {
+        lastServerUpdatedAtRef.current = pushed.updatedAt;
+        try {
+          localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+        } catch {
+          // ignore
+        }
+      } else {
+        setToastMsg('Atenção: alteração salva só neste navegador — falha ao sincronizar com o servidor. Clique em Sincronizar.');
+      }
+    });
   };
 
   const handleOpenPriorityDispatch = (selected: ServiceOrder[]) => {
@@ -2230,7 +2288,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             <button
               type="button"
               disabled={isSyncing}
-              onClick={() => syncFromServer()}
+              onClick={() => void syncFromServer(true)}
               title={syncStatus === 'connected' ? 'Sincronizado com servidor — clique para atualizar' : 'Modo local — clique para sincronizar'}
               className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 px-2.5 py-2 md:px-2 md:py-1.5 rounded-xl md:rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-50"
             >
@@ -2621,7 +2679,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             serverAttachmentList={serverAttachmentList}
             stockAttachmentList={stockAttachmentList}
             onSaveOrder={handleSaveOrder}
-            onRefresh={() => syncFromServer()}
+            onRefresh={() => void syncFromServer(true)}
             onExitToFullView={isTechnicianRole ? undefined : () => setIsMobileTechMode(false)}
           />
         </div>

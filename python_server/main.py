@@ -6214,6 +6214,25 @@ async def tech_finish_oficina_order(
             current = json.loads(existing["data_json"])
         except Exception:
             current = {"id": clean_oid}
+        if isinstance(incoming_ord, dict):
+            for f in (
+                "parecerTecnico",
+                "observacoes",
+                "temperaturaFinal",
+                "pecasSelecionadas",
+                "pecasQuantidades",
+                "pecasObservacoesMapa",
+                "resumoPecas",
+                "pecasObservacao",
+                "checklistTecnico",
+                "statusChecklist",
+                "checklistPdfData",
+                "anexos",
+            ):
+                if f in incoming_ord and incoming_ord[f] is not None:
+                    if f == "anexos" and not isinstance(incoming_ord[f], list):
+                        continue
+                    current[f] = incoming_ord[f]
     elif isinstance(incoming_ord, dict):
         current = {**incoming_ord, "id": clean_oid}
     if current is None:
@@ -6221,18 +6240,11 @@ async def tech_finish_oficina_order(
         raise HTTPException(status_code=404, detail="OS não encontrada.")
 
     parecer_raw = str(current.get("parecerTecnico") or "").strip()
-    parecer_norm = "".join(
-        ch for ch in unicodedata.normalize("NFD", parecer_raw) if unicodedata.category(ch) != "Mn"
-    ).upper()
-    if (
-        not parecer_norm
-        or parecer_norm.startswith("AGUARDANDO")
-        or parecer_norm in ("PENDENTE", "EM MANUTENCAO", "ABERTA / ENTRADA")
-    ):
+    if not parecer_raw:
         conn.close()
         raise HTTPException(
             status_code=400,
-            detail="Obrigatório: informe o Parecer Técnico antes de salvar ou finalizar.",
+            detail='Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar ou finalizar.',
         )
 
     stamp = now_br_sp()
@@ -7377,15 +7389,16 @@ async def technician_update_order(
 
     conn = get_connection()
     now = datetime.now(timezone.utc).isoformat()
-    ord_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'orders'").fetchone()
-    orders: List[Dict[str, Any]] = []
-    if ord_row:
-        try:
-            parsed = json.loads(ord_row["value_json"])
-            if isinstance(parsed, list):
-                orders = [dict(x) for x in parsed if isinstance(x, dict)]
-        except Exception:
-            orders = []
+    orders: List[Dict[str, Any]] = _read_workshop_orders(conn)
+    if not orders:
+        ord_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'orders'").fetchone()
+        if ord_row:
+            try:
+                parsed = json.loads(ord_row["value_json"])
+                if isinstance(parsed, list):
+                    orders = [dict(x) for x in parsed if isinstance(x, dict)]
+            except Exception:
+                orders = []
 
     target_norm = normalize_rg_for_lookup(clean_rg)
     idx = -1
@@ -7467,6 +7480,12 @@ async def technician_update_order(
         updated_order["anexos"] = []
 
     can_evaluate = str(user.get("role") or "").strip().upper() == "TECNICO"
+    if can_evaluate and not str(updated_order.get("parecerTecnico") or "").strip():
+        conn.close()
+        raise HTTPException(
+            status_code=400,
+            detail='Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar.',
+        )
     if can_evaluate and patch.get("avaliado") is not False:
         updated_order["avaliado"] = True
         updated_order["avaliadoPor"] = str(patch.get("avaliadoPor") or user["full_name"])
@@ -7496,19 +7515,50 @@ async def technician_update_order(
         prev_hist = updated_order.get("historico") if isinstance(updated_order.get("historico"), list) else []
         updated_order["historico"] = [hist_entry, *prev_hist][:80]
 
+    final_order_id = str(updated_order.get("id") or clean_order_id)
+    ex_order_row = conn.execute("SELECT version FROM workshop_orders WHERE id = ?", (final_order_id,)).fetchone()
+    next_version = int(ex_order_row["version"]) + 1 if ex_order_row else max(1, int(updated_order.get("version") or 1))
+    updated_order["id"] = final_order_id
+    updated_order["version"] = next_version
+
     if idx >= 0:
         orders[idx] = updated_order
     else:
         orders.insert(0, updated_order)
 
-    next_updated_at = int(datetime.now(timezone.utc).timestamp() * 1000)
-    for k, v in (("initialized", True), ("updatedAt", next_updated_at), ("orders", orders)):
+    ex_count_row = conn.execute("SELECT COUNT(*) as c FROM workshop_orders").fetchone()
+    if int(ex_count_row["c"] if ex_count_row else 0) == 0 and orders:
+        for ord_item in orders:
+            oid_val = str(ord_item.get("id") or "").strip()
+            if not oid_val:
+                continue
+            ver_val = max(1, int(ord_item.get("version") or 1))
+            conn.execute(
+                """
+                INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  version = excluded.version,
+                  data_json = excluded.data_json,
+                  updated_by = excluded.updated_by,
+                  updated_at = excluded.updated_at
+                """,
+                (oid_val, ver_val, json.dumps({**ord_item, "id": oid_val, "version": ver_val}), user["full_name"], now),
+            )
+    else:
         conn.execute(
-            "INSERT INTO oficina_state (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            (k, json.dumps(v), now),
+            """
+            INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              version = excluded.version,
+              data_json = excluded.data_json,
+              updated_by = excluded.updated_by,
+              updated_at = excluded.updated_at
+            """,
+            (final_order_id, next_version, json.dumps(updated_order), user["full_name"], now),
         )
-
-    final_order_id = str(updated_order.get("id") or clean_order_id)
+    next_updated_at = _sync_workshop_orders_mirror(conn)
     final_rg = str(updated_order.get("rg") or clean_rg).strip()
     clean_parecer = str(updated_order.get("parecerTecnico") or "").strip()
     clean_obs = str(updated_order.get("observacoes") or "").strip()
