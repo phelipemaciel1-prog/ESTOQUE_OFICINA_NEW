@@ -276,7 +276,7 @@ export const RotaDoDiaWidget: React.FC<RotaDoDiaWidgetProps> = ({ user, syncTrig
     const text =
       mode === 'code'
         ? cod
-        : [cliente, cod ? `PDV ${cod}` : ''].filter(Boolean).join(' - ') || 'Cliente não informado';
+        : [cliente, cod].filter(Boolean).join(' ') || 'Cliente não informado';
     if (!text) return;
     await copyTextToClipboard(text);
     const key = `${mode}-${stop.id}`;
