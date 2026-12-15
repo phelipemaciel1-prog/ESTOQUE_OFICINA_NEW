@@ -99,6 +99,8 @@ import {
   mergeDuplicateOrder,
   orderRgsConflict,
 } from './utils/orderIntegration';
+import { hydrateOrdersWithServerAttachments } from './utils/attachmentHydration';
+import { fetchServerAttachmentList } from './utils/networkSync';
 import { getStockOrderFields } from './utils/stockOrderFields';
 import { AttachmentViewerModal } from './components/AttachmentViewerModal';
 import { AttachmentsFolderModal } from './components/AttachmentsFolderModal';
@@ -155,85 +157,6 @@ interface PendingOrderMerge {
 
 function normalizeRgKey(val: string): string {
   return String(val || '').trim().toUpperCase();
-}
-
-function normalizeRgCompactKey(val: string): string {
-  return String(val || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-}
-
-const VALID_ATTACHMENT_SLOTS = new Set<string>([
-  'EQUIP',
-  'RG',
-  'ETIQUETA',
-  'CHECKLIST',
-  'EXTRA1',
-  'EXTRA2',
-  'EXTRA3',
-]);
-
-function hydrateOrdersWithServerAttachments(
-  orderList: ServiceOrder[],
-  serverList: ServerAttachmentListItem[]
-): ServiceOrder[] {
-  if (!serverList || serverList.length === 0) return orderList;
-
-  const byOrderId = new Map<string, ServerAttachmentListItem[]>();
-  const byRgCompact = new Map<string, ServerAttachmentListItem[]>();
-
-  for (const item of serverList) {
-    if (!item?.slot || !VALID_ATTACHMENT_SLOTS.has(item.slot)) continue;
-    const oid = String(item.order_id || '').trim();
-    if (oid) {
-      const list = byOrderId.get(oid) || [];
-      list.push(item);
-      byOrderId.set(oid, list);
-    }
-    const rgKey = normalizeRgCompactKey(item.rg || '');
-    if (rgKey) {
-      const list = byRgCompact.get(rgKey) || [];
-      list.push(item);
-      byRgCompact.set(rgKey, list);
-    }
-  }
-
-  return orderList.map((order) => {
-    const candidateIds = [
-      order.id,
-      ...((order.integratedSources || []).map((s) => s.id).filter(Boolean)),
-    ];
-    const matchedItems: ServerAttachmentListItem[] = [];
-    for (const cid of candidateIds) {
-      const list = byOrderId.get(cid);
-      if (list) matchedItems.push(...list);
-    }
-    const rgKey = normalizeRgCompactKey(order.rg || '');
-    if (rgKey) {
-      const list = byRgCompact.get(rgKey);
-      if (list) matchedItems.push(...list);
-    }
-    if (matchedItems.length === 0) return order;
-
-    const existingSlots = new Set((order.anexos || []).map((a) => a.slot));
-    const additions: OrderAttachmentMeta[] = [];
-    for (const srvItem of matchedItems) {
-      const slotKey = srvItem.slot as AttachmentSlotKey;
-      if (existingSlots.has(slotKey)) continue;
-      existingSlots.add(slotKey);
-      additions.push({
-        slot: slotKey,
-        fileName: srvItem.file_name || `${order.osOrcamento || order.rg || 'OS'}_${slotKey}.jpg`,
-        originalName: srvItem.file_name || `${slotKey}.jpg`,
-        mimeType: srvItem.mime_type || 'image/jpeg',
-        size: Number(srvItem.size_bytes || 0),
-        uploadedAt: srvItem.uploaded_at || new Date().toISOString(),
-      });
-    }
-    if (additions.length === 0) return order;
-    return {
-      ...order,
-      anexos: [...(order.anexos || []), ...additions],
-    };
-  });
 }
 
 const SUBTAB_DESCRIPTIONS: Record<OficinaSubTab, string> = {
@@ -2993,6 +2916,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           const altIds = (matched?.integratedSources || []).map((s) => s.id).filter(Boolean);
           setViewerState({ isOpen: true, orderId, alternateOrderIds: altIds, rg: matched?.rg || '', meta });
         }}
+        onAttachmentChanged={(orderId, nextAnexos) => {
+          setOrders((prev) =>
+            prev.map((o) => (o.id === orderId ? { ...o, anexos: nextAnexos } : o))
+          );
+          void fetchServerAttachmentList().then((list) => {
+            if (Array.isArray(list)) setServerAttachmentList(list);
+          });
+        }}
         onOpenFolderManager={() =>
           setFolderModalState({ isOpen: true, pickTargetSlot: null, onPickCallback: null })
         }
@@ -3170,6 +3101,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         slot={viewerState.meta?.slot || null}
         fileName={viewerState.meta?.fileName || ''}
         mimeType={viewerState.meta?.mimeType || ''}
+        uploadedAt={viewerState.meta?.uploadedAt}
       />
 
       <PrintOrdersModal

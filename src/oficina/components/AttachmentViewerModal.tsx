@@ -30,6 +30,7 @@ interface AttachmentViewerModalProps {
   slot: AttachmentSlotKey | null;
   fileName: string;
   mimeType: string;
+  uploadedAt?: string;
 }
 
 function readBlobAsDataUrl(blob: Blob): Promise<string> {
@@ -52,6 +53,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   slot,
   fileName,
   mimeType,
+  uploadedAt,
 }) => {
   const [objectUrl, setObjectUrl] = useState<string>('');
   const [dataUrl, setDataUrl] = useState<string>('');
@@ -92,7 +94,10 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     setDataUrl('');
     setDragFile(null);
 
-    getAttachmentFile(orderId, slot, rg || '', alternateOrderIds || [])
+    getAttachmentFile(orderId, slot, rg || '', alternateOrderIds || [], {
+      expectedUploadedAt: uploadedAt,
+      expectedFileName: fileName,
+    })
       .then(async record => {
         if (cancelled) return;
         if (!record) {
@@ -148,7 +153,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
         URL.revokeObjectURL(activeUrl);
       }
     };
-  }, [isOpen, orderId, rg, altIdsKey, slot, fileName, mimeType]);
+  }, [isOpen, orderId, rg, altIdsKey, slot, fileName, mimeType, uploadedAt]);
 
   if (!isOpen || !slot) return null;
 

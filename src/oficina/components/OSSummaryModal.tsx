@@ -103,7 +103,11 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
   };
 
   const handleDownloadAttachment = async (meta: OrderAttachmentMeta) => {
-    const rec = await getAttachmentFile(order.id, meta.slot, order.rg || '');
+    const altIds = (order.integratedSources || []).map((s) => s.id).filter(Boolean);
+    const rec = await getAttachmentFile(order.id, meta.slot, order.rg || '', altIds, {
+      expectedUploadedAt: meta.uploadedAt,
+      expectedFileName: meta.fileName,
+    });
     if (!rec) return;
     const url = URL.createObjectURL(rec.blob);
     const link = document.createElement('a');
@@ -116,7 +120,15 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
   };
 
   const handleCopyAttImage = async (meta: OrderAttachmentMeta) => {
-    const res = await copyOrderAttachmentImage(order.id, meta.slot, order.rg || '');
+    const altIds = (order.integratedSources || []).map((s) => s.id).filter(Boolean);
+    const res = await copyOrderAttachmentImage(
+      order.id,
+      meta.slot,
+      order.rg || '',
+      altIds,
+      meta.uploadedAt,
+      meta.fileName
+    );
     if (res === 'copied') {
       setCopiedAttSlot(meta.slot);
       window.setTimeout(() => setCopiedAttSlot(''), 2500);
@@ -124,11 +136,14 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
   };
 
   const handleShareAtt = async (meta: OrderAttachmentMeta) => {
+    const altIds = (order.integratedSources || []).map((s) => s.id).filter(Boolean);
     await shareOrderAttachmentFile(
       order.id,
       meta,
       order.rg || '',
-      `OS ${order.osOrcamento || order.rg}`
+      `OS ${order.osOrcamento || order.rg}`,
+      '',
+      altIds
     );
   };
 

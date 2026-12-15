@@ -110,6 +110,8 @@ import {
   updateServerOsNumber,
 } from '../utils/networkSync';
 import { getStockOrderFields } from '../utils/stockOrderFields';
+import { resolveMergedOficinaAttachments } from '../utils/attachmentHydration';
+import { deleteServerAttachment } from '../utils/networkSync';
 
 interface MobileTechnicianViewProps {
   user: AuthUser;
@@ -523,58 +525,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       integratedSources?: ServiceOrder[],
       serverRows: ServerAttachmentListItem[] = liveServerAttachments
     ): ResolvedAttachmentMeta[] => {
-      const bySlot = new Map<AttachmentSlotKey, ResolvedAttachmentMeta>();
-      const cleanNormRg = normRgKey(rg || '');
-
-      if (Array.isArray(orderAnexos)) {
-        for (const a of orderAnexos) {
-          if (!a || !a.slot) continue;
-          bySlot.set(a.slot, {
-            ...a,
-            sourceOrderId: orderId,
-            slotShortLabel: SLOT_SHORT_LABELS[a.slot] || a.slot,
-          });
-        }
-      }
-
-      if (Array.isArray(integratedSources)) {
-        for (const src of integratedSources) {
-          if (!Array.isArray(src.anexos)) continue;
-          for (const a of src.anexos) {
-            if (!a || !a.slot || bySlot.has(a.slot)) continue;
-            bySlot.set(a.slot, {
-              ...a,
-              sourceOrderId: src.id || orderId,
-              slotShortLabel: SLOT_SHORT_LABELS[a.slot] || a.slot,
-            });
-          }
-        }
-      }
-
-      for (const srv of serverRows) {
-        const matchesOrder = Boolean(orderId && srv.order_id === orderId);
-        const matchesRg = Boolean(cleanNormRg && srv.rg && normRgKey(srv.rg) === cleanNormRg);
-        if (!matchesOrder && !matchesRg) continue;
-        const slot = srv.slot as AttachmentSlotKey;
-        const existing = bySlot.get(slot);
-        if (!existing || matchesOrder) {
-          bySlot.set(slot, {
-            slot,
-            fileName: srv.file_name || existing?.fileName || `${orderId || rg}_${slot}`,
-            originalName: existing?.originalName || srv.file_name || slot,
-            mimeType: srv.mime_type || existing?.mimeType || 'image/jpeg',
-            size: Number(srv.size_bytes || existing?.size || 0),
-            uploadedAt: srv.uploaded_at || existing?.uploadedAt || '',
-            sourceOrderId: srv.order_id,
-            slotShortLabel: SLOT_SHORT_LABELS[slot] || slot,
-          });
-        }
-      }
-
-      const slotOrder = ATTACHMENT_SLOTS.map((s) => s.key);
-      return Array.from(bySlot.values()).sort(
-        (a, b) => slotOrder.indexOf(a.slot) - slotOrder.indexOf(b.slot)
-      );
+      return resolveMergedOficinaAttachments(
+        orderId,
+        rg,
+        orderAnexos,
+        integratedSources,
+        serverRows
+      ).map((item) => ({
+        ...item,
+        slotShortLabel: SLOT_SHORT_LABELS[item.slot] || item.slot,
+      }));
     },
     [liveServerAttachments]
   );
@@ -1131,7 +1091,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   };
 
   const handleAttachCameraOrGallery = async (slot: AttachmentSlotKey, file: File | null) => {
-    if (!file || !formData) return;
+    if (!file || !formData || uploadingSlot) return;
     const techPerms = config.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS;
     if (!techPerms.canUploadPhotos) {
       setToastMsg('Permissão negada: Envio de fotos desativado pelo administrador.');
@@ -1140,16 +1100,36 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
     setUploadingSlot(slot);
     try {
+      const prevSourceOrderId = slotSourceOrderIds[slot];
+      const altIds = Array.from(
+        new Set([
+          ...((formData.integratedSources || []).map((s) => s.id).filter(Boolean)),
+          ...(prevSourceOrderId && prevSourceOrderId !== formData.id ? [prevSourceOrderId] : []),
+        ])
+      );
       const initialFileName = buildAttachmentFileName(formData, slot, file.name);
-      const saveRes = await saveAttachmentFile(formData.id, slot, initialFileName, file, formData.rg);
+      const saveRes = await saveAttachmentFile(
+        formData.id,
+        slot,
+        initialFileName,
+        file,
+        formData.rg,
+        altIds
+      );
 
+      // Remove stale server row on legacy source ID if slot was previously stored under another order ID
+      if (saveRes.serverSynced && prevSourceOrderId && prevSourceOrderId !== formData.id) {
+        void deleteServerAttachment(prevSourceOrderId, slot, '');
+      }
+
+      const finalUploadedAt = saveRes.uploadedAt || new Date().toISOString();
       const newMeta: OrderAttachmentMeta = {
         slot,
         fileName: saveRes.fileName,
         originalName: file.name,
         mimeType: saveRes.mimeType || 'image/jpeg',
         size: saveRes.size,
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: finalUploadedAt,
       };
 
       setFormData((prev) => {
@@ -1159,6 +1139,29 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       });
 
       setSlotSourceOrderIds((prev) => ({ ...prev, [slot]: formData.id }));
+      setLiveServerAttachments((prev) => {
+        const filtered = prev.filter(
+          (item) =>
+            !(
+              item.slot === slot &&
+              (item.order_id === formData.id ||
+                (prevSourceOrderId && item.order_id === prevSourceOrderId))
+            )
+        );
+        return [
+          {
+            order_id: formData.id,
+            slot,
+            file_name: saveRes.fileName,
+            mime_type: saveRes.mimeType || 'image/jpeg',
+            size_bytes: saveRes.size,
+            uploaded_at: finalUploadedAt,
+            rg: formData.rg || '',
+            uploaded_by: user.full_name,
+          },
+          ...filtered,
+        ];
+      });
       void refreshAttachmentLists({ orderId: formData.id, rg: formData.rg });
 
       playScannerTone('valid');
@@ -1181,10 +1184,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     setLoadingPreviewSlot(slot);
     try {
       const targetOrderId = slotSourceOrderIds[slot] || formData.id;
-      let rec = await getAttachmentFile(targetOrderId, slot, formData.rg);
-      if (!rec?.blob && targetOrderId !== formData.id) {
-        rec = await getAttachmentFile(formData.id, slot, formData.rg);
-      }
+      const altIds = Array.from(
+        new Set([
+          formData.id,
+          ...((formData.integratedSources || []).map((s) => s.id).filter(Boolean)),
+        ].filter((id) => id && id !== targetOrderId))
+      );
+      const rec = await getAttachmentFile(targetOrderId, slot, formData.rg, altIds, {
+        expectedUploadedAt: meta.uploadedAt,
+        expectedFileName: meta.fileName,
+      });
       if (!rec?.blob || rec.blob.size === 0) {
         setToastMsg('Imagem não encontrada no servidor nem neste aparelho.');
         setTimeout(() => setToastMsg(''), 3000);
@@ -1224,7 +1233,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   };
 
   const handleRemoveSlotPhoto = async (slot: AttachmentSlotKey) => {
-    if (!formData) return;
+    if (!formData || uploadingSlot) return;
     const techPerms = config.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS;
     if (!techPerms.canDeletePhotos) {
       setToastMsg('Permissão negada: Exclusão de fotos desativada pelo administrador.');
@@ -1232,7 +1241,30 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       return;
     }
     try {
-      await deleteAttachmentFile(formData.id, slot);
+      const prevSourceOrderId = slotSourceOrderIds[slot];
+      const altIds = Array.from(
+        new Set([
+          ...((formData.integratedSources || []).map((s) => s.id).filter(Boolean)),
+          ...(prevSourceOrderId && prevSourceOrderId !== formData.id ? [prevSourceOrderId] : []),
+        ])
+      );
+      await deleteAttachmentFile(formData.id, slot, formData.rg || '', altIds);
+      setSlotSourceOrderIds((prev) => {
+        const next = { ...prev };
+        delete next[slot];
+        return next;
+      });
+      setLiveServerAttachments((prev) =>
+        prev.filter(
+          (item) =>
+            !(
+              item.slot === slot &&
+              (item.order_id === formData.id ||
+                altIds.includes(item.order_id) ||
+                (formData.rg && item.rg && normRgKey(item.rg) === normRgKey(formData.rg)))
+            )
+        )
+      );
       setFormData((prev) => {
         if (!prev) return prev;
         return { ...prev, anexos: (prev.anexos || []).filter((a) => a.slot !== slot) };
@@ -1240,7 +1272,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setToastMsg('Foto removida.');
       setTimeout(() => setToastMsg(''), 2500);
     } catch {
-      // ignore
+      setToastMsg('Erro ao remover foto.');
+      setTimeout(() => setToastMsg(''), 2500);
     }
   };
 
@@ -2788,7 +2821,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1 pt-1">
-                          <label className="flex-1 py-1.5 px-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-center font-bold text-[11px] cursor-pointer flex items-center justify-center gap-1 shadow-sm active:scale-95 transition">
+                          <label
+                            className={`flex-1 py-1.5 px-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-center font-bold text-[11px] flex items-center justify-center gap-1 shadow-sm active:scale-95 transition ${
+                              uploadingSlot ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                            }`}
+                          >
                             <Camera className="w-3.5 h-3.5" />
                             <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Foto'}</span>
                             <input
@@ -2796,16 +2833,19 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                               accept="image/*"
                               capture="environment"
                               className="hidden"
+                              disabled={Boolean(uploadingSlot)}
                               onChange={(e) => {
                                 const f = e.target.files?.[0] || null;
-                                handleAttachCameraOrGallery(slotDef.key, f);
                                 e.target.value = '';
+                                if (f) void handleAttachCameraOrGallery(slotDef.key, f);
                               }}
                             />
                           </label>
 
                           <label
-                            className="p-1.5 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg cursor-pointer hover:bg-slate-200 transition"
+                            className={`p-1.5 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg hover:bg-slate-200 transition ${
+                              uploadingSlot ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                            }`}
                             title="Escolher da galeria"
                           >
                             <ImageIcon className="w-3.5 h-3.5" />
@@ -2813,10 +2853,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                               type="file"
                               accept="image/*"
                               className="hidden"
+                              disabled={Boolean(uploadingSlot)}
                               onChange={(e) => {
                                 const f = e.target.files?.[0] || null;
-                                handleAttachCameraOrGallery(slotDef.key, f);
                                 e.target.value = '';
+                                if (f) void handleAttachCameraOrGallery(slotDef.key, f);
                               }}
                             />
                           </label>

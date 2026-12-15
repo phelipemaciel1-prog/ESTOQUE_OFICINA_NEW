@@ -8054,12 +8054,12 @@ def get_oficina_attachment_raw(
     conn = get_connection()
     rg_norm = _norm_rg_compact(rg)
     row = conn.execute(
-        "SELECT order_id, slot, file_name, mime_type, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
+        "SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? AND slot = ?",
         (order_id.strip(), slot.strip()),
     ).fetchone()
     if not row and rg_norm:
         row = conn.execute(
-            f"SELECT order_id, slot, file_name, mime_type, rel_path FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
+            f"SELECT order_id, slot, file_name, mime_type, rel_path, uploaded_at FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
             (rg_norm, slot.strip()),
         ).fetchone()
     conn.close()
@@ -8069,7 +8069,15 @@ def get_oficina_attachment_raw(
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="Arquivo físico do anexo não encontrado.")
     disp = "attachment" if download == "1" else "inline"
-    return FileResponse(str(abs_path), media_type=row["mime_type"] or "application/octet-stream", headers={"Content-Disposition": f'{disp}; filename="{row["file_name"]}"'})
+    headers = {
+        "Content-Disposition": f'{disp}; filename="{row["file_name"]}"',
+        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Pragma": "no-cache",
+        "Expires": "0",
+    }
+    if row["uploaded_at"]:
+        headers["X-Attachment-Uploaded-At"] = str(row["uploaded_at"])
+    return FileResponse(str(abs_path), media_type=row["mime_type"] or "application/octet-stream", headers=headers)
 
 
 @app.get("/api/oficina/attachments/{order_id}/{slot}")
@@ -8127,10 +8135,21 @@ def _save_oficina_attachment_to_disk(
         raise HTTPException(status_code=413, detail="Anexo excede o limite máximo de 25 MB.")
     safe_name = _sanitize_oficina_part(file_name or f"{order_id}_{slot}.bin") or "anexo.bin"
     stored_rel = f"{_sanitize_oficina_part(order_id)}_{_sanitize_oficina_part(slot)}_{safe_name}"
+    conn = get_connection()
+    prev_row = conn.execute(
+        "SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
+        (order_id.strip(), slot.strip()),
+    ).fetchone()
     abs_path = _resolve_oficina_file(stored_rel)
     abs_path.write_bytes(raw)
+    if prev_row and prev_row["rel_path"] and prev_row["rel_path"] != stored_rel:
+        try:
+            prev_abs = _resolve_oficina_file(prev_row["rel_path"])
+            if prev_abs.exists():
+                prev_abs.unlink()
+        except Exception:
+            pass
     now = datetime.now(timezone.utc).isoformat()
-    conn = get_connection()
     conn.execute(
         """
         INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at, rg, uploaded_by, created_at)

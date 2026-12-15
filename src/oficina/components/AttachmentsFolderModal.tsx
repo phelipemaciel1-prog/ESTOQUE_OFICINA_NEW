@@ -19,6 +19,7 @@ import {
   getServerAttachmentRawUrl,
   getAttachmentFile,
 } from '../utils/attachmentsDb';
+import { isServerAttachmentNewer } from '../utils/attachmentHydration';
 import type { ServerAttachmentListItem } from '../utils/networkSync';
 import { apiFetch } from '../../lib/api';
 import {
@@ -216,7 +217,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
         sizeBytes: rec.blob.size,
         uploadedAt: rec.uploadedAt,
         localRecord: rec,
-        rawUrl: getServerAttachmentRawUrl(rec.orderId, rec.slot, false, rgVal),
+        rawUrl: getServerAttachmentRawUrl(rec.orderId, rec.slot, false, rgVal, rec.uploadedAt),
       });
     }
 
@@ -226,7 +227,18 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
         orderLookup.byId.get(srv.order_id) ||
         (srv.rg ? orderLookup.byRg.get(String(srv.rg).replace(/[^a-z0-9]/gi, '').toUpperCase()) : undefined);
       const rgVal = srv.rg || matchedOrder?.rg || '';
-      if (!itemMap.has(id)) {
+      const existingEntry = itemMap.get(id);
+      const srvNewer =
+        !existingEntry ||
+        isServerAttachmentNewer(
+          srv.uploaded_at,
+          existingEntry.uploadedAt,
+          srv.file_name,
+          existingEntry.fileName,
+          srv.size_bytes,
+          existingEntry.sizeBytes
+        );
+      if (srvNewer) {
         itemMap.set(id, {
           id,
           orderId: srv.order_id,
@@ -236,7 +248,7 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
           mimeType: srv.mime_type || 'application/octet-stream',
           sizeBytes: srv.size_bytes || 0,
           uploadedAt: srv.uploaded_at || new Date().toISOString(),
-          rawUrl: getServerAttachmentRawUrl(srv.order_id, srv.slot, false, rgVal),
+          rawUrl: getServerAttachmentRawUrl(srv.order_id, srv.slot, false, rgVal, srv.uploaded_at || srv.file_name),
         });
       }
     }
@@ -372,11 +384,18 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
 
   const handleDownloadEntry = async (entry: {
     orderId: string;
+    rg?: string;
     slot: AttachmentSlotKey;
     fileName: string;
+    uploadedAt?: string;
     localRecord?: StoredAttachmentRecord;
   }) => {
-    const rec = entry.localRecord || (await getAttachmentFile(entry.orderId, entry.slot));
+    const rec =
+      entry.localRecord ||
+      (await getAttachmentFile(entry.orderId, entry.slot, entry.rg || '', [], {
+        expectedUploadedAt: entry.uploadedAt,
+        expectedFileName: entry.fileName,
+      }));
     if (!rec) return;
     const url = URL.createObjectURL(rec.blob);
     const link = document.createElement('a');
@@ -651,7 +670,12 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  const resolved = rec.localRecord || (await getAttachmentFile(rec.orderId, rec.slot, rec.rg));
+                                  const resolved =
+                                    rec.localRecord ||
+                                    (await getAttachmentFile(rec.orderId, rec.slot, rec.rg, [], {
+                                      expectedUploadedAt: rec.uploadedAt,
+                                      expectedFileName: rec.fileName,
+                                    }));
                                   if (!resolved) return;
                                   const f = new File([resolved.blob], rec.fileName, { type: rec.mimeType });
                                   onPickFileForSlot(pickTargetSlot, f);
@@ -675,7 +699,10 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                                             mimeType: rec.mimeType,
                                             fileName: rec.fileName,
                                           }
-                                        : getAttachmentFile(rec.orderId, rec.slot, rec.rg)
+                                        : getAttachmentFile(rec.orderId, rec.slot, rec.rg, [], {
+                                            expectedUploadedAt: rec.uploadedAt,
+                                            expectedFileName: rec.fileName,
+                                          })
                                     )
                                   )
                                 }
@@ -698,7 +725,10 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                                             mimeType: rec.mimeType,
                                             fileName: rec.fileName,
                                           }
-                                        : getAttachmentFile(rec.orderId, rec.slot)
+                                        : getAttachmentFile(rec.orderId, rec.slot, rec.rg, [], {
+                                            expectedUploadedAt: rec.uploadedAt,
+                                            expectedFileName: rec.fileName,
+                                          })
                                     )
                                   )
                                 }

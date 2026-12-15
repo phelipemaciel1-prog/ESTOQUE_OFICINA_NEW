@@ -244,13 +244,31 @@ export async function uploadServerAttachmentFile(
     formData.append('rg', rg.trim());
   }
 
-  return await apiFetch(
-    `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}/upload`,
-    {
-      method: 'POST',
-      body: formData,
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timeoutId =
+    controller && typeof setTimeout === 'function'
+      ? setTimeout(() => controller.abort(), 35000)
+      : null;
+
+  try {
+    return await apiFetch(
+      `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}/upload`,
+      {
+        method: 'POST',
+        body: formData,
+        ...(controller ? { signal: controller.signal } : {}),
+      }
+    );
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Tempo esgotado ao enviar anexo ao servidor (35s).');
     }
-  );
+    throw err;
+  } finally {
+    if (timeoutId !== null && typeof clearTimeout === 'function') {
+      clearTimeout(timeoutId);
+    }
+  }
 }
 
 export async function uploadServerAttachment(
@@ -279,12 +297,14 @@ export function getServerAttachmentRawUrl(
   orderId: string,
   slot: AttachmentSlotKey,
   download = false,
-  rg = ''
+  rg = '',
+  cacheBuster = ''
 ): string {
   const base = `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}/raw`;
   const qs = new URLSearchParams();
   if (download) qs.set('download', '1');
   if (rg.trim()) qs.set('rg', rg.trim());
+  if (cacheBuster.trim()) qs.set('v', cacheBuster.trim());
   const q = qs.toString();
   return buildAuthenticatedFileUrl(q ? `${base}?${q}` : base);
 }
@@ -335,7 +355,8 @@ export async function fetchServerAttachment(
   try {
     const qs = rg.trim() ? `?rg=${encodeURIComponent(rg.trim())}` : '';
     const data = await apiFetch<ServerAttachmentPayload>(
-      `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}${qs}`
+      `/api/oficina/attachments/${encodeURIComponent(orderId)}/${encodeURIComponent(slot)}${qs}`,
+      { cache: 'no-store' }
     );
     return data && data.ok ? data : null;
   } catch {

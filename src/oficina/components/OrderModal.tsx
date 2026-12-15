@@ -112,6 +112,7 @@ interface OrderModalProps {
   onOpenQrLabel?: (order: ServiceOrder) => void;
   onOpenChecklistPdf?: (order: ServiceOrder) => void;
   onOpenPartsTab?: () => void;
+  onAttachmentChanged?: (orderId: string, nextAnexos: OrderAttachmentMeta[]) => void;
   canEdit?: boolean;
   canConclude?: boolean;
   userRole?: string;
@@ -142,6 +143,8 @@ const SlotThumbnail: React.FC<{
 
   const isImg = isImageAttachment(meta.fileName, meta.mimeType) && !isHeicAttachment(meta.fileName, meta.mimeType);
 
+  const altIdsKey = (alternateOrderIds || []).join('|');
+
   useEffect(() => {
     if (!isImg) {
       setSrc(null);
@@ -152,12 +155,16 @@ const SlotThumbnail: React.FC<{
     let objectUrl: string | null = null;
     setBroken(false);
 
-    // Prefer fast direct server image URL first, falling back to IndexedDB / multi-ID lookup on error
-    const rawUrl = getServerAttachmentRawUrl(orderId, meta.slot, false, rg);
+    // Prefer fast direct server image URL with cache-buster so replaced photos show immediately
+    const cacheKey = `${meta.uploadedAt || ''}|${meta.fileName || ''}|${meta.size || 0}`;
+    const rawUrl = getServerAttachmentRawUrl(orderId, meta.slot, false, rg, cacheKey);
     if (rawUrl) {
       setSrc(rawUrl);
     } else {
-      void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds).then((rec) => {
+      void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds, {
+        expectedUploadedAt: meta.uploadedAt,
+        expectedFileName: meta.fileName,
+      }).then((rec) => {
         if (!alive || !rec) return;
         objectUrl = URL.createObjectURL(rec.blob);
         setSrc(objectUrl);
@@ -168,12 +175,15 @@ const SlotThumbnail: React.FC<{
       alive = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [orderId, rg, meta.slot, meta.fileName, meta.uploadedAt, isImg, alternateOrderIds]);
+  }, [orderId, rg, meta.slot, meta.fileName, meta.uploadedAt, meta.size, isImg, altIdsKey]);
 
   const handleImgError = () => {
     // Fallback to IndexedDB / alternate IDs once if raw URL failed
     if (src && !src.startsWith('blob:')) {
-      void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds).then((rec) => {
+      void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds, {
+        expectedUploadedAt: meta.uploadedAt,
+        expectedFileName: meta.fileName,
+      }).then((rec) => {
         if (rec) {
           setSrc(URL.createObjectURL(rec.blob));
         } else {
@@ -253,6 +263,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   currentUserName,
   technicianUsers = [],
   onOpenPartsTab,
+  onAttachmentChanged,
 }) => {
   const evaluatorAllowed = canRoleEvaluateOrder(userRole);
 
@@ -330,71 +341,82 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     >;
   } | null>(null);
 
+  const openedSessionKeyRef = useRef<string>('');
+
   useEffect(() => {
-    if (isOpen) {
-      stockLookupSequenceRef.current += 1;
-      setModalTab('dados');
-      setStockAutoFill(null);
-      setStockLookupStatus({ rg: '', state: 'idle' });
-      setPartSearch('');
-      setErrorMsg('');
-      setAttachNotice('');
-      setUploadingSlot(null);
-      setDragOverSlot(null);
-      getLinkedLocalFolder()
-        .then(h => setLinkedFolderName(h?.name || ''))
-        .catch(() => setLinkedFolderName(''));
-      if (initialOrder) {
-        if (!existingOrders.some((order) => order.id === initialOrder.id) && initialOrder.stockOrigin) {
-          setStockAutoFill({
-            rg: normalizeOrderRg(initialOrder.rg),
-            values: {
-              cdd: initialOrder.cdd,
-              marca: initialOrder.marca,
-              modelo: initialOrder.modelo,
-              referenciaAmbev: initialOrder.referenciaAmbev,
-              observacoes: initialOrder.observacoes,
-              stockOrigin: initialOrder.stockOrigin,
-              stockCondicao: initialOrder.stockCondicao,
-            },
-          });
-        }
-        const parsedParts =
-          initialOrder.pecasSelecionadas && initialOrder.pecasSelecionadas.length > 0
-            ? initialOrder.pecasSelecionadas
-            : initialOrder.resumoPecas
-            ? initialOrder.resumoPecas
-                .split(',')
-                .map(s => s.trim())
-                .filter(Boolean)
-            : [];
-        setFormData({
-          ...initialOrder,
-          pecasSelecionadas: parsedParts,
-          pecasQuantidades: { ...(initialOrder.pecasQuantidades || {}) },
-          dataFinalizacao: initialOrder.dataFinalizacao || '',
-          osReprocesso: initialOrder.osReprocesso || '',
-          pecasObservacao: initialOrder.pecasObservacao || '',
-          referenciaAmbev: initialOrder.referenciaAmbev || '',
-          observacoes: initialOrder.observacoes || '',
-          statusChecklist: initialOrder.statusChecklist || '',
-          situacaoAtual: initialOrder.situacaoAtual || '',
-          anexos: initialOrder.anexos || [],
-          tecnicoResponsavel: initialOrder.tecnicoResponsavel || '',
-          checklistTecnico: initialOrder.checklistTecnico || [],
-          temperaturaFinal: initialOrder.temperaturaFinal || '',
-          historico: initialOrder.historico || [],
-          estoqueBaixado: initialOrder.estoqueBaixado || [],
-          encerradoColdOrcamento: Boolean(initialOrder.encerradoColdOrcamento),
-          encerradoColdReprocesso: Boolean(initialOrder.encerradoColdReprocesso),
-          avaliado: hasOrderBeenTouched(initialOrder),
-          enviadoMetalfrio: Boolean(initialOrder.enviadoMetalfrio),
-          concluidoManual: isOrderCompleted(initialOrder),
-          checklistPdfData: { ...(initialOrder.checklistPdfData || {}) },
+    if (!isOpen) {
+      openedSessionKeyRef.current = '';
+      return;
+    }
+    const sessionKey = initialOrder ? `edit::${initialOrder.id}` : 'new';
+    const isNewOpen = openedSessionKeyRef.current !== sessionKey;
+    if (!isNewOpen) {
+      // Same order already open: do not reset active tab or clobber unsaved fields on background sync
+      return;
+    }
+    openedSessionKeyRef.current = sessionKey;
+    stockLookupSequenceRef.current += 1;
+    setModalTab('dados');
+    setStockAutoFill(null);
+    setStockLookupStatus({ rg: '', state: 'idle' });
+    setPartSearch('');
+    setErrorMsg('');
+    setAttachNotice('');
+    setUploadingSlot(null);
+    setDragOverSlot(null);
+    getLinkedLocalFolder()
+      .then(h => setLinkedFolderName(h?.name || ''))
+      .catch(() => setLinkedFolderName(''));
+    if (initialOrder) {
+      if (!existingOrders.some((order) => order.id === initialOrder.id) && initialOrder.stockOrigin) {
+        setStockAutoFill({
+          rg: normalizeOrderRg(initialOrder.rg),
+          values: {
+            cdd: initialOrder.cdd,
+            marca: initialOrder.marca,
+            modelo: initialOrder.modelo,
+            referenciaAmbev: initialOrder.referenciaAmbev,
+            observacoes: initialOrder.observacoes,
+            stockOrigin: initialOrder.stockOrigin,
+            stockCondicao: initialOrder.stockCondicao,
+          },
         });
-      } else {
-        setFormData(createEmptyOrder());
       }
+      const parsedParts =
+        initialOrder.pecasSelecionadas && initialOrder.pecasSelecionadas.length > 0
+          ? initialOrder.pecasSelecionadas
+          : initialOrder.resumoPecas
+          ? initialOrder.resumoPecas
+              .split(',')
+              .map(s => s.trim())
+              .filter(Boolean)
+          : [];
+      setFormData({
+        ...initialOrder,
+        pecasSelecionadas: parsedParts,
+        pecasQuantidades: { ...(initialOrder.pecasQuantidades || {}) },
+        dataFinalizacao: initialOrder.dataFinalizacao || '',
+        osReprocesso: initialOrder.osReprocesso || '',
+        pecasObservacao: initialOrder.pecasObservacao || '',
+        referenciaAmbev: initialOrder.referenciaAmbev || '',
+        observacoes: initialOrder.observacoes || '',
+        statusChecklist: initialOrder.statusChecklist || '',
+        situacaoAtual: initialOrder.situacaoAtual || '',
+        anexos: initialOrder.anexos || [],
+        tecnicoResponsavel: initialOrder.tecnicoResponsavel || '',
+        checklistTecnico: initialOrder.checklistTecnico || [],
+        temperaturaFinal: initialOrder.temperaturaFinal || '',
+        historico: initialOrder.historico || [],
+        estoqueBaixado: initialOrder.estoqueBaixado || [],
+        encerradoColdOrcamento: Boolean(initialOrder.encerradoColdOrcamento),
+        encerradoColdReprocesso: Boolean(initialOrder.encerradoColdReprocesso),
+        avaliado: hasOrderBeenTouched(initialOrder),
+        enviadoMetalfrio: Boolean(initialOrder.enviadoMetalfrio),
+        concluidoManual: isOrderCompleted(initialOrder),
+        checklistPdfData: { ...(initialOrder.checklistPdfData || {}) },
+      });
+    } else {
+      setFormData(createEmptyOrder());
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialOrder, isOpen]);
@@ -870,25 +892,35 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleAttachFile = async (slot: AttachmentSlotKey, file: File | undefined) => {
-    if (!file || !canEdit) return;
+    if (!file || !canEdit || uploadingSlot) return;
     setUploadingSlot(slot);
     setErrorMsg('');
     setAttachNotice('');
     try {
+      const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
       const initialFileName = buildAttachmentFileName(formData, slot, file.name);
-      const saveRes = await saveAttachmentFile(formData.id, slot, initialFileName, file, formData.rg);
+      const saveRes = await saveAttachmentFile(
+        formData.id,
+        slot,
+        initialFileName,
+        file,
+        formData.rg,
+        altIds
+      );
       const newMeta: OrderAttachmentMeta = {
         slot,
         fileName: saveRes.fileName,
         originalName: file.name,
         mimeType: saveRes.mimeType || 'application/octet-stream',
         size: saveRes.size,
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: saveRes.uploadedAt || new Date().toISOString(),
       };
+      const updatedAnexos = [...(formData.anexos || []).filter(a => a.slot !== slot), newMeta];
       setFormData(prev => {
         const filtered = (prev.anexos || []).filter(a => a.slot !== slot);
         return { ...prev, anexos: [...filtered, newMeta] };
       });
+      onAttachmentChanged?.(formData.id, updatedAnexos);
       if (!saveRes.serverSynced) {
         setErrorMsg(
           `Anexo salvo localmente, porém não foi possível sincronizar no servidor LAN: ${saveRes.serverError || 'verifique a conexão com o servidor.'}`
@@ -915,6 +947,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     e.preventDefault();
     e.stopPropagation();
     setDragOverSlot(null);
+    if (uploadingSlot) return;
     const chosenSlot = slot || getNextAvailableSlot();
     const result = await extractDroppedFile(e.dataTransfer);
     if (result.ok) {
@@ -925,6 +958,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleModalPaste = async (e: React.ClipboardEvent) => {
+    if (uploadingSlot) return;
     const pastedFile = extractPastedFileFromClipboard(e.clipboardData);
     if (!pastedFile) return;
     e.preventDefault();
@@ -933,6 +967,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handlePasteButtonClick = async (slot: AttachmentSlotKey) => {
+    if (uploadingSlot) return;
     setErrorMsg('');
     const file = await readClipboardApiImage();
     if (file) {
@@ -946,12 +981,17 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleRemoveAttachment = async (slot: AttachmentSlotKey) => {
+    if (!canEdit || uploadingSlot) return;
     try {
-      await deleteAttachmentFile(formData.id, slot);
+      const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
+      await deleteAttachmentFile(formData.id, slot, formData.rg || '', altIds);
+      const updatedAnexos = (formData.anexos || []).filter(a => a.slot !== slot);
       setFormData(prev => ({
         ...prev,
         anexos: (prev.anexos || []).filter(a => a.slot !== slot),
       }));
+      onAttachmentChanged?.(formData.id, updatedAnexos);
+      setAttachNotice('Anexo removido com sucesso.');
     } catch (err) {
       console.error(err);
     }
@@ -959,7 +999,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   const handleDownloadAttachment = async (meta: OrderAttachmentMeta) => {
     const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
-    const rec = await getAttachmentFile(formData.id, meta.slot, formData.rg || '', altIds);
+    const rec = await getAttachmentFile(formData.id, meta.slot, formData.rg || '', altIds, {
+      expectedUploadedAt: meta.uploadedAt,
+      expectedFileName: meta.fileName,
+    });
     if (!rec) return;
     const url = URL.createObjectURL(rec.blob);
     const link = document.createElement('a');
@@ -973,7 +1016,15 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
   const handleCopyAttachmentImage = async (meta: OrderAttachmentMeta) => {
     setErrorMsg('');
-    const res = await copyOrderAttachmentImage(formData.id, meta.slot, formData.rg || '');
+    const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
+    const res = await copyOrderAttachmentImage(
+      formData.id,
+      meta.slot,
+      formData.rg || '',
+      altIds,
+      meta.uploadedAt,
+      meta.fileName
+    );
     if (res === 'copied') {
       setAttachNotice(`Foto "${meta.fileName}" copiada! Cole com Ctrl+V em outros sites.`);
     } else {
@@ -982,11 +1033,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
   const handleShareAttachment = async (meta: OrderAttachmentMeta) => {
+    const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
     const res = await shareOrderAttachmentFile(
       formData.id,
       meta,
       formData.rg || '',
-      `OS ${formData.osOrcamento || formData.rg}`
+      `OS ${formData.osOrcamento || formData.rg}`,
+      '',
+      altIds
     );
     if (res === 'unsupported' || res === 'error') {
       setAttachNotice('Compartilhamento direto indisponível aqui — use Copiar Foto ou Baixar.');
@@ -2368,6 +2422,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                             {existing ? (
                               <>
                                 <SlotThumbnail
+                                  key={`${slotDef.key}-${existing.uploadedAt || ''}-${existing.fileName || ''}`}
                                   orderId={formData.id}
                                   alternateOrderIds={(formData.integratedSources || []).map((s) => s.id).filter(Boolean)}
                                   rg={formData.rg}
@@ -2395,17 +2450,23 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           <div className="flex flex-wrap items-center gap-1 pt-1">
                             {canEdit && (
                               <>
-                                <label className="flex-1 min-w-[74px] text-center px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-medium cursor-pointer transition flex items-center justify-center gap-1">
+                                <label
+                                  onClick={e => e.stopPropagation()}
+                                  className={`flex-1 min-w-[74px] text-center px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-medium transition flex items-center justify-center gap-1 ${
+                                    uploadingSlot ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                                  }`}
+                                >
                                   <Upload className="w-3 h-3" />
                                   <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Enviar'}</span>
                                   <input
                                     type="file"
                                     accept="image/*,application/pdf,.pdf,.png,.jpg,.jpeg,.webp"
                                     className="hidden"
+                                    disabled={Boolean(uploadingSlot)}
                                     onChange={e => {
                                       const f = e.target.files?.[0];
-                                      handleAttachFile(slotDef.key, f);
                                       e.target.value = '';
+                                      if (f) void handleAttachFile(slotDef.key, f);
                                     }}
                                   />
                                 </label>

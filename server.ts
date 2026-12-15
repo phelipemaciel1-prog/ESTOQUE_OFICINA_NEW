@@ -10177,7 +10177,12 @@ app.get(
       'Content-Disposition',
       `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(row.file_name)}"`
     );
-    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    if (row.uploaded_at) {
+      res.setHeader('X-Attachment-Uploaded-At', String(row.uploaded_at));
+    }
     fs.createReadStream(abs).pipe(res);
   }
 );
@@ -10241,11 +10246,26 @@ function saveOficinaAttachmentToDisk(
   const safeFileName = sanitizeOficinaPart(fileName || `${orderId}_${slot}.bin`) || `${Date.now()}.bin`;
   const storedRel = `${sanitizeOficinaPart(orderId)}_${sanitizeOficinaPart(slot)}_${safeFileName}`;
   const oficinaImagesDir = getOficinaImagesDirectory();
+  const db = getDb();
+  const prevRow = db
+    .prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?')
+    .get(orderId, slot) as { rel_path?: string } | undefined;
+
   const abs = resolveSafeSubpath(oficinaImagesDir, storedRel);
   fs.writeFileSync(abs, buf);
 
+  if (prevRow?.rel_path && prevRow.rel_path !== storedRel) {
+    try {
+      const prevAbs = resolveSafeSubpath(oficinaImagesDir, prevRow.rel_path);
+      if (fs.existsSync(prevAbs)) {
+        fs.unlinkSync(prevAbs);
+      }
+    } catch {
+      // ignore missing/unreadable previous file
+    }
+  }
+
   const now = new Date().toISOString();
-  const db = getDb();
   db.prepare(`
     INSERT INTO oficina_attachments (order_id, slot, file_name, mime_type, size_bytes, rel_path, uploaded_at, rg, uploaded_by, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

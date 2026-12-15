@@ -120,9 +120,15 @@ export function downloadBlobFile(blob: Blob, fileName: string): void {
 export async function copyOrderAttachmentImage(
   orderId: string,
   slot: AttachmentSlotKey,
-  rgFallback = ''
+  rgFallback = '',
+  alternateOrderIds: string[] = [],
+  expectedUploadedAt?: string,
+  expectedFileName?: string
 ): Promise<'copied' | 'not-found' | 'not-image' | 'unsupported' | 'error'> {
-  const rec = await getAttachmentFile(orderId, slot, rgFallback);
+  const rec = await getAttachmentFile(orderId, slot, rgFallback, alternateOrderIds, {
+    expectedUploadedAt,
+    expectedFileName,
+  });
   if (!rec) return 'not-found';
   if (!isImageAttachment(rec.fileName, rec.mimeType)) return 'not-image';
   return copyImageBlobToClipboard(rec.blob, rec.mimeType);
@@ -130,12 +136,16 @@ export async function copyOrderAttachmentImage(
 
 export async function shareOrderAttachmentFile(
   orderId: string,
-  meta: Pick<OrderAttachmentMeta, 'slot' | 'fileName' | 'mimeType'>,
+  meta: Pick<OrderAttachmentMeta, 'slot' | 'fileName' | 'mimeType' | 'uploadedAt'>,
   rgFallback = '',
   title = '',
-  text = ''
+  text = '',
+  alternateOrderIds: string[] = []
 ): Promise<'shared' | 'aborted' | 'not-found' | 'unsupported' | 'error'> {
-  const rec = await getAttachmentFile(orderId, meta.slot, rgFallback);
+  const rec = await getAttachmentFile(orderId, meta.slot, rgFallback, alternateOrderIds, {
+    expectedUploadedAt: meta.uploadedAt,
+    expectedFileName: meta.fileName,
+  });
   if (!rec) return 'not-found';
   return shareBlobWithSystem(
     rec.blob,
