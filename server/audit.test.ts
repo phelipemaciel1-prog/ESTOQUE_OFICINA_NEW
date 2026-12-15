@@ -53,19 +53,26 @@ test('auditor authorization allows only identity and audit endpoints', () => {
   assert.equal(auditorMayAccessPath('/auth/me'), true);
   assert.equal(auditorMayAccessPath('/equipments'), false);
   assert.equal(auditorMayAccessPath('/audit-logs'), false);
-  assert.equal(mayJoinSync('AUDITOR'), false);
+  assert.equal(mayJoinSync('AUDITOR'), true);
   assert.equal(mayJoinSync('SUPERVISOR'), true);
 });
 
-test('audit access is grantable while Auditor remains isolated and Supervisor has all modules', () => {
+test('audit access is grantable, Admin overrides apply to any role, and Supervisor defaults exclude user/backup management', () => {
   assert.equal(ALL_PERMISSIONS.includes('view_audit'), true);
+  assert.equal(ALL_PERMISSIONS.includes('conclude_os'), true);
+  assert.equal(ALL_PERMISSIONS.includes('return_os_to_tech'), true);
+  assert.deepEqual(ROLE_DEFAULT_PERMISSIONS.AUDITOR, ['view_audit', 'create_audit', 'edit_audit', 'report_audit']);
   assert.equal(ROLE_DEFAULT_PERMISSIONS.SUPERVISOR.includes('view_audit'), true);
+  assert.equal(ROLE_DEFAULT_PERMISSIONS.SUPERVISOR.includes('conclude_os'), true);
   assert.deepEqual(resolveEffectivePermissions('OPERADOR', '["view_audit"]'), ['view_audit']);
-  assert.deepEqual(resolveEffectivePermissions('AUDITOR', '["view_stock","view_audit"]'), []);
-  const supervisorPermissions = resolveEffectivePermissions('SUPERVISOR', '["view_stock"]');
-  assert.equal(supervisorPermissions.includes('view_audit'), true);
-  assert.equal(supervisorPermissions.includes('view_oficina'), true);
-  assert.equal(supervisorPermissions.includes('manage_users'), false);
+  assert.deepEqual(resolveEffectivePermissions('AUDITOR', '["view_stock","view_audit"]'), ['view_stock', 'view_audit']);
+  assert.deepEqual(resolveEffectivePermissions('AUDITOR', null), ['view_audit', 'create_audit', 'edit_audit', 'report_audit']);
+  const supervisorDefaults = resolveEffectivePermissions('SUPERVISOR', null);
+  assert.equal(supervisorDefaults.includes('view_audit'), true);
+  assert.equal(supervisorDefaults.includes('view_oficina'), true);
+  assert.equal(supervisorDefaults.includes('manage_users'), false);
+  assert.equal(supervisorDefaults.includes('manage_backups'), false);
+  assert.deepEqual(resolveEffectivePermissions('SUPERVISOR', '["view_stock"]'), ['view_stock']);
 });
 
 test('changing audit directory copies data and leaves the source intact', () => {

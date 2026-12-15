@@ -70,24 +70,42 @@ class AuditStorageTests(unittest.TestCase):
 
 
 class AuditAuthorizationTests(unittest.TestCase):
-    def test_auditor_role_has_no_legacy_permissions_or_non_audit_routes(self):
-        self.assertEqual(ROLE_DEFAULT_PERMISSIONS["AUDITOR"], [])
+    def test_auditor_role_defaults_to_audit_only_and_restricts_legacy_paths(self):
+        self.assertEqual(
+            ROLE_DEFAULT_PERMISSIONS["AUDITOR"],
+            ["view_audit", "create_audit", "edit_audit", "report_audit"],
+        )
         self.assertTrue(auditor_may_access_path("/api/audit/records"))
         self.assertTrue(auditor_may_access_path("/api/auth/me"))
         self.assertFalse(auditor_may_access_path("/api/equipments"))
         self.assertFalse(auditor_may_access_path("/api/audit-logs"))
-        self.assertFalse(may_join_sync("AUDITOR"))
+        self.assertTrue(may_join_sync("AUDITOR"))
         self.assertTrue(may_join_sync("SUPERVISOR"))
 
-    def test_audit_module_can_be_granted_and_supervisor_keeps_module_access(self):
+    def test_admin_permission_overrides_and_supervisor_defaults(self):
         self.assertIn("view_audit", ALL_PERMISSIONS)
+        self.assertIn("conclude_os", ALL_PERMISSIONS)
+        self.assertIn("return_os_to_tech", ALL_PERMISSIONS)
         self.assertIn("view_audit", ROLE_DEFAULT_PERMISSIONS["SUPERVISOR"])
-        self.assertIn("view_audit", resolve_permissions("OPERADOR", '["view_audit"]'))
-        self.assertEqual(resolve_permissions("AUDITOR", '["view_stock","view_audit"]'), [])
-        supervisor_permissions = resolve_permissions("SUPERVISOR", '["view_stock"]')
-        self.assertIn("view_audit", supervisor_permissions)
-        self.assertIn("view_oficina", supervisor_permissions)
-        self.assertNotIn("manage_users", supervisor_permissions)
+        self.assertIn("view_oficina", ROLE_DEFAULT_PERMISSIONS["SUPERVISOR"])
+        self.assertIn("conclude_os", ROLE_DEFAULT_PERMISSIONS["SUPERVISOR"])
+        self.assertNotIn("manage_users", ROLE_DEFAULT_PERMISSIONS["SUPERVISOR"])
+        self.assertNotIn("manage_backups", ROLE_DEFAULT_PERMISSIONS["SUPERVISOR"])
+        # Profiles are initial defaults; explicit Admin choices take precedence
+        self.assertEqual(resolve_permissions("OPERADOR", '["view_audit"]'), ["view_audit"])
+        self.assertEqual(
+            resolve_permissions("AUDITOR", '["view_stock","view_audit"]'),
+            ["view_stock", "view_audit"],
+        )
+        self.assertEqual(
+            resolve_permissions("AUDITOR", None),
+            ["view_audit", "create_audit", "edit_audit", "report_audit"],
+        )
+        supervisor_defaults = resolve_permissions("SUPERVISOR", None)
+        self.assertIn("view_audit", supervisor_defaults)
+        self.assertIn("view_oficina", supervisor_defaults)
+        self.assertNotIn("manage_users", supervisor_defaults)
+        self.assertEqual(resolve_permissions("SUPERVISOR", '["view_stock"]'), ["view_stock"])
 
 
 if __name__ == "__main__":
