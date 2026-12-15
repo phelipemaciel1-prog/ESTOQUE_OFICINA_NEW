@@ -23,7 +23,7 @@ import zipfile
 from datetime import datetime, date, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import openpyxl
 try:
