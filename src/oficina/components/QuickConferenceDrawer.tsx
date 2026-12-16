@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -19,7 +19,13 @@ import {
   type ServiceOrder,
   getOrderReadinessChecklist,
 } from '../types';
+import { getAttachmentFile } from '../utils/attachmentsDb';
 import { getServerAttachmentRawUrl } from '../utils/networkSync';
+import {
+  isImageAttachment,
+  markInternalAttachmentDragEnd,
+  prepareAttachmentDragTransfer,
+} from '../utils/attachmentShare';
 import { OrderNotesBox } from './OrderNotesBox';
 
 interface QuickConferenceDrawerProps {
@@ -42,6 +48,124 @@ const CONFERENCE_SLOTS: Array<{ key: AttachmentSlotKey; label: string }> = [
   { key: 'EQUIP_PRONTO', label: 'Equip. Pronto' },
   { key: 'CHECKLIST', label: 'Checklist' },
 ];
+
+const ConferenceThumbCard: React.FC<{
+  order: ServiceOrder;
+  slotKey: AttachmentSlotKey;
+  label: string;
+  meta?: OrderAttachmentMeta;
+  onOpenAttachment: (orderId: string, meta: OrderAttachmentMeta) => void;
+}> = ({ order, slotKey, label, meta, onOpenAttachment }) => {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [imgError, setImgError] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+
+  const isImg = meta ? isImageAttachment(meta.fileName, meta.mimeType) : false;
+  const cacheKey = meta ? `${meta.uploadedAt || ''}|${meta.fileName || ''}` : '';
+  const rawViewUrl = meta
+    ? getServerAttachmentRawUrl(order.id, slotKey, false, order.rg || '', cacheKey)
+    : '';
+  const rawDownloadUrl = meta
+    ? getServerAttachmentRawUrl(order.id, slotKey, true, order.rg || '', cacheKey)
+    : '';
+  const altIdsKey = (order.integratedSources || []).map((s) => s.id).filter(Boolean).join('|');
+
+  useEffect(() => {
+    if (!meta) {
+      setBlobUrl(null);
+      setImgError(false);
+      return;
+    }
+    let alive = true;
+    let created: string | null = null;
+    setImgError(false);
+    setBlobUrl(null);
+
+    const altIds = altIdsKey ? altIdsKey.split('|') : [];
+    void getAttachmentFile(order.id, slotKey, order.rg || '', altIds, {
+      expectedUploadedAt: meta.uploadedAt,
+      expectedFileName: meta.fileName,
+    }).then((rec) => {
+      if (!alive || !rec) return;
+      created = URL.createObjectURL(rec.blob);
+      setBlobUrl(created);
+    });
+
+    return () => {
+      alive = false;
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [order.id, order.rg, slotKey, meta?.uploadedAt, meta?.fileName, altIdsKey]);
+
+  if (!meta) {
+    return (
+      <div className="group relative rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/30 overflow-hidden text-left">
+        <div className="aspect-4/3 w-full flex items-center justify-center overflow-hidden bg-slate-100 dark:bg-slate-800">
+          <div className="flex flex-col items-center gap-1 text-slate-400 dark:text-slate-500 p-2">
+            <ImageIcon className="w-5 h-5" />
+            <span className="text-[10px]">Sem foto</span>
+          </div>
+        </div>
+        <div className="px-2 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate">
+          {label}
+        </div>
+      </div>
+    );
+  }
+
+  const displayUrl = blobUrl || rawViewUrl;
+
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      draggable
+      onDragStart={(e) => {
+        prepareAttachmentDragTransfer(e, {
+          fileName: meta.fileName,
+          mimeType: meta.mimeType,
+          objectUrl: blobUrl,
+          rawUrl: rawDownloadUrl,
+          dragPreviewEl: imgRef.current,
+        });
+      }}
+      onDragEnd={markInternalAttachmentDragEnd}
+      onClick={() => onOpenAttachment(order.id, meta)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onOpenAttachment(order.id, meta);
+        }
+      }}
+      className="group relative rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 bg-slate-100 dark:bg-slate-800 overflow-hidden text-left transition-colors cursor-grab active:cursor-grabbing select-none"
+      title="Clique para ampliar ou arraste direto para o WhatsApp Desktop / pasta"
+    >
+      <div className="aspect-4/3 w-full flex items-center justify-center overflow-hidden bg-slate-100 dark:bg-slate-800">
+        {isImg && displayUrl && !imgError ? (
+          <img
+            ref={imgRef}
+            src={displayUrl}
+            alt={`${label} - RG ${order.rg}`}
+            draggable={false}
+            referrerPolicy="no-referrer"
+            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200 pointer-events-none"
+            onError={() => setImgError(true)}
+          />
+        ) : (
+          <div className="flex flex-col items-center gap-1 text-slate-600 dark:text-slate-300 p-2 pointer-events-none">
+            <FileText className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+            <span className="text-[10px] font-semibold truncate max-w-full">
+              {isImg ? 'Abrir foto' : 'PDF / Doc'}
+            </span>
+          </div>
+        )}
+      </div>
+      <div className="px-2 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate pointer-events-none">
+        {label}
+      </div>
+    </div>
+  );
+};
 
 export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   isOpen,
@@ -287,56 +411,20 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
               {/* Grade de Fotos lado a lado */}
               <div className="space-y-2">
                 <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                  Fotos e documentos anexados (clique para ampliar)
+                  Fotos e documentos anexados (clique para ampliar ou arraste)
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   {CONFERENCE_SLOTS.map((slot) => {
                     const meta = (currentOrder.anexos || []).find((a) => a.slot === slot.key);
-                    const isImage =
-                      meta &&
-                      (String(meta.mimeType || '').startsWith('image/') ||
-                        /\.(jpe?g|png|webp|gif|bmp)$/i.test(meta.fileName || ''));
-                    const rawUrl = meta ? getServerAttachmentRawUrl(currentOrder.id, slot.key) : '';
-
                     return (
-                      <button
-                        key={slot.key}
-                        type="button"
-                        disabled={!meta}
-                        onClick={() => meta && onOpenAttachment(currentOrder.id, meta)}
-                        className={`group relative rounded-xl border overflow-hidden text-left transition-colors ${
-                          meta
-                            ? 'border-slate-200 dark:border-slate-700 hover:border-blue-500 bg-slate-100 dark:bg-slate-800'
-                            : 'border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/30 cursor-default'
-                        }`}
-                      >
-                        <div className="aspect-4/3 w-full flex items-center justify-center overflow-hidden bg-slate-100 dark:bg-slate-800">
-                          {meta && isImage ? (
-                            <img
-                              src={rawUrl}
-                              alt={`${slot.label} - RG ${currentOrder.rg}`}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                              onError={(e) => {
-                                (e.currentTarget as HTMLImageElement).style.display = 'none';
-                              }}
-                            />
-                          ) : meta ? (
-                            <div className="flex flex-col items-center gap-1 text-slate-600 dark:text-slate-300 p-2">
-                              <FileText className="w-6 h-6 text-blue-600 dark:text-blue-400" />
-                              <span className="text-[10px] font-semibold truncate max-w-full">PDF / Doc</span>
-                            </div>
-                          ) : (
-                            <div className="flex flex-col items-center gap-1 text-slate-400 dark:text-slate-500 p-2">
-                              <ImageIcon className="w-5 h-5" />
-                              <span className="text-[10px]">Sem foto</span>
-                            </div>
-                          )}
-                        </div>
-                        <div className="px-2 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate">
-                          {slot.label}
-                        </div>
-                      </button>
+                      <ConferenceThumbCard
+                        key={`${currentOrder.id}-${slot.key}`}
+                        order={currentOrder}
+                        slotKey={slot.key}
+                        label={slot.label}
+                        meta={meta}
+                        onOpenAttachment={onOpenAttachment}
+                      />
                     );
                   })}
                 </div>

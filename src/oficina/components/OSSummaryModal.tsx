@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ServiceOrder,
   AppConfig,
@@ -8,10 +8,13 @@ import {
   getOrderOpenDays,
 } from '../types';
 import { getAttachmentFile } from '../utils/attachmentsDb';
+import { getServerAttachmentRawUrl } from '../utils/networkSync';
 import {
   canNativeShareFile,
   copyOrderAttachmentImage,
   isImageAttachment,
+  markInternalAttachmentDragEnd,
+  prepareAttachmentDragTransfer,
   shareOrderAttachmentFile,
 } from '../utils/attachmentShare';
 import {
@@ -38,6 +41,7 @@ import {
   Thermometer,
   FileDown,
   Share2,
+  GripVertical,
 } from 'lucide-react';
 
 interface OSSummaryModalProps {
@@ -61,7 +65,53 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
 }) => {
   const [copied, setCopied] = useState(false);
   const [copiedAttSlot, setCopiedAttSlot] = useState<string>('');
+  const [slotBlobUrls, setSlotBlobUrls] = useState<Record<string, string>>({});
   const printableRef = useRef<HTMLDivElement | null>(null);
+
+  const orderId = order?.id || '';
+  const orderRg = order?.rg || '';
+  const altIdsKey = (order?.integratedSources || []).map((s) => s.id).filter(Boolean).join('|');
+  const anexosKey = (order?.anexos || [])
+    .map((a) => `${a.slot}:${a.uploadedAt || ''}:${a.fileName || ''}`)
+    .join('|');
+
+  useEffect(() => {
+    if (!isOpen || !order || !order.anexos?.length) {
+      setSlotBlobUrls({});
+      return;
+    }
+    let alive = true;
+    const created: string[] = [];
+    const altIds = altIdsKey ? altIdsKey.split('|') : [];
+
+    void Promise.all(
+      order.anexos.map(async (att) => {
+        const rec = await getAttachmentFile(order.id, att.slot, order.rg || '', altIds, {
+          expectedUploadedAt: att.uploadedAt,
+          expectedFileName: att.fileName,
+        });
+        if (!rec) return null;
+        const url = URL.createObjectURL(rec.blob);
+        created.push(url);
+        return [att.slot, url] as const;
+      })
+    ).then((pairs) => {
+      if (!alive) {
+        created.forEach((u) => URL.revokeObjectURL(u));
+        return;
+      }
+      const next: Record<string, string> = {};
+      for (const pair of pairs) {
+        if (pair) next[pair[0]] = pair[1];
+      }
+      setSlotBlobUrls(next);
+    });
+
+    return () => {
+      alive = false;
+      created.forEach((u) => URL.revokeObjectURL(u));
+    };
+  }, [isOpen, orderId, orderRg, altIdsKey, anexosKey]);
 
   if (!isOpen || !order) return null;
 
@@ -400,16 +450,38 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
               <p className="text-xs text-slate-400 italic">Nenhum arquivo anexado nesta OS.</p>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                {anexos.map(att => (
+                {anexos.map(att => {
+                  const rawDownloadUrl = getServerAttachmentRawUrl(
+                    order.id,
+                    att.slot,
+                    true,
+                    order.rg || '',
+                    att.uploadedAt || att.fileName
+                  );
+                  return (
                   <div
                     key={att.slot}
-                    className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2"
+                    draggable
+                    onDragStart={(e) => {
+                      prepareAttachmentDragTransfer(e, {
+                        fileName: att.fileName,
+                        mimeType: att.mimeType,
+                        objectUrl: slotBlobUrls[att.slot],
+                        rawUrl: rawDownloadUrl,
+                      });
+                    }}
+                    onDragEnd={markInternalAttachmentDragEnd}
+                    className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 hover:border-indigo-300 rounded-xl px-3 py-2 cursor-grab active:cursor-grabbing transition select-none"
+                    title="Arraste este anexo direto para o WhatsApp Desktop / pasta"
                   >
-                    <div className="min-w-0">
-                      <span className="block text-[10px] font-bold text-slate-400 uppercase">{att.slot}</span>
-                      <span className="block text-xs font-bold text-indigo-700 truncate" title={att.fileName}>
-                        {att.fileName}
-                      </span>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <GripVertical className="no-print w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <div className="min-w-0">
+                        <span className="block text-[10px] font-bold text-slate-400 uppercase">{att.slot}</span>
+                        <span className="block text-xs font-bold text-indigo-700 truncate" title={att.fileName}>
+                          {att.fileName}
+                        </span>
+                      </div>
                     </div>
                     <div className="no-print flex items-center space-x-1 shrink-0">
                       {isImageAttachment(att.fileName, att.mimeType) && (
@@ -459,7 +531,8 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

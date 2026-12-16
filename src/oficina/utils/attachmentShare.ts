@@ -1,5 +1,151 @@
+import type React from 'react';
 import { AttachmentSlotKey, OrderAttachmentMeta } from '../types';
 import { getAttachmentFile, inferMimeTypeFromFileName } from './attachmentsDb';
+
+let internalAttachmentDragging = false;
+let internalDragResetTimer: number | null = null;
+let windowDragListenersBound = false;
+
+export function markInternalAttachmentDragEnd(): void {
+  internalAttachmentDragging = false;
+  if (internalDragResetTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(internalDragResetTimer);
+    internalDragResetTimer = null;
+  }
+}
+
+export function markInternalAttachmentDragStart(): void {
+  internalAttachmentDragging = true;
+  if (typeof window !== 'undefined') {
+    if (internalDragResetTimer !== null) {
+      window.clearTimeout(internalDragResetTimer);
+    }
+    internalDragResetTimer = window.setTimeout(() => {
+      internalAttachmentDragging = false;
+      internalDragResetTimer = null;
+    }, 15000);
+
+    if (!windowDragListenersBound) {
+      windowDragListenersBound = true;
+      window.addEventListener('dragend', markInternalAttachmentDragEnd, true);
+      window.addEventListener('drop', markInternalAttachmentDragEnd, true);
+    }
+  }
+}
+
+export function isInternalAttachmentDragging(): boolean {
+  return internalAttachmentDragging;
+}
+
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/bmp': '.bmp',
+  'image/svg+xml': '.svg',
+  'application/pdf': '.pdf',
+};
+
+export function sanitizeDragFileName(fileName: string, mimeType = ''): string {
+  const cleaned = String(fileName || 'anexo')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[:/\\*?"<>|]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const base = cleaned || 'anexo';
+  if (/\.[a-z0-9]{2,5}$/i.test(base)) {
+    return base;
+  }
+  const ext = MIME_TO_EXT[(mimeType || '').toLowerCase()] || '';
+  return ext ? `${base}${ext}` : base;
+}
+
+export function resolveAbsoluteDownloadUrl(rawUrl?: string | null): string {
+  const value = String(rawUrl || '').trim();
+  if (!value) return '';
+  if (value.startsWith('blob:') || value.startsWith('data:')) {
+    return value;
+  }
+  if (typeof window === 'undefined') return value;
+  try {
+    const resolved = new URL(value, window.location.origin);
+    if (
+      resolved.pathname.includes('/api/oficina/attachments/') &&
+      resolved.pathname.endsWith('/raw') &&
+      !resolved.searchParams.has('download')
+    ) {
+      resolved.searchParams.set('download', '1');
+    }
+    return resolved.href;
+  } catch {
+    return value;
+  }
+}
+
+export interface AttachmentDragTransferOptions {
+  fileName: string;
+  mimeType?: string;
+  objectUrl?: string | null;
+  rawUrl?: string | null;
+  dragPreviewEl?: HTMLElement | null;
+}
+
+/**
+ * Configures DataTransfer for dragging an attachment out of the browser into
+ * external desktop apps (WhatsApp Desktop, Windows Explorer, Desktop, Outlook, etc.).
+ * Uses Chromium's clean DownloadURL payload without conflicting File/data-URI entries.
+ */
+export function prepareAttachmentDragTransfer(
+  e: React.DragEvent,
+  options: AttachmentDragTransferOptions
+): boolean {
+  const dt = e.dataTransfer;
+  if (!dt) return false;
+
+  const targetUrl =
+    (options.objectUrl && options.objectUrl.trim()) ||
+    resolveAbsoluteDownloadUrl(options.rawUrl);
+  if (!targetUrl) return false;
+
+  const safeMime = inferMimeTypeFromFileName(
+    options.fileName || 'anexo',
+    options.mimeType || 'application/octet-stream'
+  );
+  const safeName = sanitizeDragFileName(options.fileName || 'anexo', safeMime);
+
+  markInternalAttachmentDragStart();
+
+  try {
+    dt.clearData();
+  } catch {
+    // alguns navegadores ignoram clearData em determinados contextos
+  }
+
+  dt.effectAllowed = 'copy';
+
+  try {
+    dt.setData('DownloadURL', `${safeMime}:${safeName}:${targetUrl}`);
+  } catch {
+    return false;
+  }
+
+  if (options.dragPreviewEl && typeof dt.setDragImage === 'function') {
+    try {
+      const rect = options.dragPreviewEl.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const offsetX = Math.min(Math.round(rect.width / 2), 64);
+        const offsetY = Math.min(Math.round(rect.height / 2), 64);
+        dt.setDragImage(options.dragPreviewEl, offsetX, offsetY);
+      }
+    } catch {
+      // ignora caso o elemento não suporte setDragImage
+    }
+  }
+
+  return true;
+}
 
 export function isImageAttachment(fileName: string, mimeType = ''): boolean {
   const mime = (mimeType || '').toLowerCase();

@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { AttachmentSlotKey } from '../types';
 import { getAttachmentFile, inferMimeTypeFromFileName, isHeicAttachment } from '../utils/attachmentsDb';
+import { getServerAttachmentRawUrl } from '../utils/networkSync';
 import {
   canNativeShareFile,
   copyImageBlobToClipboard,
   isImageAttachment,
+  markInternalAttachmentDragEnd,
+  prepareAttachmentDragTransfer,
   shareBlobWithSystem,
 } from '../utils/attachmentShare';
 import {
@@ -19,6 +22,7 @@ import {
   Check,
   Share2,
   Move,
+  GripVertical,
 } from 'lucide-react';
 
 interface AttachmentViewerModalProps {
@@ -33,17 +37,6 @@ interface AttachmentViewerModalProps {
   uploadedAt?: string;
 }
 
-function readBlobAsDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      resolve(typeof reader.result === 'string' ? reader.result : '');
-    };
-    reader.onerror = () => reject(new Error('Falha ao ler imagem.'));
-    reader.readAsDataURL(blob);
-  });
-}
-
 export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   isOpen,
   onClose,
@@ -56,8 +49,6 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   uploadedAt,
 }) => {
   const [objectUrl, setObjectUrl] = useState<string>('');
-  const [dataUrl, setDataUrl] = useState<string>('');
-  const [dragFile, setDragFile] = useState<File | null>(null);
   const [loadedBlob, setLoadedBlob] = useState<Blob | null>(null);
   const [resolvedMime, setResolvedMime] = useState<string>(mimeType);
   const [resolvedName, setResolvedName] = useState<string>(fileName);
@@ -77,8 +68,6 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
 
     if (!isOpen || !orderId || !slot) {
       setObjectUrl('');
-      setDataUrl('');
-      setDragFile(null);
       setLoadedBlob(null);
       setImgLoadFailed(false);
       return;
@@ -91,14 +80,12 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     setRotation(0);
     setCopiedImg(false);
     setShareNote('');
-    setDataUrl('');
-    setDragFile(null);
 
     getAttachmentFile(orderId, slot, rg || '', alternateOrderIds || [], {
       expectedUploadedAt: uploadedAt,
       expectedFileName: fileName,
     })
-      .then(async record => {
+      .then((record) => {
         if (cancelled) return;
         if (!record) {
           setError(
@@ -118,27 +105,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
         setLoadedBlob(record.blob);
         setResolvedMime(safeMime);
         setResolvedName(finalName);
-
-        try {
-          setDragFile(new File([record.blob], finalName, { type: safeMime }));
-        } catch {
-          setDragFile(null);
-        }
-
-        if (isImageAttachment(finalName, safeMime) && !isHeicAttachment(finalName, safeMime)) {
-          try {
-            const inlineUrl = await readBlobAsDataUrl(record.blob);
-            if (!cancelled && inlineUrl) {
-              setDataUrl(inlineUrl);
-            }
-          } catch {
-            // fallback para objectUrl caso FileReader falhe
-          }
-        }
-
-        if (!cancelled) {
-          setLoading(false);
-        }
+        setLoading(false);
       })
       .catch(() => {
         if (!cancelled) {
@@ -161,6 +128,13 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     resolvedMime.toLowerCase().includes('pdf') || resolvedName.toLowerCase().endsWith('.pdf');
   const isImage = isImageAttachment(resolvedName, resolvedMime);
   const canShare = canNativeShareFile(resolvedName, resolvedMime);
+  const rawFallbackUrl = getServerAttachmentRawUrl(
+    orderId,
+    slot,
+    true,
+    rg || '',
+    uploadedAt || resolvedName
+  );
 
   const handleDownload = () => {
     if (!objectUrl) return;
@@ -178,7 +152,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     const result = await copyImageBlobToClipboard(loadedBlob, resolvedMime);
     if (result === 'copied') {
       setCopiedImg(true);
-      setShareNote('Imagem copiada! Cole com Ctrl+V em qualquer site.');
+      setShareNote('Imagem copiada! Cole com Ctrl+V no WhatsApp ou em qualquer site.');
       window.setTimeout(() => setCopiedImg(false), 3000);
     } else {
       setShareNote('Não foi possível copiar direto neste navegador — arraste a imagem ou use Baixar.');
@@ -194,46 +168,13 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     }
   };
 
-  const handleImageDragStart = (e: React.DragEvent<HTMLImageElement>) => {
-    const dt = e.dataTransfer;
-    if (!dt) return;
-    dt.effectAllowed = 'copy';
-
-    const safeMime = inferMimeTypeFromFileName(resolvedName, resolvedMime || 'image/jpeg');
-
-    // 1. Anexa o arquivo real (File) para campos de upload / dropzones de outros sites
-    if (dragFile && dt.items) {
-      try {
-        dt.items.add(dragFile);
-      } catch {
-        // segue para fallbacks
-      }
-    }
-
-    // 2. Suporte para arrastar diretamente para pastas / Área de Trabalho no Windows
-    if (objectUrl) {
-      try {
-        dt.setData('DownloadURL', `${safeMime}:${resolvedName}:${objectUrl}`);
-      } catch {
-        // ignora
-      }
-    }
-
-    // 3. Data URI (não bloqueada por CORS entre sites) para editores e campos web
-    const uriPayload = dataUrl || objectUrl;
-    if (uriPayload) {
-      try {
-        dt.setData('text/uri-list', uriPayload);
-      } catch {
-        // ignora
-      }
-      try {
-        const escapedAlt = resolvedName.replace(/"/g, '&quot;');
-        dt.setData('text/html', `<img src="${uriPayload}" alt="${escapedAlt}" />`);
-      } catch {
-        // ignora
-      }
-    }
+  const handleAttachmentDragStart = (e: React.DragEvent<HTMLElement>) => {
+    prepareAttachmentDragTransfer(e, {
+      fileName: resolvedName,
+      mimeType: resolvedMime,
+      objectUrl,
+      rawUrl: rawFallbackUrl,
+    });
   };
 
   return (
@@ -255,7 +196,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {isImage && (dataUrl || objectUrl) && (
+            {isImage && objectUrl && (
               <>
                 <button
                   type="button"
@@ -291,7 +232,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
                         ? 'bg-emerald-500 text-white'
                         : 'bg-amber-500 hover:bg-amber-600 text-slate-950'
                     }`}
-                    title="Copiar imagem para colar em outros sites (Ctrl+V)"
+                    title="Copiar imagem para colar no WhatsApp ou outros sites (Ctrl+V)"
                   >
                     {copiedImg ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
                     <span>{copiedImg ? 'Copiada!' : 'Copiar Imagem'}</span>
@@ -333,12 +274,29 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
           </div>
         </div>
 
-        {isImage && !loading && !error && (dataUrl || objectUrl) && (
-          <div className="bg-slate-800 border-b border-slate-700 text-amber-100 text-xs font-semibold px-4 py-2 flex items-center justify-center gap-2 shrink-0 text-center">
-            <Move className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>
-              Arraste a foto abaixo direto para outro site, aba ou pasta do PC — ou clique em <strong>Copiar Imagem</strong> e use <strong>Ctrl+V</strong>.
-            </span>
+        {!loading && !error && objectUrl && (
+          <div className="bg-slate-800 border-b border-slate-700 text-amber-100 text-xs font-semibold px-4 py-2 flex flex-wrap items-center justify-center gap-2 shrink-0 text-center">
+            {isImage ? (
+              <>
+                <Move className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  Arraste a foto abaixo direto para o <strong>WhatsApp Desktop</strong> ou pasta do PC — ou clique em <strong>Copiar Imagem</strong> e use <strong>Ctrl+V</strong> no WhatsApp Web.
+                </span>
+              </>
+            ) : (
+              <div
+                draggable
+                onDragStart={handleAttachmentDragStart}
+                onDragEnd={markInternalAttachmentDragEnd}
+                className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 border border-amber-400/40 text-amber-100 cursor-grab active:cursor-grabbing select-none transition"
+                title="Segure e arraste este arquivo direto para o WhatsApp Desktop ou pasta do Windows"
+              >
+                <GripVertical className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>
+                  Arraste aqui para enviar <strong>{resolvedName}</strong> para o WhatsApp Desktop ou pasta do PC
+                </span>
+              </div>
+            )}
           </div>
         )}
 
@@ -363,33 +321,40 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
               title={resolvedName}
               className="w-full h-full rounded-xl bg-white border-0"
             />
-          ) : isImage && !isHeicAttachment(resolvedName, resolvedMime) && !imgLoadFailed && (dataUrl || objectUrl) ? (
+          ) : isImage && !isHeicAttachment(resolvedName, resolvedMime) && !imgLoadFailed && objectUrl ? (
             <div className="flex items-center justify-center min-h-full min-w-full">
               <img
-                src={dataUrl || objectUrl}
+                src={objectUrl}
                 alt={resolvedName}
                 referrerPolicy="no-referrer"
                 draggable
-                onDragStart={handleImageDragStart}
+                onDragStart={handleAttachmentDragStart}
+                onDragEnd={markInternalAttachmentDragEnd}
                 onError={() => setImgLoadFailed(true)}
                 style={{
                   transform: `scale(${zoom}) rotate(${rotation}deg)`,
                   transition: 'transform 0.15s ease',
                 }}
                 className="max-w-full max-h-[76vh] object-contain rounded-lg shadow-2xl cursor-grab active:cursor-grabbing select-none"
-                title="Arraste esta imagem para outro site ou pasta"
+                title="Arraste esta imagem direto para o WhatsApp Desktop ou pasta do PC"
               />
             </div>
           ) : objectUrl ? (
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 rounded-2xl text-center space-y-3 max-w-md">
+            <div
+              draggable
+              onDragStart={handleAttachmentDragStart}
+              onDragEnd={markInternalAttachmentDragEnd}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 rounded-2xl text-center space-y-3 max-w-md cursor-grab active:cursor-grabbing"
+              title="Arraste este arquivo para o WhatsApp Desktop ou pasta do PC"
+            >
               <FileText className="w-12 h-12 text-amber-500 mx-auto" />
               <p className="text-sm font-bold text-slate-800 dark:text-slate-100">{resolvedName}</p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {isHeicAttachment(resolvedName, resolvedMime)
-                  ? 'Esta foto foi enviada em formato HEIC (iPhone), que navegadores no Windows não exibem diretamente. Clique abaixo para baixar ou peça ao técnico para salvar em JPG.'
+                  ? 'Esta foto foi enviada em formato HEIC (iPhone), que navegadores no Windows não exibem diretamente. Arraste este cartão ou clique abaixo para baixar.'
                   : imgLoadFailed
-                  ? 'Não foi possível renderizar esta imagem diretamente no navegador. Clique abaixo para baixar e abrir no seu computador.'
-                  : 'Pré-visualização direta indisponível para este formato. Clique abaixo para baixar o arquivo.'}
+                  ? 'Não foi possível renderizar esta imagem diretamente no navegador. Arraste este cartão ou clique abaixo para baixar.'
+                  : 'Pré-visualização direta indisponível para este formato. Arraste este cartão ou clique abaixo para baixar o arquivo.'}
               </p>
               <button
                 type="button"

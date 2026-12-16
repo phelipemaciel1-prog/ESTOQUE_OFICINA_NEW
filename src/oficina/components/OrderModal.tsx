@@ -58,6 +58,9 @@ import {
   canNativeShareFile,
   copyOrderAttachmentImage,
   isImageAttachment,
+  isInternalAttachmentDragging,
+  markInternalAttachmentDragEnd,
+  prepareAttachmentDragTransfer,
   shareOrderAttachmentFile,
 } from '../utils/attachmentShare';
 import { DateInput } from './DateInput';
@@ -145,53 +148,66 @@ const SlotThumbnail: React.FC<{
   onClick: () => void;
 }> = ({ orderId, alternateOrderIds, rg, meta, onClick }) => {
   const [src, setSrc] = useState<string | null>(null);
+  const [dragBlobUrl, setDragBlobUrl] = useState<string | null>(null);
   const [broken, setBroken] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   const isImg = isImageAttachment(meta.fileName, meta.mimeType) && !isHeicAttachment(meta.fileName, meta.mimeType);
 
   const altIdsKey = (alternateOrderIds || []).join('|');
+  const cacheKey = `${meta.uploadedAt || ''}|${meta.fileName || ''}|${meta.size || 0}`;
+  const rawDownloadUrl = getServerAttachmentRawUrl(orderId, meta.slot, true, rg || '', cacheKey);
 
   useEffect(() => {
-    if (!isImg) {
-      setSrc(null);
-      setBroken(false);
-      return;
-    }
     let alive = true;
-    let objectUrl: string | null = null;
+    let createdBlobUrl: string | null = null;
     setBroken(false);
+    setDragBlobUrl(null);
 
-    // Prefer fast direct server image URL with cache-buster so replaced photos show immediately
-    const cacheKey = `${meta.uploadedAt || ''}|${meta.fileName || ''}|${meta.size || 0}`;
-    const rawUrl = getServerAttachmentRawUrl(orderId, meta.slot, false, rg, cacheKey);
-    if (rawUrl) {
-      setSrc(rawUrl);
+    if (isImg) {
+      const rawUrl = getServerAttachmentRawUrl(orderId, meta.slot, false, rg, cacheKey);
+      if (rawUrl) {
+        setSrc(rawUrl);
+      } else {
+        setSrc(null);
+      }
     } else {
-      void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds, {
-        expectedUploadedAt: meta.uploadedAt,
-        expectedFileName: meta.fileName,
-      }).then((rec) => {
-        if (!alive || !rec) return;
-        objectUrl = URL.createObjectURL(rec.blob);
-        setSrc(objectUrl);
-      });
+      setSrc(null);
     }
+
+    // Preload in-memory blob URL so dragging from the thumbnail is instant and reliable
+    void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds, {
+      expectedUploadedAt: meta.uploadedAt,
+      expectedFileName: meta.fileName,
+    }).then((rec) => {
+      if (!alive || !rec) return;
+      createdBlobUrl = URL.createObjectURL(rec.blob);
+      setDragBlobUrl(createdBlobUrl);
+      if (isImg) {
+        setSrc((prev) => prev || createdBlobUrl);
+      }
+    });
 
     return () => {
       alive = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
     };
-  }, [orderId, rg, meta.slot, meta.fileName, meta.uploadedAt, meta.size, isImg, altIdsKey]);
+  }, [orderId, rg, meta.slot, meta.fileName, meta.uploadedAt, meta.size, isImg, altIdsKey, cacheKey]);
 
   const handleImgError = () => {
-    // Fallback to IndexedDB / alternate IDs once if raw URL failed
+    if (dragBlobUrl && src !== dragBlobUrl) {
+      setSrc(dragBlobUrl);
+      return;
+    }
     if (src && !src.startsWith('blob:')) {
       void getAttachmentFile(orderId, meta.slot, rg || '', alternateOrderIds, {
         expectedUploadedAt: meta.uploadedAt,
         expectedFileName: meta.fileName,
       }).then((rec) => {
         if (rec) {
-          setSrc(URL.createObjectURL(rec.blob));
+          const nextUrl = URL.createObjectURL(rec.blob);
+          setDragBlobUrl(nextUrl);
+          setSrc(nextUrl);
         } else {
           setBroken(true);
         }
@@ -201,50 +217,81 @@ const SlotThumbnail: React.FC<{
     }
   };
 
+  const handleDragStart = (e: React.DragEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    prepareAttachmentDragTransfer(e, {
+      fileName: meta.fileName,
+      mimeType: meta.mimeType,
+      objectUrl: dragBlobUrl,
+      rawUrl: rawDownloadUrl,
+      dragPreviewEl: imgRef.current,
+    });
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      e.stopPropagation();
+      onClick();
+    }
+  };
+
   if (!isImg) {
     return (
-      <button
-        type="button"
+      <div
+        role="button"
+        tabIndex={0}
+        draggable
+        onDragStart={handleDragStart}
+        onDragEnd={markInternalAttachmentDragEnd}
         onClick={(e) => {
           e.stopPropagation();
           onClick();
         }}
-        className="w-full h-24 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex flex-col items-center justify-center gap-1 text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 transition"
-        title="Abrir documento"
+        onKeyDown={handleKeyDown}
+        className="w-full h-24 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex flex-col items-center justify-center gap-1 text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-700/70 transition cursor-grab active:cursor-grabbing select-none"
+        title="Clique para abrir ou arraste direto para o WhatsApp Desktop / pasta"
       >
-        <FileText className="w-6 h-6 text-rose-500" />
-        <span className="text-[10px] font-semibold uppercase">
+        <FileText className="w-6 h-6 text-rose-500 pointer-events-none" />
+        <span className="text-[10px] font-semibold uppercase pointer-events-none">
           {isHeicAttachment(meta.fileName, meta.mimeType) ? 'HEIC (iPhone)' : 'Documento'}
         </span>
-      </button>
+      </div>
     );
   }
 
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
+      draggable
+      onDragStart={handleDragStart}
+      onDragEnd={markInternalAttachmentDragEnd}
       onClick={(e) => {
         e.stopPropagation();
         onClick();
       }}
-      className="w-full h-24 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center group relative"
-      title="Clique para ampliar imagem"
+      onKeyDown={handleKeyDown}
+      className="w-full h-24 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center group relative cursor-grab active:cursor-grabbing select-none"
+      title="Clique para ampliar ou arraste direto para o WhatsApp Desktop / pasta"
     >
       {src && !broken ? (
         <img
+          ref={imgRef}
           src={src}
           alt={meta.fileName}
+          draggable={false}
           referrerPolicy="no-referrer"
           onError={handleImgError}
-          className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform pointer-events-none"
         />
       ) : (
-        <div className="flex flex-col items-center justify-center text-slate-400 gap-1">
+        <div className="flex flex-col items-center justify-center text-slate-400 gap-1 pointer-events-none">
           <ImageIcon className="w-5 h-5" />
           <span className="text-[10px]">Abrir foto</span>
         </div>
       )}
-    </button>
+    </div>
   );
 };
 
@@ -907,6 +954,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     e: React.DragEvent,
     slot?: AttachmentSlotKey
   ) => {
+    if (isInternalAttachmentDragging()) {
+      setDragOverSlot(null);
+      return;
+    }
     e.preventDefault();
     e.stopPropagation();
     setDragOverSlot(null);
@@ -2355,6 +2406,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   {canEdit && (
                     <div
                       onDragOver={e => {
+                        if (isInternalAttachmentDragging()) return;
                         e.preventDefault();
                         setDragOverSlot('ZONE');
                       }}
@@ -2399,7 +2451,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         <div
                           key={slotDef.key}
                           onDragOver={e => {
-                            if (!canEdit) return;
+                            if (!canEdit || isInternalAttachmentDragging()) return;
                             e.preventDefault();
                             e.stopPropagation();
                             setDragOverSlot(slotDef.key);
