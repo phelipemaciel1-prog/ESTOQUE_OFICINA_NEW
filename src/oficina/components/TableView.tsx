@@ -103,6 +103,7 @@ interface TableViewProps {
   onBulkConclude: (ids: string[]) => void;
   onBulkDelete: (ids: string[]) => void;
   onPrintSelected: (selectedOrders: ServiceOrder[], initialMode?: 'table' | 'cards' | 'summary') => void;
+  onOpenQuickView?: (selectedOrders: ServiceOrder[]) => void;
   tableZoom: number;
   onChangeZoom: (zoom: number) => void;
   onlyWithoutOs?: boolean;
@@ -237,6 +238,7 @@ export const TableView: React.FC<TableViewProps> = ({
   onBulkConclude,
   onBulkDelete,
   onPrintSelected,
+  onOpenQuickView,
   tableZoom,
   onChangeZoom,
   onlyWithoutOs: controlledOnlyWithoutOs,
@@ -1609,6 +1611,18 @@ export const TableView: React.FC<TableViewProps> = ({
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 <span>Concluir</span>
+              </button>
+            )}
+
+            {onOpenQuickView && (
+              <button
+                type="button"
+                onClick={() => onOpenQuickView(selectedOrders)}
+                className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
+                title="Abrir visualização em Modo Rápido das OS selecionadas com fotos prontas para arrastar"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Modo Rápido ({selectedOrders.length})</span>
               </button>
             )}
 

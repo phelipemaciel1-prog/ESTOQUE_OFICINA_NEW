@@ -7,7 +7,10 @@ import {
   ExternalLink,
   FileCheck2,
   FileText,
+  FolderOpen,
+  GripVertical,
   Image as ImageIcon,
+  Layers,
   RotateCcw,
   Thermometer,
   X,
@@ -18,18 +21,25 @@ import {
   QUICK_RETURN_REASONS,
   type ServiceOrder,
   getOrderReadinessChecklist,
+  isOrderCompleted,
 } from '../types';
 import { getAttachmentFile } from '../utils/attachmentsDb';
 import { getServerAttachmentRawUrl } from '../utils/networkSync';
 import {
+  downloadBlobFile,
+  isDesktopNativeDragAvailable,
   isImageAttachment,
   markInternalAttachmentDragEnd,
+  markInternalAttachmentDragStart,
+  openOrderAttachmentsInWindowsExplorer,
   prepareAttachmentDragTransfer,
+  tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import { OrderNotesBox } from './OrderNotesBox';
 
 interface QuickConferenceDrawerProps {
   isOpen: boolean;
+  mode?: 'conference' | 'selection';
   orders: ServiceOrder[];
   initialOrderId?: string | null;
   canConclude: boolean;
@@ -114,19 +124,33 @@ const ConferenceThumbCard: React.FC<{
   }
 
   const displayUrl = blobUrl || rawViewUrl;
+  const hasVisibleImg = Boolean(isImg && displayUrl && !imgError);
+  const osLabel = order.osOrcamento || order.osReprocesso || order.rg || order.id;
+  const altIds = altIdsKey ? altIdsKey.split('|') : [];
 
   return (
     <div
       role="button"
       tabIndex={0}
-      draggable
+      draggable={!hasVisibleImg}
       onDragStart={(e) => {
+        if (hasVisibleImg) return;
+        if (
+          tryStartDesktopNativeAttachmentDrag(e, {
+            orderId: order.id,
+            slot: slotKey,
+            rg: order.rg || '',
+            osLabel,
+            alternateOrderIds: altIds,
+          })
+        ) {
+          return;
+        }
         prepareAttachmentDragTransfer(e, {
           fileName: meta.fileName,
           mimeType: meta.mimeType,
           objectUrl: blobUrl,
           rawUrl: rawDownloadUrl,
-          dragPreviewEl: imgRef.current,
         });
       }}
       onDragEnd={markInternalAttachmentDragEnd}
@@ -137,22 +161,41 @@ const ConferenceThumbCard: React.FC<{
           onOpenAttachment(order.id, meta);
         }
       }}
-      className="group relative rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 bg-slate-100 dark:bg-slate-800 overflow-hidden text-left transition-colors cursor-grab active:cursor-grabbing select-none"
-      title="Clique para ampliar ou arraste direto para o WhatsApp Desktop / pasta"
+      className={`group relative rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 bg-slate-100 dark:bg-slate-800 overflow-hidden text-left transition-colors ${
+        hasVisibleImg ? '' : 'cursor-grab active:cursor-grabbing select-none'
+      }`}
+      title="Clique para ampliar ou arraste direto para o Chrome, LogSmart, WhatsApp ou pasta"
     >
       <div className="aspect-4/3 w-full flex items-center justify-center overflow-hidden bg-slate-100 dark:bg-slate-800">
-        {isImg && displayUrl && !imgError ? (
+        {hasVisibleImg ? (
           <img
             ref={imgRef}
             src={displayUrl}
-            alt={`${label} - RG ${order.rg}`}
-            draggable={false}
+            alt={meta.fileName}
+            title={meta.fileName}
+            draggable={true}
+            onDragStart={(e) => {
+              e.stopPropagation();
+              if (
+                tryStartDesktopNativeAttachmentDrag(e, {
+                  orderId: order.id,
+                  slot: slotKey,
+                  rg: order.rg || '',
+                  osLabel,
+                  alternateOrderIds: altIds,
+                })
+              ) {
+                return;
+              }
+              markInternalAttachmentDragStart();
+            }}
+            onDragEnd={markInternalAttachmentDragEnd}
             referrerPolicy="no-referrer"
-            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200 pointer-events-none"
+            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200 cursor-grab active:cursor-grabbing"
             onError={() => setImgError(true)}
           />
         ) : (
-          <div className="flex flex-col items-center gap-1 text-slate-600 dark:text-slate-300 p-2 pointer-events-none">
+          <div className="flex flex-col items-center gap-1 text-slate-600 dark:text-slate-300 p-2">
             <FileText className="w-6 h-6 text-blue-600 dark:text-blue-400" />
             <span className="text-[10px] font-semibold truncate max-w-full">
               {isImg ? 'Abrir foto' : 'PDF / Doc'}
@@ -160,7 +203,7 @@ const ConferenceThumbCard: React.FC<{
           </div>
         )}
       </div>
-      <div className="px-2 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate pointer-events-none">
+      <div className="px-2 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 truncate">
         {label}
       </div>
     </div>
@@ -169,6 +212,7 @@ const ConferenceThumbCard: React.FC<{
 
 export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   isOpen,
+  mode = 'conference',
   orders,
   initialOrderId,
   canConclude,
@@ -185,6 +229,9 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   const [returnReason, setReturnReason] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const isSelectionMode = mode === 'selection';
+  const isDesktopNativeDrag = isDesktopNativeDragAvailable();
+
   useEffect(() => {
     if (!isOpen) return;
     setReturningMode(false);
@@ -197,7 +244,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
       }
     }
     setCurrentIndex(0);
-  }, [isOpen, initialOrderId]);
+  }, [isOpen, initialOrderId, mode]);
 
   useEffect(() => {
     if (currentIndex >= orders.length && orders.length > 0) {
@@ -205,11 +252,46 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
     }
   }, [orders.length, currentIndex]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowLeft' && orders.length > 1) {
+        e.preventDefault();
+        setReturningMode(false);
+        setCurrentIndex((i) => Math.max(0, i - 1));
+      } else if (e.key === 'ArrowRight' && orders.length > 1) {
+        e.preventDefault();
+        setReturningMode(false);
+        setCurrentIndex((i) => Math.min(orders.length - 1, i + 1));
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, orders.length, onClose]);
+
   const currentOrder = orders[currentIndex] || null;
+  const currentCompleted = currentOrder ? isOrderCompleted(currentOrder) : false;
   const readiness = useMemo(
     () => (currentOrder ? getOrderReadinessChecklist(currentOrder) : null),
     [currentOrder]
   );
+
+  const visibleSlots = useMemo(() => {
+    const base = [...CONFERENCE_SLOTS];
+    if (!currentOrder) return base;
+    const known = new Set<string>(base.map((s) => s.key));
+    for (const att of currentOrder.anexos || []) {
+      if (att.slot && !known.has(att.slot)) {
+        known.add(att.slot);
+        base.push({ key: att.slot, label: att.slot.replace(/_/g, ' ') });
+      }
+    }
+    return base;
+  }, [currentOrder]);
 
   if (!isOpen) return null;
 
@@ -236,21 +318,52 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-2xl h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col"
       >
-        {/* Cabeçalho da Mesa de Conferência */}
+        {/* Cabeçalho */}
         <header className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/80 dark:bg-slate-900">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <FileCheck2 className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2 flex-wrap">
+              {isSelectionMode ? (
+                <Layers className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              ) : (
+                <FileCheck2 className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
+              )}
               <h2 className="text-base font-bold text-slate-900 dark:text-white truncate">
-                Conferência Rápida
+                {isSelectionMode ? 'Modo Rápido — Selecionadas' : 'Conferência Rápida'}
               </h2>
               <span className="font-mono tabular-nums text-xs font-semibold text-purple-700 dark:text-purple-300">
-                {orders.length > 0 ? `${currentIndex + 1} / ${orders.length}` : '0 pendentes'}
+                {orders.length > 0
+                  ? `${currentIndex + 1} / ${orders.length}`
+                  : isSelectionMode
+                  ? '0 selecionadas'
+                  : '0 pendentes'}
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Revise fotos, checklist e temperatura antes de concluir ou devolver ao técnico.
+              {isSelectionMode
+                ? 'Navegue pelas OS selecionadas (setas ← →), revise os dados e arraste as fotos direto para o LogSmart ou WhatsApp.'
+                : 'Revise fotos, checklist e temperatura antes de concluir ou devolver ao técnico.'}
             </p>
+            {orders.length > 1 && (
+              <div className="mt-2">
+                <select
+                  aria-label="Selecionar OS na visualização rápida"
+                  value={currentIndex}
+                  onChange={(e) => {
+                    setReturningMode(false);
+                    setCurrentIndex(Number(e.target.value));
+                  }}
+                  className="w-full max-w-md px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  {orders.map((o, idx) => (
+                    <option key={o.id} value={idx}>
+                      {idx + 1}. RG {o.rg || 'Sem RG'} — {o.osOrcamento ? `OS ${o.osOrcamento}` : 'Sem OS'}
+                      {o.marca ? ` · ${o.marca}` : ''}
+                      {(o.anexos || []).length > 0 ? ` (${(o.anexos || []).length} foto${(o.anexos || []).length === 1 ? '' : 's'})` : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {orders.length > 1 && (
@@ -410,11 +523,84 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
 
               {/* Grade de Fotos lado a lado */}
               <div className="space-y-2">
-                <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                  Fotos e documentos anexados (clique para ampliar ou arraste)
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                    {isDesktopNativeDrag
+                      ? 'Fotos e documentos (arraste direto para o Chrome / LogSmart ou clique para ampliar)'
+                      : 'Fotos e documentos anexados (clique para ampliar ou arraste)'}
+                  </div>
+                  {(currentOrder.anexos || []).length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isDesktopNativeDrag && (currentOrder.anexos || []).length > 1 && (
+                        <div
+                          draggable={true}
+                          onDragStart={(e) => {
+                            const altIds = (currentOrder.integratedSources || [])
+                              .map((s) => s.id)
+                              .filter(Boolean);
+                            tryStartDesktopNativeAttachmentDrag(e, {
+                              orderId: currentOrder.id,
+                              slot: '',
+                              rg: currentOrder.rg || '',
+                              osLabel:
+                                currentOrder.osOrcamento ||
+                                currentOrder.osReprocesso ||
+                                currentOrder.rg ||
+                                currentOrder.id,
+                              alternateOrderIds: altIds,
+                            });
+                          }}
+                          onDragEnd={markInternalAttachmentDragEnd}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-[11px] font-bold cursor-grab active:cursor-grabbing select-none transition"
+                          title="Segure e arraste para enviar TODAS as fotos desta OS de uma vez no LogSmart ou WhatsApp"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" />
+                          <span>Arrastar todas ({(currentOrder.anexos || []).length})</span>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const altIds = (currentOrder.integratedSources || [])
+                            .map((s) => s.id)
+                            .filter(Boolean);
+                          const res = await openOrderAttachmentsInWindowsExplorer({
+                            orderId: currentOrder.id,
+                            rg: currentOrder.rg || '',
+                            osLabel:
+                              currentOrder.osOrcamento ||
+                              currentOrder.osReprocesso ||
+                              currentOrder.rg ||
+                              currentOrder.id,
+                            alternateOrderIds: altIds,
+                          });
+                          if (!res.ok && !res.supported) {
+                            for (const att of currentOrder.anexos || []) {
+                              const rec = await getAttachmentFile(
+                                currentOrder.id,
+                                att.slot,
+                                currentOrder.rg || '',
+                                altIds,
+                                {
+                                  expectedUploadedAt: att.uploadedAt,
+                                  expectedFileName: att.fileName,
+                                }
+                              );
+                              if (rec) downloadBlobFile(rec.blob, rec.fileName || att.fileName);
+                            }
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold transition"
+                        title="Abrir pasta no Windows com as fotos desta OS para arrastar no LogSmart ou WhatsApp"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>Abrir no Windows</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  {CONFERENCE_SLOTS.map((slot) => {
+                  {visibleSlots.map((slot) => {
                     const meta = (currentOrder.anexos || []).find((a) => a.slot === slot.key);
                     return (
                       <ConferenceThumbCard
@@ -524,33 +710,70 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
               )}
             </div>
 
-            {/* Rodapé fixo com 2 ações principais */}
+            {/* Rodapé fixo com ações contextuais e navegação rápida */}
             <footer className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2.5">
-              {canReturnToTech && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setReturningMode((v) => !v)}
-                  className="inline-flex items-center justify-center gap-1.5 min-h-[42px] px-4 py-2 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-700 dark:text-rose-200 text-xs font-bold transition-colors disabled:opacity-50"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>Devolver ao Técnico</span>
-                </button>
-              )}
-              {canConclude && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    onConcludeOrder(currentOrder);
-                    setReturningMode(false);
-                    setReturnReason('');
-                  }}
-                  className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 min-h-[42px] px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
-                >
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>Aprovar e Concluir OS</span>
-                </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {!currentCompleted && canReturnToTech && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setReturningMode((v) => !v)}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-700 dark:text-rose-200 text-xs font-bold transition-colors disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>Devolver ao Técnico</span>
+                  </button>
+                )}
+                {!currentCompleted && canConclude && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      onConcludeOrder(currentOrder);
+                      setReturningMode(false);
+                      setReturnReason('');
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Aprovar e Concluir OS</span>
+                  </button>
+                )}
+                {currentCompleted && (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold">
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>OS Concluída</span>
+                  </span>
+                )}
+              </div>
+
+              {orders.length > 1 && (
+                <div className="flex items-center gap-1.5 ml-auto">
+                  <button
+                    type="button"
+                    disabled={currentIndex === 0}
+                    onClick={() => {
+                      setReturningMode(false);
+                      setCurrentIndex((i) => Math.max(0, i - 1));
+                    }}
+                    className="inline-flex items-center gap-1 min-h-[40px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold disabled:opacity-40"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                    <span>Anterior</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={currentIndex >= orders.length - 1}
+                    onClick={() => {
+                      setReturningMode(false);
+                      setCurrentIndex((i) => Math.min(orders.length - 1, i + 1));
+                    }}
+                    className="inline-flex items-center gap-1 min-h-[40px] px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-40"
+                  >
+                    <span>Próxima</span>
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
               )}
             </footer>
           </>

@@ -11025,12 +11025,13 @@ app.get(
       return;
     }
     const serving = getSafeServingMeta(row.mime_type, row.file_name);
+    const download = req.query.download === '1' || serving.forceAttachment;
     res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', serving.contentType);
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="${encodeURIComponent(path.basename(row.file_name))}"`
+      `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(path.basename(row.file_name))}"`
     );
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     res.setHeader('Pragma', 'no-cache');
@@ -11039,6 +11040,133 @@ app.get(
       res.setHeader('X-Attachment-Uploaded-At', String(row.uploaded_at));
     }
     fs.createReadStream(abs).pipe(res);
+  }
+);
+
+app.post(
+  '/api/oficina/attachments/:orderId/open-in-explorer',
+  authenticateMiddleware,
+  requireAnyPermission(['view_oficina', 'view_stock', 'edit_os']),
+  (req, res) => {
+    const remoteIp = String(req.socket?.remoteAddress || req.ip || '').trim();
+    const forwardedFor = String(req.headers['x-forwarded-for'] || '').trim();
+    const isLoopback =
+      !forwardedFor &&
+      (remoteIp === '127.0.0.1' ||
+        remoteIp === '::1' ||
+        remoteIp === '::ffff:127.0.0.1' ||
+        remoteIp === 'localhost');
+
+    if (process.platform !== 'win32' || !isLoopback) {
+      res.json({
+        ok: false,
+        supported: false,
+        message: 'Abrir pasta no Windows está disponível no programa instalado localmente no PC.',
+      });
+      return;
+    }
+
+    const orderId = String(req.params.orderId || '').trim();
+    const body = (req.body || {}) as {
+      slot?: string;
+      rg?: string;
+      osLabel?: string;
+      alternateOrderIds?: string[];
+    };
+    const requestedSlot = String(body.slot || '').trim();
+    const rg = String(body.rg || '').trim();
+    const rgNorm = normalizeRgCompact(rg);
+    const osLabelRaw = String(body.osLabel || rg || orderId || 'OS').trim();
+    const safeFolderLabel = osLabelRaw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60) || 'OS';
+    const altIds = Array.isArray(body.alternateOrderIds)
+      ? body.alternateOrderIds.map((v) => String(v || '').trim()).filter(Boolean)
+      : [];
+
+    const db = getDb();
+    const allOrderIds = Array.from(new Set([orderId, ...altIds].filter(Boolean)));
+    type AttRow = {
+      order_id: string;
+      slot: string;
+      file_name: string;
+      rel_path: string;
+      uploaded_at: string;
+    };
+    const collected: AttRow[] = [];
+    for (const oid of allOrderIds) {
+      const rows = db
+        .prepare(
+          'SELECT order_id, slot, file_name, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? ORDER BY uploaded_at DESC'
+        )
+        .all(oid) as AttRow[];
+      collected.push(...rows);
+    }
+    if (rgNorm) {
+      const rgRows = db
+        .prepare(
+          `SELECT order_id, slot, file_name, rel_path, uploaded_at FROM oficina_attachments WHERE TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ? ORDER BY uploaded_at DESC`
+        )
+        .all(rgNorm) as AttRow[];
+      collected.push(...rgRows);
+    }
+
+    const bySlot = new Map<string, AttRow>();
+    for (const r of collected) {
+      if (!bySlot.has(r.slot)) {
+        bySlot.set(r.slot, r);
+      }
+    }
+
+    const oficinaImagesDir = getOficinaImagesDirectory();
+    const exportRoot = path.join(os.tmpdir(), 'TEC_Anexos_OS');
+    const exportDir = path.join(exportRoot, `OS_${safeFolderLabel}`);
+    fs.mkdirSync(exportDir, { recursive: true });
+
+    try {
+      for (const existing of fs.readdirSync(exportDir)) {
+        const p = path.join(exportDir, existing);
+        if (fs.statSync(p).isFile()) {
+          fs.unlinkSync(p);
+        }
+      }
+    } catch {
+      // ignora erro ao limpar arquivos temporários anteriores
+    }
+
+    const copiedBySlot = new Map<string, string>();
+    for (const [slotKey, row] of bySlot.entries()) {
+      try {
+        const srcAbs = resolveSafeSubpath(oficinaImagesDir, row.rel_path);
+        if (!fs.existsSync(srcAbs)) continue;
+        const cleanName = path.basename(row.file_name || `${safeFolderLabel}_${slotKey}.jpg`).replace(
+          /[^a-zA-Z0-9._-]/g,
+          '_'
+        );
+        const destAbs = path.join(exportDir, cleanName || `${slotKey}.jpg`);
+        fs.copyFileSync(srcAbs, destAbs);
+        copiedBySlot.set(slotKey, destAbs);
+      } catch {
+        // ignora arquivo inválido
+      }
+    }
+
+    if (copiedBySlot.size === 0) {
+      res.status(404).json({ ok: false, supported: true, error: 'Nenhum arquivo físico encontrado para esta OS.' });
+      return;
+    }
+
+    const selectedTarget = requestedSlot ? copiedBySlot.get(requestedSlot) : undefined;
+    try {
+      const args = selectedTarget ? [`/select,${selectedTarget}`] : [exportDir];
+      const child = spawn('explorer.exe', args, { detached: true, stdio: 'ignore', shell: false });
+      child.unref();
+      res.json({ ok: true, supported: true, count: copiedBySlot.size, folderPath: exportDir });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        supported: true,
+        error: err instanceof Error ? err.message : 'Falha ao abrir pasta no Windows Explorer.',
+      });
+    }
   }
 );
 

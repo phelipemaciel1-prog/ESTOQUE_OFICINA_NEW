@@ -39,7 +39,6 @@ PrivilegesRequired=admin
 Name: "portuguese"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "startup"; Description: "Iniciar o servidor automaticamente junto com o Windows (em segundo plano)"; GroupDescription: "Inicializacao do Sistema:"
 
 [Dirs]
@@ -54,16 +53,17 @@ Source: "..\windows_scripts\refrimaxx.ico"; DestDir: "{app}"; Flags: ignoreversi
 Source: "..\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\iniciar_servidor.bat"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"
+Name: "{autoprograms}\{#MyAppName} (Abrir no Navegador)"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--browser"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"
 Name: "{autoprograms}\Parar Servidor RefrimaXX"; Filename: "{app}\parar_servidor.bat"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\iniciar_servidor.bat"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\refrimaxx.ico"
 Name: "{userstartup}\{#MyAppName}"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\iniciar_servidor_silencioso.vbs"""; WorkingDir: "{app}"; Tasks: startup
 
 [Run]
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""TEC Servidor Local (Portas HTTP e HTTPS)"""; Flags: runhidden
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""TEC Servidor Local (Portas HTTP e HTTPS)"" dir=in action=allow protocol=TCP localport=3000,3443,5000,8000,8080,8888"; Flags: runhidden
-Filename: "{app}\iniciar_servidor.bat"; Description: "Iniciar o REFRIMAXX GERENCIADOR agora"; Flags: postinstall shellexec skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Abrir o REFRIMAXX GERENCIADOR agora"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
 Filename: "taskkill"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillTecBeforeUninstall"

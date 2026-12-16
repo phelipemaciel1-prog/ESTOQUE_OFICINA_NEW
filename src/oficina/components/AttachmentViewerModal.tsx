@@ -5,10 +5,14 @@ import { getServerAttachmentRawUrl } from '../utils/networkSync';
 import {
   canNativeShareFile,
   copyImageBlobToClipboard,
+  isDesktopNativeDragAvailable,
   isImageAttachment,
   markInternalAttachmentDragEnd,
+  markInternalAttachmentDragStart,
+  openOrderAttachmentsInWindowsExplorer,
   prepareAttachmentDragTransfer,
   shareBlobWithSystem,
+  tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import {
   X,
@@ -23,6 +27,7 @@ import {
   Share2,
   Move,
   GripVertical,
+  FolderOpen,
 } from 'lucide-react';
 
 interface AttachmentViewerModalProps {
@@ -146,6 +151,28 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     document.body.removeChild(link);
   };
 
+  const handleOpenInWindows = async () => {
+    if (!slot) return;
+    setShareNote('');
+    const res = await openOrderAttachmentsInWindowsExplorer({
+      orderId,
+      slot,
+      rg: rg || '',
+      osLabel: resolvedName.replace(/\.[^.]+$/, ''),
+      alternateOrderIds: alternateOrderIds || [],
+    });
+    if (res.ok) {
+      setShareNote('Pasta aberta no Windows com o arquivo selecionado — arraste direto para o LogSmart ou WhatsApp!');
+      window.setTimeout(() => setShareNote(''), 4500);
+    } else if (!res.supported) {
+      handleDownload();
+      setShareNote('Arquivo baixado — arraste direto da barra de Downloads do Chrome para o LogSmart ou WhatsApp!');
+      window.setTimeout(() => setShareNote(''), 4500);
+    } else {
+      setShareNote(res.message || 'Não foi possível abrir a pasta local.');
+    }
+  };
+
   const handleCopyImage = async () => {
     if (!loadedBlob) return;
     setShareNote('');
@@ -168,7 +195,20 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     }
   };
 
+  const isDesktopNativeDrag = isDesktopNativeDragAvailable();
+
   const handleAttachmentDragStart = (e: React.DragEvent<HTMLElement>) => {
+    if (
+      tryStartDesktopNativeAttachmentDrag(e, {
+        orderId,
+        slot: slot || '',
+        rg: rg || '',
+        osLabel: resolvedName.replace(/\.[^.]+$/, ''),
+        alternateOrderIds: alternateOrderIds || [],
+      })
+    ) {
+      return;
+    }
     prepareAttachmentDragTransfer(e, {
       fileName: resolvedName,
       mimeType: resolvedMime,
@@ -254,14 +294,25 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
             )}
 
             {objectUrl && (
-              <button
-                type="button"
-                onClick={handleDownload}
-                className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition"
-              >
-                <Download className="w-4 h-4" />
-                <span className="hidden sm:inline">Baixar</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenInWindows()}
+                  className="px-3 py-2 bg-indigo-600 hover:bg-indigo-700 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition"
+                  title="Abrir este arquivo selecionado no Windows Explorer para arrastar para o LogSmart ou WhatsApp"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  <span className="hidden sm:inline">Abrir no Windows</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownload}
+                  className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 rounded-lg text-xs font-bold flex items-center space-x-1.5 transition"
+                >
+                  <Download className="w-4 h-4" />
+                  <span className="hidden sm:inline">Baixar</span>
+                </button>
+              </>
             )}
 
             <button
@@ -280,7 +331,15 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
               <>
                 <Move className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span>
-                  Arraste a foto abaixo direto para o <strong>WhatsApp Desktop</strong> ou pasta do PC — ou clique em <strong>Copiar Imagem</strong> e use <strong>Ctrl+V</strong> no WhatsApp Web.
+                  {isDesktopNativeDrag ? (
+                    <>
+                      Arraste a imagem direto daqui para o <strong>LogSmart</strong>, <strong>WhatsApp Web</strong> ou qualquer pasta do Windows.
+                    </>
+                  ) : (
+                    <>
+                      Para anexar no <strong>LogSmart</strong> ou <strong>WhatsApp Web</strong>: clique em <strong>Abrir no Windows</strong> e arraste o arquivo, ou use <strong>Copiar Imagem</strong> + <strong>Ctrl+V</strong>.
+                    </>
+                  )}
                 </span>
               </>
             ) : (
@@ -289,11 +348,11 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
                 onDragStart={handleAttachmentDragStart}
                 onDragEnd={markInternalAttachmentDragEnd}
                 className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 border border-amber-400/40 text-amber-100 cursor-grab active:cursor-grabbing select-none transition"
-                title="Segure e arraste este arquivo direto para o WhatsApp Desktop ou pasta do Windows"
+                title="Segure e arraste este arquivo direto para o Chrome, LogSmart, WhatsApp ou pasta do Windows"
               >
                 <GripVertical className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span>
-                  Arraste aqui para enviar <strong>{resolvedName}</strong> para o WhatsApp Desktop ou pasta do PC
+                  Arraste aqui para enviar <strong>{resolvedName}</strong> direto para o {isDesktopNativeDrag ? 'LogSmart, WhatsApp ou pasta do PC' : 'WhatsApp Desktop ou pasta do PC'}
                 </span>
               </div>
             )}
@@ -327,16 +386,29 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
                 src={objectUrl}
                 alt={resolvedName}
                 referrerPolicy="no-referrer"
-                draggable
-                onDragStart={handleAttachmentDragStart}
+                draggable={true}
+                onDragStart={(e) => {
+                  if (
+                    tryStartDesktopNativeAttachmentDrag(e, {
+                      orderId,
+                      slot: slot || '',
+                      rg: rg || '',
+                      osLabel: resolvedName.replace(/\.[^.]+$/, ''),
+                      alternateOrderIds: alternateOrderIds || [],
+                    })
+                  ) {
+                    return;
+                  }
+                  markInternalAttachmentDragStart();
+                }}
                 onDragEnd={markInternalAttachmentDragEnd}
                 onError={() => setImgLoadFailed(true)}
                 style={{
                   transform: `scale(${zoom}) rotate(${rotation}deg)`,
                   transition: 'transform 0.15s ease',
                 }}
-                className="max-w-full max-h-[76vh] object-contain rounded-lg shadow-2xl cursor-grab active:cursor-grabbing select-none"
-                title="Arraste esta imagem direto para o WhatsApp Desktop ou pasta do PC"
+                className="max-w-full max-h-[76vh] object-contain rounded-lg shadow-2xl cursor-grab active:cursor-grabbing"
+                title={resolvedName}
               />
             </div>
           ) : objectUrl ? (

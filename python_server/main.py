@@ -8940,12 +8940,13 @@ def get_oficina_attachment_raw(
     abs_path = _resolve_oficina_file(row["rel_path"])
     if not abs_path.exists():
         raise HTTPException(status_code=404, detail="Arquivo físico do anexo não encontrado.")
-    content_type, _force = get_safe_serving_meta(row["mime_type"], row["file_name"])
+    content_type, force_attachment = get_safe_serving_meta(row["mime_type"], row["file_name"])
+    disp = "attachment" if (download == "1" or force_attachment) else "inline"
     safe_header_name = urllib.parse.quote(Path(row["file_name"]).name)
     headers = {
         "Content-Security-Policy": "sandbox; default-src 'none'",
         "X-Content-Type-Options": "nosniff",
-        "Content-Disposition": f'attachment; filename="{safe_header_name}"',
+        "Content-Disposition": f'{disp}; filename="{safe_header_name}"',
         "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
         "Pragma": "no-cache",
         "Expires": "0",
@@ -8953,6 +8954,173 @@ def get_oficina_attachment_raw(
     if row["uploaded_at"]:
         headers["X-Attachment-Uploaded-At"] = str(row["uploaded_at"])
     return FileResponse(str(abs_path), media_type=content_type, headers=headers)
+
+
+def _prepare_oficina_attachments_temp_files(
+    order_id: str,
+    requested_slot: str = "",
+    rg: str = "",
+    os_label: str = "",
+    alternate_order_ids: Optional[List[str]] = None,
+) -> Tuple[Path, Dict[str, Path]]:
+    """
+    Copia os anexos validados de uma OS para uma pasta temporária limpa
+    (%TEMP%/TEC_Anexos_OS/OS_<label>) sem alterar ou mover os arquivos originais.
+    Reaproveita arquivos já copiados quando tamanho e mtime são idênticos.
+    """
+    import tempfile
+
+    clean_slot = str(requested_slot or "").strip()
+    if clean_slot and clean_slot not in VALID_OFICINA_SLOTS:
+        raise HTTPException(status_code=400, detail="Slot de anexo da oficina inválido.")
+
+    clean_rg = str(rg or "").strip()
+    rg_norm = _norm_rg_compact(clean_rg)
+    os_label_raw = str(os_label or clean_rg or order_id or "OS").strip()
+    safe_folder_label = re.sub(r"[^a-zA-Z0-9_-]", "_", os_label_raw)[:60] or "OS"
+    alt_ids = (
+        [str(v).strip() for v in alternate_order_ids if str(v or "").strip()]
+        if isinstance(alternate_order_ids, list)
+        else []
+    )
+    all_order_ids = list(dict.fromkeys([oid for oid in [str(order_id or "").strip(), *alt_ids] if oid]))
+
+    conn = get_connection()
+    collected: List[sqlite3.Row] = []
+    for oid in all_order_ids:
+        rows = conn.execute(
+            "SELECT order_id, slot, file_name, rel_path, uploaded_at FROM oficina_attachments WHERE order_id = ? ORDER BY uploaded_at DESC",
+            (oid,),
+        ).fetchall()
+        collected.extend(rows)
+    if rg_norm:
+        rg_rows = conn.execute(
+            f"SELECT order_id, slot, file_name, rel_path, uploaded_at FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? ORDER BY uploaded_at DESC",
+            (rg_norm,),
+        ).fetchall()
+        collected.extend(rg_rows)
+    conn.close()
+
+    by_slot: Dict[str, sqlite3.Row] = {}
+    for r in collected:
+        slot_key = str(r["slot"] or "")
+        if slot_key and slot_key not in by_slot:
+            by_slot[slot_key] = r
+
+    export_dir = Path(tempfile.gettempdir()) / "TEC_Anexos_OS" / f"OS_{safe_folder_label}"
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    target_slots = (
+        {clean_slot: by_slot[clean_slot]}
+        if clean_slot and clean_slot in by_slot
+        else by_slot
+    )
+
+    copied_by_slot: Dict[str, Path] = {}
+    kept_names: Set[str] = set()
+    for slot_key, r in target_slots.items():
+        try:
+            src_abs = _resolve_oficina_file(r["rel_path"])
+            if not src_abs.exists():
+                continue
+            raw_name = Path(str(r["file_name"] or f"{safe_folder_label}_{slot_key}.jpg")).name
+            clean_name = re.sub(r"[^a-zA-Z0-9._-]", "_", raw_name) or f"{slot_key}.jpg"
+            dest_abs = export_dir / clean_name
+            kept_names.add(clean_name.lower())
+
+            needs_copy = True
+            if dest_abs.exists():
+                try:
+                    src_st = src_abs.stat()
+                    dst_st = dest_abs.stat()
+                    if src_st.st_size == dst_st.st_size and int(src_st.st_mtime) == int(dst_st.st_mtime):
+                        needs_copy = False
+                except OSError:
+                    needs_copy = True
+
+            if needs_copy:
+                shutil.copy2(str(src_abs), str(dest_abs))
+            copied_by_slot[slot_key] = dest_abs
+        except Exception:
+            continue
+
+    if not clean_slot:
+        for existing in export_dir.iterdir():
+            try:
+                if existing.is_file() and existing.name.lower() not in kept_names:
+                    existing.unlink()
+            except OSError:
+                pass
+
+    return export_dir, copied_by_slot
+
+
+def _prepare_native_drag_files_for_desktop(
+    order_id: str,
+    slot: str = "",
+    rg: str = "",
+    os_label: str = "",
+    alternate_order_ids: Optional[List[str]] = None,
+) -> List[Path]:
+    clean_slot = str(slot or "").strip()
+    _export_dir, copied_by_slot = _prepare_oficina_attachments_temp_files(
+        order_id=order_id,
+        requested_slot=clean_slot,
+        rg=rg,
+        os_label=os_label,
+        alternate_order_ids=alternate_order_ids,
+    )
+    if clean_slot:
+        fp = copied_by_slot.get(clean_slot)
+        return [fp] if fp and fp.exists() else []
+    return [p for p in copied_by_slot.values() if p.exists()]
+
+
+@app.post("/api/oficina/attachments/{order_id}/open-in-explorer")
+def open_oficina_attachments_in_explorer(
+    order_id: str,
+    request: Request,
+    payload: Dict[str, Any] = Body(default={}),
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock", "edit_os"])),
+):
+    client_host = (request.client.host if request.client else "").strip()
+    forwarded_for = (request.headers.get("x-forwarded-for") or "").strip()
+    is_loopback = (not forwarded_for) and client_host in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+    if os.name != "nt" or not is_loopback:
+        return {
+            "ok": False,
+            "supported": False,
+            "message": "Abrir pasta no Windows está disponível no programa instalado localmente no PC.",
+        }
+
+    requested_slot = str(payload.get("slot") or "").strip()
+    rg = str(payload.get("rg") or "").strip()
+    os_label_raw = str(payload.get("osLabel") or rg or order_id or "OS").strip()
+    raw_alts = payload.get("alternateOrderIds") or []
+    alt_ids = [str(v).strip() for v in raw_alts if str(v or "").strip()] if isinstance(raw_alts, list) else []
+
+    export_dir, copied_by_slot = _prepare_oficina_attachments_temp_files(
+        order_id=order_id,
+        requested_slot="",
+        rg=rg,
+        os_label=os_label_raw,
+        alternate_order_ids=alt_ids,
+    )
+
+    if not copied_by_slot:
+        raise HTTPException(status_code=404, detail="Nenhum arquivo físico encontrado para esta OS.")
+
+    selected_target = copied_by_slot.get(requested_slot) if requested_slot else None
+    try:
+        if selected_target is not None:
+            subprocess.Popen(["explorer.exe", f"/select,{str(selected_target)}"])
+        else:
+            subprocess.Popen(["explorer.exe", str(export_dir)])
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Falha ao abrir pasta no Windows Explorer: {exc}") from exc
+
+    return {"ok": True, "supported": True, "count": len(copied_by_slot), "folderPath": str(export_dir)}
 
 
 @app.get("/api/oficina/attachments/{order_id}/{slot}")
@@ -11583,14 +11751,139 @@ def _start_https_parallel_thread():
         pass
 
 
+def _check_local_server_health(port: int, timeout: float = 0.8) -> bool:
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/api/system/health")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                body = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")
+                return bool(body.get("ok"))
+    except Exception:
+        pass
+    return False
+
+
+def _find_running_local_server_port(preferred_port: Optional[int] = None) -> Optional[int]:
+    candidates: List[int] = []
+    if preferred_port and 1024 <= preferred_port <= 65535:
+        candidates.append(int(preferred_port))
+    try:
+        paths = ensure_tec_directories()
+        port_file = Path(paths["configuracoes"]) / "server_port.txt"
+        if port_file.exists():
+            saved = int(port_file.read_text(encoding="utf-8").strip())
+            if 1024 <= saved <= 65535 and saved not in candidates:
+                candidates.append(saved)
+    except Exception:
+        pass
+    cfg_port = _get_configured_port()
+    if cfg_port not in candidates:
+        candidates.append(cfg_port)
+    for p in AVAILABLE_PORTS:
+        if p not in candidates:
+            candidates.append(p)
+    for p in candidates:
+        if _check_local_server_health(p, timeout=0.45):
+            return p
+    return None
+
+
+def _wait_for_local_server(port: int, timeout_sec: float = 12.0) -> bool:
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if _check_local_server_health(port, timeout=0.6):
+            return True
+        time.sleep(0.15)
+    return False
+
+
+def _resolve_desktop_icon_path() -> Optional[Path]:
+    candidates = [
+        get_app_base_dir() / "refrimaxx.ico",
+        get_bundled_resource_dir() / "windows_scripts" / "refrimaxx.ico",
+        get_bundled_resource_dir() / "refrimaxx.ico",
+        Path(__file__).resolve().parent.parent / "windows_scripts" / "refrimaxx.ico",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    return None
+
+
+def _open_desktop_window_for_port(target_port: int) -> bool:
+    try:
+        from desktop_shell import launch_desktop_window
+    except Exception as exc:
+        _write_system_log("WARN", "Módulo desktop_shell indisponível.", str(exc))
+        return False
+
+    paths = ensure_tec_directories()
+    storage_dir = Path(paths["root"]) / "webview_profile"
+    return launch_desktop_window(
+        port=target_port,
+        prepare_files_fn=_prepare_native_drag_files_for_desktop,
+        title="REFRIMAXX GERENCIADOR",
+        icon_path=_resolve_desktop_icon_path(),
+        storage_path=storage_dir,
+        on_log=_write_system_log,
+    )
+
+
 if __name__ == "__main__":
     _ensure_stdio_streams()
+    cli_parser = argparse.ArgumentParser(add_help=False)
+    cli_parser.add_argument("--port", type=int, default=None)
+    cli_parser.add_argument("--window-only", action="store_true")
+    cli_parser.add_argument("--browser", action="store_true")
+    cli_parser.add_argument("--server-only", action="store_true")
+    cli_args, _ = cli_parser.parse_known_args()
+
+    headless_server = cli_args.server_only or os.environ.get("TEC_NO_BROWSER") == "1"
+    force_browser = cli_args.browser or os.environ.get("TEC_USE_BROWSER") == "1"
+
+    # Modo janela-apenas OU reaproveitamento automático se o servidor já estiver ativo no PC
+    if cli_args.window_only or (not headless_server and not force_browser):
+        existing_port = _find_running_local_server_port(cli_args.port)
+        if existing_port is not None:
+            if not _open_desktop_window_for_port(existing_port):
+                webbrowser.open(f"http://127.0.0.1:{existing_port}")
+            sys.exit(0)
+        if cli_args.window_only:
+            # Se --window-only foi pedido mas o servidor ainda não subiu, cai para inicialização completa abaixo
+            pass
+
+    if force_browser:
+        existing_port = _find_running_local_server_port(cli_args.port)
+        if existing_port is not None:
+            webbrowser.open(f"http://127.0.0.1:{existing_port}")
+            sys.exit(0)
+
     atexit.register(_stop_remote_tunnel)
     _write_active_port()
     threading.Thread(target=_backup_scheduler_loop, name="backup-scheduler", daemon=True).start()
     _start_https_parallel_thread()
     if _get_remote_tunnel_config().get("autoStart"):
         threading.Thread(target=lambda: _start_remote_tunnel(PORT), daemon=True).start()
-    if os.environ.get("TEC_NO_BROWSER") != "1":
+
+    if headless_server:
+        uvicorn.run(app, host="0.0.0.0", port=PORT)
+    elif force_browser:
         open_browser_later()
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
+        uvicorn.run(app, host="0.0.0.0", port=PORT)
+    else:
+        # Sobe o servidor web completo (rede local + navegador + app) em thread dedicada
+        # e abre a janela desktop nativa do programa (com fallback automático para navegador).
+        server_config = uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="warning")
+        server = uvicorn.Server(server_config)
+        server_thread = threading.Thread(target=server.run, name="tec-uvicorn-server", daemon=True)
+        server_thread.start()
+
+        _wait_for_local_server(PORT, timeout_sec=12.0)
+
+        opened_desktop = _open_desktop_window_for_port(PORT)
+        if opened_desktop:
+            server.should_exit = True
+            server_thread.join(timeout=3.0)
+        else:
+            webbrowser.open(f"http://127.0.0.1:{PORT}")
+            server_thread.join()

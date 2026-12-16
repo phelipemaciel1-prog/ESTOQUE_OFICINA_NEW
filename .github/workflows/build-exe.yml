@@ -57,10 +57,13 @@ jobs:
       - name: Testar permissões, parecer técnico e sincronização da Oficina
         run: python -m unittest test_oficina_security_and_sync
         working-directory: python_server
-      - name: Verificar importação completa do servidor Python (main.py)
+      - name: Testar ponte desktop e arraste nativo de arquivos
+        run: python -m unittest test_desktop_native_drag
+        working-directory: python_server
+      - name: Verificar importação completa do servidor Python (main.py + janela nativa)
         env:
           TEC_DATA_DIR: ${{ runner.temp }}\tec_smoke_data
-        run: python -c "import main; assert main.app is not None; print('MAIN_IMPORT_OK', len(main.app.routes))"
+        run: python -c "import main, desktop_shell, native_drag, webview; assert main.app is not None; print('MAIN_AND_DESKTOP_OK', len(main.app.routes))"
         working-directory: python_server
 
       - name: Gerar ControleEstoqueTEC.exe com PyInstaller (sem UPX + ícone + metadados)

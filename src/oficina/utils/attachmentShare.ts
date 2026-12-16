@@ -1,4 +1,5 @@
 import type React from 'react';
+import { apiFetch } from '../../lib/api';
 import { AttachmentSlotKey, OrderAttachmentMeta } from '../types';
 import { getAttachmentFile, inferMimeTypeFromFileName } from './attachmentsDb';
 
@@ -23,12 +24,14 @@ export function markInternalAttachmentDragStart(): void {
     internalDragResetTimer = window.setTimeout(() => {
       internalAttachmentDragging = false;
       internalDragResetTimer = null;
-    }, 15000);
+    }, 8000);
 
     if (!windowDragListenersBound) {
       windowDragListenersBound = true;
       window.addEventListener('dragend', markInternalAttachmentDragEnd, true);
       window.addEventListener('drop', markInternalAttachmentDragEnd, true);
+      window.addEventListener('pointerup', markInternalAttachmentDragEnd, true);
+      window.addEventListener('blur', markInternalAttachmentDragEnd, true);
     }
   }
 }
@@ -300,4 +303,152 @@ export async function shareOrderAttachmentFile(
     title,
     text
   );
+}
+
+export interface OpenInWindowsExplorerResult {
+  ok: boolean;
+  supported: boolean;
+  count?: number;
+  folderPath?: string;
+  message?: string;
+}
+
+interface PyWebViewDesktopApi {
+  get_capabilities?: () => Promise<{
+    isDesktopApp?: boolean;
+    nativeFileDrag?: boolean;
+    port?: number;
+    platform?: string;
+  }>;
+  start_attachment_drag?: (
+    orderId: string,
+    slot?: string,
+    rg?: string,
+    osLabel?: string,
+    alternateOrderIds?: string[]
+  ) => Promise<{
+    ok?: boolean;
+    supported?: boolean;
+    started?: boolean;
+    count?: number;
+    error?: string;
+  }>;
+  start_order_files_drag?: (
+    orderId: string,
+    rg?: string,
+    osLabel?: string,
+    alternateOrderIds?: string[]
+  ) => Promise<{
+    ok?: boolean;
+    supported?: boolean;
+    started?: boolean;
+    count?: number;
+    error?: string;
+  }>;
+  open_in_browser?: (path?: string) => Promise<{ ok?: boolean; url?: string; error?: string }>;
+}
+
+function getDesktopBridgeApi(): PyWebViewDesktopApi | null {
+  if (typeof window === 'undefined') return null;
+  const api = (window as unknown as { pywebview?: { api?: PyWebViewDesktopApi } }).pywebview?.api;
+  return api || null;
+}
+
+export function isDesktopAppMode(): boolean {
+  const api = getDesktopBridgeApi();
+  return Boolean(api && (typeof api.start_attachment_drag === 'function' || typeof api.open_in_browser === 'function'));
+}
+
+export function isDesktopNativeDragAvailable(): boolean {
+  const api = getDesktopBridgeApi();
+  return Boolean(api && typeof api.start_attachment_drag === 'function');
+}
+
+export function subscribeDesktopBridgeReady(onReady: () => void): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = () => onReady();
+  window.addEventListener('pywebviewready', handler);
+  return () => window.removeEventListener('pywebviewready', handler);
+}
+
+/**
+ * Quando o sistema está rodando dentro da janela nativa desktop (ControleEstoqueTEC.exe / PyWebView),
+ * intercepta o `dragstart` HTML e inicia um arraste nativo OLE (`SHDoDragDrop` / `CF_HDROP`) do Windows
+ * com o arquivo real no disco — aceito diretamente pelo Chrome (LogSmart, WhatsApp Web) sem bloqueio.
+ */
+export function tryStartDesktopNativeAttachmentDrag(
+  e: React.DragEvent,
+  params: {
+    orderId: string;
+    slot?: AttachmentSlotKey | '';
+    rg?: string;
+    osLabel?: string;
+    alternateOrderIds?: string[];
+  }
+): boolean {
+  const api = getDesktopBridgeApi();
+  if (!api || typeof api.start_attachment_drag !== 'function') {
+    return false;
+  }
+  const cleanOrderId = String(params.orderId || '').trim();
+  if (!cleanOrderId) return false;
+
+  e.preventDefault();
+  e.stopPropagation();
+  markInternalAttachmentDragStart();
+
+  void api
+    .start_attachment_drag(
+      cleanOrderId,
+      params.slot || '',
+      params.rg || '',
+      params.osLabel || '',
+      params.alternateOrderIds || []
+    )
+    .catch(() => {
+      // Silencioso; usuário também dispõe de "Abrir no Windows" como alternativa
+    });
+
+  return true;
+}
+
+export async function openDesktopAppInBrowser(path = ''): Promise<boolean> {
+  const api = getDesktopBridgeApi();
+  if (!api || typeof api.open_in_browser !== 'function') return false;
+  try {
+    const res = await api.open_in_browser(path);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function openOrderAttachmentsInWindowsExplorer(params: {
+  orderId: string;
+  slot?: AttachmentSlotKey;
+  rg?: string;
+  osLabel?: string;
+  alternateOrderIds?: string[];
+}): Promise<OpenInWindowsExplorerResult> {
+  try {
+    const res = await apiFetch<OpenInWindowsExplorerResult>(
+      `/api/oficina/attachments/${encodeURIComponent(params.orderId)}/open-in-explorer`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          slot: params.slot || '',
+          rg: params.rg || '',
+          osLabel: params.osLabel || '',
+          alternateOrderIds: params.alternateOrderIds || [],
+        }),
+      }
+    );
+    return res;
+  } catch (err) {
+    return {
+      ok: false,
+      supported: false,
+      message: err instanceof Error ? err.message : 'Não foi possível abrir a pasta no Windows.',
+    };
+  }
 }

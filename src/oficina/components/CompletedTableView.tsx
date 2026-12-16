@@ -71,6 +71,7 @@ interface CompletedTableViewProps {
   onBulkReopen: (ids: string[]) => void;
   onBulkDelete: (ids: string[]) => void;
   onPrintSelected: (selectedOrders: ServiceOrder[], initialMode?: 'table' | 'cards' | 'summary') => void;
+  onOpenQuickView?: (selectedOrders: ServiceOrder[]) => void;
   tableZoom: number;
   onChangeZoom: (zoom: number) => void;
   onOpenRgHistory?: (rg: string, currentOrderId?: string) => void;
@@ -136,6 +137,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   onBulkReopen,
   onBulkDelete,
   onPrintSelected,
+  onOpenQuickView,
   tableZoom,
   onChangeZoom,
   onOpenRgHistory,
@@ -797,6 +799,18 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reabrir</span>
+              </button>
+            )}
+
+            {onOpenQuickView && (
+              <button
+                type="button"
+                onClick={() => onOpenQuickView(selectedOrders)}
+                className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
+                title="Abrir visualização em Modo Rápido das OS selecionadas com fotos prontas para arrastar"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Modo Rápido ({selectedOrders.length})</span>
               </button>
             )}
 

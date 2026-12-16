@@ -57,11 +57,15 @@ import { getServerAttachmentRawUrl } from '../utils/networkSync';
 import {
   canNativeShareFile,
   copyOrderAttachmentImage,
+  downloadBlobFile,
   isImageAttachment,
   isInternalAttachmentDragging,
   markInternalAttachmentDragEnd,
+  markInternalAttachmentDragStart,
+  openOrderAttachmentsInWindowsExplorer,
   prepareAttachmentDragTransfer,
   shareOrderAttachmentFile,
+  tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import { DateInput } from './DateInput';
 import { OrderNotesBox } from './OrderNotesBox';
@@ -219,6 +223,17 @@ const SlotThumbnail: React.FC<{
 
   const handleDragStart = (e: React.DragEvent<HTMLDivElement>) => {
     e.stopPropagation();
+    if (
+      tryStartDesktopNativeAttachmentDrag(e, {
+        orderId,
+        slot: meta.slot,
+        rg: rg || '',
+        osLabel: rg || orderId,
+        alternateOrderIds,
+      })
+    ) {
+      return;
+    }
     prepareAttachmentDragTransfer(e, {
       fileName: meta.fileName,
       mimeType: meta.mimeType,
@@ -264,29 +279,43 @@ const SlotThumbnail: React.FC<{
     <div
       role="button"
       tabIndex={0}
-      draggable
-      onDragStart={handleDragStart}
-      onDragEnd={markInternalAttachmentDragEnd}
       onClick={(e) => {
         e.stopPropagation();
         onClick();
       }}
       onKeyDown={handleKeyDown}
-      className="w-full h-24 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center group relative cursor-grab active:cursor-grabbing select-none"
-      title="Clique para ampliar ou arraste direto para o WhatsApp Desktop / pasta"
+      className="w-full h-24 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center group relative"
+      title="Clique para ampliar ou arraste direto para o WhatsApp / pasta"
     >
       {src && !broken ? (
         <img
           ref={imgRef}
           src={src}
           alt={meta.fileName}
-          draggable={false}
+          title={meta.fileName}
+          draggable={true}
+          onDragStart={(e) => {
+            e.stopPropagation();
+            if (
+              tryStartDesktopNativeAttachmentDrag(e, {
+                orderId,
+                slot: meta.slot,
+                rg: rg || '',
+                osLabel: rg || orderId,
+                alternateOrderIds,
+              })
+            ) {
+              return;
+            }
+            markInternalAttachmentDragStart();
+          }}
+          onDragEnd={markInternalAttachmentDragEnd}
           referrerPolicy="no-referrer"
           onError={handleImgError}
-          className="w-full h-full object-cover group-hover:scale-105 transition-transform pointer-events-none"
+          className="w-full h-full object-cover group-hover:scale-105 transition-transform cursor-grab active:cursor-grabbing"
         />
       ) : (
-        <div className="flex flex-col items-center justify-center text-slate-400 gap-1 pointer-events-none">
+        <div className="flex flex-col items-center justify-center text-slate-400 gap-1">
           <ImageIcon className="w-5 h-5" />
           <span className="text-[10px]">Abrir foto</span>
         </div>
@@ -954,7 +983,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     e: React.DragEvent,
     slot?: AttachmentSlotKey
   ) => {
-    if (isInternalAttachmentDragging()) {
+    const hasExternalFiles = Boolean(e.dataTransfer?.files && e.dataTransfer.files.length > 0);
+    if (isInternalAttachmentDragging() && !hasExternalFiles) {
       setDragOverSlot(null);
       return;
     }
@@ -1009,6 +1039,39 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     } catch (err) {
       console.error(err);
     }
+  };
+
+  const handleOpenOsFolderInWindows = async () => {
+    const anexosList = formData.anexos || [];
+    if (anexosList.length === 0) return;
+    const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
+    const osLabel = formData.osOrcamento || formData.osReprocesso || formData.rg || formData.id;
+    const res = await openOrderAttachmentsInWindowsExplorer({
+      orderId: formData.id,
+      rg: formData.rg || '',
+      osLabel,
+      alternateOrderIds: altIds,
+    });
+    if (res.ok) {
+      setAttachNotice(
+        `Pasta da OS aberta no Windows com ${res.count || anexosList.length} arquivo(s) — arraste direto para o LogSmart ou WhatsApp!`
+      );
+      return;
+    }
+    if (!res.supported) {
+      for (const att of anexosList) {
+        const rec = await getAttachmentFile(formData.id, att.slot, formData.rg || '', altIds, {
+          expectedUploadedAt: att.uploadedAt,
+          expectedFileName: att.fileName,
+        });
+        if (rec) downloadBlobFile(rec.blob, rec.fileName || att.fileName);
+      }
+      setAttachNotice(
+        'Arquivos baixados no Chrome — arraste direto da barra de Downloads para o LogSmart ou WhatsApp!'
+      );
+      return;
+    }
+    setErrorMsg(res.message || 'Não foi possível abrir a pasta de anexos no Windows.');
   };
 
   const handleDownloadAttachment = async (meta: OrderAttachmentMeta) => {
@@ -2374,6 +2437,17 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
+                      {(formData.anexos || []).length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenOsFolderInWindows()}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition"
+                          title="Abre uma pasta limpa no Windows com todas as fotos desta OS para arrastar direto no LogSmart ou WhatsApp"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          <span>Abrir Fotos no Windows</span>
+                        </button>
+                      )}
                       {onOpenFolderManager && (
                         <button
                           type="button"
@@ -2406,8 +2480,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   {canEdit && (
                     <div
                       onDragOver={e => {
-                        if (isInternalAttachmentDragging()) return;
+                        const hasExternalFiles = Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files'));
+                        if (isInternalAttachmentDragging() && !hasExternalFiles) return;
                         e.preventDefault();
+                        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
                         setDragOverSlot('ZONE');
                       }}
                       onDragLeave={() => setDragOverSlot(null)}
@@ -2451,9 +2527,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         <div
                           key={slotDef.key}
                           onDragOver={e => {
-                            if (!canEdit || isInternalAttachmentDragging()) return;
+                            if (!canEdit) return;
+                            const hasExternalFiles = Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files'));
+                            if (isInternalAttachmentDragging() && !hasExternalFiles) return;
                             e.preventDefault();
                             e.stopPropagation();
+                            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
                             setDragOverSlot(slotDef.key);
                           }}
                           onDragLeave={e => {

@@ -27,8 +27,10 @@ import {
   copyImageBlobToClipboard,
   isImageAttachment,
   markInternalAttachmentDragEnd,
+  markInternalAttachmentDragStart,
   prepareAttachmentDragTransfer,
   shareBlobWithSystem,
+  tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import {
   X,
@@ -631,35 +633,64 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                         className="rounded-2xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 overflow-hidden flex flex-col justify-between shadow-sm"
                       >
                         <div
-                          draggable
+                          draggable={!(isImg && thumb && !brokenThumbs[rec.id])}
                           onDragStart={(e) => {
-                            const imgEl = e.currentTarget.querySelector('img');
+                            if (isImg && thumb && !brokenThumbs[rec.id]) return;
+                            if (
+                              tryStartDesktopNativeAttachmentDrag(e, {
+                                orderId: rec.orderId,
+                                slot: rec.slot,
+                                rg: rec.rg || '',
+                                osLabel: rec.rg || rec.orderId,
+                              })
+                            ) {
+                              return;
+                            }
                             prepareAttachmentDragTransfer(e, {
                               fileName: rec.fileName,
                               mimeType: rec.mimeType,
                               objectUrl: thumbUrls[rec.id],
                               rawUrl: rec.rawUrl,
-                              dragPreviewEl: imgEl,
                             });
                           }}
                           onDragEnd={markInternalAttachmentDragEnd}
                           onClick={() => onOpenAttachment(rec.orderId, meta)}
-                          className="h-44 bg-slate-200/70 dark:bg-slate-800/80 flex items-center justify-center cursor-grab active:cursor-grabbing overflow-hidden relative group select-none"
-                          title="Clique para ampliar ou arraste direto para o WhatsApp Desktop / pasta"
+                          className={`h-44 bg-slate-200/70 dark:bg-slate-800/80 flex items-center justify-center overflow-hidden relative group ${
+                            isImg && thumb && !brokenThumbs[rec.id]
+                              ? 'cursor-pointer'
+                              : 'cursor-grab active:cursor-grabbing select-none'
+                          }`}
+                          title="Clique para ampliar ou arraste direto para o Chrome, LogSmart, WhatsApp ou pasta"
                         >
                           {isImg && thumb && !brokenThumbs[rec.id] ? (
                             <img
                               src={thumb}
                               alt={rec.fileName}
-                              draggable={false}
+                              title={rec.fileName}
+                              draggable={true}
+                              onDragStart={(e) => {
+                                e.stopPropagation();
+                                if (
+                                  tryStartDesktopNativeAttachmentDrag(e, {
+                                    orderId: rec.orderId,
+                                    slot: rec.slot,
+                                    rg: rec.rg || '',
+                                    osLabel: rec.rg || rec.orderId,
+                                  })
+                                ) {
+                                  return;
+                                }
+                                markInternalAttachmentDragStart();
+                              }}
+                              onDragEnd={markInternalAttachmentDragEnd}
                               referrerPolicy="no-referrer"
                               onError={() =>
                                 setBrokenThumbs((prev) => ({ ...prev, [rec.id]: true }))
                               }
-                              className="w-full h-full object-contain group-hover:scale-105 transition pointer-events-none"
+                              className="w-full h-full object-contain group-hover:scale-105 transition cursor-grab active:cursor-grabbing"
                             />
                           ) : (
-                            <div className="flex flex-col items-center text-slate-500 dark:text-slate-400 space-y-1 pointer-events-none">
+                            <div className="flex flex-col items-center text-slate-500 dark:text-slate-400 space-y-1">
                               {isImg ? (
                                 <ImageIcon className="w-10 h-10 text-amber-500" />
                               ) : (
@@ -938,32 +969,24 @@ export const AttachmentsFolderModal: React.FC<AttachmentsFolderModalProps> = ({
                             className="rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col justify-between shadow-sm"
                           >
                             <div
-                              draggable={Boolean(thumb)}
-                              onDragStart={(e) => {
-                                if (!thumb) return;
-                                const imgEl = e.currentTarget.querySelector('img');
-                                prepareAttachmentDragTransfer(e, {
-                                  fileName: item.name,
-                                  mimeType: item.type || 'image/jpeg',
-                                  objectUrl: thumb,
-                                  dragPreviewEl: imgEl,
-                                });
-                              }}
-                              onDragEnd={markInternalAttachmentDragEnd}
-                              className={`h-32 bg-slate-100 flex items-center justify-center overflow-hidden select-none ${
-                                thumb ? 'cursor-grab active:cursor-grabbing' : ''
-                              }`}
-                              title={thumb ? 'Arraste direto para o WhatsApp Desktop / pasta' : item.name}
+                              className="h-32 bg-slate-100 flex items-center justify-center overflow-hidden"
+                              title={thumb ? 'Arraste direto para o WhatsApp / pasta' : item.name}
                             >
                               {thumb ? (
                                 <img
                                   src={thumb}
                                   alt={item.name}
-                                  draggable={false}
-                                  className="w-full h-full object-contain pointer-events-none"
+                                  title={item.name}
+                                  draggable={true}
+                                  onDragStart={(e) => {
+                                    e.stopPropagation();
+                                    markInternalAttachmentDragStart();
+                                  }}
+                                  onDragEnd={markInternalAttachmentDragEnd}
+                                  className="w-full h-full object-contain cursor-grab active:cursor-grabbing"
                                 />
                               ) : (
-                                <div className="flex flex-col items-center text-slate-500 pointer-events-none">
+                                <div className="flex flex-col items-center text-slate-500">
                                   <FileText className="w-9 h-9 text-rose-500" />
                                   <span className="text-[10px] font-bold mt-1">
                                     {isPdf ? 'PDF' : 'ARQUIVO'}

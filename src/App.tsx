@@ -5,6 +5,7 @@ import {
   BookOpen,
   ClipboardCheck,
   ClipboardList,
+  ExternalLink,
   FileClock,
   FileSpreadsheet,
   FileText,
@@ -38,6 +39,11 @@ import { HomeHubView, type HubNavItem } from './components/HomeHubView';
 import { LoginView } from './components/LoginView';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
 import { apiFetch, getAuthToken, setAuthToken, useLiveSync } from './lib/api';
+import {
+  isDesktopAppMode,
+  openDesktopAppInBrowser,
+  subscribeDesktopBridgeReady,
+} from './oficina/utils/attachmentShare';
 import {
   buildDefaultNotificationPreferences,
   dispatchNativeBrowserNotification,
@@ -171,6 +177,12 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
   const [hoveredSidebarTooltip, setHoveredSidebarTooltip] = useState<{ label: string; top: number } | null>(null);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [desktopAppMode, setDesktopAppMode] = useState(() => isDesktopAppMode());
+
+  useEffect(() => {
+    setDesktopAppMode(isDesktopAppMode());
+    return subscribeDesktopBridgeReady(() => setDesktopAppMode(isDesktopAppMode()));
+  }, []);
 
   const [company, setCompany] = useState<CompanySettings>(DEFAULT_COMPANY);
   const [theme, setTheme] = useState<ThemeSettings>(DEFAULT_THEME);
@@ -954,16 +966,31 @@ export default function App() {
               )}
               {!sidebarCollapsed && (isAuditor ? 'Auditoria' : wsConnected ? 'Sincronizado' : 'Reconectando')}
             </span>
-            <button
-              type="button"
-              onClick={toggleQuickDarkMode}
-              onMouseEnter={(e) => showSidebarTooltip(theme.mode === 'dark' ? 'Tema Claro' : 'Tema Escuro', e.currentTarget)}
-              onMouseLeave={hideSidebarTooltip}
-              className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
-              aria-label="Alternar Claro / Escuro"
-            >
-              {theme.mode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-            </button>
+            <div className="flex items-center gap-0.5">
+              {desktopAppMode && (
+                <button
+                  type="button"
+                  onClick={() => void openDesktopAppInBrowser()}
+                  onMouseEnter={(e) => showSidebarTooltip('Abrir também no Navegador', e.currentTarget)}
+                  onMouseLeave={hideSidebarTooltip}
+                  className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
+                  aria-label="Abrir também no Navegador"
+                  title="Abrir também no Navegador"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={toggleQuickDarkMode}
+                onMouseEnter={(e) => showSidebarTooltip(theme.mode === 'dark' ? 'Tema Claro' : 'Tema Escuro', e.currentTarget)}
+                onMouseLeave={hideSidebarTooltip}
+                className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700"
+                aria-label="Alternar Claro / Escuro"
+              >
+                {theme.mode === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+              </button>
+            </div>
           </div>
           {!sidebarCollapsed ? (
             <div className="flex items-center justify-between px-2">

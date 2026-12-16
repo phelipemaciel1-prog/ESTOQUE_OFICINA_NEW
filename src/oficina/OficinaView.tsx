@@ -221,6 +221,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
   }, []);
   const [quickConferenceOpen, setQuickConferenceOpen] = useState(false);
+  const [quickConferenceSource, setQuickConferenceSource] = useState<'conference' | 'selection'>('conference');
+  const [quickSelectedOrderIds, setQuickSelectedOrderIds] = useState<string[]>([]);
   const [quickConferenceOrderId, setQuickConferenceOrderId] = useState<string | null>(null);
   const [releasingOrderId, setReleasingOrderId] = useState<string | null>(null);
   const [pendingPartRequestsCount, setPendingPartRequestsCount] = useState<number>(0);
@@ -676,6 +678,24 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
   const awaitingConferenceCount = awaitingConferenceOrders.length;
+
+  const quickDrawerOrders = useMemo(() => {
+    if (quickConferenceSource !== 'selection') {
+      return awaitingConferenceOrders;
+    }
+    const orderById = new Map(hydratedOrders.map((o) => [o.id, o]));
+    return quickSelectedOrderIds
+      .map((id) => orderById.get(id))
+      .filter((o): o is ServiceOrder => Boolean(o));
+  }, [quickConferenceSource, awaitingConferenceOrders, hydratedOrders, quickSelectedOrderIds]);
+
+  const handleOpenQuickViewForSelected = useCallback((selected: ServiceOrder[]) => {
+    if (!selected || selected.length === 0) return;
+    setQuickConferenceSource('selection');
+    setQuickSelectedOrderIds(selected.map((o) => o.id));
+    setQuickConferenceOrderId(selected[0]?.id || null);
+    setQuickConferenceOpen(true);
+  }, []);
 
   const unreadOfficeNotesOrders = useMemo(
     () => hydratedOrders.filter((o) => !isOrderCompleted(o) && getUnreadNotesCountForSide(o, 'OFFICE') > 0),
@@ -2454,6 +2474,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  setQuickConferenceSource('conference');
                   setQuickConferenceOrderId(awaitingConferenceOrders[0]?.id || null);
                   setQuickConferenceOpen(true);
                 }}
@@ -2954,6 +2975,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setIsOrderModalOpen(true);
               }}
               onOpenQuickConference={(order) => {
+                setQuickConferenceSource('conference');
                 setQuickConferenceOrderId(order.id);
                 setQuickConferenceOpen(true);
               }}
@@ -3003,6 +3025,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+              onOpenQuickView={handleOpenQuickViewForSelected}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3029,6 +3052,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setIsOrderModalOpen(true);
               }}
               onOpenQuickConference={(order) => {
+                setQuickConferenceSource('conference');
                 setQuickConferenceOrderId(order.id);
                 setQuickConferenceOpen(true);
               }}
@@ -3071,6 +3095,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+              onOpenQuickView={handleOpenQuickViewForSelected}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3120,6 +3145,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+              onOpenQuickView={handleOpenQuickViewForSelected}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3169,6 +3195,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
               onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+              onOpenQuickView={handleOpenQuickViewForSelected}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3208,6 +3235,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           onBulkReopen={handleBulkReopen}
           onBulkDelete={handleBulkDelete}
           onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+          onOpenQuickView={handleOpenQuickViewForSelected}
           tableZoom={tableZoom}
           onChangeZoom={(z) => {
             setTableZoom(z);
@@ -3316,7 +3344,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
       <QuickConferenceDrawer
         isOpen={quickConferenceOpen}
-        orders={awaitingConferenceOrders}
+        mode={quickConferenceSource}
+        orders={quickDrawerOrders}
         initialOrderId={quickConferenceOrderId}
         canConclude={canConcludeOs}
         canReturnToTech={canReturnOsToTech}

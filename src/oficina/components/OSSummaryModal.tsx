@@ -12,10 +12,14 @@ import { getServerAttachmentRawUrl } from '../utils/networkSync';
 import {
   canNativeShareFile,
   copyOrderAttachmentImage,
+  downloadBlobFile,
   isImageAttachment,
   markInternalAttachmentDragEnd,
+  markInternalAttachmentDragStart,
+  openOrderAttachmentsInWindowsExplorer,
   prepareAttachmentDragTransfer,
   shareOrderAttachmentFile,
+  tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import {
   printPrintableElement,
@@ -42,6 +46,7 @@ import {
   FileDown,
   Share2,
   GripVertical,
+  FolderOpen,
 } from 'lucide-react';
 
 interface OSSummaryModalProps {
@@ -442,15 +447,55 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
 
           {/* Attachments */}
           <div className="border border-slate-200 rounded-xl p-4 bg-white">
-            <div className="flex items-center space-x-2 text-slate-800 font-bold text-sm uppercase mb-3">
-              <Paperclip className="w-4 h-4 text-indigo-600" />
-              <span>Arquivos Anexados ({anexos.length})</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <div className="flex items-center space-x-2 text-slate-800 font-bold text-sm uppercase">
+                <Paperclip className="w-4 h-4 text-indigo-600" />
+                <span>Arquivos Anexados ({anexos.length})</span>
+              </div>
+              {anexos.length > 0 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const altIds = (order.integratedSources || [])
+                      .map((s) => s.id)
+                      .filter(Boolean);
+                    const res = await openOrderAttachmentsInWindowsExplorer({
+                      orderId: order.id,
+                      rg: order.rg || '',
+                      osLabel: order.osOrcamento || order.osReprocesso || order.rg || order.id,
+                      alternateOrderIds: altIds,
+                    });
+                    if (!res.ok && !res.supported) {
+                      for (const att of anexos) {
+                        const rec = await getAttachmentFile(order.id, att.slot, order.rg || '', altIds, {
+                          expectedUploadedAt: att.uploadedAt,
+                          expectedFileName: att.fileName,
+                        });
+                        if (rec) downloadBlobFile(rec.blob, rec.fileName || att.fileName);
+                      }
+                    }
+                  }}
+                  className="no-print inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition"
+                  title="Abrir pasta no Windows com as fotos desta OS para arrastar no LogSmart ou WhatsApp"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>Abrir no Windows</span>
+                </button>
+              )}
             </div>
             {anexos.length === 0 ? (
               <p className="text-xs text-slate-400 italic">Nenhum arquivo anexado nesta OS.</p>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {anexos.map(att => {
+                  const isImgAtt = isImageAttachment(att.fileName, att.mimeType);
+                  const rawViewUrl = getServerAttachmentRawUrl(
+                    order.id,
+                    att.slot,
+                    false,
+                    order.rg || '',
+                    att.uploadedAt || att.fileName
+                  );
                   const rawDownloadUrl = getServerAttachmentRawUrl(
                     order.id,
                     att.slot,
@@ -458,11 +503,24 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
                     order.rg || '',
                     att.uploadedAt || att.fileName
                   );
+                  const thumbSrc = slotBlobUrls[att.slot] || rawViewUrl;
                   return (
                   <div
                     key={att.slot}
-                    draggable
+                    draggable={!isImgAtt}
                     onDragStart={(e) => {
+                      if (isImgAtt) return;
+                      if (
+                        tryStartDesktopNativeAttachmentDrag(e, {
+                          orderId: order.id,
+                          slot: att.slot,
+                          rg: order.rg || '',
+                          osLabel: order.osOrcamento || order.osReprocesso || order.rg || order.id,
+                          alternateOrderIds: (order.integratedSources || []).map((s) => s.id).filter(Boolean),
+                        })
+                      ) {
+                        return;
+                      }
                       prepareAttachmentDragTransfer(e, {
                         fileName: att.fileName,
                         mimeType: att.mimeType,
@@ -471,11 +529,41 @@ export const OSSummaryModal: React.FC<OSSummaryModalProps> = ({
                       });
                     }}
                     onDragEnd={markInternalAttachmentDragEnd}
-                    className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 hover:border-indigo-300 rounded-xl px-3 py-2 cursor-grab active:cursor-grabbing transition select-none"
-                    title="Arraste este anexo direto para o WhatsApp Desktop / pasta"
+                    className={`flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 hover:border-indigo-300 rounded-xl px-3 py-2 transition ${
+                      isImgAtt ? '' : 'cursor-grab active:cursor-grabbing select-none'
+                    }`}
+                    title="Arraste a imagem ou arquivo direto para o Chrome, LogSmart, WhatsApp ou pasta"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <GripVertical className="no-print w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {isImgAtt && thumbSrc ? (
+                        <img
+                          src={thumbSrc}
+                          alt={att.fileName}
+                          title={att.fileName}
+                          draggable={true}
+                          onDragStart={(e) => {
+                            e.stopPropagation();
+                            if (
+                              tryStartDesktopNativeAttachmentDrag(e, {
+                                orderId: order.id,
+                                slot: att.slot,
+                                rg: order.rg || '',
+                                osLabel: order.osOrcamento || order.osReprocesso || order.rg || order.id,
+                                alternateOrderIds: (order.integratedSources || []).map((s) => s.id).filter(Boolean),
+                              })
+                            ) {
+                              return;
+                            }
+                            markInternalAttachmentDragStart();
+                          }}
+                          onDragEnd={markInternalAttachmentDragEnd}
+                          onClick={() => onOpenAttachment(order.id, att)}
+                          referrerPolicy="no-referrer"
+                          className="w-10 h-10 rounded-lg object-cover border border-slate-200 shrink-0 cursor-grab active:cursor-grabbing"
+                        />
+                      ) : (
+                        <GripVertical className="no-print w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
                       <div className="min-w-0">
                         <span className="block text-[10px] font-bold text-slate-400 uppercase">{att.slot}</span>
                         <span className="block text-xs font-bold text-indigo-700 truncate" title={att.fileName}>
