@@ -57,8 +57,11 @@ from security_helpers import (
     assert_safe_windows_batch_path,
     authorize_and_prepare_oficina_state,
     filter_allowed_settings_for_user,
+    find_backend_order_duplicate_conflict,
     get_safe_serving_meta,
     inspect_and_validate_upload,
+    is_order_concluded_state,
+    normalize_order_rg_key,
     sanitize_update_filename,
 )
 from br_time import now_br_sp, today_br_sp, today_date_sp, today_iso_sp
@@ -183,6 +186,12 @@ async def _security_headers_middleware(request: Request, call_next):
                 cleaned = part.strip().lower()
                 if cleaned:
                     allowed_hosts.add(cleaned)
+        try:
+            active_tunnel_host = _get_active_tunnel_host()
+            if active_tunnel_host:
+                allowed_hosts.add(active_tunnel_host)
+        except Exception:
+            pass
         origin_matches_host = False
         if origin_header:
             try:
@@ -5237,6 +5246,24 @@ _tunnel_started_at: Optional[str] = None
 _tunnel_mode: str = "quick"
 
 
+def _get_active_tunnel_host() -> Optional[str]:
+    if _tunnel_proc is None or _tunnel_proc.poll() is not None:
+        return None
+    candidate = _tunnel_url or ""
+    if not candidate.startswith("http"):
+        try:
+            candidate = str(_get_remote_tunnel_config().get("customFixedUrl") or "").strip()
+        except Exception:
+            candidate = ""
+    if not candidate.startswith("http"):
+        return None
+    try:
+        host = (urllib.parse.urlparse(candidate).netloc or "").strip().lower()
+        return host or None
+    except Exception:
+        return None
+
+
 def _get_remote_tunnel_config() -> Dict[str, Any]:
     try:
         conn = get_connection()
@@ -6513,7 +6540,7 @@ def _build_priority_assigned_payload(
 @app.post("/api/oficina/orders", status_code=201)
 async def create_oficina_order(
     payload: Dict[str, Any],
-    user: Dict[str, Any] = Depends(require_any_perm(["create_os", "edit_os"])),
+    user: Dict[str, Any] = Depends(require_any_perm(["create_os", "edit_os", "import_os"])),
 ):
     raw_order = payload.get("order") if isinstance(payload.get("order"), dict) else payload
     oid = str(raw_order.get("id") or f"os-{int(time.time() * 1000)}").strip()
@@ -6531,6 +6558,7 @@ async def create_oficina_order(
             srv_order = {**json.loads(existing["data_json"]), "id": existing["id"], "version": int(existing["version"] or 1)}
         except Exception:
             pass
+        conn.close()
         return JSONResponse(
             status_code=409,
             content={
@@ -6542,6 +6570,40 @@ async def create_oficina_order(
                 "updatedAt": existing["updated_at"],
             },
         )
+
+    is_admin = user.get("role") == "ADMINISTRADOR"
+    perms = list(user.get("permissions") or [])
+    can_create_os = is_admin or "create_os" in perms or "import_os" in perms
+    can_tech_stock = user.get("role") == "TECNICO" and bool(raw_order.get("stockOrigin"))
+    if not can_create_os and not can_tech_stock:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Sem permissão para criar novas ordens de serviço.")
+    if is_order_concluded_state(raw_order) and not (is_admin or "conclude_os" in perms):
+        conn.close()
+        raise HTTPException(status_code=403, detail="Você não possui autorização para criar uma OS já concluída.")
+
+    prev_orders = _read_workshop_orders(conn)
+    cfg_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'config'").fetchone()
+    enforce_dup_lock = True
+    if cfg_row and cfg_row["value_json"]:
+        try:
+            cfg_obj = json.loads(cfg_row["value_json"])
+            if isinstance(cfg_obj, dict) and cfg_obj.get("bloquearOsDuplicada") is False:
+                enforce_dup_lock = False
+        except Exception:
+            pass
+    dup_conflict = find_backend_order_duplicate_conflict(prev_orders, {**raw_order, "id": oid}, enforce_duplicate_lock=enforce_dup_lock)
+    if dup_conflict:
+        conn.close()
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": dup_conflict["message"],
+                "code": dup_conflict["code"],
+                "conflictOrder": dup_conflict["conflictOrder"],
+            },
+        )
+
     now = datetime.now(timezone.utc).isoformat()
     saved_order = {**raw_order, "id": oid, "version": 1}
     conn.execute(
@@ -6588,6 +6650,18 @@ async def update_oficina_order(
         "SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?",
         (clean_oid,),
     ).fetchone()
+
+    is_admin = user.get("role") == "ADMINISTRADOR"
+    perms = list(user.get("permissions") or [])
+    can_create_now = is_admin or "create_os" in perms or "import_os" in perms
+    can_edit_now = is_admin or "edit_os" in perms
+    can_conclude_now = is_admin or "conclude_os" in perms
+    can_reopen_now = is_admin or "reopen_os" in perms
+
+    if not existing and not can_create_now and not (user.get("role") == "TECNICO" and bool(incoming_order.get("stockOrigin"))):
+        conn.close()
+        raise HTTPException(status_code=403, detail="Sem permissão para criar novas ordens de serviço.")
+
     if existing and expected_version is not None and int(existing["version"]) != int(expected_version) and not force_overwrite:
         srv_order: Dict[str, Any] = {"id": existing["id"], "version": int(existing["version"] or 1)}
         try:
@@ -6613,12 +6687,42 @@ async def update_oficina_order(
             prev_parsed = json.loads(existing["data_json"])
         except Exception:
             prev_parsed = {}
-    can_conclude_now = user.get("role") == "ADMINISTRADOR" or "conclude_os" in (user.get("permissions") or [])
-    if bool(incoming_order.get("concluidoManual")) and not bool(prev_parsed.get("concluidoManual")) and not can_conclude_now:
+
+    was_concl = is_order_concluded_state(prev_parsed) if existing else False
+    is_concl = is_order_concluded_state(incoming_order)
+    if not was_concl and is_concl and not can_conclude_now:
         conn.close()
         raise HTTPException(
             status_code=403,
             detail='Você não possui autorização para concluir OS. Use o botão "Terminei" para enviar para conferência.',
+        )
+    if was_concl and not is_concl and not can_reopen_now:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Você não possui autorização para reabrir OS concluída.")
+    if existing and not can_edit_now and not ((not was_concl and is_concl and can_conclude_now) or (was_concl and not is_concl and can_reopen_now)):
+        conn.close()
+        raise HTTPException(status_code=403, detail="Sem permissão para editar ordens de serviço.")
+
+    prev_orders = _read_workshop_orders(conn)
+    cfg_row = conn.execute("SELECT value_json FROM oficina_state WHERE key = 'config'").fetchone()
+    enforce_dup_lock = True
+    if cfg_row and cfg_row["value_json"]:
+        try:
+            cfg_obj = json.loads(cfg_row["value_json"])
+            if isinstance(cfg_obj, dict) and cfg_obj.get("bloquearOsDuplicada") is False:
+                enforce_dup_lock = False
+        except Exception:
+            pass
+    dup_conflict = find_backend_order_duplicate_conflict(prev_orders, {**incoming_order, "id": clean_oid}, enforce_duplicate_lock=enforce_dup_lock)
+    if dup_conflict:
+        conn.close()
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": dup_conflict["message"],
+                "code": dup_conflict["code"],
+                "conflictOrder": dup_conflict["conflictOrder"],
+            },
         )
 
     now = datetime.now(timezone.utc).isoformat()
@@ -6639,10 +6743,15 @@ async def update_oficina_order(
     next_updated_at = _sync_workshop_orders_mirror(conn)
     rg = str(saved_order.get("rg") or "").strip()
     os_label = str(saved_order.get("osOrcamento") or clean_oid)
+    action_label = (
+        ("OS_CONCLUIDA" if (not was_concl and is_concl) else ("OS_REABERTA" if (was_concl and not is_concl) else "OS_EDITADA"))
+        if existing
+        else "OS_CRIADA"
+    )
     record_audit_log(
         conn,
         "OFICINA",
-        "OS_EDITADA" if existing else "OS_CRIADA",
+        action_label,
         f"OS {os_label} {'atualizada (v' + str(next_ver) + ')' if existing else 'criada'}" + (f" (RG {rg})" if rg else ""),
         user["full_name"],
         entity_rg=rg,
@@ -6656,6 +6765,139 @@ async def update_oficina_order(
     if prio_info:
         await ws_manager.broadcast("oficina", "priority_assigned", clean_oid, user["full_name"], summary=prio_info[0], details=prio_info[1])
     return {"ok": True, "order": saved_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/merge")
+async def merge_oficina_orders(
+    payload: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "delete_os"])),
+):
+    target_id = str(payload.get("targetId") or "").strip()
+    source_id = str(payload.get("sourceId") or "").strip()
+    if not target_id:
+        raise HTTPException(status_code=400, detail="Informe a OS principal (targetId) para unificação.")
+    if source_id and source_id == target_id:
+        raise HTTPException(status_code=400, detail="A OS principal e a OS duplicada não podem ser a mesma.")
+
+    conn = get_connection()
+    ensure_oficina_attachments_schema(conn)
+    target_row = conn.execute(
+        "SELECT id, version, data_json FROM workshop_orders WHERE id = ?",
+        (target_id,),
+    ).fetchone()
+    if not target_row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS principal não encontrada no servidor.")
+
+    try:
+        target_parsed = json.loads(target_row["data_json"])
+    except Exception:
+        target_parsed = {}
+
+    source_row = (
+        conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (source_id,)).fetchone()
+        if source_id
+        else None
+    )
+    source_parsed: Optional[Dict[str, Any]] = None
+    if source_row:
+        try:
+            source_parsed = json.loads(source_row["data_json"])
+        except Exception:
+            source_parsed = {}
+
+    incoming_merged = dict(payload.get("mergedOrder")) if isinstance(payload.get("mergedOrder"), dict) else dict(target_parsed)
+    target_rg_norm = normalize_order_rg_key(target_parsed.get("rg"))
+    source_rg_norm = normalize_order_rg_key((source_parsed or {}).get("rg") or incoming_merged.get("rg"))
+    if target_rg_norm and source_rg_norm and target_rg_norm != source_rg_norm:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Não é permitido unificar chamados de RGs diferentes.")
+
+    is_admin = user.get("role") == "ADMINISTRADOR"
+    perms = list(user.get("permissions") or [])
+    was_concl = is_order_concluded_state(target_parsed)
+    is_concl = is_order_concluded_state(incoming_merged)
+    if not was_concl and is_concl and not (is_admin or "conclude_os" in perms):
+        conn.close()
+        raise HTTPException(status_code=403, detail="Sem permissão para concluir a OS durante a unificação.")
+    if was_concl and not is_concl and not (is_admin or "reopen_os" in perms):
+        conn.close()
+        raise HTTPException(status_code=403, detail="Sem permissão para reabrir OS concluída durante a unificação.")
+
+    incoming_merged.pop("integratedSources", None)
+    now = datetime.now(timezone.utc).isoformat()
+    next_ver = int(target_row["version"] or 1) + 1
+    final_rg = str(incoming_merged.get("rg") or target_parsed.get("rg") or (source_parsed or {}).get("rg") or "").strip()
+    saved_order = {**incoming_merged, "id": target_id, "rg": final_rg, "version": next_ver}
+
+    transferred_count = 0
+    if source_id:
+        existing_target_slots = {
+            str(r["slot"] or "").upper()
+            for r in conn.execute("SELECT slot FROM oficina_attachments WHERE order_id = ?", (target_id,)).fetchall()
+        }
+        source_atts = conn.execute(
+            "SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ?",
+            (source_id,),
+        ).fetchall()
+        merged_anexos = list(saved_order.get("anexos") or []) if isinstance(saved_order.get("anexos"), list) else []
+        anexos_by_slot = {str(a.get("slot") or "").upper() for a in merged_anexos if isinstance(a, dict)}
+
+        for att in source_atts:
+            slot_key = str(att["slot"] or "").upper()
+            if slot_key not in existing_target_slots:
+                conn.execute(
+                    "UPDATE oficina_attachments SET order_id = ?, rg = ? WHERE id = ?",
+                    (target_id, final_rg or att["rg"] or "", att["id"]),
+                )
+                existing_target_slots.add(slot_key)
+                transferred_count += 1
+                if slot_key not in anexos_by_slot:
+                    merged_anexos.append({
+                        "slot": att["slot"],
+                        "fileName": att["file_name"],
+                        "originalName": att["file_name"],
+                        "mimeType": att["mime_type"] or "application/octet-stream",
+                        "size": int(att["size_bytes"] or 0),
+                        "uploadedAt": att["uploaded_at"] or now,
+                    })
+                    anexos_by_slot.add(slot_key)
+            else:
+                conn.execute("DELETE FROM oficina_attachments WHERE id = ?", (att["id"],))
+        saved_order["anexos"] = merged_anexos
+
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(saved_order), user["full_name"], now, target_id),
+    )
+    if source_row:
+        conn.execute("DELETE FROM workshop_orders WHERE id = ?", (source_id,))
+
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    target_label = str(saved_order.get("osOrcamento") or target_id)
+    source_label = str((source_parsed or {}).get("osOrcamento") or source_id or "rascunho")
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_UNIFICADA",
+        f"Chamado duplicado ({source_label}) unificado na OS {target_label}"
+        + (f" (RG {final_rg})" if final_rg else "")
+        + (f" · {transferred_count} anexo(s) transferido(s)" if transferred_count > 0 else ""),
+        user["full_name"],
+        entity_rg=final_rg,
+        entity_id=target_id,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina", "merge_order", target_id, user["full_name"])
+    return {
+        "ok": True,
+        "order": saved_order,
+        "removedSourceId": source_id if source_row else None,
+        "transferredAttachmentsCount": transferred_count,
+        "updatedAt": next_updated_at,
+    }
 
 
 @app.delete("/api/oficina/orders/{oid}")
@@ -6993,6 +7235,235 @@ async def return_oficina_order_to_tech(
     return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
 
 
+@app.post("/api/oficina/orders/{oid}/notes")
+async def add_oficina_order_note(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "conclude_os", "return_os_to_tech"])),
+):
+    clean_oid = str(oid or "").strip()
+    text = str((payload or {}).get("text") or "").strip()[:600]
+    if not text:
+        raise HTTPException(status_code=400, detail="Digite uma mensagem antes de enviar o recado.")
+    conn = get_connection()
+    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1
+    is_tech = str(user.get("role") or "").upper() == "TECNICO"
+    side = "TECH" if is_tech else "OFFICE"
+    prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    new_note = {
+        "id": f"note-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "at": stamp,
+        "createdAtIso": now_iso,
+        "authorName": user["full_name"],
+        "authorRole": user.get("role", ""),
+        "side": side,
+        "text": text,
+    }
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "recados": [*prev_notes, new_note],
+        **({"recadosLidosTecnicoEm": now_iso} if side == "TECH" else {"recadosLidosEscritorioEm": now_iso}),
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"Recado ({'Técnico' if side == 'TECH' else 'Escritório'}) por {user['full_name']}", "detail": text},
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(conn, "OFICINA", "OS_RECADO", f"Recado na OS {updated_order.get('osOrcamento') or updated_order.get('rg') or clean_oid}: {text[:120]}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    note_rg = str(updated_order.get("rg") or "").strip()
+    note_os = str(updated_order.get("osOrcamento") or clean_oid)
+    await ws_manager.broadcast(
+        "oficina",
+        "note_added",
+        clean_oid,
+        user["full_name"],
+        summary=f"Recado de {user['full_name']} na OS {note_os}" + (f" (RG {note_rg})" if note_rg else "") + f": {text[:100]}",
+        details={"orderId": clean_oid, "osOrcamento": note_os, "rg": note_rg, "side": side, "text": text, "actorId": user["id"]},
+    )
+    return {"ok": True, "order": updated_order, "note": new_note, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/notes/read")
+async def mark_oficina_order_notes_read(
+    oid: str,
+    user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "edit_os"])),
+):
+    clean_oid = str(oid or "").strip()
+    conn = get_connection()
+    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    now_iso = datetime.now(timezone.utc).isoformat()
+    is_tech = str(user.get("role") or "").upper() == "TECNICO"
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        **({"recadosLidosTecnicoEm": now_iso} if is_tech else {"recadosLidosEscritorioEm": now_iso}),
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET data_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(updated_order), now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    conn.commit()
+    conn.close()
+    return {"ok": True, "order": updated_order, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/start-bench")
+async def start_oficina_order_bench(
+    oid: str,
+    user: Dict[str, Any] = Depends(require_perm("edit_os")),
+):
+    clean_oid = str(oid or "").strip()
+    conn = get_connection()
+    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "concluidoManual": False,
+        "situacaoAtual": "EM CONSERTO",
+        "statusOS": "EM CONSERTO",
+        "motivoParada": "",
+        "motivoParadaDetalhe": "",
+        "motivoParadaPecaNome": "",
+        "bancadaIniciadaEm": stamp,
+        "bancadaIniciadaPor": user["full_name"],
+        "tecnicoResponsavel": user["full_name"],
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"Bancada iniciada por {user['full_name']}", "detail": "Equipamento em atendimento na bancada"},
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(conn, "OFICINA", "OS_BANCADA_INICIADA", f"Bancada iniciada na OS {updated_order.get('osOrcamento') or updated_order.get('rg') or clean_oid} por {user['full_name']}", user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast(
+        "oficina",
+        "start_bench",
+        clean_oid,
+        user["full_name"],
+        summary=f"{user['full_name']} iniciou bancada na OS {updated_order.get('osOrcamento') or updated_order.get('rg') or clean_oid}",
+        details={"orderId": clean_oid, "rg": str(updated_order.get("rg") or ""), "actorId": user["id"]},
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/release-part")
+async def release_oficina_order_part(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "edit_parts", "manage_parts"])),
+):
+    clean_oid = str(oid or "").strip()
+    body = payload or {}
+    conn = get_connection()
+    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = int(existing["version"]) + 1
+    part_name = str(body.get("partName") or "").strip() or str(current.get("motivoParadaPecaNome") or "").strip() or "Peça separada"
+    note_text = str(body.get("note") or "").strip() or f"Peça chegou e está separada p/ reparo: {part_name}"
+    prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    new_note = {
+        "id": f"note-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "at": stamp,
+        "createdAtIso": now_iso,
+        "authorName": user["full_name"],
+        "authorRole": user.get("role", ""),
+        "side": "OFFICE",
+        "text": note_text,
+    }
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "concluidoManual": False,
+        "situacaoAtual": "EM CONSERTO",
+        "statusOS": "EM CONSERTO",
+        "motivoParada": "",
+        "motivoParadaDetalhe": "",
+        "motivoParadaPecaNome": "",
+        "pecaLiberadaEm": stamp,
+        "pecaLiberadaPor": user["full_name"],
+        "pecaLiberadaNome": part_name,
+        "recados": [*prev_notes, new_note],
+        "recadosLidosEscritorioEm": now_iso,
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"Peça liberada por {user['full_name']}", "detail": f"{part_name} · OS destravada para reparo"},
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    resolved_count = 0
+    if body.get("resolvePartRequests", True) is not False:
+        rg_clean = str(updated_order.get("rg") or "").strip()
+        cur_req = conn.execute(
+            """
+            UPDATE workshop_part_requests
+            SET status = 'ATENDIDO', resolved_by = ?, resolved_at = ?
+            WHERE status = 'PENDENTE' AND (os_id = ? OR (? <> '' AND UPPER(TRIM(rg)) = UPPER(?)))
+            """,
+            (user["full_name"], stamp, clean_oid, rg_clean, rg_clean),
+        )
+        resolved_count = int(cur_req.rowcount or 0)
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(conn, "OFICINA", "OS_PECA_LIBERADA", f'Peça "{part_name}" liberada na OS {updated_order.get("osOrcamento") or updated_order.get("rg") or clean_oid} por {user["full_name"]}', user["full_name"], entity_rg=str(updated_order.get("rg") or ""), entity_id=clean_oid, user_id=user["id"])
+    conn.commit()
+    conn.close()
+    rel_rg = str(updated_order.get("rg") or "").strip()
+    rel_os = str(updated_order.get("osOrcamento") or clean_oid)
+    await ws_manager.broadcast(
+        "oficina",
+        "part_released",
+        clean_oid,
+        user["full_name"],
+        summary=f'Peça "{part_name}" separada p/ OS {rel_os}' + (f" (RG {rel_rg})" if rel_rg else ""),
+        details={"orderId": clean_oid, "osOrcamento": rel_os, "rg": rel_rg, "partName": part_name, "targetName": str(updated_order.get("tecnicoResponsavel") or updated_order.get("prioridadeTecnicoNome") or "").strip(), "actorId": user["id"]},
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at, "resolvedRequestsCount": resolved_count}
+
+
 # === ETAPA 7: PEÇAS DA OFICINA ===
 def _norm_addr_seg(val: Any, prefix: str) -> str:
     raw = str(val or "").strip().upper()
@@ -7242,22 +7713,92 @@ async def update_workshop_part_request(
         (status, user["full_name"], stamp, str(body["notes"]) if "notes" in body else None, req_id),
     )
     updated = conn.execute("SELECT * FROM workshop_part_requests WHERE id = ?", (req_id,)).fetchone()
-    conn.commit()
-    conn.close()
     req_part_name = str(existing["part_name"] or "peça")
     req_qty_num = max(1, int(existing["quantity"] or 1))
     req_rg = str(existing["rg"] or "").strip()
+    req_os_id = str(existing["os_id"] or "").strip()
     req_os_code = str(existing["os_code"] or "").strip()
     req_by = str(existing["requested_by"] or "").strip()
+
+    released_order: Optional[Dict[str, Any]] = None
+    if status == "ATENDIDO" and body.get("release_order", True) is not False and (req_os_id or req_rg):
+        target_row = (
+            conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (req_os_id,)).fetchone()
+            if req_os_id
+            else None
+        )
+        if not target_row and req_rg:
+            clean_rg_norm = re.sub(r"[^A-Za-z0-9]", "", req_rg).upper()
+            for r in conn.execute("SELECT id, version, data_json FROM workshop_orders").fetchall():
+                try:
+                    parsed = json.loads(r["data_json"])
+                    r_rg = re.sub(r"[^A-Za-z0-9]", "", str(parsed.get("rg") or "")).upper()
+                    if r_rg == clean_rg_norm and not security_helpers.is_order_concluded_state(parsed):
+                        target_row = r
+                        break
+                except Exception:
+                    continue
+        if target_row:
+            cur = json.loads(target_row["data_json"])
+            if not security_helpers.is_order_concluded_state(cur):
+                next_ver = int(target_row["version"]) + 1
+                prev_notes = cur.get("recados") if isinstance(cur.get("recados"), list) else []
+                prev_hist = cur.get("historico") if isinstance(cur.get("historico"), list) else []
+                note_obj = {
+                    "id": f"note-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+                    "at": stamp,
+                    "createdAtIso": now_iso,
+                    "authorName": user["full_name"],
+                    "authorRole": user.get("role", ""),
+                    "side": "OFFICE",
+                    "text": f"Peça atendida e separada: {req_qty_num}x {req_part_name}. Liberada para reparo!",
+                }
+                released_order = {
+                    **cur,
+                    "id": target_row["id"],
+                    "version": next_ver,
+                    "concluidoManual": False,
+                    "situacaoAtual": "EM CONSERTO",
+                    "statusOS": "EM CONSERTO",
+                    "motivoParada": "",
+                    "motivoParadaDetalhe": "",
+                    "motivoParadaPecaNome": "",
+                    "pecaLiberadaEm": stamp,
+                    "pecaLiberadaPor": user["full_name"],
+                    "pecaLiberadaNome": req_part_name,
+                    "recados": [*prev_notes, note_obj],
+                    "recadosLidosEscritorioEm": now_iso,
+                    "historico": [
+                        *prev_hist,
+                        {"at": stamp, "action": f"Peça atendida ({user['full_name']})", "detail": f"{req_qty_num}x {req_part_name} · OS destravada automaticamente"},
+                    ],
+                }
+                conn.execute(
+                    "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    (next_ver, json.dumps(released_order), user["full_name"], now_iso, target_row["id"]),
+                )
+                _sync_workshop_orders_mirror(conn)
+
+    conn.commit()
+    conn.close()
     await ws_manager.broadcast(
         "oficina_parts",
         "request_updated",
         req_id,
         user["full_name"],
         summary=f"Pedido de {req_qty_num}x {req_part_name}" + (f" (RG {req_rg})" if req_rg else "") + f" marcado como {status} por {user['full_name']}",
-        details={"requestId": req_id, "partName": req_part_name, "quantity": req_qty_num, "status": status, "rg": req_rg, "osCode": req_os_code, "requestedBy": req_by, "actorId": user["id"], "actorUsername": user.get("username", "")},
+        details={"requestId": req_id, "partName": req_part_name, "quantity": req_qty_num, "status": status, "rg": req_rg, "osCode": req_os_code, "requestedBy": req_by, "releasedOrderId": str(released_order.get("id")) if released_order else None, "actorId": user["id"], "actorUsername": user.get("username", "")},
     )
-    return {"ok": True, "request": dict(updated)}
+    if released_order:
+        await ws_manager.broadcast(
+            "oficina",
+            "part_released",
+            str(released_order.get("id") or ""),
+            user["full_name"],
+            summary=f'Peça "{req_part_name}" separada p/ RG {req_rg or str(released_order.get("rg") or "")}',
+            details={"orderId": str(released_order.get("id") or ""), "rg": req_rg, "partName": req_part_name},
+        )
+    return {"ok": True, "request": dict(updated), "releasedOrder": released_order}
 
 
 @app.get("/api/oficina/parts/movements/recent")
@@ -7680,6 +8221,7 @@ async def save_oficina_state(
     except Exception:
         prev_config = None
     allow_empty = bool(payload.get("allowEmptyOverwrite"))
+    allow_replace = bool(payload.get("allowReplaceAll"))
 
     try:
         effective_orders, effective_parts, effective_config = authorize_and_prepare_oficina_state(
@@ -7692,6 +8234,7 @@ async def save_oficina_state(
             prev_config=prev_config if isinstance(prev_config, dict) else None,
             next_config=payload.get("config") if isinstance(payload.get("config"), dict) else None,
             allow_empty_overwrite=allow_empty,
+            allow_replace_all=allow_replace,
         )
     except PermissionError as exc:
         conn.close()
@@ -7699,7 +8242,14 @@ async def save_oficina_state(
 
     prev_map = {str(o.get("id") or ""): o for o in prev_orders if isinstance(o, dict) and o.get("id")}
     next_map = {str(o.get("id") or ""): o for o in effective_orders if isinstance(o, dict) and o.get("id")}
+    is_explicit_replace = allow_replace or allow_empty
     can_delete_os = user["role"] == "ADMINISTRADOR" or "delete_os" in user["permissions"]
+
+    if is_explicit_replace and prev_orders and any(oid not in next_map for oid in prev_map):
+        try:
+            create_sync_snapshot_backup(conn, user["full_name"], "Backup automático pré-substituição de OS da Oficina")
+        except Exception:
+            pass
 
     normalized_out: List[Dict[str, Any]] = []
     for oid, next_o in next_map.items():
@@ -7728,7 +8278,7 @@ async def save_oficina_state(
             )
     for oid, prev_o in prev_map.items():
         if oid not in next_map:
-            if can_delete_os:
+            if is_explicit_replace and can_delete_os:
                 conn.execute("DELETE FROM workshop_orders WHERE id = ?", (oid,))
             else:
                 normalized_out.append(prev_o)
@@ -9012,6 +9562,12 @@ async def import_logistics_routes(
         for r in conn.execute("SELECT previsao, num_chamado, cod_pdv, prod, rg FROM logistics_routes").fetchall():
             existing_keys.add(f"{r['previsao']}|{str(r['num_chamado']).strip().upper()}|{str(r['cod_pdv']).strip().upper()}|{str(r['prod']).strip().upper()}|{str(r['rg']).strip().upper()}")
     else:
+        existing_count_row = conn.execute("SELECT COUNT(*) AS c FROM logistics_routes").fetchone()
+        if existing_count_row and int(existing_count_row["c"] or 0) > 0:
+            try:
+                create_sync_snapshot_backup(conn, actor, "Backup automático pré-substituição de Rotas")
+            except Exception:
+                pass
         conn.execute("DELETE FROM logistics_routes")
 
     max_row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM logistics_routes").fetchone()

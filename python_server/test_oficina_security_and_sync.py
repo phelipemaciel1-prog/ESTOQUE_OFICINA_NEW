@@ -231,6 +231,200 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
         self.assertEqual(fin_res.status_code, 200, fin_res.text)
         self.assertEqual(fin_res.json()["order"]["situacaoAtual"], "AGUARDANDO CONFERÊNCIA")
 
+    def test_duplicate_prevention_merge_safe_state_and_atomic_merge(self):
+        admin_res = self.client.post("/api/auth/login", json={"username": "admin", "password": "tec1234"})
+        self.assertEqual(admin_res.status_code, 200, admin_res.text)
+        headers = {
+            "Authorization": f"Bearer {admin_res.json()['token']}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+        # 1. Create an open order without OS number
+        order_a = {
+            "id": "os-dup-a",
+            "rg": "1122-3344",
+            "osOrcamento": "",
+            "situacaoAtual": "PENDENTE",
+            "statusOS": "PENDENTE",
+            "concluidoManual": False,
+        }
+        r_create = self.client.post("/api/oficina/orders", headers=headers, json={"order": order_a})
+        self.assertEqual(r_create.status_code, 200, r_create.text)
+
+        # 2. Attempting to create a second open order for the same RG (normalized) must return 409 DUPLICATE_OPEN_RG
+        order_dup = {
+            "id": "os-dup-b",
+            "rg": "11223344",
+            "osOrcamento": "998811",
+            "situacaoAtual": "EM ANÁLISE",
+            "statusOS": "EM ANÁLISE",
+            "concluidoManual": False,
+        }
+        r_dup = self.client.post("/api/oficina/orders", headers=headers, json={"order": order_dup})
+        self.assertEqual(r_dup.status_code, 409, r_dup.text)
+        self.assertEqual(r_dup.json().get("code"), "DUPLICATE_OPEN_RG")
+        self.assertEqual(r_dup.json()["conflictOrder"]["id"], "os-dup-a")
+
+        # 3. PUT /api/oficina/state with a stale subset MUST NOT silently delete os-dup-a
+        order_other = {
+            "id": "os-keep-other",
+            "rg": "5566-7788",
+            "osOrcamento": "774411",
+            "situacaoAtual": "EM ANÁLISE",
+            "concluidoManual": False,
+        }
+        r_state = self.client.put(
+            "/api/oficina/state",
+            headers=headers,
+            json={"orders": [order_other]},
+        )
+        self.assertEqual(r_state.status_code, 200, r_state.text)
+        conn = self.database.get_connection()
+        ids = {row["id"] for row in conn.execute("SELECT id FROM workshop_orders").fetchall()}
+        self.assertIn("os-dup-a", ids)
+        self.assertIn("os-keep-other", ids)
+
+        # 4. Seed a legacy duplicate source + attachment and verify atomic POST /api/oficina/orders/merge transfers attachment & deletes source
+        now_iso = "2026-12-16T10:00:00+00:00"
+        conn.execute(
+            "INSERT OR REPLACE INTO workshop_orders (id, data_json, version, updated_at, updated_by) VALUES (?, ?, 1, ?, 'seed')",
+            ("os-dup-legacy", json.dumps(order_dup), now_iso),
+        )
+        conn.execute(
+            """
+            INSERT INTO oficina_attachments (order_id, slot, rg, file_name, original_name, mime_type, size, file_path, uploaded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("os-dup-legacy", "EQUIP", "11223344", "equip.jpg", "equip.jpg", "image/jpeg", 123, "fake/equip.jpg", now_iso),
+        )
+        conn.commit()
+        conn.close()
+
+        merged_payload = {
+            **order_a,
+            "osOrcamento": "998811",
+            "situacaoAtual": "EM ANÁLISE",
+        }
+        r_merge = self.client.post(
+            "/api/oficina/orders/merge",
+            headers=headers,
+            json={
+                "targetId": "os-dup-a",
+                "sourceId": "os-dup-legacy",
+                "mergedOrder": merged_payload,
+            },
+        )
+        self.assertEqual(r_merge.status_code, 200, r_merge.text)
+        body = r_merge.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["transferredAttachmentsCount"], 1)
+        self.assertEqual(body["removedSourceId"], "os-dup-legacy")
+
+        conn = self.database.get_connection()
+        self.assertIsNone(conn.execute("SELECT id FROM workshop_orders WHERE id = 'os-dup-legacy'").fetchone())
+        att_row = conn.execute(
+            "SELECT order_id, slot FROM oficina_attachments WHERE slot = 'EQUIP' AND file_name = 'equip.jpg'"
+        ).fetchone()
+        self.assertIsNotNone(att_row)
+        self.assertEqual(att_row["order_id"], "os-dup-a")
+        conn.close()
+
+    def test_oficina_notes_bench_and_auto_part_release(self):
+        admin_res = self.client.post("/api/auth/login", json={"username": "admin", "password": "tec1234"})
+        self.assertEqual(admin_res.status_code, 200, admin_res.text)
+        admin_headers = {
+            "Authorization": f"Bearer {admin_res.json()['token']}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        tech_token, _ = self._create_user_and_login("tecnico_collab", "senha123", "TECNICO")
+        tech_headers = {
+            "Authorization": f"Bearer {tech_token}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+        # 1. Create a paused order waiting for a part
+        order_paused = {
+            "id": "os-collab-001",
+            "rg": "4455-6677",
+            "osOrcamento": "889900",
+            "situacaoAtual": "AGUARDANDO PEÇA",
+            "statusOS": "AGUARDANDO PEÇA",
+            "motivoParada": "PECA",
+            "motivoParadaPecaNome": "COMPRESSOR R134A",
+            "concluidoManual": False,
+        }
+        r_create = self.client.post("/api/oficina/orders", headers=admin_headers, json={"order": order_paused})
+        self.assertEqual(r_create.status_code, 200, r_create.text)
+
+        # 2. Technician adds a note -> Office reads it -> Office replies
+        r_note_tech = self.client.post(
+            "/api/oficina/orders/os-collab-001/notes",
+            headers=tech_headers,
+            json={"text": "Aguardando compressor R134A chegar"},
+        )
+        self.assertEqual(r_note_tech.status_code, 200, r_note_tech.text)
+        self.assertEqual(len(r_note_tech.json()["order"]["recados"]), 1)
+        self.assertEqual(r_note_tech.json()["order"]["recados"][0]["side"], "TECH")
+
+        r_read_office = self.client.post(
+            "/api/oficina/orders/os-collab-001/notes/read",
+            headers=admin_headers,
+            json={"side": "OFFICE"},
+        )
+        self.assertEqual(r_read_office.status_code, 200, r_read_office.text)
+        self.assertTrue(r_read_office.json()["order"].get("recadosLidosEscritorioEm"))
+
+        # 3. Technician creates a part request linked to the paused order
+        r_req = self.client.post(
+            "/api/oficina/parts/requests",
+            headers=tech_headers,
+            json={
+                "part_name": "COMPRESSOR R134A",
+                "quantity": 1,
+                "os_id": "os-collab-001",
+                "os_code": "889900",
+                "rg": "4455-6677",
+            },
+        )
+        self.assertIn(r_req.status_code, (200, 201), r_req.text)
+        req_id = r_req.json()["request"]["id"]
+
+        # 4. Office marks part request as ATENDIDO -> order MUST auto-unlock to EM CONSERTO
+        r_attend = self.client.put(
+            f"/api/oficina/parts/requests/{req_id}",
+            headers=admin_headers,
+            json={"status": "ATENDIDO", "deduct_stock": False},
+        )
+        self.assertEqual(r_attend.status_code, 200, r_attend.text)
+        released = r_attend.json().get("releasedOrder")
+        self.assertIsNotNone(released)
+        self.assertEqual(released["situacaoAtual"], "EM CONSERTO")
+        self.assertEqual(released["motivoParada"], "")
+        self.assertEqual(released["pecaLiberadaNome"], "COMPRESSOR R134A")
+        self.assertTrue(any(n["side"] == "OFFICE" for n in released.get("recados", [])))
+
+        # 5. Technician taps "Iniciar Bancada" -> sets bancadaIniciadaEm & technician name
+        r_bench = self.client.post(
+            "/api/oficina/orders/os-collab-001/start-bench",
+            headers=tech_headers,
+            json={},
+        )
+        self.assertEqual(r_bench.status_code, 200, r_bench.text)
+        bench_order = r_bench.json()["order"]
+        self.assertTrue(bench_order.get("bancadaIniciadaEm"))
+        self.assertEqual(bench_order.get("bancadaIniciadaPor"), "Teste TECNICO")
+
+        # 6. Direct release-part endpoint also works atomically
+        r_rel = self.client.post(
+            "/api/oficina/orders/os-collab-001/release-part",
+            headers=admin_headers,
+            json={"partName": "GAXETA PORTA"},
+        )
+        self.assertEqual(r_rel.status_code, 200, r_rel.text)
+        self.assertEqual(r_rel.json()["order"]["pecaLiberadaNome"], "GAXETA PORTA")
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

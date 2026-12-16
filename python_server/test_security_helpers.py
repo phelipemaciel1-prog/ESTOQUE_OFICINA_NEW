@@ -93,6 +93,66 @@ class TestSecurityHelpers(unittest.TestCase):
                 next_config=base_cfg,
             )
 
+        # Merge-safe: stale snapshot omitting os-2 must preserve os-2 without crashing or deleting
+        order_2 = {"id": "os-2", "rg": "RG2", "situacaoAtual": "EM ABERTO"}
+        eff_orders, _, _ = security_helpers.authorize_and_prepare_oficina_state(
+            role="TECNICO",
+            permissions=["view_oficina", "edit_os"],
+            prev_orders=[base_order, order_2],
+            next_orders=[{**base_order, "situacaoAtual": "EM ANÁLISE"}],
+            prev_parts=["P1"],
+            next_parts=["P1"],
+            prev_config=base_cfg,
+            next_config=base_cfg,
+        )
+        self.assertEqual(len(eff_orders), 2)
+        self.assertTrue(any(o["id"] == "os-2" for o in eff_orders))
+
+        # Explicit allow_replace_all=True with delete_os removes omitted orders
+        rep_orders, _, _ = security_helpers.authorize_and_prepare_oficina_state(
+            role="ADMINISTRADOR",
+            permissions=["delete_os", "edit_os"],
+            prev_orders=[base_order, order_2],
+            next_orders=[base_order],
+            prev_parts=["P1"],
+            next_parts=["P1"],
+            prev_config=base_cfg,
+            next_config=base_cfg,
+            allow_replace_all=True,
+        )
+        self.assertEqual(len(rep_orders), 1)
+        self.assertEqual(rep_orders[0]["id"], "os-1")
+
+        # Concluding via situacaoAtual without conclude_os permission must fail
+        with self.assertRaises(PermissionError):
+            security_helpers.authorize_and_prepare_oficina_state(
+                role="TECNICO",
+                permissions=["view_oficina", "edit_os"],
+                prev_orders=[base_order],
+                next_orders=[{**base_order, "situacaoAtual": "CONCLUÍDO"}],
+                prev_parts=["P1"],
+                next_parts=["P1"],
+                prev_config=base_cfg,
+                next_config=base_cfg,
+            )
+
+        # Duplicate detection: open RG even without OS number must conflict
+        conflict = security_helpers.find_backend_order_duplicate_conflict(
+            [
+                {"id": "open-1", "rg": "RG-550", "osOrcamento": "", "situacaoAtual": "PENDENTE"},
+                {"id": "done-1", "rg": "RG-600", "osOrcamento": "OS-600", "concluidoManual": True},
+            ],
+            {"id": "new-1", "rg": "RG550", "osOrcamento": "", "situacaoAtual": "PENDENTE"},
+        )
+        self.assertIsNotNone(conflict)
+        self.assertEqual(conflict["code"], "DUPLICATE_OPEN_RG")
+        self.assertIsNone(
+            security_helpers.find_backend_order_duplicate_conflict(
+                [{"id": "done-1", "rg": "RG-600", "osOrcamento": "OS-600", "concluidoManual": True}],
+                {"id": "new-2", "rg": "RG600", "osOrcamento": "OS-601", "situacaoAtual": "PENDENTE"},
+            )
+        )
+
     def test_windows_bat_sanitization(self):
         with self.assertRaises(ValueError):
             security_helpers.assert_safe_windows_batch_path("C:\\TEC&calc.exe", "appDir")

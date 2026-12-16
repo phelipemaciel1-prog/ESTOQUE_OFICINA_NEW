@@ -543,15 +543,93 @@ function normalizeOrderForCompare(order: Record<string, unknown>): string {
   return JSON.stringify(copy);
 }
 
+export function normalizeOrderRgKey(value: unknown): string {
+  return String(value || '')
+    .trim()
+    .replace(/[^a-z0-9]/gi, '')
+    .toUpperCase();
+}
+
+export function normalizeOsNumberKey(value: unknown): string {
+  return String(value || '')
+    .trim()
+    .replace(/\s+/g, '')
+    .toUpperCase();
+}
+
 export function isOrderConcludedState(order: Record<string, unknown>): boolean {
-  const statusOs = String(order.statusOS || '').toUpperCase();
-  const situacao = String(order.situacao || '').toUpperCase();
+  const statusOs = String(order.statusOS || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  const situacaoAtual = String(order.situacaoAtual || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  const situacaoLegacy = String(order.situacao || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
   return (
     Boolean(order.concluidoManual) ||
     statusOs.includes('CONCLU') ||
-    situacao.includes('CONCLU') ||
+    situacaoAtual.includes('CONCLU') ||
+    situacaoLegacy.includes('CONCLU') ||
+    Boolean(String(order.dataFinalizacao || '').trim()) ||
     Boolean(String(order.dataConclusao || '').trim())
   );
+}
+
+export interface BackendOrderDuplicateConflict {
+  code: 'DUPLICATE_OS_ORCAMENTO' | 'DUPLICATE_OS_REPROCESSO' | 'DUPLICATE_OPEN_RG';
+  message: string;
+  conflictOrder: Record<string, unknown>;
+}
+
+export function findBackendOrderDuplicateConflict(
+  existingOrders: Array<Record<string, unknown>>,
+  incomingOrder: Record<string, unknown>,
+  options?: { enforceDuplicateLock?: boolean }
+): BackendOrderDuplicateConflict | null {
+  if (options?.enforceDuplicateLock === false) return null;
+
+  const incomingId = String(incomingOrder.id || '').trim();
+  const incomingOrc = normalizeOsNumberKey(incomingOrder.osOrcamento);
+  const incomingRep = normalizeOsNumberKey(incomingOrder.osReprocesso);
+  const incomingRg = normalizeOrderRgKey(incomingOrder.rg);
+  const incomingIsOpen = !isOrderConcludedState(incomingOrder);
+
+  for (const existing of existingOrders) {
+    if (!existing || typeof existing !== 'object') continue;
+    const existingId = String(existing.id || '').trim();
+    if (incomingId && existingId === incomingId) continue;
+
+    if (incomingOrc && normalizeOsNumberKey(existing.osOrcamento) === incomingOrc) {
+      return {
+        code: 'DUPLICATE_OS_ORCAMENTO',
+        message: `Já existe uma OS Orçamento "${String(incomingOrder.osOrcamento || '').trim()}" cadastrada (RG: ${String(existing.rg || '-')}). Unifique ou abra o chamado existente.`,
+        conflictOrder: existing,
+      };
+    }
+
+    if (incomingRep && normalizeOsNumberKey(existing.osReprocesso) === incomingRep) {
+      return {
+        code: 'DUPLICATE_OS_REPROCESSO',
+        message: `Já existe uma OS Reprocesso "${String(incomingOrder.osReprocesso || '').trim()}" cadastrada (RG: ${String(existing.rg || '-')}).`,
+        conflictOrder: existing,
+      };
+    }
+
+    if (incomingIsOpen && incomingRg && !isOrderConcludedState(existing) && normalizeOrderRgKey(existing.rg) === incomingRg) {
+      return {
+        code: 'DUPLICATE_OPEN_RG',
+        message: `O RG "${String(incomingOrder.rg || '').trim()}" já possui um chamado em aberto (OS Orç: ${String(existing.osOrcamento || '-')}, Situação: ${String(existing.situacaoAtual || existing.statusOS || 'EM ABERTO')}). Abra ou unifique o chamado existente.`,
+        conflictOrder: existing,
+      };
+    }
+  }
+
+  return null;
 }
 
 export function authorizeAndPrepareOficinaState(params: {
@@ -564,10 +642,12 @@ export function authorizeAndPrepareOficinaState(params: {
   prevConfig: Record<string, unknown> | null;
   nextConfig: Record<string, unknown> | null;
   allowEmptyOverwrite?: boolean;
+  allowReplaceAll?: boolean;
 }): {
   effectiveOrders: Array<Record<string, unknown>>;
   effectiveParts: string[];
   effectiveConfig: Record<string, unknown> | null;
+  removedOrderIds: string[];
 } {
   const hasPerm = (p: PermissionKey) => params.role === 'ADMINISTRADOR' || params.permissions.includes(p);
   const canCreateOs = hasPerm('create_os') || hasPerm('import_os');
@@ -582,17 +662,23 @@ export function authorizeAndPrepareOficinaState(params: {
   const canUpdatePartsStock =
     canCreateParts || canEditParts || canDeleteParts || canCreateOs || canEditOs || canConcludeOs || canManageSettings;
 
-  if (params.nextOrders.length === 0 && params.prevOrders.length > 0 && params.allowEmptyOverwrite && !canDeleteOs) {
+  const isExplicitReplace = Boolean(params.allowReplaceAll || params.allowEmptyOverwrite);
+
+  if (params.nextOrders.length === 0 && params.prevOrders.length > 0 && isExplicitReplace && !canDeleteOs) {
     throw new Error('FORBIDDEN:Sem permissão para excluir ordens de serviço em lote.');
   }
 
-  const effectiveOrders =
-    params.nextOrders.length === 0 && params.prevOrders.length > 0 && !params.allowEmptyOverwrite
+  if (params.allowReplaceAll && !canDeleteOs) {
+    throw new Error('FORBIDDEN:Sem permissão para substituir a base de ordens de serviço.');
+  }
+
+  const baseIncomingOrders =
+    params.nextOrders.length === 0 && params.prevOrders.length > 0 && !isExplicitReplace
       ? params.prevOrders
       : params.nextOrders;
 
   const prevMap = new Map(params.prevOrders.map((o) => [String(o.id || ''), o]));
-  const nextMap = new Map(effectiveOrders.map((o) => [String(o.id || ''), o]));
+  const nextMap = new Map(baseIncomingOrders.map((o) => [String(o.id || ''), o]));
 
   let ordersChanged = false;
   for (const [oid, nextO] of nextMap.entries()) {
@@ -623,12 +709,21 @@ export function authorizeAndPrepareOficinaState(params: {
       ordersChanged = true;
     }
   }
-  for (const oid of prevMap.keys()) {
-    if (oid && !nextMap.has(oid)) {
+
+  // Merge-safe snapshot sync: never silently delete server orders that were simply absent from a stale client list.
+  // Only remove absent orders when caller explicitly requested replace-all/empty-overwrite AND has delete_os.
+  const effectiveOrders: Array<Record<string, unknown>> = [...baseIncomingOrders];
+  const removedOrderIds: string[] = [];
+  for (const [oid, prevO] of prevMap.entries()) {
+    if (!oid || nextMap.has(oid)) continue;
+    if (isExplicitReplace) {
       if (!canDeleteOs) {
         throw new Error('FORBIDDEN:Sem permissão para excluir ordens de serviço.');
       }
+      removedOrderIds.push(oid);
       ordersChanged = true;
+    } else {
+      effectiveOrders.push(prevO);
     }
   }
 
@@ -695,5 +790,6 @@ export function authorizeAndPrepareOficinaState(params: {
     effectiveOrders,
     effectiveParts: params.nextParts,
     effectiveConfig,
+    removedOrderIds,
   };
 }

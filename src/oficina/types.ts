@@ -35,6 +35,40 @@ export interface OrderHistoryEntry {
   detail?: string;
 }
 
+export interface OrderNote {
+  id: string;
+  at: string;
+  createdAtIso?: string;
+  authorName: string;
+  authorRole: string;
+  side: 'OFFICE' | 'TECH';
+  text: string;
+}
+
+export const QUICK_TECH_NOTES: string[] = [
+  'Peça errada / não serviu',
+  'Preciso nº de OS',
+  'Sem conserto (Sucata)',
+  'Pronto p/ conferir',
+  'Aguardando peça chegar',
+];
+
+export const QUICK_OFFICE_NOTES: string[] = [
+  'Peça chegou e está separada!',
+  'Nº de OS liberado',
+  'Enviar foto do RG / etiqueta',
+  'Enviar foto Equip. Pronto',
+  'Prioridade para hoje',
+];
+
+export const QUICK_RETURN_REASONS: string[] = [
+  'Faltou foto do Equipamento Pronto',
+  'Faltou informar a Temperatura Final',
+  'Faltou foto legível do RG',
+  'Completar / corrigir o Checklist',
+  'Ajustar peças usadas ou parecer técnico',
+];
+
 export interface PartStockInfo {
   quantity: number;
   minStock: number;
@@ -339,6 +373,14 @@ export interface ServiceOrder {
   prioridadeTecnicoPor?: string;
   prioridadeTecnicoEm?: string;
   checklistPdfData?: ChecklistPdfData;
+  recados?: OrderNote[];
+  recadosLidosEscritorioEm?: string;
+  recadosLidosTecnicoEm?: string;
+  bancadaIniciadaEm?: string;
+  bancadaIniciadaPor?: string;
+  pecaLiberadaEm?: string;
+  pecaLiberadaPor?: string;
+  pecaLiberadaNome?: string;
 }
 
 export const DOOR_TYPES = ['CARENADO', 'VIDRO', 'CEGA', 'SLIM VIDRO', 'VISOR'] as const;
@@ -1211,3 +1253,164 @@ export const CHECKLIST_PARTS: string[] = [
 ];
 
 export const INITIAL_PARTS: string[] = [];
+
+export type OficinaKanbanColumnKey =
+  | 'ENTRADA'
+  | 'AVALIADA_OS'
+  | 'PARADA_PECA'
+  | 'EM_REPARO'
+  | 'CONFERENCIA';
+
+export function getUnreadNotesCountForSide(
+  order: Pick<ServiceOrder, 'recados' | 'recadosLidosEscritorioEm' | 'recadosLidosTecnicoEm'>,
+  viewerSide: 'OFFICE' | 'TECH'
+): number {
+  const notes = Array.isArray(order.recados) ? order.recados : [];
+  if (notes.length === 0) return 0;
+  const lastReadIso =
+    viewerSide === 'OFFICE'
+      ? String(order.recadosLidosEscritorioEm || '').trim()
+      : String(order.recadosLidosTecnicoEm || '').trim();
+  const lastReadMs = lastReadIso ? Date.parse(lastReadIso) : 0;
+  let count = 0;
+  for (const n of notes) {
+    if (!n || n.side === viewerSide) continue;
+    if (!lastReadMs || Number.isNaN(lastReadMs)) {
+      count += 1;
+      continue;
+    }
+    const noteMs = n.createdAtIso ? Date.parse(n.createdAtIso) : 0;
+    if (!noteMs || Number.isNaN(noteMs) || noteMs > lastReadMs) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export interface OrderReadinessSummary {
+  parecer: boolean;
+  pecas: boolean;
+  checklist: boolean;
+  fotosCount: number;
+  fotoEquip: boolean;
+  fotoRg: boolean;
+  fotoEquipPronto: boolean;
+  temperatura: boolean;
+  score: number;
+  total: number;
+  missing: string[];
+}
+
+export function getOrderReadinessChecklist(order: ServiceOrder): OrderReadinessSummary {
+  const parecerText = String(order.parecerTecnico || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  const parecer =
+    Boolean(parecerText) &&
+    !parecerText.startsWith('AGUARDANDO');
+  const isSucata = parecerText.includes('SUCATA');
+  const pecas =
+    (Array.isArray(order.pecasSelecionadas) && order.pecasSelecionadas.length > 0) ||
+    Boolean(String(order.resumoPecas || '').trim()) ||
+    parecerText.includes('HIGIENIZ') ||
+    isSucata;
+  const checklist =
+    String(order.statusChecklist || '')
+      .trim()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase()
+      .includes('FEITO') ||
+    (Array.isArray(order.checklistTecnico) && order.checklistTecnico.length > 0) ||
+    (Array.isArray(order.anexos) && order.anexos.some((a) => a.slot === 'CHECKLIST'));
+
+  const anexos = Array.isArray(order.anexos) ? order.anexos : [];
+  const fotoEquip = anexos.some((a) => a.slot === 'EQUIP');
+  const fotoRg = anexos.some((a) => a.slot === 'RG');
+  const fotoEquipPronto = anexos.some((a) => a.slot === 'EQUIP_PRONTO');
+  const fotosCount = anexos.length;
+  const temperatura = Boolean(String(order.temperaturaFinal || '').trim()) || isSucata;
+
+  const missing: string[] = [];
+  if (!parecer) missing.push('Parecer técnico');
+  if (!checklist) missing.push('Checklist');
+  if (!fotoEquip && !fotoRg) missing.push('Foto do equipamento ou RG');
+  if (!fotoEquipPronto && !isSucata) missing.push('Foto Equip. Pronto');
+  if (!temperatura) missing.push('Temperatura final');
+
+  const checks = [parecer, pecas, checklist, fotosCount >= 2 || fotoEquipPronto, temperatura];
+  const score = checks.filter(Boolean).length;
+  return {
+    parecer,
+    pecas,
+    checklist,
+    fotosCount,
+    fotoEquip,
+    fotoRg,
+    fotoEquipPronto,
+    temperatura,
+    score,
+    total: checks.length,
+    missing,
+  };
+}
+
+export function getOficinaKanbanColumn(order: ServiceOrder): OficinaKanbanColumnKey {
+  const sit = String(order.situacaoAtual || order.statusOS || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  if (sit.includes('CONFERENCIA') || Boolean(String(order.aguardandoConferenciaEm || '').trim())) {
+    return 'CONFERENCIA';
+  }
+  if (
+    Boolean(order.motivoParada) ||
+    sit.includes('PARAD') ||
+    sit.includes('PECA') ||
+    sit.includes('AGUARDANDO PECA')
+  ) {
+    return 'PARADA_PECA';
+  }
+  const hasOs = Boolean(String(order.osOrcamento || '').trim() || String(order.osReprocesso || '').trim());
+  const evaluated =
+    Boolean(order.avaliado) ||
+    (Boolean(String(order.parecerTecnico || '').trim()) &&
+      !String(order.parecerTecnico || '')
+        .trim()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .startsWith('AGUARDANDO'));
+
+  if (
+    Boolean(order.bancadaIniciadaEm) ||
+    Boolean(order.pecaLiberadaEm) ||
+    Boolean(order.devolvidoAoTecnicoMotivo) ||
+    sit.includes('CONSERTO') ||
+    sit.includes('REPARO') ||
+    sit.includes('REPROCESSO') ||
+    sit.includes('TESTE') ||
+    sit.includes('ANDAMENTO')
+  ) {
+    return 'EM_REPARO';
+  }
+  if (evaluated && (!hasOs || !order.enviadoMetalfrio)) {
+    return 'AVALIADA_OS';
+  }
+  if (evaluated && hasOs) {
+    return 'EM_REPARO';
+  }
+  return 'ENTRADA';
+}
+
+export function getOrderBallOwner(order: ServiceOrder): 'OFFICE' | 'TECH' {
+  const col = getOficinaKanbanColumn(order);
+  if (col === 'CONFERENCIA' || col === 'AVALIADA_OS' || col === 'PARADA_PECA') {
+    return 'OFFICE';
+  }
+  return 'TECH';
+}
+

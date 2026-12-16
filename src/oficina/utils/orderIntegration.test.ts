@@ -1,14 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ServiceOrder } from '../types';
 import {
+  getOficinaKanbanColumn,
+  getOrderBallOwner,
+  getOrderReadinessChecklist,
+  getUnreadNotesCountForSide,
+  type ServiceOrder,
+} from '../types';
+import {
+  findAllOficinaDuplicateGroups,
+  findOpenRgOrders,
   findOpenRgOsConflicts,
   findOpenRgWithoutOsCandidates,
   findOrderBudgetDuplicates,
+  findOrderDuplicateCandidates,
   getWorkshopOrderRgs,
   getOrderMergeConflicts,
   isWorkshopOrderOpen,
   mergeDuplicateOrder,
+  mergeOrdersWithChoices,
   normalizeOrderRgForLookup,
   orderRgsConflict,
   removeOrdersAndRestoreSources,
@@ -196,3 +206,169 @@ test('blocks duplicate open RG with budget or reprocess OS unless previous OS is
     [openWithoutOs]
   );
 });
+
+test('unified duplicate rule catches open RGs even without OS numbers and groups existing duplicates', () => {
+  const openNoOs1 = order({ id: 'a1', rg: '2210-2073-4', osOrcamento: '', osReprocesso: '' });
+  const openNoOs2 = order({ id: 'a2', rg: '221020734', osOrcamento: '', osReprocesso: '' });
+  const concluded = order({ id: 'done', rg: '2210-2073-4', osOrcamento: 'OS-1', concluidoManual: true });
+
+  assert.deepEqual(
+    findOpenRgOrders([openNoOs1, concluded], openNoOs2),
+    [openNoOs1]
+  );
+
+  const dupResult = findOrderDuplicateCandidates([openNoOs1, concluded], openNoOs2);
+  assert.equal(dupResult.reason, 'open_rg');
+  assert.deepEqual(dupResult.candidates, [openNoOs1]);
+
+  const groups = findAllOficinaDuplicateGroups([openNoOs1, openNoOs2, concluded]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].reason, 'open_rg');
+  assert.equal(groups[0].orders.length, 2);
+});
+
+test('mergeOrdersWithChoices respects field choices and removes integratedSources', () => {
+  const primary = order({
+    id: 'p1',
+    rg: 'RG-10',
+    cdd: 'CDD A',
+    osOrcamento: '',
+    tecnicoResponsavel: 'Carlos',
+    anexos: [{ slot: 'RG', fileName: 'rg.jpg', originalName: 'rg.jpg', mimeType: 'image/jpeg', size: 10, uploadedAt: 'agora' }],
+  });
+  const secondary = order({
+    id: 's1',
+    rg: 'RG 10',
+    cdd: 'CDD B',
+    osOrcamento: 'OS-777',
+    tecnicoResponsavel: 'João',
+    anexos: [{ slot: 'EQUIP', fileName: 'eq.jpg', originalName: 'eq.jpg', mimeType: 'image/jpeg', size: 12, uploadedAt: 'agora' }],
+  });
+
+  const merged = mergeOrdersWithChoices(
+    primary,
+    secondary,
+    { cdd: 'secondary', tecnicoResponsavel: 'primary' },
+    '16/12/2026 10:00',
+    'Admin'
+  );
+
+  assert.equal(merged.id, 'p1');
+  assert.equal(merged.cdd, 'CDD B');
+  assert.equal(merged.osOrcamento, 'OS-777');
+  assert.equal(merged.tecnicoResponsavel, 'Carlos');
+  assert.equal(merged.anexos?.length, 2);
+  assert.equal('integratedSources' in merged, false);
+});
+
+test('Kanban columns and ball-owner map all 5 Oficina stages accurately', () => {
+  const entrada = order({
+    parecerTecnico: '',
+    osOrcamento: '',
+    situacaoAtual: 'PENDENTE',
+    avaliado: false,
+  });
+  assert.equal(getOficinaKanbanColumn(entrada), 'ENTRADA');
+  assert.equal(getOrderBallOwner(entrada), 'TECH');
+
+  const avaliadaSemOs = order({
+    parecerTecnico: 'TROCA DE COMPRESSOR',
+    avaliado: true,
+    osOrcamento: '',
+    situacaoAtual: 'PENDENTE',
+  });
+  assert.equal(getOficinaKanbanColumn(avaliadaSemOs), 'AVALIADA_OS');
+  assert.equal(getOrderBallOwner(avaliadaSemOs), 'OFFICE');
+
+  const paradaPeca = order({
+    osOrcamento: 'OS-321',
+    situacaoAtual: 'AGUARDANDO PEÇA',
+    motivoParada: 'PECA',
+    motivoParadaPecaNome: 'Compressor R134a',
+  });
+  assert.equal(getOficinaKanbanColumn(paradaPeca), 'PARADA_PECA');
+  assert.equal(getOrderBallOwner(paradaPeca), 'OFFICE');
+
+  const emReparo = order({
+    osOrcamento: 'OS-654',
+    parecerTecnico: 'TROCA DE GAXETA',
+    avaliado: true,
+    situacaoAtual: 'EM CONSERTO',
+  });
+  assert.equal(getOficinaKanbanColumn(emReparo), 'EM_REPARO');
+  assert.equal(getOrderBallOwner(emReparo), 'TECH');
+
+  const conferencia = order({
+    osOrcamento: 'OS-987',
+    situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
+    aguardandoConferenciaEm: '16/12/2026 10:00',
+  });
+  assert.equal(getOficinaKanbanColumn(conferencia), 'CONFERENCIA');
+  assert.equal(getOrderBallOwner(conferencia), 'OFFICE');
+});
+
+test('getUnreadNotesCountForSide counts only unread notes from the opposite side', () => {
+  const base = order({
+    recados: [
+      { id: 'n1', at: '16/12/2026 10:00', createdAtIso: '2026-12-16T10:00:00.000Z', authorName: 'Joao', authorRole: 'TECNICO', side: 'TECH', text: 'Preciso da gaxeta' },
+      { id: 'n2', at: '16/12/2026 10:05', createdAtIso: '2026-12-16T10:05:00.000Z', authorName: 'Maria', authorRole: 'ADMINISTRADOR', side: 'OFFICE', text: 'Já separei' },
+      { id: 'n3', at: '16/12/2026 10:10', createdAtIso: '2026-12-16T10:10:00.000Z', authorName: 'Joao', authorRole: 'TECNICO', side: 'TECH', text: 'Recebido!' },
+    ],
+    recadosLidosEscritorioEm: '2026-12-16T10:02:00.000Z',
+    recadosLidosTecnicoEm: '',
+  });
+  assert.equal(getUnreadNotesCountForSide(base, 'OFFICE'), 1);
+  assert.equal(getUnreadNotesCountForSide(base, 'TECH'), 1);
+
+  const legacyWithoutNotes = order();
+  assert.equal(getUnreadNotesCountForSide(legacyWithoutNotes, 'OFFICE'), 0);
+  assert.equal(getUnreadNotesCountForSide(legacyWithoutNotes, 'TECH'), 0);
+});
+
+test('getOrderReadinessChecklist and normalizeOrderRecord preserve legacy & new workflow fields safely', () => {
+  const readyOrder = order({
+    parecerTecnico: 'TROCA DE TERMOSTATO',
+    pecasSelecionadas: ['TERMOSTATO'],
+    statusChecklist: 'CHECKLIST FEITO',
+    temperaturaFinal: '-4°C',
+    anexos: [
+      { slot: 'EQUIP', fileName: 'eq.jpg', originalName: 'eq.jpg', mimeType: 'image/jpeg', size: 100, uploadedAt: '2026-12-16T10:00:00Z' },
+      { slot: 'EQUIP_PRONTO', fileName: 'pronto.jpg', originalName: 'pronto.jpg', mimeType: 'image/jpeg', size: 100, uploadedAt: '2026-12-16T10:05:00Z' },
+    ],
+  });
+  const readiness = getOrderReadinessChecklist(readyOrder);
+  assert.equal(readiness.parecer, true);
+  assert.equal(readiness.pecas, true);
+  assert.equal(readiness.checklist, true);
+  assert.equal(readiness.fotosCount, 2);
+  assert.equal(readiness.temperatura, true);
+  assert.equal(readiness.score, 5);
+
+  // Legacy record without any new workflow fields normalizes with zero data loss
+  const normalizedLegacy = normalizeOrderRecord({ id: 'legacy-1', rg: '7777-8888', osOrcamento: 'OS-100' }, 0);
+  assert.equal(normalizedLegacy.id, 'legacy-1');
+  assert.equal(normalizedLegacy.rg, '7777-8888');
+  assert.deepEqual(normalizedLegacy.recados, []);
+  assert.equal(normalizedLegacy.bancadaIniciadaEm, '');
+  assert.equal(normalizedLegacy.pecaLiberadaNome, '');
+
+  // New record with workflow fields preserves all of them intact
+  const normalizedNew = normalizeOrderRecord(
+    {
+      id: 'new-1',
+      rg: '9999-0000',
+      recados: [{ id: 'r1', at: '16/12/2026 11:00', createdAtIso: '2026-12-16T11:00:00Z', authorName: 'Ana', authorRole: 'ADMINISTRADOR', side: 'OFFICE', text: 'Prioridade' }],
+      bancadaIniciadaEm: '16/12/2026 11:05',
+      bancadaIniciadaPor: 'Carlos',
+      pecaLiberadaNome: 'Compressor',
+      pecaLiberadaPor: 'Ana',
+      pecaLiberadaEm: '16/12/2026 11:10',
+    },
+    0
+  );
+  assert.equal(normalizedNew.recados?.length, 1);
+  assert.equal(normalizedNew.bancadaIniciadaPor, 'Carlos');
+  assert.equal(normalizedNew.pecaLiberadaNome, 'Compressor');
+});
+
+

@@ -274,15 +274,78 @@ def sanitize_update_filename(raw_name: str, fallback: str = "update.zip") -> str
     return base
 
 
-def _is_order_concluded(order: Dict[str, Any]) -> bool:
-    status_os = str(order.get("statusOS") or "").upper()
-    situacao = str(order.get("situacao") or "").upper()
+def normalize_order_rg_key(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").strip().upper())
+
+
+def normalize_os_number_key(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "").strip()).upper()
+
+
+def _strip_accents_upper(value: Any) -> str:
+    import unicodedata
+    s = unicodedata.normalize("NFD", str(value or ""))
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Mn").upper()
+
+
+def is_order_concluded_state(order: Dict[str, Any]) -> bool:
+    status_os = _strip_accents_upper(order.get("statusOS"))
+    situacao_atual = _strip_accents_upper(order.get("situacaoAtual"))
+    situacao_legacy = _strip_accents_upper(order.get("situacao"))
     return (
         bool(order.get("concluidoManual"))
         or "CONCLU" in status_os
-        or "CONCLU" in situacao
+        or "CONCLU" in situacao_atual
+        or "CONCLU" in situacao_legacy
+        or bool(str(order.get("dataFinalizacao") or "").strip())
         or bool(str(order.get("dataConclusao") or "").strip())
     )
+
+
+_is_order_concluded = is_order_concluded_state
+
+
+def find_backend_order_duplicate_conflict(
+    existing_orders: List[Dict[str, Any]],
+    incoming_order: Dict[str, Any],
+    enforce_duplicate_lock: bool = True,
+) -> Optional[Dict[str, Any]]:
+    if not enforce_duplicate_lock:
+        return None
+    incoming_id = str(incoming_order.get("id") or "").strip()
+    incoming_orc = normalize_os_number_key(incoming_order.get("osOrcamento"))
+    incoming_rep = normalize_os_number_key(incoming_order.get("osReprocesso"))
+    incoming_rg = normalize_order_rg_key(incoming_order.get("rg"))
+    incoming_open = not is_order_concluded_state(incoming_order)
+
+    for existing in existing_orders:
+        if not isinstance(existing, dict):
+            continue
+        existing_id = str(existing.get("id") or "").strip()
+        if incoming_id and existing_id == incoming_id:
+            continue
+
+        if incoming_orc and normalize_os_number_key(existing.get("osOrcamento")) == incoming_orc:
+            return {
+                "code": "DUPLICATE_OS_ORCAMENTO",
+                "message": f'Já existe uma OS Orçamento "{str(incoming_order.get("osOrcamento") or "").strip()}" cadastrada (RG: {str(existing.get("rg") or "-")}). Unifique ou abra o chamado existente.',
+                "conflictOrder": existing,
+            }
+
+        if incoming_rep and normalize_os_number_key(existing.get("osReprocesso")) == incoming_rep:
+            return {
+                "code": "DUPLICATE_OS_REPROCESSO",
+                "message": f'Já existe uma OS Reprocesso "{str(incoming_order.get("osReprocesso") or "").strip()}" cadastrada (RG: {str(existing.get("rg") or "-")}).',
+                "conflictOrder": existing,
+            }
+
+        if incoming_open and incoming_rg and not is_order_concluded_state(existing) and normalize_order_rg_key(existing.get("rg")) == incoming_rg:
+            return {
+                "code": "DUPLICATE_OPEN_RG",
+                "message": f'O RG "{str(incoming_order.get("rg") or "").strip()}" já possui um chamado em aberto (OS Orç: {str(existing.get("osOrcamento") or "-")}, Situação: {str(existing.get("situacaoAtual") or existing.get("statusOS") or "EM ABERTO")}). Abra ou unifique o chamado existente.',
+                "conflictOrder": existing,
+            }
+    return None
 
 
 def _norm_order(order: Dict[str, Any]) -> str:
@@ -299,6 +362,7 @@ def authorize_and_prepare_oficina_state(
     prev_config: Optional[Dict[str, Any]],
     next_config: Optional[Dict[str, Any]],
     allow_empty_overwrite: bool = False,
+    allow_replace_all: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[str], Optional[Dict[str, Any]]]:
     def has_perm(p: str) -> bool:
         return role == "ADMINISTRADOR" or p in permissions
@@ -317,12 +381,21 @@ def authorize_and_prepare_oficina_state(
         or can_create_os or can_edit_os or can_conclude_os or can_manage_settings
     )
 
-    if len(next_orders) == 0 and len(prev_orders) > 0 and allow_empty_overwrite and not can_delete_os:
+    is_explicit_replace = bool(allow_replace_all or allow_empty_overwrite)
+
+    if len(next_orders) == 0 and len(prev_orders) > 0 and is_explicit_replace and not can_delete_os:
         raise PermissionError("Sem permissão para excluir ordens de serviço em lote.")
 
-    effective_orders = prev_orders if (len(next_orders) == 0 and len(prev_orders) > 0 and not allow_empty_overwrite) else next_orders
+    if allow_replace_all and not can_delete_os:
+        raise PermissionError("Sem permissão para substituir a base de ordens de serviço.")
+
+    base_incoming = (
+        list(prev_orders)
+        if (len(next_orders) == 0 and len(prev_orders) > 0 and not is_explicit_replace)
+        else list(next_orders)
+    )
     prev_map = {str(o.get("id") or ""): o for o in prev_orders if isinstance(o, dict) and o.get("id")}
-    next_map = {str(o.get("id") or ""): o for o in effective_orders if isinstance(o, dict) and o.get("id")}
+    next_map = {str(o.get("id") or ""): o for o in base_incoming if isinstance(o, dict) and o.get("id")}
 
     orders_changed = False
     for oid, next_o in next_map.items():
@@ -332,11 +405,6 @@ def authorize_and_prepare_oficina_state(
                 raise PermissionError("Sem permissão para criar novas ordens de serviço.")
             if _is_order_concluded(next_o) and not can_conclude_os:
                 raise PermissionError("Sem permissão para concluir ordem de serviço.")
-            orders_changed = True
-    for oid in prev_map:
-        if oid and oid not in next_map:
-            if not can_delete_os:
-                raise PermissionError("Sem permissão para excluir ordens de serviço.")
             orders_changed = True
             continue
         if _norm_order(prev_o) != _norm_order(next_o):
@@ -349,6 +417,16 @@ def authorize_and_prepare_oficina_state(
             if not can_edit_os and not ((not was_concl and is_concl and can_conclude_os) or (was_concl and not is_concl and can_reopen_os)):
                 raise PermissionError("Sem permissão para editar ordens de serviço.")
             orders_changed = True
+
+    effective_orders = list(base_incoming)
+    for oid, prev_o in prev_map.items():
+        if oid and oid not in next_map:
+            if is_explicit_replace:
+                if not can_delete_os:
+                    raise PermissionError("Sem permissão para excluir ordens de serviço.")
+                orders_changed = True
+            else:
+                effective_orders.append(prev_o)
 
     prev_part_set = set(prev_parts)
     next_part_set = set(next_parts)
@@ -388,6 +466,6 @@ def authorize_and_prepare_oficina_state(
                 raise PermissionError("Sem permissão para alterar regras e configurações da Oficina.")
             effective_config = merged_cfg
         else:
-            effective_config = {"partsStock": next_cfg.get("partsStock")} if "partsStock" in next_cfg else None
+            effective_config = {"partsStock": next_cfg["partsStock"]} if "partsStock" in next_cfg else None
 
     return effective_orders, next_parts, effective_config

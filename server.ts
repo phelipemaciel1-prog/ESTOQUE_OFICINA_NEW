@@ -36,8 +36,11 @@ import {
   authorizeAndPrepareOficinaState,
   buildSafeWindowsUpdateBat,
   filterAllowedSettingsForUser,
+  findBackendOrderDuplicateConflict,
   getSafeServingMeta,
   inspectAndValidateUpload,
+  isOrderConcludedState,
+  normalizeOrderRgKey,
   OFICINA_UPLOAD_FORMATS,
   sanitizeUpdateFilename,
   SEGREGATED_UPLOAD_FORMATS,
@@ -80,6 +83,7 @@ import {
   writeSystemLog,
 } from './server/paths.ts';
 import {
+  getActiveTunnelHost,
   getRemoteTunnelConfig,
   getRemoteTunnelStatus,
   installCloudflaredBinary,
@@ -333,18 +337,18 @@ app.use('/api', (req, res, next) => {
   const originHeader = String(req.headers.origin || req.headers.referer || '').trim();
   const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
   const reqHost = String(req.headers.host || '').split(',')[0].trim().toLowerCase();
-  const allowedHosts = new Set([reqHost, forwardedHost].filter(Boolean));
+  const activeTunnelHost = getActiveTunnelHost();
+  const allowedHosts = new Set([reqHost, forwardedHost, activeTunnelHost].filter((v): v is string => Boolean(v)));
   let originMatchesHost = false;
   if (originHeader) {
     try {
       const parsedOriginUrl = new URL(originHeader);
       const originHost = parsedOriginUrl.host.toLowerCase();
-      const isTunnelHost = originHost.endsWith('.trycloudflare.com') || originHost.endsWith('.tunnel-cloudflare-ativo') || allowedHosts.has(originHost);
-      if (allowedHosts.size > 0 && !isTunnelHost) {
+      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
         res.status(403).json({ error: 'Origem da requisição não autorizada.' });
         return;
       }
-      originMatchesHost = isTunnelHost;
+      originMatchesHost = allowedHosts.size > 0 && allowedHosts.has(originHost);
     } catch {
       res.status(403).json({ error: 'Origem da requisição inválida.' });
       return;
@@ -8058,7 +8062,7 @@ function buildPriorityAssignedPayload(
 app.post(
   '/api/oficina/orders',
   authenticateMiddleware,
-  requireAnyPermission(['create_os', 'edit_os']),
+  requireAnyPermission(['create_os', 'edit_os', 'import_os']),
   (req: AuthenticatedRequest, res) => {
     const body = (req.body || {}) as { order?: Record<string, unknown> } & Record<string, unknown>;
     const rawOrder = (body.order && typeof body.order === 'object' ? body.order : body) as Record<string, unknown>;
@@ -8067,6 +8071,20 @@ app.post(
       res.status(400).json({ error: 'ID da OS inválido.' });
       return;
     }
+    const isAdmin = req.user!.role === 'ADMINISTRADOR';
+    const perms = req.user!.permissions;
+    const canCreateOs = isAdmin || perms.includes('create_os') || perms.includes('import_os');
+    const canTechStockCreate = req.user!.role === 'TECNICO' && Boolean(rawOrder.stockOrigin);
+    if (!canCreateOs && !canTechStockCreate) {
+      res.status(403).json({ error: 'Sem permissão para criar novas ordens de serviço.' });
+      return;
+    }
+    const canConcludeNow = isAdmin || perms.includes('conclude_os');
+    if (isOrderConcludedState(rawOrder) && !canConcludeNow) {
+      res.status(403).json({ error: 'Você não possui autorização para criar uma OS já concluída.' });
+      return;
+    }
+
     const db = getDb();
     const existing = db.prepare('SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?').get(oid) as
       | { id: string; version: number; data_json: string; updated_by: string; updated_at: string }
@@ -8082,6 +8100,21 @@ app.post(
       });
       return;
     }
+
+    const prevState = getOficinaStateRows(db);
+    const prevOrders = Array.isArray(prevState.orders) ? (prevState.orders as Array<Record<string, unknown>>) : [];
+    const prevCfg = prevState.config && typeof prevState.config === 'object' ? (prevState.config as Record<string, unknown>) : null;
+    const enforceDupLock = prevCfg?.bloquearOsDuplicada !== false;
+    const dupConflict = findBackendOrderDuplicateConflict(prevOrders, { ...rawOrder, id: oid }, { enforceDuplicateLock: enforceDupLock });
+    if (dupConflict) {
+      res.status(409).json({
+        error: dupConflict.message,
+        code: dupConflict.code,
+        conflictOrder: dupConflict.conflictOrder,
+      });
+      return;
+    }
+
     const now = new Date().toISOString();
     const savedOrder: Record<string, unknown> = { ...rawOrder, id: oid, version: 1 };
     const rg = String(savedOrder.rg || '').trim();
@@ -8153,6 +8186,18 @@ app.put(
       | { id: string; version: number; data_json: string; updated_by: string; updated_at: string }
       | undefined;
 
+    const isAdmin = req.user!.role === 'ADMINISTRADOR';
+    const perms = req.user!.permissions;
+    const canCreateNow = isAdmin || perms.includes('create_os') || perms.includes('import_os');
+    const canEditNow = isAdmin || perms.includes('edit_os');
+    const canConcludeNow = isAdmin || perms.includes('conclude_os');
+    const canReopenNow = isAdmin || perms.includes('reopen_os');
+
+    if (!existing && !canCreateNow && !(req.user!.role === 'TECNICO' && Boolean(incomingOrder.stockOrigin))) {
+      res.status(403).json({ error: 'Sem permissão para criar novas ordens de serviço.' });
+      return;
+    }
+
     if (
       existing &&
       expectedVersion !== undefined &&
@@ -8177,9 +8222,32 @@ app.put(
     }
 
     const prevParsed = existing ? (() => { try { return JSON.parse(existing.data_json) as Record<string, unknown>; } catch { return {}; } })() : {};
-    const canConcludeNow = req.user!.role === 'ADMINISTRADOR' || req.user!.permissions.includes('conclude_os');
-    if (Boolean(incomingOrder.concluidoManual) && !Boolean(prevParsed.concluidoManual) && !canConcludeNow) {
+    const wasConcl = existing ? isOrderConcludedState(prevParsed) : false;
+    const isConcl = isOrderConcludedState(incomingOrder);
+    if (!wasConcl && isConcl && !canConcludeNow) {
       res.status(403).json({ error: 'Você não possui autorização para concluir OS. Use o botão "Terminei" para enviar para conferência.' });
+      return;
+    }
+    if (wasConcl && !isConcl && !canReopenNow) {
+      res.status(403).json({ error: 'Você não possui autorização para reabrir OS concluída.' });
+      return;
+    }
+    if (existing && !canEditNow && !((!wasConcl && isConcl && canConcludeNow) || (wasConcl && !isConcl && canReopenNow))) {
+      res.status(403).json({ error: 'Sem permissão para editar ordens de serviço.' });
+      return;
+    }
+
+    const prevState = getOficinaStateRows(db);
+    const prevOrders = Array.isArray(prevState.orders) ? (prevState.orders as Array<Record<string, unknown>>) : [];
+    const prevCfg = prevState.config && typeof prevState.config === 'object' ? (prevState.config as Record<string, unknown>) : null;
+    const enforceDupLock = prevCfg?.bloquearOsDuplicada !== false;
+    const dupConflict = findBackendOrderDuplicateConflict(prevOrders, { ...incomingOrder, id: oid }, { enforceDuplicateLock: enforceDupLock });
+    if (dupConflict) {
+      res.status(409).json({
+        error: dupConflict.message,
+        code: dupConflict.code,
+        conflictOrder: dupConflict.conflictOrder,
+      });
       return;
     }
 
@@ -8202,7 +8270,7 @@ app.put(
       const osLabel = String(savedOrder.osOrcamento || oid);
       recordAuditLog(db, {
         module: 'OFICINA',
-        action: existing ? 'OS_EDITADA' : 'OS_CRIADA',
+        action: existing ? (!wasConcl && isConcl ? 'OS_CONCLUIDA' : wasConcl && !isConcl ? 'OS_REABERTA' : 'OS_EDITADA') : 'OS_CRIADA',
         entityRg: rg,
         entityId: oid,
         summary: `OS ${osLabel} ${existing ? `atualizada (v${nextVersion})` : 'criada'}${rg ? ` (RG ${rg})` : ''}`,
@@ -8217,6 +8285,180 @@ app.put(
       broadcastSync('oficina', 'priority_assigned', oid, req.user!.full_name, priorityPayload);
     }
     res.json({ ok: true, order: savedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/merge',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'delete_os']),
+  (req: AuthenticatedRequest, res) => {
+    const body = (req.body || {}) as {
+      targetId?: string;
+      sourceId?: string;
+      mergedOrder?: Record<string, unknown>;
+    };
+    const targetId = String(body.targetId || '').trim();
+    const sourceId = String(body.sourceId || '').trim();
+    if (!targetId) {
+      res.status(400).json({ error: 'Informe a OS principal (targetId) para unificação.' });
+      return;
+    }
+    if (sourceId && sourceId === targetId) {
+      res.status(400).json({ error: 'A OS principal e a OS duplicada não podem ser a mesma.' });
+      return;
+    }
+
+    const db = getDb();
+    const targetRow = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(targetId) as { id: string; version: number; data_json: string } | undefined;
+    if (!targetRow) {
+      res.status(404).json({ error: 'OS principal não encontrada no servidor.' });
+      return;
+    }
+
+    let targetParsed: Record<string, unknown> = {};
+    try {
+      targetParsed = JSON.parse(targetRow.data_json) as Record<string, unknown>;
+    } catch {
+      targetParsed = {};
+    }
+
+    const sourceRow = sourceId
+      ? (db.prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?').get(sourceId) as
+          | { id: string; version: number; data_json: string }
+          | undefined)
+      : undefined;
+    let sourceParsed: Record<string, unknown> | null = null;
+    if (sourceRow) {
+      try {
+        sourceParsed = JSON.parse(sourceRow.data_json) as Record<string, unknown>;
+      } catch {
+        sourceParsed = {};
+      }
+    }
+
+    const incomingMerged = body.mergedOrder && typeof body.mergedOrder === 'object' ? { ...body.mergedOrder } : { ...targetParsed };
+    const targetRgNorm = normalizeOrderRgKey(targetParsed.rg);
+    const sourceRgNorm = normalizeOrderRgKey(sourceParsed?.rg ?? incomingMerged.rg);
+    if (targetRgNorm && sourceRgNorm && targetRgNorm !== sourceRgNorm) {
+      res.status(400).json({ error: 'Não é permitido unificar chamados de RGs diferentes.' });
+      return;
+    }
+
+    const isAdmin = req.user!.role === 'ADMINISTRADOR';
+    const perms = req.user!.permissions;
+    const wasConcl = isOrderConcludedState(targetParsed);
+    const isConcl = isOrderConcludedState(incomingMerged);
+    if (!wasConcl && isConcl && !(isAdmin || perms.includes('conclude_os'))) {
+      res.status(403).json({ error: 'Sem permissão para concluir a OS durante a unificação.' });
+      return;
+    }
+    if (wasConcl && !isConcl && !(isAdmin || perms.includes('reopen_os'))) {
+      res.status(403).json({ error: 'Sem permissão para reabrir OS concluída durante a unificação.' });
+      return;
+    }
+
+    // Do not keep legacy integratedSources array that resurrects removed duplicates later
+    delete incomingMerged.integratedSources;
+
+    const now = new Date().toISOString();
+    const nextVersion = Number(targetRow.version || 1) + 1;
+    const finalRg = String(incomingMerged.rg || targetParsed.rg || sourceParsed?.rg || '').trim();
+    let transferredAttachmentsCount = 0;
+    let nextUpdatedAt = Date.now();
+    let savedOrder: Record<string, unknown> = { ...incomingMerged, id: targetId, rg: finalRg, version: nextVersion };
+
+    const tx = db.transaction(() => {
+      // Transfer server-side attachments from sourceId to targetId for unoccupied slots
+      const existingTargetSlots = new Set(
+        (db.prepare('SELECT slot FROM oficina_attachments WHERE order_id = ?').all(targetId) as Array<{ slot: string }>).map((r) =>
+          String(r.slot || '').toUpperCase()
+        )
+      );
+
+      if (sourceId) {
+        const sourceAtts = db
+          .prepare('SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ?')
+          .all(sourceId) as Array<{
+            id: number;
+            slot: string;
+            file_name: string;
+            mime_type: string;
+            size_bytes: number;
+            uploaded_at: string;
+            rg: string;
+            uploaded_by: string;
+          }>;
+
+        const mergedAnexos = Array.isArray(savedOrder.anexos)
+          ? ([...(savedOrder.anexos as Array<Record<string, unknown>>)])
+          : [];
+        const anexosBySlot = new Set(mergedAnexos.map((a) => String(a.slot || '').toUpperCase()));
+
+        for (const att of sourceAtts) {
+          const slotKey = String(att.slot || '').toUpperCase();
+          if (!existingTargetSlots.has(slotKey)) {
+            db.prepare('UPDATE oficina_attachments SET order_id = ?, rg = ? WHERE id = ?').run(
+              targetId,
+              finalRg || att.rg || '',
+              att.id
+            );
+            existingTargetSlots.add(slotKey);
+            transferredAttachmentsCount += 1;
+            if (!anexosBySlot.has(slotKey)) {
+              mergedAnexos.push({
+                slot: att.slot,
+                fileName: att.file_name,
+                originalName: att.file_name,
+                mimeType: att.mime_type || 'application/octet-stream',
+                size: Number(att.size_bytes || 0),
+                uploadedAt: att.uploaded_at || now,
+              });
+              anexosBySlot.add(slotKey);
+            }
+          } else {
+            // Slot already populated on targetId — detach stale DB pointer without erasing shared files
+            db.prepare('DELETE FROM oficina_attachments WHERE id = ?').run(att.id);
+          }
+        }
+        savedOrder = { ...savedOrder, anexos: mergedAnexos };
+      }
+
+      db.prepare(`
+        UPDATE workshop_orders
+        SET version = ?, data_json = ?, updated_by = ?, updated_at = ?
+        WHERE id = ?
+      `).run(nextVersion, JSON.stringify(savedOrder), req.user!.full_name, now, targetId);
+
+      if (sourceRow) {
+        db.prepare('DELETE FROM workshop_orders WHERE id = ?').run(sourceId);
+      }
+
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      const targetLabel = String(savedOrder.osOrcamento || targetId);
+      const sourceLabel = String(sourceParsed?.osOrcamento || sourceId || 'rascunho');
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_UNIFICADA',
+        entityRg: finalRg,
+        entityId: targetId,
+        summary: `Chamado duplicado (${sourceLabel}) unificado na OS ${targetLabel}${finalRg ? ` (RG ${finalRg})` : ''}${transferredAttachmentsCount > 0 ? ` · ${transferredAttachmentsCount} anexo(s) transferido(s)` : ''}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+
+    broadcastSync('oficina', 'merge_order', targetId, req.user!.full_name);
+    res.json({
+      ok: true,
+      order: savedOrder,
+      removedSourceId: sourceRow ? sourceId : null,
+      transferredAttachmentsCount,
+      updatedAt: nextUpdatedAt,
+    });
   }
 );
 
@@ -8647,6 +8889,305 @@ app.post(
   }
 );
 
+app.post(
+  '/api/oficina/orders/:id/notes',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'create_os', 'conclude_os', 'return_os_to_tech']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const text = String(((req.body || {}) as { text?: string }).text || '').trim().slice(0, 600);
+    if (!text) {
+      res.status(400).json({ error: 'Digite uma mensagem antes de enviar o recado.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const isTech = String(req.user!.role || '').toUpperCase() === 'TECNICO';
+    const side: 'TECH' | 'OFFICE' = isTech ? 'TECH' : 'OFFICE';
+    const prevNotes = Array.isArray(current.recados) ? current.recados : [];
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const newNote = {
+      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      at: stamp,
+      createdAtIso: nowIso,
+      authorName: req.user!.full_name,
+      authorRole: req.user!.role,
+      side,
+      text,
+    };
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      recados: [...prevNotes, newNote],
+      ...(side === 'OFFICE'
+        ? { recadosLidosEscritorioEm: nowIso }
+        : { recadosLidosTecnicoEm: nowIso }),
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Recado (${side === 'TECH' ? 'Técnico' : 'Escritório'}) por ${req.user!.full_name}`,
+          detail: text,
+        },
+      ],
+    };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_RECADO',
+        entityRg: String(updatedOrder.rg || ''),
+        entityId: oid,
+        summary: `Recado na OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)}: ${text.slice(0, 120)}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    const noteRg = String(updatedOrder.rg || '').trim();
+    const noteOs = String(updatedOrder.osOrcamento || oid);
+    broadcastSync('oficina', 'note_added', oid, req.user!.full_name, {
+      summary: `Recado de ${req.user!.full_name} na OS ${noteOs}${noteRg ? ` (RG ${noteRg})` : ''}: ${text.slice(0, 100)}`,
+      details: {
+        orderId: oid,
+        osOrcamento: noteOs,
+        rg: noteRg,
+        side,
+        text,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
+    res.json({ ok: true, order: updatedOrder, note: newNote, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/notes/read',
+  authenticateMiddleware,
+  requireAnyPermission(['view_oficina', 'edit_os']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const nowIso = new Date().toISOString();
+    const isTech = String(req.user!.role || '').toUpperCase() === 'TECNICO';
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      ...(isTech ? { recadosLidosTecnicoEm: nowIso } : { recadosLidosEscritorioEm: nowIso }),
+    };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET data_json = ?, updated_at = ? WHERE id = ?
+      `).run(JSON.stringify(updatedOrder), nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+    });
+    tx();
+    res.json({ ok: true, order: updatedOrder, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/start-bench',
+  authenticateMiddleware,
+  requirePermission('edit_os'),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      concluidoManual: false,
+      situacaoAtual: 'EM CONSERTO',
+      statusOS: 'EM CONSERTO',
+      motivoParada: '',
+      motivoParadaDetalhe: '',
+      motivoParadaPecaNome: '',
+      bancadaIniciadaEm: stamp,
+      bancadaIniciadaPor: req.user!.full_name,
+      tecnicoResponsavel: req.user!.full_name,
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Bancada iniciada por ${req.user!.full_name}`,
+          detail: 'Equipamento em atendimento na bancada',
+        },
+      ],
+    };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_BANCADA_INICIADA',
+        entityRg: String(updatedOrder.rg || ''),
+        entityId: oid,
+        summary: `Bancada iniciada na OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)} por ${req.user!.full_name}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'start_bench', oid, req.user!.full_name, {
+      summary: `${req.user!.full_name} iniciou bancada na OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)}`,
+      details: { orderId: oid, rg: String(updatedOrder.rg || ''), actorId: req.user!.id },
+    });
+    res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/release-part',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'edit_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const body = (req.body || {}) as { partName?: string; resolvePartRequests?: boolean; note?: string };
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const partName =
+      String(body.partName || '').trim() ||
+      String(current.motivoParadaPecaNome || '').trim() ||
+      'Peça separada';
+    const noteText =
+      String(body.note || '').trim() ||
+      `Peça chegou e está separada p/ reparo: ${partName}`;
+    const prevNotes = Array.isArray(current.recados) ? current.recados : [];
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const newNote = {
+      id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      at: stamp,
+      createdAtIso: nowIso,
+      authorName: req.user!.full_name,
+      authorRole: req.user!.role,
+      side: 'OFFICE',
+      text: noteText,
+    };
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      concluidoManual: false,
+      situacaoAtual: 'EM CONSERTO',
+      statusOS: 'EM CONSERTO',
+      motivoParada: '',
+      motivoParadaDetalhe: '',
+      motivoParadaPecaNome: '',
+      pecaLiberadaEm: stamp,
+      pecaLiberadaPor: req.user!.full_name,
+      pecaLiberadaNome: partName,
+      recados: [...prevNotes, newNote],
+      recadosLidosEscritorioEm: nowIso,
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Peça liberada por ${req.user!.full_name}`,
+          detail: `${partName} · OS destravada para reparo`,
+        },
+      ],
+    };
+    let nextUpdatedAt = Date.now();
+    let resolvedRequestsCount = 0;
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      if (body.resolvePartRequests !== false) {
+        const rgClean = String(updatedOrder.rg || '').trim();
+        const updReq = db.prepare(`
+          UPDATE workshop_part_requests
+          SET status = 'ATENDIDO', resolved_by = ?, resolved_at = ?
+          WHERE status = 'PENDENTE' AND (os_id = ? OR (? <> '' AND UPPER(TRIM(rg)) = UPPER(?)))
+        `).run(req.user!.full_name, stamp, oid, rgClean, rgClean);
+        resolvedRequestsCount = Number(updReq.changes || 0);
+      }
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'OS_PECA_LIBERADA',
+        entityRg: String(updatedOrder.rg || ''),
+        entityId: oid,
+        summary: `Peça "${partName}" liberada na OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)} por ${req.user!.full_name}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    const relRg = String(updatedOrder.rg || '').trim();
+    const relOs = String(updatedOrder.osOrcamento || oid);
+    broadcastSync('oficina', 'part_released', oid, req.user!.full_name, {
+      summary: `Peça "${partName}" separada p/ OS ${relOs}${relRg ? ` (RG ${relRg})` : ''}`,
+      details: {
+        orderId: oid,
+        osOrcamento: relOs,
+        rg: relRg,
+        partName,
+        targetName: String(updatedOrder.tecnicoResponsavel || updatedOrder.prioridadeTecnicoNome || '').trim(),
+        actorId: req.user!.id,
+      },
+    });
+    res.json({
+      ok: true,
+      order: updatedOrder,
+      version: nextVersion,
+      updatedAt: nextUpdatedAt,
+      resolvedRequestsCount,
+    });
+  }
+);
+
 // === ETAPA 7: PEÇAS DA OFICINA (CRUD, FOTO, ENDEREÇO E01-P02-C03, MOVIMENTAÇÕES, CONTAGEM POR ESTANTE, PEDIDOS) ===
 function normalizeAddressSegment(val: unknown, prefix: string): string {
   const raw = String(val || '').trim().toUpperCase();
@@ -9018,8 +9559,81 @@ app.put(
     const reqPartName = String(existing.part_name || 'peça');
     const reqQtyNum = Math.max(1, Number(existing.quantity || 1));
     const reqRg = String(existing.rg || '').trim();
+    const reqOsId = String(existing.os_id || '').trim();
     const reqOsCode = String(existing.os_code || '').trim();
     const reqBy = String(existing.requested_by || '').trim();
+
+    let releasedOrder: Record<string, unknown> | null = null;
+    if (status === 'ATENDIDO' && b.release_order !== false && (reqOsId || reqRg)) {
+      let targetRow = reqOsId
+        ? (db.prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?').get(reqOsId) as
+            | { id: string; version: number; data_json: string }
+            | undefined)
+        : undefined;
+      if (!targetRow && reqRg) {
+        const cleanRgNorm = reqRg.replace(/[^a-z0-9]/gi, '').toUpperCase();
+        const allRows = db.prepare('SELECT id, version, data_json FROM workshop_orders').all() as Array<{
+          id: string;
+          version: number;
+          data_json: string;
+        }>;
+        targetRow = allRows.find((r) => {
+          try {
+            const parsed = JSON.parse(r.data_json) as Record<string, unknown>;
+            const rRg = String(parsed.rg || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+            return rRg === cleanRgNorm && !isOrderConcludedState(parsed);
+          } catch {
+            return false;
+          }
+        });
+      }
+      if (targetRow) {
+        const cur = JSON.parse(targetRow.data_json) as Record<string, unknown>;
+        if (!isOrderConcludedState(cur)) {
+          const nextVer = Number(targetRow.version) + 1;
+          const prevNotes = Array.isArray(cur.recados) ? cur.recados : [];
+          const prevHist = Array.isArray(cur.historico) ? cur.historico : [];
+          const noteObj = {
+            id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            at: stamp,
+            createdAtIso: nowIso,
+            authorName: req.user!.full_name,
+            authorRole: req.user!.role,
+            side: 'OFFICE',
+            text: `Peça atendida e separada: ${reqQtyNum}x ${reqPartName}. Liberada para reparo!`,
+          };
+          releasedOrder = {
+            ...cur,
+            id: targetRow.id,
+            version: nextVer,
+            concluidoManual: false,
+            situacaoAtual: 'EM CONSERTO',
+            statusOS: 'EM CONSERTO',
+            motivoParada: '',
+            motivoParadaDetalhe: '',
+            motivoParadaPecaNome: '',
+            pecaLiberadaEm: stamp,
+            pecaLiberadaPor: req.user!.full_name,
+            pecaLiberadaNome: reqPartName,
+            recados: [...prevNotes, noteObj],
+            recadosLidosEscritorioEm: nowIso,
+            historico: [
+              ...prevHist,
+              {
+                at: stamp,
+                action: `Peça atendida (${req.user!.full_name})`,
+                detail: `${reqQtyNum}x ${reqPartName} · OS destravada automaticamente`,
+              },
+            ],
+          };
+          db.prepare(`
+            UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+          `).run(nextVer, JSON.stringify(releasedOrder), req.user!.full_name, nowIso, targetRow.id);
+          syncWorkshopOrdersMirror(db);
+        }
+      }
+    }
+
     broadcastSync('oficina_parts', 'request_updated', reqId, req.user!.full_name, {
       summary: `Pedido de ${reqQtyNum}x ${reqPartName}${reqRg ? ` (RG ${reqRg})` : ''} marcado como ${status} por ${req.user!.full_name}`,
       details: {
@@ -9030,11 +9644,18 @@ app.put(
         rg: reqRg,
         osCode: reqOsCode,
         requestedBy: reqBy,
+        releasedOrderId: releasedOrder ? String(releasedOrder.id || '') : null,
         actorId: req.user!.id,
         actorUsername: req.user!.username,
       },
     });
-    res.json({ ok: true, request: updated });
+    if (releasedOrder) {
+      broadcastSync('oficina', 'part_released', String(releasedOrder.id || ''), req.user!.full_name, {
+        summary: `Peça "${reqPartName}" separada p/ RG ${reqRg || String(releasedOrder.rg || '')}`,
+        details: { orderId: String(releasedOrder.id || ''), rg: reqRg, partName: reqPartName },
+      });
+    }
+    res.json({ ok: true, request: updated, releasedOrder });
   }
 );
 
@@ -9483,6 +10104,7 @@ app.put(
       parts?: string[];
       config?: Record<string, unknown> | null;
       allowEmptyOverwrite?: boolean;
+      allowReplaceAll?: boolean;
     };
     if (!body || !Array.isArray(body.orders) || !Array.isArray(body.parts)) {
       res.status(400).json({ error: 'Payload inválido para estado da Oficina.' });
@@ -9508,6 +10130,7 @@ app.put(
         prevConfig,
         nextConfig: body.config ?? null,
         allowEmptyOverwrite: body.allowEmptyOverwrite,
+        allowReplaceAll: body.allowReplaceAll,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Permissão insuficiente na Oficina.';
@@ -9519,10 +10142,20 @@ app.put(
       return;
     }
 
+    // Create automatic safety backup BEFORE any explicit replace-all / bulk-clear operation
+    if ((body.allowReplaceAll || body.allowEmptyOverwrite) && prevOrders.length > 0 && authorized.removedOrderIds.length > 0) {
+      try {
+        createSyncSnapshotBackup(db, req.user!.full_name, 'Backup automático pré-substituição de OS da Oficina');
+      } catch (err) {
+        writeSystemLog('WARN', 'Aviso ao criar backup pré-substituição da Oficina', { error: String(err) });
+      }
+    }
+
     const effectiveOrders = authorized.effectiveOrders;
 
     const prevMap = new Map(prevOrders.map((o) => [String(o.id || ''), o]));
     const nextMap = new Map(effectiveOrders.map((o) => [String(o.id || ''), o]));
+    const removedSet = new Set(authorized.removedOrderIds);
 
     const now = new Date().toISOString();
     const nextUpdatedAt = Date.now();
@@ -9539,7 +10172,6 @@ app.put(
         updated_by = excluded.updated_by,
         updated_at = excluded.updated_at
     `);
-    const canDeleteOs = req.user!.role === 'ADMINISTRADOR' || req.user!.permissions.includes('delete_os');
 
     const tx = db.transaction(() => {
       const normalizedOut: Array<Record<string, unknown>> = [];
@@ -9574,8 +10206,8 @@ app.put(
             userName: req.user!.full_name,
           });
         } else if (changed) {
-          const wasConcl = String(prevO.statusOS || '').toUpperCase().includes('CONCLU') || Boolean(prevO.dataConclusao);
-          const isConcl = String(nextO.statusOS || '').toUpperCase().includes('CONCLU') || Boolean(nextO.dataConclusao);
+          const wasConcl = isOrderConcludedState(prevO);
+          const isConcl = isOrderConcludedState(nextO);
           const action = !wasConcl && isConcl ? 'OS_CONCLUIDA' : wasConcl && !isConcl ? 'OS_REABERTA' : 'OS_EDITADA';
           recordAuditLog(db, {
             module: 'OFICINA',
@@ -9590,22 +10222,17 @@ app.put(
       }
 
       for (const [oid, prevO] of prevMap.entries()) {
-        if (!nextMap.has(oid)) {
-          if (canDeleteOs) {
-            db.prepare('DELETE FROM workshop_orders WHERE id = ?').run(oid);
-            recordAuditLog(db, {
-              module: 'OFICINA',
-              action: 'OS_EXCLUIDA',
-              entityRg: String(prevO.rg || ''),
-              entityId: oid,
-              summary: `OS ${String(prevO.osOrcamento || oid)} excluída da Oficina`,
-              userId: req.user!.id,
-              userName: req.user!.full_name,
-            });
-          } else {
-            // Preserve order if caller does not have delete_os permission
-            normalizedOut.push(prevO);
-          }
+        if (!nextMap.has(oid) && removedSet.has(oid)) {
+          db.prepare('DELETE FROM workshop_orders WHERE id = ?').run(oid);
+          recordAuditLog(db, {
+            module: 'OFICINA',
+            action: 'OS_EXCLUIDA',
+            entityRg: String(prevO.rg || ''),
+            entityId: oid,
+            summary: `OS ${String(prevO.osOrcamento || oid)} excluída da Oficina (substituição em lote)`,
+            userId: req.user!.id,
+            userName: req.user!.full_name,
+          });
         }
       }
 
@@ -11104,6 +11731,19 @@ app.post(
         contrato, is_nok, sort_order, created_by, updated_by, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
+
+    if (mode === 'replace') {
+      const existingCount = Number(
+        (db.prepare('SELECT COUNT(*) AS c FROM logistics_routes').get() as { c: number } | undefined)?.c || 0
+      );
+      if (existingCount > 0) {
+        try {
+          createSyncSnapshotBackup(db, actor, 'Backup automático pré-substituição de Rotas');
+        } catch (err) {
+          writeSystemLog('WARN', 'Aviso ao criar backup pré-substituição de Rotas', { error: String(err) });
+        }
+      }
+    }
 
     const tx = db.transaction(() => {
       if (mode === 'replace') {

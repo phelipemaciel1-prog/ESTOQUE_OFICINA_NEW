@@ -13,8 +13,13 @@ import {
   FileSpreadsheet,
   Flame,
   FolderOpen,
+  GitMerge,
+  LayoutGrid,
+  List,
+  MessageSquare,
   MoreHorizontal,
   Package,
+  PackageCheck,
   Plus,
   RefreshCw,
   Search,
@@ -36,6 +41,7 @@ import {
   getOrderOpenDays,
   getTechPrioritySealMeta,
   getTodayFormatted,
+  getUnreadNotesCountForSide,
   getWeeklyWorkshopSummary,
   hasOrderBeenTouched,
   isBudgetClosedInCold,
@@ -65,9 +71,13 @@ import {
   concludeOficinaOrder,
   deleteSingleOficinaOrder,
   fetchOficinaTechnicianUsers,
+  fetchPendingPartRequestsCount,
+  fetchServerAttachmentList,
   fetchServerSyncStateWithError,
+  mergeOficinaOrdersOnServer,
   type OrderVersionConflict,
   pushServerSyncState,
+  releaseOrderPartOnServer,
   returnOrderToTech,
   saveSingleOficinaOrder,
   type ServerAttachmentListItem,
@@ -93,14 +103,13 @@ import {
   PARTS_STORAGE_KEY,
 } from './utils/storageMigration';
 import {
-  findOpenRgOsConflicts,
-  findOpenRgWithoutOsCandidates,
-  findOrderBudgetDuplicates,
-  mergeDuplicateOrder,
+  findAllOficinaDuplicateGroups,
+  findOrderDuplicateCandidates,
+  mergeOrdersWithChoices,
+  normalizeOrderRgForLookup,
   orderRgsConflict,
 } from './utils/orderIntegration';
 import { hydrateOrdersWithServerAttachments } from './utils/attachmentHydration';
-import { fetchServerAttachmentList } from './utils/networkSync';
 import { getStockOrderFields } from './utils/stockOrderFields';
 import { AttachmentViewerModal } from './components/AttachmentViewerModal';
 import { AttachmentsFolderModal } from './components/AttachmentsFolderModal';
@@ -108,6 +117,7 @@ import { BackupModal } from './components/BackupModal';
 import { ChecklistPdfModal } from './components/ChecklistPdfModal';
 import { CompletedTableView } from './components/CompletedTableView';
 import { DashboardView } from './components/DashboardView';
+import { DuplicatesCleanupModal } from './components/DuplicatesCleanupModal';
 import { EquipmentHistoryModal } from './components/EquipmentHistoryModal';
 import { ImportModal, type OrderIntegrationPlan } from './components/ImportModal';
 import { OrderMergeReviewModal } from './components/OrderMergeReviewModal';
@@ -122,6 +132,8 @@ import { TableView } from './components/TableView';
 import { MobileTechnicianView } from './components/MobileTechnicianView';
 import { MetalfrioBatchModal } from './components/MetalfrioBatchModal';
 import { ColdReconcileModal, type ColdReconcilePatch } from './components/ColdReconcileModal';
+import { OficinaKanbanBoard } from './components/OficinaKanbanBoard';
+import { QuickConferenceDrawer } from './components/QuickConferenceDrawer';
 
 import type { BrowserNotificationPreferences } from '../lib/browserNotifications';
 
@@ -153,10 +165,11 @@ const SYNC_TS_KEY = 'c_oficina_server_updated_at';
 interface PendingOrderMerge {
   sourceOrder: ServiceOrder;
   candidates: ServiceOrder[];
+  reason?: 'open_rg' | 'os_orcamento' | 'os_reprocesso' | null;
 }
 
 function normalizeRgKey(val: string): string {
-  return String(val || '').trim().toUpperCase();
+  return normalizeOrderRgForLookup(val);
 }
 
 export const OficinaView: React.FC<OficinaViewProps> = ({
@@ -190,8 +203,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [maintSearch, setMaintSearch] = useState('');
   const [onlyWithoutOs, setOnlyWithoutOs] = useState(false);
   const [kpiQuickFilter, setKpiQuickFilter] = useState<
-    null | 'awaiting_return' | 'overdue' | 'no_tech' | 'awaiting_parts' | 'awaiting_conference'
+    null | 'awaiting_return' | 'overdue' | 'no_tech' | 'awaiting_parts' | 'awaiting_conference' | 'unread_notes'
   >(null);
+  const [viewLayout, setViewLayout] = useState<'table' | 'kanban'>(() => {
+    try {
+      return localStorage.getItem('c_oficina_view_layout') === 'kanban' ? 'kanban' : 'table';
+    } catch {
+      return 'table';
+    }
+  });
+  const handleSelectViewLayout = useCallback((layout: 'table' | 'kanban') => {
+    setViewLayout(layout);
+    try {
+      localStorage.setItem('c_oficina_view_layout', layout);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+  const [quickConferenceOpen, setQuickConferenceOpen] = useState(false);
+  const [quickConferenceOrderId, setQuickConferenceOrderId] = useState<string | null>(null);
+  const [releasingOrderId, setReleasingOrderId] = useState<string | null>(null);
+  const [pendingPartRequestsCount, setPendingPartRequestsCount] = useState<number>(0);
   const [showKpiStrip, setShowKpiStrip] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
   );
@@ -219,6 +251,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     let active = true;
     void fetchOficinaTechnicianUsers().then((list) => {
       if (active) setTechnicianUsers(list);
+    });
+    void fetchPendingPartRequestsCount().then((count) => {
+      if (active) setPendingPartRequestsCount(count);
     });
     return () => {
       active = false;
@@ -288,6 +323,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     onConfirm: () => void;
   } | null>(null);
   const [pendingOrderMerge, setPendingOrderMerge] = useState<PendingOrderMerge | null>(null);
+  const [isMergingOrders, setIsMergingOrders] = useState(false);
+  const [isDuplicatesModalOpen, setIsDuplicatesModalOpen] = useState(false);
   const [orderConflict, setOrderConflict] = useState<{
     draftOrder: ServiceOrder;
     conflict: OrderVersionConflict;
@@ -543,6 +580,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [orders, serverAttachmentList]
   );
 
+  const duplicateGroups = useMemo(
+    () => findAllOficinaDuplicateGroups(hydratedOrders),
+    [hydratedOrders]
+  );
+
   const legacyEvalOrders = useMemo(
     () => hydratedOrders.filter((o) => isLegacyEvaluationOrder(o)),
     [hydratedOrders]
@@ -630,6 +672,29 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   );
   const awaitingConferenceCount = awaitingConferenceOrders.length;
 
+  const unreadOfficeNotesOrders = useMemo(
+    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && getUnreadNotesCountForSide(o, 'OFFICE') > 0),
+    [hydratedOrders]
+  );
+  const unreadOfficeNotesCount = useMemo(
+    () => unreadOfficeNotesOrders.reduce((acc, o) => acc + getUnreadNotesCountForSide(o, 'OFFICE'), 0),
+    [unreadOfficeNotesOrders]
+  );
+
+  const evaluatedWithoutOsCount = useMemo(
+    () =>
+      hydratedOrders.filter(
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isBudgetClosedInCold(o) &&
+          !isLegacyEvaluationOrder(o) &&
+          hasOrderBeenTouched(o) &&
+          !(o.osOrcamento || '').trim() &&
+          !(o.osReprocesso || '').trim()
+      ).length,
+    [hydratedOrders]
+  );
+
   const weeklySummary = useMemo(
     () => getWeeklyWorkshopSummary(hydratedOrders),
     [hydratedOrders]
@@ -638,6 +703,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const openTableOrders = useMemo(() => {
     if (!kpiQuickFilter) return hydratedOrders;
     if (kpiQuickFilter === 'awaiting_conference') return awaitingConferenceOrders;
+    if (kpiQuickFilter === 'unread_notes') return unreadOfficeNotesOrders;
     return hydratedOrders.filter((o) => {
       if (isOrderCompleted(o) || isBudgetClosedInCold(o) || isLegacyEvaluationOrder(o)) return false;
       if (kpiQuickFilter === 'awaiting_return') return isOrderAwaitingReturn(o);
@@ -646,7 +712,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       if (kpiQuickFilter === 'awaiting_parts') return isOrderAwaitingParts(o);
       return true;
     });
-  }, [hydratedOrders, kpiQuickFilter, awaitingConferenceOrders, isOrderAwaitingReturn, isOrderOverdue]);
+  }, [
+    hydratedOrders,
+    kpiQuickFilter,
+    awaitingConferenceOrders,
+    unreadOfficeNotesOrders,
+    isOrderAwaitingReturn,
+    isOrderOverdue,
+  ]);
 
   const resolvedEditingOrder = useMemo(() => {
     if (!editingOrder) return null;
@@ -792,31 +865,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     if (!exists && !canCreateOs && !(user.role === 'TECNICO' && order.stockOrigin)) return;
 
     if (config.bloquearOsDuplicada) {
-      const budgetDuplicates = findOrderBudgetDuplicates(orders, order);
-      const mergeCandidates =
-        budgetDuplicates.length > 0
-          ? budgetDuplicates
-          : findOpenRgWithoutOsCandidates(orders, order);
-      if (mergeCandidates.length > 0) {
-        setPendingOrderMerge({ sourceOrder: order, candidates: mergeCandidates });
-        return;
-      }
-      const openRgConflicts = findOpenRgOsConflicts(orders, order);
-      if (openRgConflicts.length > 0) {
-        const conflict = openRgConflicts[0];
-        setToastMsg(
-          `Bloqueado: o RG "${order.rg}" já possui OS em aberto (OS Orç: ${conflict.osOrcamento || '-'}, OS Rep: ${conflict.osReprocesso || '-'}). Conclua a anterior antes de abrir outra.`
-        );
-        return;
-      }
-      const cleanRep = (order.osReprocesso || '').trim().toUpperCase();
-      if (
-        cleanRep &&
-        orders.some(
-          (o) => o.id !== order.id && (o.osReprocesso || '').trim().toUpperCase() === cleanRep
-        )
-      ) {
-        setToastMsg(`Bloqueado: OS Reprocesso "${order.osReprocesso}" já cadastrada em outra ordem.`);
+      const dupCheck = findOrderDuplicateCandidates(orders, order);
+      if (dupCheck.candidates.length > 0) {
+        setPendingOrderMerge({
+          sourceOrder: order,
+          candidates: dupCheck.candidates,
+          reason: dupCheck.reason,
+        });
         return;
       }
     }
@@ -883,6 +938,31 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         setToastMsg(res.error);
         return;
       }
+      if ('duplicateConflict' in res && res.duplicateConflict) {
+        if (pushTimerRef.current !== null) {
+          window.clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = null;
+        }
+        isApplyingRemoteRef.current = true;
+        setOrders((prev) =>
+          exists && existing
+            ? prev.map((o) => (o.id === existing.id ? existing : o))
+            : prev.filter((o) => o.id !== savedTarget.id)
+        );
+        const mappedReason: PendingOrderMerge['reason'] =
+          res.code === 'DUPLICATE_OS_ORCAMENTO'
+            ? 'os_orcamento'
+            : res.code === 'DUPLICATE_OS_REPROCESSO'
+              ? 'os_reprocesso'
+              : 'open_rg';
+        setPendingOrderMerge({
+          sourceOrder: savedTarget,
+          candidates: [res.conflictOrder],
+          reason: mappedReason,
+        });
+        setToastMsg(res.error);
+        return;
+      }
       if ('ok' in res && res.ok) {
         if (pushTimerRef.current !== null && updatedConfig === config) {
           window.clearTimeout(pushTimerRef.current);
@@ -911,41 +991,83 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
   };
 
-  const handleConfirmOrderMerge = (targetId: string) => {
-    if (!pendingOrderMerge) return;
+  const handleConfirmOrderMerge = async (
+    targetId: string,
+    fieldChoices: Partial<Record<keyof ServiceOrder, 'primary' | 'secondary'>> = {}
+  ) => {
+    if (!pendingOrderMerge || isMergingOrders) return;
     if (pendingOrderMerge.sourceOrder.id === targetId) {
       setPendingOrderMerge(null);
       setIsOrderModalOpen(false);
       return;
     }
-    const target = orders.find((order) => order.id === targetId);
+    const target =
+      orders.find((order) => order.id === targetId) ||
+      pendingOrderMerge.candidates.find((order) => order.id === targetId);
     if (!target || orderRgsConflict(target, pendingOrderMerge.sourceOrder)) {
-      setToastMsg('A OS principal mudou ou o RG diverge; a integração foi cancelada sem alterar registros.');
+      setToastMsg('A OS principal mudou ou o RG diverge; a unificação foi cancelada sem alterar registros.');
       setPendingOrderMerge(null);
       return;
     }
 
-    const mergedTarget = mergeDuplicateOrder(
-      target,
-      pendingOrderMerge.sourceOrder,
-      getNowTimestampPtBr(),
-      user.full_name
-    );
-    void copyOrderAttachmentsLocally(
-      pendingOrderMerge.sourceOrder.id,
-      targetId,
-      mergedTarget
-    );
-    setOrders((previous) =>
-      previous
-        .filter((order) => order.id !== pendingOrderMerge.sourceOrder.id)
-        .map((order) => (order.id === targetId ? mergedTarget : order))
-    );
-    setToastMsg(
-      `OS ${pendingOrderMerge.sourceOrder.osOrcamento || pendingOrderMerge.sourceOrder.rg || ''} unificada com sucesso.`
-    );
-    setPendingOrderMerge(null);
-    setIsOrderModalOpen(false);
+    setIsMergingOrders(true);
+    try {
+      const mergedTarget = mergeOrdersWithChoices(
+        target,
+        pendingOrderMerge.sourceOrder,
+        fieldChoices,
+        getNowTimestampPtBr(),
+        user.full_name
+      );
+      const sourceId = pendingOrderMerge.sourceOrder.id;
+      const serverRes = await mergeOficinaOrdersOnServer({
+        targetId,
+        sourceId,
+        mergedOrder: mergedTarget,
+      });
+      if (!serverRes.ok) {
+        setToastMsg(serverRes.error || 'Falha ao unificar chamados no servidor.');
+        return;
+      }
+
+      const finalMerged = serverRes.order || mergedTarget;
+      void copyOrderAttachmentsLocally(sourceId, targetId, finalMerged);
+
+      if (pushTimerRef.current !== null) {
+        window.clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = null;
+      }
+      if (serverRes.updatedAt) {
+        lastServerUpdatedAtRef.current = serverRes.updatedAt;
+        try {
+          localStorage.setItem(SYNC_TS_KEY, String(serverRes.updatedAt));
+        } catch {
+          // ignore
+        }
+      }
+
+      isApplyingRemoteRef.current = true;
+      setOrders((previous) => {
+        const hasTarget = previous.some((o) => o.id === targetId);
+        const filtered = previous.filter((order) => order.id !== sourceId);
+        return hasTarget
+          ? filtered.map((order) => (order.id === targetId ? finalMerged : order))
+          : [finalMerged, ...filtered];
+      });
+      void fetchServerAttachmentList().then((list) => {
+        if (Array.isArray(list)) setServerAttachmentList(list);
+      });
+
+      const transferred = Number(serverRes.transferredAttachmentsCount || 0);
+      setToastMsg(
+        `Chamados unificados com sucesso na OS ${finalMerged.osOrcamento || finalMerged.rg || targetId}.` +
+          (transferred > 0 ? ` ${transferred} anexo(s) transferido(s) automaticamente.` : '')
+      );
+      setPendingOrderMerge(null);
+      setIsOrderModalOpen(false);
+    } finally {
+      setIsMergingOrders(false);
+    }
   };
 
   const handleImportOrders = (
@@ -964,9 +1086,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         continue;
       }
 
-      const mergedTarget = mergeDuplicateOrder(
+      const mergedTarget = mergeOrdersWithChoices(
         target,
         integration.incomingOrder,
+        {},
         getNowTimestampPtBr(),
         user.full_name
       );
@@ -976,9 +1099,38 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       integratedCount += 1;
     }
 
-    setOrders(nextOrders);
+    if (mode === 'replace') {
+      if (pushTimerRef.current !== null) {
+        window.clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = null;
+      }
+      isApplyingRemoteRef.current = true;
+      setOrders(nextOrders);
+      void pushServerSyncState({
+        orders: nextOrders,
+        parts,
+        config,
+        allowReplaceAll: true,
+        allowEmptyOverwrite: nextOrders.length === 0,
+      }).then((pushed) => {
+        if (pushed?.ok) {
+          lastServerUpdatedAtRef.current = pushed.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+          } catch {
+            // ignore
+          }
+        } else {
+          setToastMsg('Atenção: não foi possível concluir a substituição completa no servidor.');
+        }
+      });
+    } else {
+      setOrders(nextOrders);
+    }
+
     setToastMsg(
       `${importedOrders.length} OS importada(s); ${integratedCount} duplicata(s) integrada(s).` +
+        (mode === 'replace' ? ' Backup automático criado antes da substituição.' : '') +
         (rejectedCount ? ` ${rejectedCount} integração(ões) cancelada(s) por divergência de RG ou destino indisponível.` : '')
     );
   };
@@ -1030,26 +1182,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           estoqueBaixado: [],
         };
         if (config.bloquearOsDuplicada) {
-          const budgetCandidates = findOrderBudgetDuplicates(orders, newOrd);
-          const mergeCandidates =
-            budgetCandidates.length > 0
-              ? budgetCandidates
-              : findOpenRgWithoutOsCandidates(orders, newOrd);
-          if (mergeCandidates.length > 0) {
-            setPendingOrderMerge({ sourceOrder: newOrd, candidates: mergeCandidates });
+          const dupCheck = findOrderDuplicateCandidates(orders, newOrd);
+          if (dupCheck.candidates.length > 0) {
+            setPendingOrderMerge({
+              sourceOrder: newOrd,
+              candidates: dupCheck.candidates,
+              reason: dupCheck.reason,
+            });
             return null;
-          }
-          const openRgConflicts = findOpenRgOsConflicts(orders, newOrd);
-          if (openRgConflicts.length > 0) {
-            const conflict = openRgConflicts[0];
-            return `RG "${newOrd.rg}" já possui OS em aberto (OS Orç: ${conflict.osOrcamento || '-'}, OS Rep: ${conflict.osReprocesso || '-'}). Conclua a anterior primeiro.`;
-          }
-          const cleanRep = (newOrd.osReprocesso || '').trim().toUpperCase();
-          if (
-            cleanRep &&
-            orders.some((o) => (o.osReprocesso || '').trim().toUpperCase() === cleanRep)
-          ) {
-            return `OS Reprocesso "${newOrd.osReprocesso}" já cadastrada em outra ordem.`;
           }
         }
         handleSaveOrder(newOrd);
@@ -1064,45 +1204,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       const currentOrder = orders.find((o) => o.id === orderId);
       if (currentOrder) {
         const incomingOrder: ServiceOrder = { ...currentOrder, [field]: value };
-        if (field === 'osOrcamento') {
-          const budgetCandidates = findOrderBudgetDuplicates(orders, incomingOrder);
-          if (budgetCandidates.length > 0) {
-            setPendingOrderMerge({ sourceOrder: incomingOrder, candidates: budgetCandidates });
-            return null;
-          }
-        }
-        const rgWithoutOsCandidates = findOpenRgWithoutOsCandidates(orders, incomingOrder);
-        if (rgWithoutOsCandidates.length > 0) {
-          setPendingOrderMerge({ sourceOrder: incomingOrder, candidates: rgWithoutOsCandidates });
+        const dupCheck = findOrderDuplicateCandidates(orders, incomingOrder);
+        if (dupCheck.candidates.length > 0) {
+          setPendingOrderMerge({
+            sourceOrder: incomingOrder,
+            candidates: dupCheck.candidates,
+            reason: dupCheck.reason,
+          });
           return null;
-        }
-        const openRgConflicts = findOpenRgOsConflicts(orders, incomingOrder);
-        if (openRgConflicts.length > 0) {
-          const conflict = openRgConflicts[0];
-          return `RG "${incomingOrder.rg}" já possui OS em aberto (OS Orç: ${conflict.osOrcamento || '-'}, OS Rep: ${conflict.osReprocesso || '-'}). Conclua a anterior primeiro.`;
-        }
-        if (field === 'osReprocesso') {
-          const cleanRep = value.trim().toUpperCase();
-          if (
-            cleanRep &&
-            orders.some(
-              (o) => o.id !== orderId && (o.osReprocesso || '').trim().toUpperCase() === cleanRep
-            )
-          ) {
-            return `OS Reprocesso "${value}" já cadastrada em outra ordem.`;
-          }
-        }
-      }
-
-      if (field === 'osOrcamento') {
-        const cleanOs = value.trim().toLowerCase();
-        if (
-          cleanOs &&
-          orders.some(
-            (o) => o.id !== orderId && (o.osOrcamento || '').trim().toLowerCase() === cleanOs
-          )
-        ) {
-          return `OS Orçamento "${value}" já cadastrada em outra ordem.`;
         }
       }
     }
@@ -1265,23 +1374,78 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
   };
 
+  const applySingleServerOrder = useCallback((updatedOrder: ServiceOrder, updatedAt?: number) => {
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    isApplyingRemoteRef.current = true;
+    setOrders((prev) => {
+      const exists = prev.some((o) => o.id === updatedOrder.id);
+      return exists
+        ? prev.map((o) => (o.id === updatedOrder.id ? updatedOrder : o))
+        : [updatedOrder, ...prev];
+    });
+    if (updatedAt && updatedAt > lastServerUpdatedAtRef.current) {
+      lastServerUpdatedAtRef.current = updatedAt;
+      try {
+        localStorage.setItem(SYNC_TS_KEY, String(updatedAt));
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const handleReleaseOrderPart = useCallback(
+    async (order: ServiceOrder) => {
+      if (!canEditOs || releasingOrderId) return;
+      setReleasingOrderId(order.id);
+      try {
+        const res = await releaseOrderPartOnServer(order.id, {
+          partName: order.motivoParadaPecaNome || '',
+        });
+        if (!res.ok || !res.order) {
+          setToastMsg(res.error || 'Falha ao liberar peça para o técnico.');
+          return;
+        }
+        applySingleServerOrder(res.order, res.updatedAt);
+        void fetchPendingPartRequestsCount().then(setPendingPartRequestsCount);
+        setToastMsg(
+          `Peça liberada para RG ${order.rg} — OS voltou para EM CONSERTO e o técnico já foi avisado.`
+        );
+      } finally {
+        setReleasingOrderId(null);
+      }
+    },
+    [canEditOs, releasingOrderId, applySingleServerOrder]
+  );
+
+  const handleQuickReturnOrder = useCallback(
+    async (order: ServiceOrder, motivo: string): Promise<boolean> => {
+      if (!canReturnOsToTech) return false;
+      const res = await returnOrderToTech(order.id, motivo);
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Falha ao devolver OS ao técnico.');
+        return false;
+      }
+      applySingleServerOrder(res.order, res.updatedAt);
+      setToastMsg(`OS RG ${order.rg} devolvida ao técnico com motivo registrado.`);
+      return true;
+    },
+    [canReturnOsToTech, applySingleServerOrder]
+  );
+
   const handleConfirmReturnToTech = async () => {
     if (!returnTechTarget || !canReturnOsToTech) return;
     const motivo = returnTechReason.trim();
     if (!motivo) return;
     setReturnTechBusy(true);
     try {
-      const res = await returnOrderToTech(returnTechTarget.id, motivo);
-      if (!res.ok || !res.order) {
-        setToastMsg(res.error || 'Falha ao devolver OS ao técnico.');
-        return;
+      const ok = await handleQuickReturnOrder(returnTechTarget, motivo);
+      if (ok) {
+        setReturnTechTarget(null);
+        setReturnTechReason('');
       }
-      isApplyingRemoteRef.current = true;
-      setOrders((prev) => prev.map((o) => (o.id === res.order!.id ? res.order! : o)));
-      if (res.updatedAt) lastServerUpdatedAtRef.current = res.updatedAt;
-      setToastMsg(`OS RG ${returnTechTarget.rg} devolvida ao técnico com motivo registrado.`);
-      setReturnTechTarget(null);
-      setReturnTechReason('');
     } finally {
       setReturnTechBusy(false);
     }
@@ -2067,6 +2231,19 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <span>{isMobileTechMode ? 'Tabela' : 'Modo Técnico'}</span>
             </button>
 
+            {duplicateGroups.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setIsDuplicatesModalOpen(true)}
+                className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3 py-2 md:px-2.5 md:py-1.5 rounded-xl md:rounded-lg text-xs font-semibold border border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors"
+                title="Revisar e unificar RGs ou OS duplicadas na Oficina"
+              >
+                <GitMerge className="w-3.5 h-3.5" />
+                <span>Duplicidades</span>
+                <span className="font-mono tabular-nums font-bold">({duplicateGroups.length})</span>
+              </button>
+            )}
+
             {/* Menu agrupado "Mais ações" para utilitários secundários (no celular agrupa tudo além de Nova OS) */}
             <div className="relative" ref={moreMenuRef}>
               <button
@@ -2228,7 +2405,63 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+          {/* Esquerda: Alternador Tabela | Quadro + Botão Conferência Rápida */}
+          <div className="flex flex-wrap items-center gap-2">
+            {(subTab === 'open' || subTab === 'evaluated') && (
+              <div
+                role="tablist"
+                aria-label="Modo de visualização da Oficina"
+                className="inline-flex items-center p-0.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewLayout === 'table'}
+                  onClick={() => handleSelectViewLayout('table')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                    viewLayout === 'table'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                  <span>Tabela</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={viewLayout === 'kanban'}
+                  onClick={() => handleSelectViewLayout('kanban')}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                    viewLayout === 'kanban'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span>Quadro</span>
+                </button>
+              </div>
+            )}
+
+            {awaitingConferenceCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickConferenceOrderId(awaitingConferenceOrders[0]?.id || null);
+                  setQuickConferenceOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white shadow-xs transition-colors"
+                title="Abrir fila de Conferência Rápida com fotos, checklist e aprovar/devolver em 1 clique"
+              >
+                <FileCheck2 className="w-3.5 h-3.5" />
+                <span>Conferência Rápida</span>
+                <span className="font-mono tabular-nums font-bold">({awaitingConferenceCount})</span>
+              </button>
+            )}
+          </div>
+
           <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
             <button
               type="button"
@@ -2246,6 +2479,76 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Barra compacta "Depende de mim agora" (Ações imediatas do Escritório) */}
+        {(subTab === 'open' || subTab === 'evaluated') &&
+          (evaluatedWithoutOsCount > 0 ||
+            awaitingConferenceCount > 0 ||
+            pendingPartRequestsCount > 0 ||
+            unreadOfficeNotesCount > 0) && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 rounded-lg border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/20 text-xs">
+              <span className="font-bold text-slate-700 dark:text-slate-200 shrink-0">
+                Depende do escritório agora:
+              </span>
+              {evaluatedWithoutOsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubTab('open');
+                    setKpiQuickFilter(null);
+                    setOnlyWithoutOs(true);
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-blue-700 dark:text-blue-300 hover:underline tabular-nums"
+                >
+                  <span>{evaluatedWithoutOsCount} avaliada(s) sem nº OS</span>
+                </button>
+              )}
+              {awaitingConferenceCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickConferenceOrderId(awaitingConferenceOrders[0]?.id || null);
+                    setQuickConferenceOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-purple-700 dark:text-purple-300 hover:underline tabular-nums"
+                >
+                  <FileCheck2 className="w-3.5 h-3.5" />
+                  <span>{awaitingConferenceCount} p/ conferir</span>
+                </button>
+              )}
+              {pendingPartRequestsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSubTab('catalog')}
+                  className="inline-flex items-center gap-1 font-semibold text-orange-700 dark:text-orange-300 hover:underline tabular-nums"
+                >
+                  <PackageCheck className="w-3.5 h-3.5" />
+                  <span>{pendingPartRequestsCount} pedido(s) de peça</span>
+                </button>
+              )}
+              {unreadOfficeNotesCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (unreadOfficeNotesOrders.length === 1) {
+                      setEditingOrder(unreadOfficeNotesOrders[0]);
+                      setIsOrderModalOpen(true);
+                    } else {
+                      setSubTab('open');
+                      setOnlyWithoutOs(false);
+                      setKpiQuickFilter((prev) => (prev === 'unread_notes' ? null : 'unread_notes'));
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300 hover:underline tabular-nums"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>
+                    {unreadOfficeNotesCount} recado(s) do técnico ({unreadOfficeNotesOrders.length} OS)
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
 
         {/* Painel do Dia: Atrasadas, Sem técnico, Esperando peça e Aguardando conferência */}
         {showKpiStrip && (subTab === 'open' || subTab === 'evaluated' || subTab === 'budget_closed') && (
@@ -2416,6 +2719,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   ? 'OS esperando Peça'
                   : kpiQuickFilter === 'awaiting_conference'
                   ? 'OS Aguardando Conferência'
+                  : kpiQuickFilter === 'unread_notes'
+                  ? 'OS com recados não lidos do técnico'
                   : `Atrasadas (prazo vencido ou ${slaLimitDays}+ dias)`}
               </strong>
             </span>
@@ -2632,13 +2937,36 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       ) : (
         <>
           {/* Conteúdo principal da sub-aba ativa */}
-          {subTab === 'open' && (
+          {subTab === 'open' && viewLayout === 'kanban' && (
+            <OficinaKanbanBoard
+              orders={openTableOrders}
+              slaLimitDays={slaLimitDays}
+              canEdit={canEditOs}
+              canConclude={canConcludeOs}
+              releasingOrderId={releasingOrderId}
+              onOpenOrder={(order) => {
+                setEditingOrder(order);
+                setIsOrderModalOpen(true);
+              }}
+              onOpenQuickConference={(order) => {
+                setQuickConferenceOrderId(order.id);
+                setQuickConferenceOpen(true);
+              }}
+              onReleasePart={(order) => void handleReleaseOrderPart(order)}
+            />
+          )}
+
+          {subTab === 'open' && viewLayout === 'table' && (
             <TableView
               orders={openTableOrders}
               config={config}
               tableMode={kpiQuickFilter === 'awaiting_conference' ? 'awaiting_conference' : 'open'}
               focusedRg={focusedRg}
-              stockMaintenanceEquipments={kpiQuickFilter === 'awaiting_conference' ? [] : stockMaintWithoutOs}
+              stockMaintenanceEquipments={
+                kpiQuickFilter === 'awaiting_conference' || kpiQuickFilter === 'unread_notes'
+                  ? []
+                  : stockMaintWithoutOs
+              }
               onOpenOrCreateForStockEq={handleOpenOrCreateOrderForStockEq}
               canEdit={canEditOs}
               canConclude={canConcludeOs}
@@ -2684,7 +3012,26 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             />
           )}
 
-          {subTab === 'evaluated' && (
+          {subTab === 'evaluated' && viewLayout === 'kanban' && (
+            <OficinaKanbanBoard
+              orders={hydratedOrders.filter((o) => hasOrderBeenTouched(o))}
+              slaLimitDays={slaLimitDays}
+              canEdit={canEditOs}
+              canConclude={canConcludeOs}
+              releasingOrderId={releasingOrderId}
+              onOpenOrder={(order) => {
+                setEditingOrder(order);
+                setIsOrderModalOpen(true);
+              }}
+              onOpenQuickConference={(order) => {
+                setQuickConferenceOrderId(order.id);
+                setQuickConferenceOpen(true);
+              }}
+              onReleasePart={(order) => void handleReleaseOrderPart(order)}
+            />
+          )}
+
+          {subTab === 'evaluated' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
               config={config}
@@ -2899,6 +3246,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               },
             }));
           }}
+          onOrderReleased={(releasedOrder) => {
+            applySingleServerOrder(releasedOrder);
+            void fetchPendingPartRequestsCount().then(setPendingPartRequestsCount);
+            setToastMsg(
+              `Peça atendida e OS RG ${releasedOrder.rg} destravada automaticamente para o técnico!`
+            );
+          }}
         />
       )}
 
@@ -2911,9 +3265,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         isOpen={isOrderModalOpen}
         onClose={() => setIsOrderModalOpen(false)}
         onSave={handleSaveOrder}
-        onRequestMerge={(sourceOrder, candidates) =>
-          setPendingOrderMerge({ sourceOrder, candidates })
+        onRequestMerge={(sourceOrder, candidates, reason) =>
+          setPendingOrderMerge({ sourceOrder, candidates, reason })
         }
+        onOpenExistingOrder={(existing) => {
+          setEditingOrder(existing);
+          setIsOrderModalOpen(true);
+        }}
         initialOrder={resolvedEditingOrder}
         existingOrders={hydratedOrders}
         partsList={parts}
@@ -2948,6 +3306,32 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         onOpenQrLabel={(order) => setQrLabelOrders([order])}
         onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
         onOpenPartsTab={() => setSubTab('catalog')}
+        onOrderUpdated={applySingleServerOrder}
+      />
+
+      <QuickConferenceDrawer
+        isOpen={quickConferenceOpen}
+        orders={awaitingConferenceOrders}
+        initialOrderId={quickConferenceOrderId}
+        canConclude={canConcludeOs}
+        canReturnToTech={canReturnOsToTech}
+        onClose={() => setQuickConferenceOpen(false)}
+        onConcludeOrder={(order) => {
+          handleConcludeOrder(order);
+          setToastMsg(`OS ${order.osOrcamento || order.rg} aprovada e concluída!`);
+        }}
+        onReturnOrderToTech={handleQuickReturnOrder}
+        onOpenFullOrder={(order) => {
+          setQuickConferenceOpen(false);
+          setEditingOrder(order);
+          setIsOrderModalOpen(true);
+        }}
+        onOpenAttachment={(orderId, meta) => {
+          const matched = hydratedOrders.find((o) => o.id === orderId);
+          const altIds = (matched?.integratedSources || []).map((s) => s.id).filter(Boolean);
+          setViewerState({ isOpen: true, orderId, alternateOrderIds: altIds, rg: matched?.rg || '', meta });
+        }}
+        onOrderUpdated={applySingleServerOrder}
       />
 
       <ChecklistPdfModal
@@ -2993,15 +3377,46 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
       {pendingOrderMerge && (
         <OrderMergeReviewModal
-          key={pendingOrderMerge.sourceOrder.id}
+          key={`${pendingOrderMerge.sourceOrder.id}-${pendingOrderMerge.candidates[0]?.id || ''}`}
           sourceOrder={pendingOrderMerge.sourceOrder}
           candidates={pendingOrderMerge.candidates.map(
             (candidate) => orders.find((order) => order.id === candidate.id) || candidate
           )}
-          onCancel={() => setPendingOrderMerge(null)}
-          onIntegrate={handleConfirmOrderMerge}
+          reason={pendingOrderMerge.reason}
+          busy={isMergingOrders}
+          onCancel={() => {
+            if (!isMergingOrders) setPendingOrderMerge(null);
+          }}
+          onOpenExisting={(existing) => {
+            setPendingOrderMerge(null);
+            setEditingOrder(existing);
+            setIsOrderModalOpen(true);
+          }}
+          onIntegrate={(targetId, fieldChoices) => {
+            void handleConfirmOrderMerge(targetId, fieldChoices);
+          }}
         />
       )}
+
+      <DuplicatesCleanupModal
+        isOpen={isDuplicatesModalOpen}
+        orders={hydratedOrders}
+        canMerge={canEditOs}
+        onClose={() => setIsDuplicatesModalOpen(false)}
+        onOpenOrder={(order) => {
+          setIsDuplicatesModalOpen(false);
+          setEditingOrder(order);
+          setIsOrderModalOpen(true);
+        }}
+        onRequestMergePair={(primary, secondary) => {
+          setIsDuplicatesModalOpen(false);
+          setPendingOrderMerge({
+            sourceOrder: secondary,
+            candidates: [primary],
+            reason: 'open_rg',
+          });
+        }}
+      />
 
       {orderConflict && (
         <div className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">

@@ -19,9 +19,12 @@ import {
   Image as ImageIcon,
   Lock,
   LogOut,
+  MessageSquare,
   Minus,
   Package,
+  PackageCheck,
   PauseCircle,
+  Play,
   Plus,
   Printer,
   QrCode as QrCodeIcon,
@@ -30,6 +33,7 @@ import {
   RotateCw,
   ScanBarcode,
   Search,
+  SlidersHorizontal,
   Sparkles,
   StopCircle,
   Thermometer,
@@ -75,9 +79,11 @@ import {
   getNowTimestampPtBr,
   getOrderEvaluatorName,
   getOrderOverdueDays,
+  getOrderReadinessChecklist,
   getPauseReasonLabel,
   getTechPrioritySealMeta,
   getTodayFormatted,
+  getUnreadNotesCountForSide,
   hasOrderBeenTouched,
   isChecklistDone,
   isLegacyEvaluationOrder,
@@ -104,6 +110,7 @@ import {
   StockMaintenanceEquipment,
   fetchServerAttachmentListBundle,
   notifyTechnicianPresence,
+  startOrderBenchOnServer,
   syncTechnicianFullUpdate,
   techFinishOrder,
   techUndoOrder,
@@ -112,6 +119,7 @@ import {
 import { getStockOrderFields } from '../utils/stockOrderFields';
 import { resolveMergedOficinaAttachments } from '../utils/attachmentHydration';
 import { deleteServerAttachment } from '../utils/networkSync';
+import { OrderNotesBox } from './OrderNotesBox';
 
 interface MobileTechnicianViewProps {
   user: AuthUser;
@@ -204,6 +212,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const allStockMaint = stockMaintenance.length > 0 ? stockMaintenance : stockMaintenanceEquipments;
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<
+    | 'FAZER_AGORA'
+    | 'EM_ANDAMENTO'
+    | 'PARADAS_ENVIADAS'
     | 'PRIORIDADES'
     | 'MINHAS_OS'
     | 'TODOS'
@@ -214,12 +225,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     | 'CHECKLIST_FEITO'
     | 'COM_OS'
     | 'SEM_OS'
-  >('TODOS');
+  >('EM_ANDAMENTO');
+  const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const [startingBenchId, setStartingBenchId] = useState<string | null>(null);
   const didInitTechFilterRef = useRef(false);
   const userChangedFilterRef = useRef(false);
   const selectFilterMode = useCallback(
     (
       mode:
+        | 'FAZER_AGORA'
+        | 'EM_ANDAMENTO'
+        | 'PARADAS_ENVIADAS'
         | 'PRIORIDADES'
         | 'MINHAS_OS'
         | 'TODOS'
@@ -682,6 +698,49 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     [user]
   );
 
+  const isDoNowItem = useCallback(
+    (item: UnifiedTechItem) => {
+      if (!item.order) return false;
+      const awaitingConf = isOrderAwaitingConference(item.order);
+      if (isPriorityForCurrentView(item)) return true;
+      if (!awaitingConf && Boolean(item.order.devolvidoAoTecnicoMotivo)) return true;
+      if (!awaitingConf && !isOrderPaused(item.order) && Boolean(item.order.pecaLiberadaNome)) return true;
+      return false;
+    },
+    [isPriorityForCurrentView]
+  );
+
+  const isInProgressItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return true;
+    return !isOrderPaused(item.order) && !isOrderAwaitingConference(item.order);
+  }, []);
+
+  const isPausedOrSentItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return false;
+    return isOrderPaused(item.order) || isOrderAwaitingConference(item.order);
+  }, []);
+
+  const doNowCount = useMemo(() => baseItems.filter(isDoNowItem).length, [baseItems, isDoNowItem]);
+  const inProgressCount = useMemo(
+    () => baseItems.filter(isInProgressItem).length,
+    [baseItems, isInProgressItem]
+  );
+  const pausedOrSentCount = useMemo(
+    () => baseItems.filter(isPausedOrSentItem).length,
+    [baseItems, isPausedOrSentItem]
+  );
+  const releasedPartsItems = useMemo(
+    () =>
+      baseItems.filter(
+        (i) =>
+          i.order &&
+          Boolean(i.order.pecaLiberadaNome) &&
+          !isOrderPaused(i.order) &&
+          !isOrderAwaitingConference(i.order)
+      ),
+    [baseItems]
+  );
+
   const priorityCount = useMemo(
     () => baseItems.filter(isPriorityForCurrentView).length,
     [baseItems, isPriorityForCurrentView]
@@ -702,18 +761,18 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const pendingTouchCount = useMemo(() => baseItems.filter((i) => !i.touched).length, [baseItems]);
 
   useEffect(() => {
-    if (isRestrictedTech && priorityCount > 0 && !userChangedFilterRef.current) {
+    if (isRestrictedTech && doNowCount > 0 && !userChangedFilterRef.current) {
       didInitTechFilterRef.current = true;
-      setFilterMode('PRIORIDADES');
+      setFilterMode('FAZER_AGORA');
       return;
     }
     if (!didInitTechFilterRef.current && baseItems.length > 0) {
       didInitTechFilterRef.current = true;
-      if (isRestrictedTech && myOsCount > 0 && !userChangedFilterRef.current) {
-        setFilterMode('MINHAS_OS');
+      if (!userChangedFilterRef.current) {
+        setFilterMode(inProgressCount > 0 ? 'EM_ANDAMENTO' : 'TODOS');
       }
     }
-  }, [baseItems.length, isRestrictedTech, priorityCount, myOsCount]);
+  }, [baseItems.length, isRestrictedTech, doNowCount, inProgressCount]);
 
   // Real-time visual + audio alert whenever a new Priority OS is assigned to this technician
   useEffect(() => {
@@ -794,6 +853,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const unifiedList = useMemo<UnifiedTechItem[]>(() => {
     const q = search.trim().toLowerCase();
     const filtered = baseItems.filter((item) => {
+      if (filterMode === 'FAZER_AGORA' && !isDoNowItem(item)) return false;
+      if (filterMode === 'EM_ANDAMENTO' && !isInProgressItem(item)) return false;
+      if (filterMode === 'PARADAS_ENVIADAS' && !isPausedOrSentItem(item)) return false;
       if (filterMode === 'PRIORIDADES' && !isPriorityForCurrentView(item)) return false;
       if (filterMode === 'MINHAS_OS' && !isAssignedToCurrentTech(item)) return false;
       if (filterMode === 'AGUARDANDO_CONF' && !(item.order && isOrderAwaitingConference(item.order))) return false;
@@ -824,11 +886,15 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       );
     });
 
-    // Devolvidas e Prioridades atribuídas primeiro; depois urgentes/atrasadas e mais antigas
+    // Devolvidas, Peça Liberada e Prioridades atribuídas primeiro; depois urgentes/atrasadas e mais antigas
     return [...filtered].sort((a, b) => {
       const aReturned = a.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(a.order) ? 0 : 1;
       const bReturned = b.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(b.order) ? 0 : 1;
       if (aReturned !== bReturned) return aReturned - bReturned;
+
+      const aPartReleased = a.order?.pecaLiberadaNome && !isOrderPaused(a.order) && !isOrderAwaitingConference(a.order) ? 0 : 1;
+      const bPartReleased = b.order?.pecaLiberadaNome && !isOrderPaused(b.order) && !isOrderAwaitingConference(b.order) ? 0 : 1;
+      if (aPartReleased !== bPartReleased) return aPartReleased - bPartReleased;
 
       const aTechPrio = a.order && isTechPriorityOrder(a.order) ? 0 : 1;
       const bTechPrio = b.order && isTechPriorityOrder(b.order) ? 0 : 1;
@@ -841,7 +907,36 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (!a.order && b.order) return 1;
       return a.updatedAt.localeCompare(b.updatedAt);
     });
-  }, [baseItems, search, filterMode, isPriorityForCurrentView, isAssignedToCurrentTech]);
+  }, [
+    baseItems,
+    search,
+    filterMode,
+    isDoNowItem,
+    isInProgressItem,
+    isPausedOrSentItem,
+    isPriorityForCurrentView,
+    isAssignedToCurrentTech,
+  ]);
+
+  const handleStartBench = useCallback(
+    async (e: React.MouseEvent, order: ServiceOrder) => {
+      e.stopPropagation();
+      if (startingBenchId) return;
+      setStartingBenchId(order.id);
+      try {
+        const res = await startOrderBenchOnServer(order.id);
+        if (!res.ok || !res.order) {
+          setToastMsg(res.error || 'Não foi possível iniciar a bancada agora.');
+          return;
+        }
+        onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
+        setToastMsg(`Bancada iniciada no RG ${order.rg}! Escritório atualizado.`);
+      } finally {
+        setStartingBenchId(null);
+      }
+    },
+    [startingBenchId, onSaveOrder]
+  );
 
   const handleOpenItem = (item: UnifiedTechItem) => {
     setPartSearch('');
@@ -1858,125 +1953,184 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </div>
         )}
 
-        {/* Filter chips */}
-        <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
+        {/* 3 Filas Principais + Botão Filtros Avançados */}
+        <div className="mt-2 flex items-center gap-1.5 text-xs font-bold">
+          <div className="grid grid-cols-3 gap-1.5 flex-1">
+            <button
+              type="button"
+              onClick={() => selectFilterMode('FAZER_AGORA')}
+              className={`min-h-[40px] inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl transition-colors tabular-nums ${
+                filterMode === 'FAZER_AGORA'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : doNowCount > 0
+                  ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Flame className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Fazer Agora</span>
+              <span className="font-mono text-[11px]">({doNowCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('EM_ANDAMENTO')}
+              className={`min-h-[40px] inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl transition-colors tabular-nums ${
+                filterMode === 'EM_ANDAMENTO'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <Wrench className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Em Andamento</span>
+              <span className="font-mono text-[11px]">({inProgressCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('PARADAS_ENVIADAS')}
+              className={`min-h-[40px] inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl transition-colors tabular-nums ${
+                filterMode === 'PARADAS_ENVIADAS'
+                  ? 'bg-purple-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <PauseCircle className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Paradas/Env.</span>
+              <span className="font-mono text-[11px]">({pausedOrSentCount})</span>
+            </button>
+          </div>
           <button
             type="button"
-            onClick={() => selectFilterMode('PRIORIDADES')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'PRIORIDADES'
-                ? 'bg-rose-600 text-white shadow-sm'
-                : priorityCount > 0
-                ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+            onClick={() => setShowAdvancedFilters((v) => !v)}
+            title="Mostrar ou ocultar filtros detalhados"
+            className={`min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border transition-colors shrink-0 ${
+              showAdvancedFilters ||
+              !['FAZER_AGORA', 'EM_ANDAMENTO', 'PARADAS_ENVIADAS'].includes(filterMode)
+                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
+                : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
             }`}
           >
-            <Flame className="w-3.5 h-3.5" />
-            <span>Prioridades ({priorityCount})</span>
-            {priorityCount > 0 && filterMode !== 'PRIORIDADES' && (
-              <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('MINHAS_OS')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'MINHAS_OS'
-                ? 'bg-blue-700 text-white shadow-sm'
-                : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800'
-            }`}
-          >
-            Minhas OS ({myOsCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('TODOS')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'TODOS'
-                ? 'bg-slate-800 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Todas ({baseItems.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('AGUARDANDO_CONF')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'AGUARDANDO_CONF'
-                ? 'bg-purple-600 text-white shadow-sm'
-                : 'bg-purple-50 dark:bg-purple-950/40 text-purple-800 dark:text-purple-200'
-            }`}
-          >
-            Ag. Conferência ({awaitingConfCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('PARADAS')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'PARADAS'
-                ? 'bg-orange-600 text-white shadow-sm'
-                : 'bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-200'
-            }`}
-          >
-            Paradas ({pausedCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('PENDENTES')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'PENDENTES'
-                ? 'bg-amber-600 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Sem Avaliar ({pendingTouchCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('AVALIADO')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'AVALIADO'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Avaliados ({touchedCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('CHECKLIST_FEITO')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'CHECKLIST_FEITO'
-                ? 'bg-emerald-600 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Checklist Feito ({checklistDoneCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('COM_OS')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'COM_OS'
-                ? 'bg-blue-600 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Com OS ({withOsCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => selectFilterMode('SEM_OS')}
-            className={`px-3 py-1.5 rounded-full whitespace-nowrap transition-colors ${
-              filterMode === 'SEM_OS'
-                ? 'bg-amber-600 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
-          >
-            Sem OS Manual ({stockOnlyCount})
+            <SlidersHorizontal className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Filtros detalhados recolhíveis (todos os 10 filtros preservados) */}
+        {showAdvancedFilters && (
+          <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => selectFilterMode('PRIORIDADES')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'PRIORIDADES'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : priorityCount > 0
+                  ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Flame className="w-3.5 h-3.5" />
+              <span>Prioridades ({priorityCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('MINHAS_OS')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'MINHAS_OS'
+                  ? 'bg-blue-700 text-white shadow-sm'
+                  : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800'
+              }`}
+            >
+              Minhas OS ({myOsCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('TODOS')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'TODOS'
+                  ? 'bg-slate-800 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Todas ({baseItems.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('AGUARDANDO_CONF')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'AGUARDANDO_CONF'
+                  ? 'bg-purple-600 text-white shadow-sm'
+                  : 'bg-purple-50 dark:bg-purple-950/40 text-purple-800 dark:text-purple-200'
+              }`}
+            >
+              Ag. Conferência ({awaitingConfCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('PARADAS')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'PARADAS'
+                  ? 'bg-orange-600 text-white shadow-sm'
+                  : 'bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-200'
+              }`}
+            >
+              Paradas ({pausedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('PENDENTES')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'PENDENTES'
+                  ? 'bg-amber-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Sem Avaliar ({pendingTouchCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('AVALIADO')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'AVALIADO'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Avaliados ({touchedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('CHECKLIST_FEITO')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'CHECKLIST_FEITO'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Checklist Feito ({checklistDoneCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('COM_OS')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'COM_OS'
+                  ? 'bg-blue-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Com OS ({withOsCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('SEM_OS')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'SEM_OS'
+                  ? 'bg-amber-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              Sem OS Manual ({stockOnlyCount})
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Floating feedback toast */}
@@ -1989,6 +2143,44 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       {/* List of Equipments */}
       <main className="p-3.5 space-y-2.5 max-w-xl mx-auto">
+        {/* Aviso verde: Peça separada / liberada pelo escritório */}
+        {releasedPartsItems.length > 0 && (
+          <div className="p-3 rounded-2xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <PackageCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span className="text-xs font-extrabold truncate">
+                  {releasedPartsItems.length === 1
+                    ? `Peça separada: ${releasedPartsItems[0].order?.pecaLiberadaNome}`
+                    : `${releasedPartsItems.length} OS com peça separada pelo escritório`}
+                </span>
+              </div>
+              {releasedPartsItems.length === 1 && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenItem(releasedPartsItems[0])}
+                  className="min-h-[36px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0"
+                >
+                  Abrir RG {releasedPartsItems[0].rg}
+                </button>
+              )}
+            </div>
+            {releasedPartsItems.length > 1 && (
+              <div className="flex flex-wrap gap-1.5">
+                {releasedPartsItems.slice(0, 4).map((rel) => (
+                  <button
+                    key={rel.key}
+                    type="button"
+                    onClick={() => handleOpenItem(rel)}
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700 text-[11px] font-bold text-emerald-800 dark:text-emerald-200"
+                  >
+                    RG {rel.rg} · {rel.order?.pecaLiberadaNome}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         {unifiedList.length === 0 ? (
           <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 text-slate-500 text-xs space-y-3">
             <div>Nenhum equipamento em manutenção encontrado com os filtros atuais.</div>
@@ -2194,10 +2386,49 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     SUCATA: {item.sucataMotivos.join(' + ')}
                   </span>
                 )}
+                {item.order?.pecaLiberadaNome && !paused && !awaitingConf && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-200 font-extrabold border border-emerald-300 dark:border-emerald-700">
+                    <PackageCheck className="w-3 h-3" />
+                    Peça liberada: {item.order.pecaLiberadaNome}
+                  </span>
+                )}
+                {item.order?.bancadaIniciadaEm && !paused && !awaitingConf && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-950/70 text-blue-800 dark:text-blue-200 font-bold border border-blue-200 dark:border-blue-800">
+                    <Wrench className="w-3 h-3" />
+                    Em bancada{item.order.bancadaIniciadaPor ? ` · ${item.order.bancadaIniciadaPor}` : ''}
+                  </span>
+                )}
+                {item.order && getUnreadNotesCountForSide(item.order, 'TECH') > 0 && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-600 text-white font-extrabold tabular-nums">
+                    <MessageSquare className="w-3 h-3" />
+                    {getUnreadNotesCountForSide(item.order, 'TECH')} recado(s) do escritório
+                  </span>
+                )}
                 <span className="px-2 py-0.5 rounded-md bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 font-semibold truncate max-w-full">
                   Parecer: {item.parecer || 'Aguardando parecer'}
                 </span>
               </div>
+
+              {/* Botão 1 toque: Iniciar Bancada (quando ainda não iniciada) */}
+              {item.order &&
+                !item.isStockOnly &&
+                !paused &&
+                !awaitingConf &&
+                !item.order.bancadaIniciadaEm && (
+                  <div className="pt-1 flex justify-end">
+                    <button
+                      type="button"
+                      disabled={startingBenchId === item.order.id}
+                      onClick={(e) => void handleStartBench(e, item.order!)}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs disabled:opacity-50"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>
+                        {startingBenchId === item.order.id ? 'Iniciando...' : 'Iniciar Bancada'}
+                      </span>
+                    </button>
+                  </div>
+                )}
 
               {item.attachmentsCount > 0 && (
                 <div className="flex flex-wrap items-center gap-1 pt-1 border-t border-slate-100 dark:border-slate-800/80 text-[10px]">
@@ -2357,6 +2588,117 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <span>{finishBusy ? 'Desfazendo...' : 'Desfazer Terminei'}</span>
                   </button>
                 </div>
+              )}
+
+              {/* Banner: Peça liberada pelo escritório */}
+              {formData.pecaLiberadaNome && !isOrderPaused(formData) && !isOrderAwaitingConference(formData) && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 flex items-start gap-2">
+                  <PackageCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-extrabold text-xs">
+                      Peça separada: {formData.pecaLiberadaNome}
+                    </div>
+                    {(formData.pecaLiberadaPor || formData.pecaLiberadaEm) && (
+                      <div className="text-[11px] opacity-85">
+                        Liberada por {formData.pecaLiberadaPor || 'Escritório'}
+                        {formData.pecaLiberadaEm ? ` em ${formData.pecaLiberadaEm}` : ''}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Barra de Prontidão (checklist visual antes de finalizar) */}
+              {(() => {
+                const readiness = getOrderReadinessChecklist(formData);
+                const hasPhotos = readiness.fotosCount > 0;
+                return (
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                        Prontidão da OS
+                      </span>
+                      <span className="text-[11px] font-mono font-bold tabular-nums text-slate-700 dark:text-slate-200">
+                        {readiness.score}/{readiness.total} concluídos
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                          readiness.parecer
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+                        }`}
+                      >
+                        {readiness.parecer ? <Check className="w-3 h-3" /> : <Clock className="w-3 h-3" />}
+                        Parecer
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                          readiness.pecas
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {readiness.pecas ? <Check className="w-3 h-3" /> : <Package className="w-3 h-3" />}
+                        Peças
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                          readiness.checklist
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+                        }`}
+                      >
+                        {readiness.checklist ? <Check className="w-3 h-3" /> : <ClipboardCheck className="w-3 h-3" />}
+                        Checklist
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border tabular-nums ${
+                          hasPhotos
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-200'
+                        }`}
+                      >
+                        <Camera className="w-3 h-3" />
+                        Fotos ({readiness.fotosCount})
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                          readiness.temperatura
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <Thermometer className="w-3 h-3" />
+                        Temp. Final
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Recados diretos da OS (Técnico <-> Escritório) */}
+              {!selectedItem.stockEq && formData.id && !formData.id.startsWith('stock-virtual-') && (
+                <OrderNotesBox
+                  order={formData}
+                  viewerSide="TECH"
+                  compact
+                  onOrderUpdated={(updated, updatedAt) => {
+                    setFormData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            recados: updated.recados,
+                            recadosLidosEscritorioEm: updated.recadosLidosEscritorioEm,
+                            recadosLidosTecnicoEm: updated.recadosLidosTecnicoEm,
+                            version: updated.version ?? prev.version,
+                          }
+                        : prev
+                    );
+                    onSaveOrder(updated, { alreadySavedOnServer: true, updatedAt });
+                  }}
+                />
               )}
 
               {/* Status CHECKLIST FEITO & AVALIADO banner */}

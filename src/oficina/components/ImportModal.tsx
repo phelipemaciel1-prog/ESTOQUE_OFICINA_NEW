@@ -3,9 +3,7 @@ import { exportAoaSheetsToXlsx, readSpreadsheetSheets } from '../../lib/excelSaf
 import { ServiceOrder, AppConfig, getTodayFormatted, formatDateDDMMYYYY, isOrderCompleted } from '../types';
 import { X, Upload, Download, FileSpreadsheet, Check, AlertCircle } from 'lucide-react';
 import {
-  findOpenRgOsConflicts,
-  findOpenRgWithoutOsCandidates,
-  findOrderBudgetDuplicates,
+  findOrderDuplicateCandidates,
   getOrderMergeConflicts,
   isWorkshopOrderOpen,
   normalizeOrderRgForLookup,
@@ -64,6 +62,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   const [fileName, setFileName] = useState('');
   const [csvText, setCsvText] = useState('');
   const [importMode, setImportMode] = useState<'append' | 'replace'>('append');
+  const [confirmReplaceAll, setConfirmReplaceAll] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [lastRawRows, setLastRawRows] = useState<unknown[][] | null>(null);
@@ -285,33 +284,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       if (config.bloquearOsDuplicada) {
         if (mode === 'append') {
           const pool = [...existingOrders, ...results];
-          const budgetCandidates = orcKey ? findOrderBudgetDuplicates(pool, order) : [];
-          if (budgetCandidates.length > 0) {
-            duplicates.push({ incomingOrder: order, candidates: budgetCandidates });
-            continue;
-          }
-          const rgWithoutOsCandidates = findOpenRgWithoutOsCandidates(pool, order);
-          if (rgWithoutOsCandidates.length > 0) {
-            duplicates.push({ incomingOrder: order, candidates: rgWithoutOsCandidates });
-            continue;
-          }
-          const openRgConflicts = findOpenRgOsConflicts(pool, order);
-          if (openRgConflicts.length > 0) {
-            dups++;
-            continue;
-          }
-          if (
-            repKey &&
-            pool.some((existing) => (existing.osReprocesso || '').trim().toUpperCase() === repKey)
-          ) {
-            dups++;
+          const { candidates } = findOrderDuplicateCandidates(pool, order);
+          if (candidates.length > 0) {
+            duplicates.push({ incomingOrder: order, candidates });
             continue;
           }
         } else {
           if (
             (orcKey && seenOrcs.has(orcKey)) ||
             (repKey && seenReps.has(repKey)) ||
-            (openRgKey && hasOsNumber && isWorkshopOrderOpen(order) && seenOpenRgWithOs.has(openRgKey))
+            (openRgKey && isWorkshopOrderOpen(order) && seenOpenRgWithOs.has(openRgKey))
           ) {
             dups++;
             continue;
@@ -319,7 +301,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
         }
         if (orcKey) seenOrcs.add(orcKey);
         if (repKey) seenReps.add(repKey);
-        if (openRgKey && hasOsNumber && isWorkshopOrderOpen(order)) {
+        if (openRgKey && isWorkshopOrderOpen(order)) {
           seenOpenRgWithOs.add(openRgKey);
         }
       }
@@ -405,6 +387,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({
 
   const handleModeChange = (nextMode: 'append' | 'replace') => {
     setImportMode(nextMode);
+    setConfirmReplaceAll(false);
     if (lastRawRows) {
       applyRows(lastRawRows, nextMode);
     }
@@ -452,7 +435,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({
       duplicateRows.some(
         ({ incomingOrder }) => duplicateDecisions[incomingOrder.id]?.action === 'integrate'
       )) &&
-    duplicateRows.every(({ incomingOrder }) => Boolean(duplicateDecisions[incomingOrder.id]));
+    duplicateRows.every(({ incomingOrder }) => Boolean(duplicateDecisions[incomingOrder.id])) &&
+    (importMode !== 'replace' || confirmReplaceAll);
 
   return (
     <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
@@ -589,6 +573,26 @@ export const ImportModal: React.FC<ImportModalProps> = ({
               )}
             </div>
           </div>
+
+          {importMode === 'replace' && (
+            <div className="rounded-xl border border-rose-300 bg-rose-50 p-3.5 text-xs text-rose-900 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200 space-y-2">
+              <div className="font-bold">
+                Atenção: o modo “Substituir base atual” apagará todas as {existingOrders.length} OS atualmente cadastradas na Oficina e deixará apenas as linhas desta planilha.
+              </div>
+              <p className="text-[11px] opacity-90">
+                Um backup automático de segurança será criado no servidor antes da substituição.
+              </p>
+              <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmReplaceAll}
+                  onChange={(e) => setConfirmReplaceAll(e.target.checked)}
+                  className="accent-rose-600"
+                />
+                <span>Confirmo que desejo substituir toda a base atual de OS da Oficina.</span>
+              </label>
+            </div>
+          )}
 
           {duplicateRows.length > 0 && (
             <section className="space-y-3 rounded-xl border border-sky-200 bg-sky-50/60 p-4 dark:border-sky-900 dark:bg-sky-950/20">

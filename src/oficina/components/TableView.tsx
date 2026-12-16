@@ -339,12 +339,12 @@ export const TableView: React.FC<TableViewProps> = ({
   const [bulkField, setBulkField] = useState<keyof ServiceOrder>('situacaoAtual');
   const [bulkValue, setBulkValue] = useState<string>('');
 
-  const rgsWithOsSet = useMemo(() => {
+  const openOficinaRgSet = useMemo(() => {
     const s = new Set<string>();
     for (const o of orders) {
-      if ((o.osOrcamento || '').trim() || (o.osReprocesso || '').trim()) {
-        s.add((o.rg || '').trim().toUpperCase());
-      }
+      if (isOrderCompleted(o)) continue;
+      const norm = (o.rg || '').trim().replace(/[^a-z0-9]/gi, '').toUpperCase();
+      if (norm) s.add(norm);
     }
     return s;
   }, [orders]);
@@ -352,7 +352,10 @@ export const TableView: React.FC<TableViewProps> = ({
   const virtualStockOrders = useMemo<ServiceOrder[]>(() => {
     if (!stockMaintenanceEquipments || stockMaintenanceEquipments.length === 0) return [];
     return stockMaintenanceEquipments
-      .filter((eq) => !rgsWithOsSet.has((eq.rg || '').trim().toUpperCase()))
+      .filter((eq) => {
+        const norm = (eq.rg || '').trim().replace(/[^a-z0-9]/gi, '').toUpperCase();
+        return !norm || !openOficinaRgSet.has(norm);
+      })
       .map((eq) => ({
         ...getStockOrderFields(eq),
         id: `stock-virtual-${eq.rg}`,
@@ -373,7 +376,7 @@ export const TableView: React.FC<TableViewProps> = ({
         historico: [],
         estoqueBaixado: [],
       }));
-  }, [stockMaintenanceEquipments, rgsWithOsSet]);
+  }, [stockMaintenanceEquipments, openOficinaRgSet]);
 
   // COMBINED: open, evaluated, budget_closed, legacy_eval (antigas / outro técnico), or awaiting_conference
   const activeOrders = useMemo(() => {

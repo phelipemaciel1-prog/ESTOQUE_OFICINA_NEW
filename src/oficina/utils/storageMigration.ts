@@ -207,6 +207,14 @@ export function normalizeOrderRecord(
       value('checklistPdfData') && typeof value('checklistPdfData') === 'object'
         ? (value('checklistPdfData') as ChecklistPdfData)
         : undefined,
+    recados: array<NonNullable<ServiceOrder['recados']>[number]>('recados'),
+    recadosLidosEscritorioEm: text('recadosLidosEscritorioEm'),
+    recadosLidosTecnicoEm: text('recadosLidosTecnicoEm'),
+    bancadaIniciadaEm: text('bancadaIniciadaEm'),
+    bancadaIniciadaPor: text('bancadaIniciadaPor'),
+    pecaLiberadaEm: text('pecaLiberadaEm'),
+    pecaLiberadaPor: text('pecaLiberadaPor'),
+    pecaLiberadaNome: text('pecaLiberadaNome'),
   };
 }
 

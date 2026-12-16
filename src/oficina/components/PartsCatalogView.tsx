@@ -113,6 +113,7 @@ interface PartsCatalogViewProps {
   onAddPart: (partName: string) => void;
   onRemovePart: (partName: string) => void;
   onUpdatePartStock: (partName: string, stock: PartStockInfo) => void;
+  onOrderReleased?: (order: ServiceOrder) => void;
 }
 
 type PartsSubTab = 'stock' | 'to_identify' | 'shelf_count' | 'requests' | 'history' | 'checklist';
@@ -140,6 +141,7 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
   onAddPart,
   onRemovePart,
   onUpdatePartStock,
+  onOrderReleased,
 }) => {
   const allowCreate = canCreateParts ?? canManageParts;
   const allowEdit = canEditParts ?? canManageParts;
@@ -668,11 +670,22 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
 
   const handleResolveRequest = async (req: WorkshopPartRequest, status: 'ATENDIDO' | 'CANCELADO', deductStock: boolean) => {
     try {
-      await apiFetch(`/api/oficina/parts/requests/${req.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ status, deduct_stock: deductStock }),
-      });
-      showNotice('ok', status === 'ATENDIDO' ? 'Pedido marcado como atendido.' : 'Pedido cancelado.');
+      const res = await apiFetch<{ ok?: boolean; releasedOrder?: ServiceOrder | null }>(
+        `/api/oficina/parts/requests/${req.id}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({ status, deduct_stock: deductStock }),
+        }
+      );
+      if (status === 'ATENDIDO' && res?.releasedOrder) {
+        onOrderReleased?.(res.releasedOrder);
+        showNotice(
+          'ok',
+          `Pedido atendido e OS RG ${res.releasedOrder.rg || req.rg} destravada automaticamente para o técnico!`
+        );
+      } else {
+        showNotice('ok', status === 'ATENDIDO' ? 'Pedido marcado como atendido.' : 'Pedido cancelado.');
+      }
       await Promise.all([loadRequests(), loadWorkshopParts()]);
     } catch (err) {
       showNotice('err', err instanceof Error ? err.message : 'Erro ao atualizar pedido.');

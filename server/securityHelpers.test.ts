@@ -6,8 +6,10 @@ import {
   authorizeAndPrepareOficinaState,
   buildSafeWindowsUpdateBat,
   filterAllowedSettingsForUser,
+  findBackendOrderDuplicateConflict,
   getSafeServingMeta,
   inspectAndValidateUpload,
+  isOrderConcludedState,
   OFICINA_UPLOAD_FORMATS,
   sanitizeUpdateFilename,
   SEGREGATED_UPLOAD_FORMATS,
@@ -235,6 +237,88 @@ describe('authorizeAndPrepareOficinaState', () => {
     assert.equal(res.effectiveOrders[0].situacao, 'AGUARDANDO PEÇA');
     assert.equal(res.effectiveConfig?.slaDays, 5);
     assert.deepEqual(res.effectiveConfig?.partsStock, { COMPRESSOR: { qty: 1 } });
+  });
+
+  it('preserva ordens ausentes em snapshot defasado (merge-safe) e só remove com allowReplaceAll explícito', () => {
+    const orderA = { id: 'os-a', rg: 'RG-100', situacaoAtual: 'EM ABERTO' };
+    const orderB = { id: 'os-b', rg: 'RG-200', situacaoAtual: 'EM ABERTO' };
+
+    const mergeSafe = authorizeAndPrepareOficinaState({
+      role: 'OPERADOR',
+      permissions: ['view_oficina', 'edit_os'],
+      prevOrders: [orderA, orderB],
+      nextOrders: [{ ...orderA, situacaoAtual: 'EM ANÁLISE' }],
+      prevParts: ['COMPRESSOR'],
+      nextParts: ['COMPRESSOR'],
+      prevConfig: baseConfig,
+      nextConfig: baseConfig,
+    });
+    assert.equal(mergeSafe.effectiveOrders.length, 2);
+    assert.deepEqual(mergeSafe.removedOrderIds, []);
+    assert.ok(mergeSafe.effectiveOrders.some((o) => o.id === 'os-b'));
+
+    const replaceRes = authorizeAndPrepareOficinaState({
+      role: 'ADMINISTRADOR',
+      permissions: ['delete_os', 'edit_os'],
+      prevOrders: [orderA, orderB],
+      nextOrders: [orderA],
+      prevParts: ['COMPRESSOR'],
+      nextParts: ['COMPRESSOR'],
+      prevConfig: baseConfig,
+      nextConfig: baseConfig,
+      allowReplaceAll: true,
+    });
+    assert.equal(replaceRes.effectiveOrders.length, 1);
+    assert.deepEqual(replaceRes.removedOrderIds, ['os-b']);
+  });
+
+  it('detecta conclusão por situacaoAtual e dataFinalizacao e bloqueia RG/OS duplicados no backend', () => {
+    assert.equal(isOrderConcludedState({ id: '1', situacaoAtual: 'CONCLUÍDO' }), true);
+    assert.equal(isOrderConcludedState({ id: '2', dataFinalizacao: '15/12/2026' }), true);
+    assert.equal(isOrderConcludedState({ id: '3', situacaoAtual: 'EM ANÁLISE' }), false);
+
+    assert.throws(
+      () =>
+        authorizeAndPrepareOficinaState({
+          role: 'TECNICO',
+          permissions: ['view_oficina', 'edit_os'],
+          prevOrders: [{ id: 'os-1', rg: 'RG-1', situacaoAtual: 'EM ANÁLISE' }],
+          nextOrders: [{ id: 'os-1', rg: 'RG-1', situacaoAtual: 'CONCLUÍDO' }],
+          prevParts: [],
+          nextParts: [],
+          prevConfig: baseConfig,
+          nextConfig: baseConfig,
+        }),
+      /concluir ordem/i
+    );
+
+    const existing = [
+      { id: 'open-no-os', rg: '2210-2073-4', osOrcamento: '', situacaoAtual: 'EM ABERTO' },
+      { id: 'done-1', rg: '9999-1', osOrcamento: 'OS-900', concluidoManual: true, situacaoAtual: 'CONCLUÍDO' },
+    ];
+    const dupRg = findBackendOrderDuplicateConflict(existing, {
+      id: 'new-1',
+      rg: '221020734',
+      osOrcamento: '',
+      situacaoAtual: 'PENDENTE',
+    });
+    assert.equal(dupRg?.code, 'DUPLICATE_OPEN_RG');
+
+    const allowedAfterDone = findBackendOrderDuplicateConflict(existing, {
+      id: 'new-2',
+      rg: '99991',
+      osOrcamento: 'OS-901',
+      situacaoAtual: 'PENDENTE',
+    });
+    assert.equal(allowedAfterDone, null);
+
+    const dupOrc = findBackendOrderDuplicateConflict(existing, {
+      id: 'new-3',
+      rg: '77777',
+      osOrcamento: 'os-900',
+      situacaoAtual: 'PENDENTE',
+    });
+    assert.equal(dupOrc?.code, 'DUPLICATE_OS_ORCAMENTO');
   });
 });
 

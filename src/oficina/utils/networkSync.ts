@@ -136,6 +136,8 @@ export async function pushServerSyncState(payload: {
   orders: ServiceOrder[];
   parts: string[];
   config: AppConfig;
+  allowReplaceAll?: boolean;
+  allowEmptyOverwrite?: boolean;
 }): Promise<{ ok: boolean; updatedAt: number } | null> {
   try {
     return await apiFetch<{ ok: boolean; updatedAt: number }>('/api/oficina/state', {
@@ -156,9 +158,17 @@ export interface OrderVersionConflict {
   updatedAt: string;
 }
 
+export interface OrderDuplicateConflictResult {
+  duplicateConflict: true;
+  code: 'DUPLICATE_OPEN_RG' | 'DUPLICATE_OS_ORCAMENTO' | 'DUPLICATE_OS_REPROCESSO';
+  error: string;
+  conflictOrder: ServiceOrder;
+}
+
 export type SaveSingleOrderResult =
   | { ok: true; order: ServiceOrder; version: number; updatedAt: number }
   | OrderVersionConflict
+  | OrderDuplicateConflictResult
   | { ok: false; error: string };
 
 export async function saveSingleOficinaOrder(
@@ -198,9 +208,54 @@ export async function saveSingleOficinaOrder(
         updatedAt: String(data.updatedAt || ''),
       };
     }
+    if (
+      status === 409 &&
+      (data.code === 'DUPLICATE_OPEN_RG' ||
+        data.code === 'DUPLICATE_OS_ORCAMENTO' ||
+        data.code === 'DUPLICATE_OS_REPROCESSO') &&
+      data.conflictOrder
+    ) {
+      return {
+        duplicateConflict: true,
+        code: data.code,
+        error: String(data.error || 'Já existe um chamado em aberto para este RG ou número de OS.'),
+        conflictOrder: data.conflictOrder as ServiceOrder,
+      };
+    }
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Falha ao salvar OS no servidor.',
+    };
+  }
+}
+
+export async function mergeOficinaOrdersOnServer(payload: {
+  targetId: string;
+  sourceId?: string;
+  mergedOrder: ServiceOrder;
+}): Promise<{
+  ok: boolean;
+  order?: ServiceOrder;
+  removedSourceId?: string | null;
+  transferredAttachmentsCount?: number;
+  updatedAt?: number;
+  error?: string;
+}> {
+  try {
+    return await apiFetch<{
+      ok: boolean;
+      order: ServiceOrder;
+      removedSourceId?: string | null;
+      transferredAttachmentsCount?: number;
+      updatedAt?: number;
+    }>('/api/oficina/orders/merge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao unificar chamados no servidor.',
     };
   }
 }
@@ -566,3 +621,99 @@ export async function fetchOficinaTechnicianUsers(): Promise<
     return [];
   }
 }
+
+export async function addOrderNoteOnServer(
+  orderId: string,
+  text: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/notes`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao enviar recado na OS.',
+    };
+  }
+}
+
+export async function markOrderNotesReadOnServer(
+  orderId: string
+): Promise<{ ok: boolean; order?: ServiceOrder; updatedAt?: number }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/notes/read`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  } catch {
+    return { ok: false };
+  }
+}
+
+export async function startOrderBenchOnServer(
+  orderId: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/start-bench`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao iniciar trabalho na bancada.',
+    };
+  }
+}
+
+export async function releaseOrderPartOnServer(
+  orderId: string,
+  payload?: { partName?: string; resolvePartRequests?: boolean; note?: string }
+): Promise<{
+  ok: boolean;
+  order?: ServiceOrder;
+  version?: number;
+  updatedAt?: number;
+  resolvedRequestsCount?: number;
+  error?: string;
+}> {
+  try {
+    return await apiFetch<{
+      ok: boolean;
+      order: ServiceOrder;
+      version: number;
+      updatedAt: number;
+      resolvedRequestsCount?: number;
+    }>(`/api/oficina/orders/${encodeURIComponent(orderId)}/release-part`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao liberar peça para o técnico.',
+    };
+  }
+}
+
+export async function fetchPendingPartRequestsCount(): Promise<number> {
+  try {
+    const res = await apiFetch<{ requests?: Array<{ status?: string }> }>('/api/oficina/parts/requests');
+    const list = Array.isArray(res?.requests) ? res.requests : [];
+    return list.filter((r) => String(r?.status || '').toUpperCase() === 'PENDENTE').length;
+  } catch {
+    return 0;
+  }
+}
+

@@ -300,6 +300,18 @@ export function stopRemoteTunnel(): void {
   tunnelStarting = false;
 }
 
+export function getActiveTunnelHost(): string | null {
+  const running = Boolean(tunnelProcess && !tunnelProcess.killed);
+  if (!running) return null;
+  const candidateUrl = currentPublicUrl || getRemoteTunnelConfig().customFixedUrl;
+  if (!candidateUrl || !candidateUrl.startsWith('http')) return null;
+  try {
+    return new URL(candidateUrl).host.toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getRemoteTunnelStatus(): Promise<RemoteTunnelStatus> {
   const cfg = getRemoteTunnelConfig();
   const bin = findCloudflaredBinary();

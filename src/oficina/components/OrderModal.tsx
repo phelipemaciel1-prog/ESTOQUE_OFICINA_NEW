@@ -37,9 +37,8 @@ import {
   situationRequiresPauseReason,
 } from '../types';
 import {
-  findOpenRgOsConflicts,
-  findOpenRgWithoutOsCandidates,
-  findOrderBudgetDuplicates,
+  findOpenRgOrders,
+  findOrderDuplicateCandidates,
   normalizeOrderRg,
 } from '../utils/orderIntegration';
 import { getStockOrderFields, type StockOrderFields } from '../utils/stockOrderFields';
@@ -62,6 +61,7 @@ import {
   shareOrderAttachmentFile,
 } from '../utils/attachmentShare';
 import { DateInput } from './DateInput';
+import { OrderNotesBox } from './OrderNotesBox';
 import {
   X,
   Check,
@@ -97,7 +97,12 @@ interface OrderModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (order: ServiceOrder) => void;
-  onRequestMerge: (order: ServiceOrder, candidates: ServiceOrder[]) => void;
+  onRequestMerge: (
+    order: ServiceOrder,
+    candidates: ServiceOrder[],
+    reason?: 'open_rg' | 'os_orcamento' | 'os_reprocesso' | null
+  ) => void;
+  onOpenExistingOrder?: (order: ServiceOrder) => void;
   initialOrder?: ServiceOrder | null;
   existingOrders: ServiceOrder[];
   partsList: string[];
@@ -113,6 +118,7 @@ interface OrderModalProps {
   onOpenChecklistPdf?: (order: ServiceOrder) => void;
   onOpenPartsTab?: () => void;
   onAttachmentChanged?: (orderId: string, nextAnexos: OrderAttachmentMeta[]) => void;
+  onOrderUpdated?: (order: ServiceOrder, updatedAt?: number) => void;
   canEdit?: boolean;
   canConclude?: boolean;
   userRole?: string;
@@ -264,6 +270,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   technicianUsers = [],
   onOpenPartsTab,
   onAttachmentChanged,
+  onOrderUpdated,
+  onOpenExistingOrder,
 }) => {
   const evaluatorAllowed = canRoleEvaluateOrder(userRole);
 
@@ -453,6 +461,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   );
 
   const features = useMemo(() => getEffectiveFeatures(config), [config]);
+
+  const openRgMatch = useMemo(() => {
+    if (!config.bloquearOsDuplicada) return null;
+    if (formData.rg.trim().length < 3) return null;
+    const matches = findOpenRgOrders(existingOrders, formData);
+    return matches[0] || null;
+  }, [config.bloquearOsDuplicada, existingOrders, formData]);
 
   const handleRgChange = (rg: string) => {
     stockLookupSequenceRef.current += 1;
@@ -686,38 +701,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     setFormData(updated.length > 0 ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
   };
 
-  const validateDuplicates = (targetOrder: ServiceOrder = formData): string | null => {
-    if (!config.bloquearOsDuplicada) return null;
-
-    const cleanOrc = (targetOrder.osOrcamento || '').trim().toUpperCase();
-    const cleanRep = (targetOrder.osReprocesso || '').trim().toUpperCase();
-
-    const openRgConflicts = findOpenRgOsConflicts(existingOrders, targetOrder);
-    if (openRgConflicts.length > 0) {
-      const openConflict = openRgConflicts[0];
-      return `O equipamento com RG "${targetOrder.rg}" já possui uma OS em aberto (OS Orç: ${openConflict.osOrcamento || '-'}, OS Rep: ${openConflict.osReprocesso || '-'}). Não é permitido abrir outro registro em aberto para o mesmo RG a não ser que o anterior esteja concluído.`;
-    }
-
-    if (cleanOrc) {
-      const dupOrc = existingOrders.find(
-        o => o.id !== targetOrder.id && (o.osOrcamento || '').trim().toUpperCase() === cleanOrc
-      );
-      if (dupOrc) {
-        return `Já existe uma OS Orçamento cadastrada com o número "${targetOrder.osOrcamento}" (RG: ${dupOrc.rg || '-'}, ${dupOrc.cdd || '-'}). Não é permitido cadastrar OS duplicada.`;
-      }
-    }
-
-    if (cleanRep) {
-      const dupRep = existingOrders.find(
-        o => o.id !== targetOrder.id && (o.osReprocesso || '').trim().toUpperCase() === cleanRep
-      );
-      if (dupRep) {
-        return `Já existe uma OS Reprocesso cadastrada com o número "${targetOrder.osReprocesso}" (OS Orç: ${dupRep.osOrcamento || '-'}).`;
-      }
-    }
-
-    return null;
-  };
 
   const buildFinalOrder = (forceConclude = false): ServiceOrder => {
     const nowStamp = getNowTimestampPtBr();
@@ -835,22 +818,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       return;
     }
     const order = buildFinalOrder(false);
-    const mergeCandidates = config.bloquearOsDuplicada
-      ? (() => {
-          const budgetDuplicates = findOrderBudgetDuplicates(existingOrders, order);
-          return budgetDuplicates.length > 0
-            ? budgetDuplicates
-            : findOpenRgWithoutOsCandidates(existingOrders, order);
-        })()
-      : [];
-    if (mergeCandidates.length > 0) {
-      onRequestMerge(order, mergeCandidates);
-      return;
-    }
-    const dupErr = validateDuplicates(order);
-    if (dupErr) {
-      setErrorMsg(dupErr);
-      return;
+    if (config.bloquearOsDuplicada) {
+      const dupCheck = findOrderDuplicateCandidates(existingOrders, order);
+      if (dupCheck.candidates.length > 0) {
+        onRequestMerge(order, dupCheck.candidates, dupCheck.reason);
+        return;
+      }
     }
     onSave(order);
     onClose();
@@ -863,22 +836,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       return;
     }
     const order = buildFinalOrder(true);
-    const mergeCandidates = config.bloquearOsDuplicada
-      ? (() => {
-          const budgetDuplicates = findOrderBudgetDuplicates(existingOrders, order);
-          return budgetDuplicates.length > 0
-            ? budgetDuplicates
-            : findOpenRgWithoutOsCandidates(existingOrders, order);
-        })()
-      : [];
-    if (mergeCandidates.length > 0) {
-      onRequestMerge(order, mergeCandidates);
-      return;
-    }
-    const dupErr = validateDuplicates(order);
-    if (dupErr) {
-      setErrorMsg(dupErr);
-      return;
+    if (config.bloquearOsDuplicada) {
+      const dupCheck = findOrderDuplicateCandidates(existingOrders, order);
+      if (dupCheck.candidates.length > 0) {
+        onRequestMerge(order, dupCheck.candidates, dupCheck.reason);
+        return;
+      }
     }
     onSave(order);
     onClose();
@@ -1237,6 +1200,37 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
             {modalTab === 'dados' && (
               <div className="space-y-4">
+                {openRgMatch && (
+                  <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700 text-xs text-rose-950 dark:text-rose-100 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="font-bold">
+                          Já existe um chamado em aberto para o RG {openRgMatch.rg || formData.rg}!
+                        </div>
+                        <div className="text-[11px] text-rose-800 dark:text-rose-200 mt-0.5">
+                          OS Orç: <strong>{openRgMatch.osOrcamento || '(sem número)'}</strong>
+                          {openRgMatch.osReprocesso ? ` · OS Rep: ${openRgMatch.osReprocesso}` : ''}
+                          {openRgMatch.situacaoAtual ? ` · Situação: ${openRgMatch.situacaoAtual}` : ''}
+                          {openRgMatch.tecnicoResponsavel ? ` · Téc: ${openRgMatch.tecnicoResponsavel}` : ''}
+                        </div>
+                        <div className="text-[11px] text-rose-700 dark:text-rose-300 mt-0.5">
+                          Para evitar duplicidade, abra o chamado existente ou clique em Salvar para unificar os dados.
+                        </div>
+                      </div>
+                    </div>
+                    {onOpenExistingOrder && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenExistingOrder(openRgMatch)}
+                        className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold shrink-0"
+                      >
+                        Abrir chamado existente
+                      </button>
+                    )}
+                  </div>
+                )}
+
                 {features.rgHistory && rgHistoryInfo.count > 0 && (
                   <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-start gap-2 min-w-0">
@@ -2001,6 +1995,24 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     )}
                   </div>
                 </div>
+
+                {/* Recados diretos da OS (Escritório <-> Técnico) para ordens já salvas */}
+                {initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                  <OrderNotesBox
+                    order={formData}
+                    viewerSide={userRole === 'TECNICO' ? 'TECH' : 'OFFICE'}
+                    onOrderUpdated={(updated, updatedAt) => {
+                      setFormData((prev) => ({
+                        ...prev,
+                        recados: updated.recados,
+                        recadosLidosEscritorioEm: updated.recadosLidosEscritorioEm,
+                        recadosLidosTecnicoEm: updated.recadosLidosTecnicoEm,
+                        version: updated.version ?? prev.version,
+                      }));
+                      onOrderUpdated?.(updated, updatedAt);
+                    }}
+                  />
+                )}
               </div>
             )}
 
