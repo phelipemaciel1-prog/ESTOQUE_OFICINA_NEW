@@ -6632,6 +6632,93 @@ async def create_oficina_order(
     return {"ok": True, "order": saved_order, "version": 1, "updatedAt": next_updated_at}
 
 
+def _parse_oficina_attachment_time_ms(val: Any) -> float:
+    raw = str(val or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp() * 1000.0
+    except Exception:
+        return 0.0
+
+
+def _merge_live_server_attachments_into_anexos(
+    conn: Any, order_id: str, incoming_anexos: Any
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = (
+        [dict(item) for item in incoming_anexos if isinstance(item, dict)]
+        if isinstance(incoming_anexos, list)
+        else []
+    )
+    rows = conn.execute(
+        "SELECT slot, file_name, mime_type, size_bytes, uploaded_at FROM oficina_attachments WHERE order_id = ?",
+        (order_id,),
+    ).fetchall()
+    if not rows:
+        return items
+
+    by_slot: Dict[str, Dict[str, Any]] = {}
+    for item in items:
+        slot_key = str(item.get("slot") or "").strip().upper()
+        if slot_key:
+            by_slot[slot_key] = dict(item)
+
+    for row in rows:
+        slot_key = str(row["slot"] or "").strip().upper()
+        if not slot_key:
+            continue
+        existing = by_slot.get(slot_key)
+        srv_ms = _parse_oficina_attachment_time_ms(row["uploaded_at"])
+        cur_ms = _parse_oficina_attachment_time_ms(existing.get("uploadedAt")) if existing else 0.0
+        is_pending_local = bool(existing and existing.get("pendingSync"))
+        if not existing or (not is_pending_local and srv_ms >= cur_ms):
+            base = dict(existing) if existing else {}
+            base.update({
+                "slot": row["slot"],
+                "fileName": row["file_name"] or str(base.get("fileName") or f"{order_id}_{row['slot']}.jpg"),
+                "originalName": str(base.get("originalName") or row["file_name"] or f"{row['slot']}.jpg"),
+                "mimeType": row["mime_type"] or str(base.get("mimeType") or "image/jpeg"),
+                "size": int(row["size_bytes"] if row["size_bytes"] is not None else (base.get("size") or 0)),
+                "uploadedAt": row["uploaded_at"] or str(base.get("uploadedAt") or ""),
+                "pendingSync": False,
+            })
+            base.pop("syncError", None)
+            by_slot[slot_key] = base
+
+    return list(by_slot.values())
+
+
+def _unlink_oficina_file_if_unreferenced(
+    conn: Any, rel_path: str, exclude_order_id: Optional[str] = None, exclude_slot: Optional[str] = None
+) -> None:
+    clean_rel = str(rel_path or "").strip()
+    if not clean_rel:
+        return
+    if exclude_order_id and exclude_slot:
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM oficina_attachments WHERE rel_path = ? AND NOT (order_id = ? AND slot = ?)",
+            (clean_rel, exclude_order_id, exclude_slot),
+        ).fetchone()
+    elif exclude_order_id:
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM oficina_attachments WHERE rel_path = ? AND order_id != ?",
+            (clean_rel, exclude_order_id),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM oficina_attachments WHERE rel_path = ?",
+            (clean_rel,),
+        ).fetchone()
+    if int(row["cnt"] if row else 0) > 0:
+        return
+    try:
+        abs_path = _resolve_oficina_file(clean_rel)
+        if abs_path.exists():
+            abs_path.unlink()
+    except Exception:
+        pass
+
+
 @app.put("/api/oficina/orders/{oid}")
 async def update_oficina_order(
     oid: str,
@@ -6736,7 +6823,12 @@ async def update_oficina_order(
 
     now = datetime.now(timezone.utc).isoformat()
     next_ver = int(existing["version"]) + 1 if existing else 1
-    saved_order = {**incoming_order, "id": clean_oid, "version": next_ver}
+    saved_order = {
+        **incoming_order,
+        "id": clean_oid,
+        "version": next_ver,
+        "anexos": _merge_live_server_attachments_into_anexos(conn, clean_oid, incoming_order.get("anexos")),
+    }
     conn.execute(
         """
         INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
@@ -6841,39 +6933,44 @@ async def merge_oficina_orders(
 
     transferred_count = 0
     if source_id:
-        existing_target_slots = {
-            str(r["slot"] or "").upper()
-            for r in conn.execute("SELECT slot FROM oficina_attachments WHERE order_id = ?", (target_id,)).fetchall()
-        }
+        target_att_rows = conn.execute(
+            "SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by, rel_path FROM oficina_attachments WHERE order_id = ?",
+            (target_id,),
+        ).fetchall()
+        target_by_slot: Dict[str, Any] = {str(r["slot"] or "").upper(): r for r in target_att_rows}
         source_atts = conn.execute(
-            "SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ?",
+            "SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by, rel_path FROM oficina_attachments WHERE order_id = ?",
             (source_id,),
         ).fetchall()
-        merged_anexos = list(saved_order.get("anexos") or []) if isinstance(saved_order.get("anexos"), list) else []
-        anexos_by_slot = {str(a.get("slot") or "").upper() for a in merged_anexos if isinstance(a, dict)}
 
         for att in source_atts:
             slot_key = str(att["slot"] or "").upper()
-            if slot_key not in existing_target_slots:
+            target_att = target_by_slot.get(slot_key)
+            if not target_att:
                 conn.execute(
                     "UPDATE oficina_attachments SET order_id = ?, rg = ? WHERE id = ?",
                     (target_id, final_rg or att["rg"] or "", att["id"]),
                 )
-                existing_target_slots.add(slot_key)
+                target_by_slot[slot_key] = att
                 transferred_count += 1
-                if slot_key not in anexos_by_slot:
-                    merged_anexos.append({
-                        "slot": att["slot"],
-                        "fileName": att["file_name"],
-                        "originalName": att["file_name"],
-                        "mimeType": att["mime_type"] or "application/octet-stream",
-                        "size": int(att["size_bytes"] or 0),
-                        "uploadedAt": att["uploaded_at"] or now,
-                    })
-                    anexos_by_slot.add(slot_key)
             else:
-                conn.execute("DELETE FROM oficina_attachments WHERE id = ?", (att["id"],))
-        saved_order["anexos"] = merged_anexos
+                src_ms = _parse_oficina_attachment_time_ms(att["uploaded_at"])
+                tgt_ms = _parse_oficina_attachment_time_ms(target_att["uploaded_at"])
+                if src_ms > tgt_ms:
+                    conn.execute("DELETE FROM oficina_attachments WHERE id = ?", (target_att["id"],))
+                    if target_att["rel_path"] and target_att["rel_path"] != att["rel_path"]:
+                        _unlink_oficina_file_if_unreferenced(conn, target_att["rel_path"])
+                    conn.execute(
+                        "UPDATE oficina_attachments SET order_id = ?, rg = ? WHERE id = ?",
+                        (target_id, final_rg or att["rg"] or "", att["id"]),
+                    )
+                    target_by_slot[slot_key] = att
+                    transferred_count += 1
+                else:
+                    conn.execute("DELETE FROM oficina_attachments WHERE id = ?", (att["id"],))
+                    if att["rel_path"] and att["rel_path"] != target_att["rel_path"]:
+                        _unlink_oficina_file_if_unreferenced(conn, att["rel_path"])
+    saved_order["anexos"] = _merge_live_server_attachments_into_anexos(conn, target_id, saved_order.get("anexos"))
 
     conn.execute(
         "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
@@ -7026,6 +7123,11 @@ async def tech_finish_oficina_order(
         "conferido": False,
         "conferidoEm": "",
         "conferidoPor": "",
+        "motivoParada": "",
+        "motivoParadaDetalhe": "",
+        "motivoParadaPecaNome": "",
+        "motivoParadaEm": "",
+        "motivoParadaPor": "",
         "devolvidoAoTecnicoPor": "",
         "devolvidoAoTecnicoEm": "",
         "devolvidoAoTecnicoMotivo": "",
@@ -7037,6 +7139,7 @@ async def tech_finish_oficina_order(
         "avaliado": True,
         "avaliadoPor": str(current.get("avaliadoPor") or "").strip() or user["full_name"],
         "avaliadoEm": str(current.get("avaliadoEm") or "").strip() or stamp,
+        "anexos": _merge_live_server_attachments_into_anexos(conn, clean_oid, current.get("anexos")),
         "historico": [
             *prev_hist,
             {
@@ -8782,6 +8885,8 @@ async def technician_update_order(
             "marca": str(patch.get("marca") or (eq["logomarca"] if eq else "") or ""),
             "rg": clean_rg or (eq["rg"] if eq else ""),
             "modelo": str(patch.get("modelo") or (eq["modelo"] if eq else "") or ""),
+            "referenciaAmbev": str(patch.get("referenciaAmbev") or (eq["etiqueta"] if eq else "") or ""),
+            "stockOrigin": bool(patch.get("stockOrigin")),
             "dataEntradaEstoque": str(eq["data_estoque"] if eq else ""),
             "dataAvaliacao": today_br,
             "dataFinalizacao": "",
@@ -8891,6 +8996,7 @@ async def technician_update_order(
     next_version = int(ex_order_row["version"]) + 1 if ex_order_row else max(1, int(updated_order.get("version") or 1))
     updated_order["id"] = final_order_id
     updated_order["version"] = next_version
+    updated_order["anexos"] = _merge_live_server_attachments_into_anexos(conn, final_order_id, updated_order.get("anexos"))
 
     if idx >= 0:
         orders[idx] = updated_order
@@ -9426,12 +9532,7 @@ def _save_oficina_attachment_to_disk(
     abs_path = _resolve_oficina_file(stored_rel)
     abs_path.write_bytes(raw)
     if prev_row and prev_row["rel_path"] and prev_row["rel_path"] != stored_rel:
-        try:
-            prev_abs = _resolve_oficina_file(prev_row["rel_path"])
-            if prev_abs.exists():
-                prev_abs.unlink()
-        except Exception:
-            pass
+        _unlink_oficina_file_if_unreferenced(conn, prev_row["rel_path"], order_id.strip(), clean_slot)
     now = datetime.now(timezone.utc).isoformat()
     conn.execute(
         """
@@ -9542,14 +9643,9 @@ async def delete_oficina_order_attachments(
             except Exception:
                 pass
     rows = conn.execute("SELECT rel_path FROM oficina_attachments WHERE order_id = ?", (order_id.strip(),)).fetchall()
-    for r in rows:
-        try:
-            abs_path = _resolve_oficina_file(r["rel_path"])
-            if abs_path.exists():
-                abs_path.unlink()
-        except Exception:
-            pass
     conn.execute("DELETE FROM oficina_attachments WHERE order_id = ?", (order_id.strip(),))
+    for r in rows:
+        _unlink_oficina_file_if_unreferenced(conn, r["rel_path"])
     conn.commit()
     conn.close()
     await ws_manager.broadcast("oficina", "attachment-delete", order_id.strip(), user["full_name"])
@@ -9564,16 +9660,11 @@ async def delete_oficina_attachment(
     user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "delete_os", "manage_attachments", "edit_stock"])),
 ):
     conn = get_connection()
-    rg_norm = _norm_rg_compact(rg)
+    # Nunca buscar ou excluir por RG solto para não apagar fotos históricas de outras OS do mesmo equipamento.
     row = conn.execute(
         "SELECT order_id, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?",
         (order_id.strip(), slot.strip()),
     ).fetchone()
-    if not row and rg_norm:
-        row = conn.execute(
-            f"SELECT order_id, rel_path FROM oficina_attachments WHERE TRIM(rg) != '' AND {_SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1",
-            (rg_norm, slot.strip()),
-        ).fetchone()
     if str(user.get("role") or "").strip().upper() == "TECNICO":
         target_oid = str(row["order_id"] if row else order_id).strip()
         ord_row = conn.execute("SELECT data_json FROM workshop_orders WHERE id = ?", (target_oid,)).fetchone() if target_oid else None
@@ -9590,13 +9681,8 @@ async def delete_oficina_attachment(
             except Exception:
                 pass
     if row:
-        try:
-            abs_path = _resolve_oficina_file(row["rel_path"])
-            if abs_path.exists():
-                abs_path.unlink()
-        except Exception:
-            pass
         conn.execute("DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?", (row["order_id"], slot.strip()))
+        _unlink_oficina_file_if_unreferenced(conn, row["rel_path"])
         conn.commit()
         conn.close()
         await ws_manager.broadcast("oficina", "attachment-delete", row["order_id"], user["full_name"])

@@ -72,6 +72,7 @@ function buildMetaFromServerItem(
     mimeType: srvItem.mime_type || existingMeta?.mimeType || 'image/jpeg',
     size: Number(srvItem.size_bytes ?? existingMeta?.size ?? 0),
     uploadedAt: srvItem.uploaded_at || existingMeta?.uploadedAt || new Date().toISOString(),
+    pendingSync: false,
   };
 }
 
@@ -163,6 +164,18 @@ export function hydrateOrdersWithServerAttachments(
       if (!currentMeta) {
         bySlot.set(slotKey, buildMetaFromServerItem(srvItem, order));
         changed = true;
+        continue;
+      }
+      if (currentMeta.pendingSync) {
+        const srvMs = parseAttachmentTimestampMs(srvItem.uploaded_at);
+        const curMs = parseAttachmentTimestampMs(currentMeta.uploadedAt);
+        const confirmedOnServer =
+          srvItem.order_id === order.id &&
+          (srvMs >= curMs - 5000 || (srvItem.file_name && srvItem.file_name === currentMeta.fileName));
+        if (confirmedOnServer) {
+          bySlot.set(slotKey, buildMetaFromServerItem(srvItem, order, currentMeta));
+          changed = true;
+        }
         continue;
       }
       if (

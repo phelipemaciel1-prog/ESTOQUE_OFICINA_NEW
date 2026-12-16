@@ -17,6 +17,8 @@ export interface OrderAttachmentMeta {
   mimeType: string;
   size: number;
   uploadedAt: string;
+  pendingSync?: boolean;
+  syncError?: string;
 }
 
 export const ATTACHMENT_SLOTS: { key: AttachmentSlotKey; label: string; suffix: string }[] = [

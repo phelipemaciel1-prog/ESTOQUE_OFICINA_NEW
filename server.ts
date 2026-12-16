@@ -8158,6 +8158,99 @@ app.post(
   }
 );
 
+function parseOficinaAttachmentTimeMs(val: unknown): number {
+  const raw = String(val || '').trim();
+  if (!raw) return 0;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function mergeLiveServerAttachmentsIntoAnexos(
+  db: ReturnType<typeof getDb>,
+  orderId: string,
+  incomingAnexos: unknown
+): Array<Record<string, unknown>> {
+  const list = Array.isArray(incomingAnexos)
+    ? incomingAnexos.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    : [];
+  const rows = db
+    .prepare('SELECT slot, file_name, mime_type, size_bytes, uploaded_at FROM oficina_attachments WHERE order_id = ?')
+    .all(orderId) as Array<{
+      slot: string;
+      file_name: string;
+      mime_type: string;
+      size_bytes: number;
+      uploaded_at: string;
+    }>;
+
+  if (rows.length === 0) return list;
+
+  const bySlot = new Map<string, Record<string, unknown>>();
+  for (const item of list) {
+    const slotKey = String(item.slot || '').trim().toUpperCase();
+    if (!slotKey) continue;
+    bySlot.set(slotKey, { ...item });
+  }
+
+  for (const row of rows) {
+    const slotKey = String(row.slot || '').trim().toUpperCase();
+    if (!slotKey) continue;
+    const existing = bySlot.get(slotKey);
+    const srvMs = parseOficinaAttachmentTimeMs(row.uploaded_at);
+    const curMs = existing ? parseOficinaAttachmentTimeMs(existing.uploadedAt) : 0;
+    const isPendingLocal = Boolean(existing?.pendingSync);
+    if (!existing || (!isPendingLocal && srvMs >= curMs)) {
+      bySlot.set(slotKey, {
+        ...(existing || {}),
+        slot: row.slot,
+        fileName: row.file_name || String(existing?.fileName || `${orderId}_${row.slot}.jpg`),
+        originalName: String(existing?.originalName || row.file_name || `${row.slot}.jpg`),
+        mimeType: row.mime_type || String(existing?.mimeType || 'image/jpeg'),
+        size: Number(row.size_bytes ?? existing?.size ?? 0),
+        uploadedAt: row.uploaded_at || String(existing?.uploadedAt || ''),
+        pendingSync: false,
+        syncError: undefined,
+      });
+    }
+  }
+
+  return Array.from(bySlot.values());
+}
+
+function unlinkOficinaFileIfUnreferenced(
+  db: ReturnType<typeof getDb>,
+  relPath: string,
+  excludeOrderId?: string,
+  excludeSlot?: string
+): void {
+  const cleanRel = String(relPath || '').trim();
+  if (!cleanRel) return;
+  let refCount = 0;
+  if (excludeOrderId && excludeSlot) {
+    const row = db
+      .prepare('SELECT COUNT(*) as cnt FROM oficina_attachments WHERE rel_path = ? AND NOT (order_id = ? AND slot = ?)')
+      .get(cleanRel, excludeOrderId, excludeSlot) as { cnt: number } | undefined;
+    refCount = Number(row?.cnt || 0);
+  } else if (excludeOrderId) {
+    const row = db
+      .prepare('SELECT COUNT(*) as cnt FROM oficina_attachments WHERE rel_path = ? AND order_id != ?')
+      .get(cleanRel, excludeOrderId) as { cnt: number } | undefined;
+    refCount = Number(row?.cnt || 0);
+  } else {
+    const row = db
+      .prepare('SELECT COUNT(*) as cnt FROM oficina_attachments WHERE rel_path = ?')
+      .get(cleanRel) as { cnt: number } | undefined;
+    refCount = Number(row?.cnt || 0);
+  }
+  if (refCount > 0) return;
+  try {
+    const abs = resolveSafeSubpath(getOficinaImagesDirectory(), cleanRel);
+    if (fs.existsSync(abs)) fs.unlinkSync(abs);
+  } catch {
+    // ignore missing/unreadable file
+  }
+}
+
 app.put(
   '/api/oficina/orders/:id',
   authenticateMiddleware,
@@ -8262,7 +8355,12 @@ app.put(
 
     const now = new Date().toISOString();
     const nextVersion = existing ? Number(existing.version) + 1 : 1;
-    const savedOrder: Record<string, unknown> = { ...incomingOrder, id: oid, version: nextVersion };
+    const savedOrder: Record<string, unknown> = {
+      ...incomingOrder,
+      id: oid,
+      version: nextVersion,
+      anexos: mergeLiveServerAttachmentsIntoAnexos(db, oid, incomingOrder.anexos),
+    };
     let nextUpdatedAt = Date.now();
     const tx = db.transaction(() => {
       db.prepare(`
@@ -8380,16 +8478,25 @@ app.post(
     let savedOrder: Record<string, unknown> = { ...incomingMerged, id: targetId, rg: finalRg, version: nextVersion };
 
     const tx = db.transaction(() => {
-      // Transfer server-side attachments from sourceId to targetId for unoccupied slots
-      const existingTargetSlots = new Set(
-        (db.prepare('SELECT slot FROM oficina_attachments WHERE order_id = ?').all(targetId) as Array<{ slot: string }>).map((r) =>
-          String(r.slot || '').toUpperCase()
-        )
-      );
+      // Transfer server-side attachments from sourceId to targetId, keeping newest per slot
+      const targetAttRows = db
+        .prepare('SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by, rel_path FROM oficina_attachments WHERE order_id = ?')
+        .all(targetId) as Array<{
+          id: number;
+          slot: string;
+          file_name: string;
+          mime_type: string;
+          size_bytes: number;
+          uploaded_at: string;
+          rg: string;
+          uploaded_by: string;
+          rel_path: string;
+        }>;
+      const targetBySlot = new Map(targetAttRows.map((r) => [String(r.slot || '').toUpperCase(), r]));
 
       if (sourceId) {
         const sourceAtts = db
-          .prepare('SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by FROM oficina_attachments WHERE order_id = ?')
+          .prepare('SELECT id, slot, file_name, mime_type, size_bytes, uploaded_at, rg, uploaded_by, rel_path FROM oficina_attachments WHERE order_id = ?')
           .all(sourceId) as Array<{
             id: number;
             slot: string;
@@ -8399,41 +8506,49 @@ app.post(
             uploaded_at: string;
             rg: string;
             uploaded_by: string;
+            rel_path: string;
           }>;
-
-        const mergedAnexos = Array.isArray(savedOrder.anexos)
-          ? ([...(savedOrder.anexos as Array<Record<string, unknown>>)])
-          : [];
-        const anexosBySlot = new Set(mergedAnexos.map((a) => String(a.slot || '').toUpperCase()));
 
         for (const att of sourceAtts) {
           const slotKey = String(att.slot || '').toUpperCase();
-          if (!existingTargetSlots.has(slotKey)) {
+          const targetAtt = targetBySlot.get(slotKey);
+          if (!targetAtt) {
             db.prepare('UPDATE oficina_attachments SET order_id = ?, rg = ? WHERE id = ?').run(
               targetId,
               finalRg || att.rg || '',
               att.id
             );
-            existingTargetSlots.add(slotKey);
+            targetBySlot.set(slotKey, att);
             transferredAttachmentsCount += 1;
-            if (!anexosBySlot.has(slotKey)) {
-              mergedAnexos.push({
-                slot: att.slot,
-                fileName: att.file_name,
-                originalName: att.file_name,
-                mimeType: att.mime_type || 'application/octet-stream',
-                size: Number(att.size_bytes || 0),
-                uploadedAt: att.uploaded_at || now,
-              });
-              anexosBySlot.add(slotKey);
-            }
           } else {
-            // Slot already populated on targetId — detach stale DB pointer without erasing shared files
-            db.prepare('DELETE FROM oficina_attachments WHERE id = ?').run(att.id);
+            const srcMs = parseOficinaAttachmentTimeMs(att.uploaded_at);
+            const tgtMs = parseOficinaAttachmentTimeMs(targetAtt.uploaded_at);
+            if (srcMs > tgtMs) {
+              db.prepare('DELETE FROM oficina_attachments WHERE id = ?').run(targetAtt.id);
+              if (targetAtt.rel_path && targetAtt.rel_path !== att.rel_path) {
+                unlinkOficinaFileIfUnreferenced(db, targetAtt.rel_path);
+              }
+              db.prepare('UPDATE oficina_attachments SET order_id = ?, rg = ? WHERE id = ?').run(
+                targetId,
+                finalRg || att.rg || '',
+                att.id
+              );
+              targetBySlot.set(slotKey, att);
+              transferredAttachmentsCount += 1;
+            } else {
+              db.prepare('DELETE FROM oficina_attachments WHERE id = ?').run(att.id);
+              if (att.rel_path && att.rel_path !== targetAtt.rel_path) {
+                unlinkOficinaFileIfUnreferenced(db, att.rel_path);
+              }
+            }
           }
         }
-        savedOrder = { ...savedOrder, anexos: mergedAnexos };
       }
+
+      savedOrder = {
+        ...savedOrder,
+        anexos: mergeLiveServerAttachmentsIntoAnexos(db, targetId, savedOrder.anexos),
+      };
 
       db.prepare(`
         UPDATE workshop_orders
@@ -8601,6 +8716,11 @@ app.post(
       conferido: false,
       conferidoEm: '',
       conferidoPor: '',
+      motivoParada: '',
+      motivoParadaDetalhe: '',
+      motivoParadaPecaNome: '',
+      motivoParadaEm: '',
+      motivoParadaPor: '',
       devolvidoAoTecnicoPor: '',
       devolvidoAoTecnicoEm: '',
       devolvidoAoTecnicoMotivo: '',
@@ -8612,6 +8732,7 @@ app.post(
       avaliado: true,
       avaliadoPor: String(current.avaliadoPor || '').trim() || req.user!.full_name,
       avaliadoEm: String(current.avaliadoEm || '').trim() || stamp,
+      anexos: mergeLiveServerAttachmentsIntoAnexos(db, oid, current.anexos),
       historico: [
         ...prevHist,
         {
@@ -10866,6 +10987,8 @@ app.post(
         marca: String(patch.marca || eq?.logomarca || ''),
         rg: cleanRg || String(eq?.rg || ''),
         modelo: String(patch.modelo || eq?.modelo || ''),
+        referenciaAmbev: String(patch.referenciaAmbev || eq?.etiqueta || ''),
+        stockOrigin: Boolean(patch.stockOrigin),
         dataEntradaEstoque: String(eq?.data_estoque || ''),
         dataAvaliacao: todayBr,
         dataFinalizacao: '',
@@ -10982,6 +11105,7 @@ app.post(
       : Math.max(1, Number(updatedOrder.version || 1));
     updatedOrder.id = finalOrderId;
     updatedOrder.version = nextVersion;
+    updatedOrder.anexos = mergeLiveServerAttachmentsIntoAnexos(db, finalOrderId, updatedOrder.anexos);
 
     if (idx >= 0) {
       orders[idx] = updatedOrder;
@@ -11531,14 +11655,7 @@ function saveOficinaAttachmentToDisk(
   fs.writeFileSync(abs, buf);
 
   if (prevRow?.rel_path && prevRow.rel_path !== storedRel) {
-    try {
-      const prevAbs = resolveSafeSubpath(oficinaImagesDir, prevRow.rel_path);
-      if (fs.existsSync(prevAbs)) {
-        fs.unlinkSync(prevAbs);
-      }
-    } catch {
-      // ignore missing/unreadable previous file
-    }
+    unlinkOficinaFileIfUnreferenced(db, prevRow.rel_path, orderId, slot);
   }
 
   const now = new Date().toISOString();
@@ -11696,16 +11813,10 @@ app.delete(
       }
     }
     const rows = db.prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ?').all(orderId) as Array<{ rel_path: string }>;
-    const oficinaImagesDir = getOficinaImagesDirectory();
-    for (const r of rows) {
-      try {
-        const abs = resolveSafeSubpath(oficinaImagesDir, r.rel_path);
-        if (fs.existsSync(abs)) fs.unlinkSync(abs);
-      } catch {
-        // ignore missing file
-      }
-    }
     db.prepare('DELETE FROM oficina_attachments WHERE order_id = ?').run(orderId);
+    for (const r of rows) {
+      unlinkOficinaFileIfUnreferenced(db, r.rel_path);
+    }
     broadcastSync('oficina', 'attachment-delete', orderId, req.user!.full_name);
     res.json({ ok: true });
   }
@@ -11718,16 +11829,11 @@ app.delete(
   (req: AuthenticatedRequest, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const slot = String(req.params.slot || '').trim();
-    const rgNorm = normalizeRgCompact(req.query.rg);
     const db = getDb();
-    let row = db.prepare('SELECT order_id, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?').get(orderId, slot) as
+    // Never fall back to matching by RG on DELETE — otherwise deleting a slot on one OS destroys historical photos on other OSes of the same equipment!
+    const row = db.prepare('SELECT order_id, rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?').get(orderId, slot) as
       | { order_id: string; rel_path: string }
       | undefined;
-    if (!row && rgNorm) {
-      row = db.prepare(`SELECT order_id, rel_path FROM oficina_attachments WHERE TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1`).get(rgNorm, slot) as
-        | { order_id: string; rel_path: string }
-        | undefined;
-    }
     if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
       const targetOrderId = String(row?.order_id || orderId).trim();
       const orderRow = targetOrderId
@@ -11749,13 +11855,8 @@ app.delete(
       }
     }
     if (row) {
-      try {
-        const abs = resolveSafeSubpath(getOficinaImagesDirectory(), row.rel_path);
-        if (fs.existsSync(abs)) fs.unlinkSync(abs);
-      } catch {
-        // ignore missing file
-      }
       db.prepare('DELETE FROM oficina_attachments WHERE order_id = ? AND slot = ?').run(row.order_id, slot);
+      unlinkOficinaFileIfUnreferenced(db, row.rel_path);
       broadcastSync('oficina', 'attachment-delete', row.order_id, req.user!.full_name);
     }
     res.json({ ok: true });

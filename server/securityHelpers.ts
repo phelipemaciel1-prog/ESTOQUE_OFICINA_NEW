@@ -558,6 +558,7 @@ export function normalizeOsNumberKey(value: unknown): string {
 }
 
 export function isOrderConcludedState(order: Record<string, unknown>): boolean {
+  if (Boolean(order.concluidoManual)) return true;
   const statusOs = String(order.statusOS || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -570,11 +571,17 @@ export function isOrderConcludedState(order: Record<string, unknown>): boolean {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toUpperCase();
-  return (
-    Boolean(order.concluidoManual) ||
+  if (
     statusOs.includes('CONCLU') ||
     situacaoAtual.includes('CONCLU') ||
-    situacaoLegacy.includes('CONCLU') ||
+    situacaoLegacy.includes('CONCLU')
+  ) {
+    return true;
+  }
+  if (typeof order.concluidoManual === 'boolean' && order.concluidoManual === false) {
+    return false;
+  }
+  return (
     Boolean(String(order.dataFinalizacao || '').trim()) ||
     Boolean(String(order.dataConclusao || '').trim())
   );

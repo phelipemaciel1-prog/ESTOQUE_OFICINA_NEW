@@ -327,6 +327,15 @@ describe('authorizeAndPrepareOficinaState', () => {
     assert.equal(isOrderLockedForTechnicianState({ id: '2', conferido: true, situacaoAtual: 'CONFERIDO' }), true);
     assert.equal(isOrderLockedForTechnicianState({ id: '3', concluidoManual: true, situacaoAtual: 'CONCLUÍDA' }), true);
     assert.equal(isOrderLockedForTechnicianState({ id: '4', situacaoAtual: 'EM CONSERTO' }), false);
+    assert.equal(
+      isOrderLockedForTechnicianState({
+        id: '5',
+        concluidoManual: false,
+        dataFinalizacao: '15/12/2026',
+        situacaoAtual: 'EM CONSERTO',
+      }),
+      false
+    );
 
     assert.throws(
       () =>

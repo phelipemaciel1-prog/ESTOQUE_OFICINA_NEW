@@ -105,6 +105,7 @@ import {
   getAttachmentFile,
   inferMimeTypeFromFileName,
   renameOrderAttachmentsLocally,
+  retryPendingAttachmentUploadsDetailed,
   saveAttachmentFile,
 } from '../utils/attachmentsDb';
 import {
@@ -122,7 +123,6 @@ import {
 } from '../utils/networkSync';
 import { getStockOrderFields } from '../utils/stockOrderFields';
 import { resolveMergedOficinaAttachments } from '../utils/attachmentHydration';
-import { deleteServerAttachment } from '../utils/networkSync';
 import { OrderNotesBox } from './OrderNotesBox';
 
 interface MobileTechnicianViewProps {
@@ -269,6 +269,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const [finishModalOpen, setFinishModalOpen] = useState(false);
   const [finishObs, setFinishObs] = useState('');
   const [finishBusy, setFinishBusy] = useState(false);
+  const [finishError, setFinishError] = useState('');
   const [reopenModalOpen, setReopenModalOpen] = useState(false);
   const [reopenReason, setReopenReason] = useState('');
   const [reopenBusy, setReopenBusy] = useState(false);
@@ -340,6 +341,27 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
+  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useCallback((msg: string, durationMs = 3500) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMsg(msg);
+    if (msg && durationMs > 0) {
+      toastTimerRef.current = window.setTimeout(() => {
+        setToastMsg('');
+        toastTimerRef.current = null;
+      }, durationMs);
+    }
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
   const [uploadingSlot, setUploadingSlot] = useState<AttachmentSlotKey | null>(null);
 
   // Photo viewer state (supports images and PDFs safely without StrictMode early revocation)
@@ -999,6 +1021,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const handleOpenItem = (item: UnifiedTechItem) => {
     setPartSearch('');
     setParecerError('');
+    setFinishError('');
     const srcMap: Partial<Record<AttachmentSlotKey, string>> = {};
     for (const a of item.oficinaAnexos) {
       if (a.sourceOrderId) srcMap[a.slot] = a.sourceOrderId;
@@ -1304,12 +1327,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
     setUploadingSlot(slot);
     try {
-      const prevSourceOrderId = slotSourceOrderIds[slot];
       const altIds = Array.from(
-        new Set([
-          ...((formData.integratedSources || []).map((s) => s.id).filter(Boolean)),
-          ...(prevSourceOrderId && prevSourceOrderId !== formData.id ? [prevSourceOrderId] : []),
-        ])
+        new Set((formData.integratedSources || []).map((s) => s.id).filter(Boolean))
       );
       const initialFileName = buildAttachmentFileName(formData, slot, file.name);
       const saveRes = await saveAttachmentFile(
@@ -1321,11 +1340,6 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         altIds
       );
 
-      // Remove stale server row on legacy source ID if slot was previously stored under another order ID
-      if (saveRes.serverSynced && prevSourceOrderId && prevSourceOrderId !== formData.id) {
-        void deleteServerAttachment(prevSourceOrderId, slot, '');
-      }
-
       const finalUploadedAt = saveRes.uploadedAt || new Date().toISOString();
       const newMeta: OrderAttachmentMeta = {
         slot,
@@ -1334,6 +1348,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         mimeType: saveRes.mimeType || 'image/jpeg',
         size: saveRes.size,
         uploadedAt: finalUploadedAt,
+        pendingSync: !saveRes.serverSynced,
+        ...(saveRes.serverSynced ? {} : { syncError: saveRes.serverError || 'Sem resposta do servidor.' }),
       };
 
       setFormData((prev) => {
@@ -1343,41 +1359,40 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       });
 
       setSlotSourceOrderIds((prev) => ({ ...prev, [slot]: formData.id }));
-      setLiveServerAttachments((prev) => {
-        const filtered = prev.filter(
-          (item) =>
-            !(
-              item.slot === slot &&
-              (item.order_id === formData.id ||
-                (prevSourceOrderId && item.order_id === prevSourceOrderId))
-            )
+      if (saveRes.serverSynced) {
+        setLiveServerAttachments((prev) => {
+          const filtered = prev.filter(
+            (item) => !(item.slot === slot && item.order_id === formData.id)
+          );
+          return [
+            {
+              order_id: formData.id,
+              slot,
+              file_name: saveRes.fileName,
+              mime_type: saveRes.mimeType || 'image/jpeg',
+              size_bytes: saveRes.size,
+              uploaded_at: finalUploadedAt,
+              rg: formData.rg || '',
+              uploaded_by: user.full_name,
+            },
+            ...filtered,
+          ];
+        });
+        void refreshAttachmentLists({ orderId: formData.id, rg: formData.rg });
+        playScannerTone('valid');
+        setToastMsg(`Foto "${saveRes.fileName}" salva e sincronizada (${(saveRes.size / 1024).toFixed(0)} KB)!`);
+        setTimeout(() => setToastMsg(''), 3000);
+      } else {
+        playScannerTone('not_found');
+        setToastMsg(
+          `Atenção: foto NÃO foi para o servidor (${saveRes.serverError || 'sem conexão'}). Ficou salva só neste aparelho — toque em Reenviar!`
         );
-        return [
-          {
-            order_id: formData.id,
-            slot,
-            file_name: saveRes.fileName,
-            mime_type: saveRes.mimeType || 'image/jpeg',
-            size_bytes: saveRes.size,
-            uploaded_at: finalUploadedAt,
-            rg: formData.rg || '',
-            uploaded_by: user.full_name,
-          },
-          ...filtered,
-        ];
-      });
-      void refreshAttachmentLists({ orderId: formData.id, rg: formData.rg });
-
-      playScannerTone('valid');
-      setToastMsg(
-        saveRes.serverSynced
-          ? `Foto "${saveRes.fileName}" anexada (${(saveRes.size / 1024).toFixed(0)} KB)!`
-          : `Foto salva neste aparelho (${(saveRes.size / 1024).toFixed(0)} KB).`
-      );
-      setTimeout(() => setToastMsg(''), 3000);
-    } catch {
-      setToastMsg('Erro ao comprimir e salvar foto.');
-      setTimeout(() => setToastMsg(''), 3000);
+        setTimeout(() => setToastMsg(''), 5500);
+      }
+    } catch (err) {
+      playScannerTone('not_found');
+      setToastMsg(err instanceof Error ? err.message : 'Erro ao comprimir e salvar foto.');
+      setTimeout(() => setToastMsg(''), 4500);
     } finally {
       setUploadingSlot(null);
     }
@@ -1446,14 +1461,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       return;
     }
     try {
-      const prevSourceOrderId = slotSourceOrderIds[slot];
-      const altIds = Array.from(
-        new Set([
-          ...((formData.integratedSources || []).map((s) => s.id).filter(Boolean)),
-          ...(prevSourceOrderId && prevSourceOrderId !== formData.id ? [prevSourceOrderId] : []),
-        ])
+      const slotOwnerId = slotSourceOrderIds[slot];
+      const integratedIds = Array.from(
+        new Set((formData.integratedSources || []).map((s) => s.id).filter(Boolean))
       );
-      await deleteAttachmentFile(formData.id, slot, formData.rg || '', altIds);
+      if (slotOwnerId && slotOwnerId !== formData.id && !integratedIds.includes(slotOwnerId)) {
+        setToastMsg('Esta foto pertence ao histórico de outra OS deste RG e não pode ser apagada por aqui. Para substituir nesta OS, envie uma nova foto.');
+        setTimeout(() => setToastMsg(''), 4000);
+        return;
+      }
+      await deleteAttachmentFile(formData.id, slot, '', integratedIds);
       setSlotSourceOrderIds((prev) => {
         const next = { ...prev };
         delete next[slot];
@@ -1464,9 +1481,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           (item) =>
             !(
               item.slot === slot &&
-              (item.order_id === formData.id ||
-                altIds.includes(item.order_id) ||
-                (formData.rg && item.rg && normRgKey(item.rg) === normRgKey(formData.rg)))
+              (item.order_id === formData.id || integratedIds.includes(item.order_id))
             )
         )
       );
@@ -1482,18 +1497,27 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const focusParecerInput = useCallback(() => {
+    const el = parecerInputRef.current;
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    window.setTimeout(() => {
+      try {
+        el.focus({ preventScroll: true });
+      } catch {
+        el.focus();
+      }
+    }, 260);
+  }, []);
+
   const validateParecerBeforeSave = (): boolean => {
     if (!formData) return false;
     if (isParecerEmpty(formData.parecerTecnico)) {
-      const msg = 'Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar.';
+      const msg = 'Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de finalizar.';
       setParecerError(msg);
-      setToastMsg(msg);
+      showToast(msg, 4500);
       playScannerTone('not_found');
-      setTimeout(() => {
-        parecerInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        parecerInputRef.current?.focus();
-      }, 40);
-      setTimeout(() => setToastMsg(''), 3500);
+      focusParecerInput();
       return false;
     }
     setParecerError('');
@@ -1712,6 +1736,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setFinishModalOpen(false);
       return;
     }
+    setFinishError('');
     setFinishBusy(true);
     try {
       const normalizedParts = formData.pecasSelecionadas || [];
@@ -1729,6 +1754,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         pecasQuantidades: normalizedQty,
         resumoPecas: formattedParts,
         concluidoManual: false,
+        motivoParada: '',
+        motivoParadaDetalhe: '',
+        motivoParadaPecaNome: '',
+        motivoParadaEm: '',
+        motivoParadaPor: '',
         devolvidoAoTecnicoPor: '',
         devolvidoAoTecnicoEm: '',
         devolvidoAoTecnicoMotivo: '',
@@ -1746,8 +1776,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         summary: `RG ${preparedOrder.rg}: Dados salvos antes de enviar para conferência`,
       });
       if (!syncRes.ok) {
-        setToastMsg(syncRes.error || 'Não foi possível salvar antes de finalizar.');
-        setTimeout(() => setToastMsg(''), 3500);
+        const errMsg = syncRes.error || 'Não foi possível salvar antes de finalizar.';
+        setFinishError(errMsg);
+        playScannerTone('not_found');
+        showToast(errMsg, 4500);
         return;
       }
       const resolvedId =
@@ -1763,21 +1795,30 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       });
 
       if (!res.ok || !res.order) {
-        setToastMsg(res.error || 'Erro ao enviar OS para conferência.');
-        setTimeout(() => setToastMsg(''), 3500);
+        const errMsg = res.error || 'Erro ao enviar OS para conferência.';
+        setFinishError(errMsg);
+        playScannerTone('not_found');
+        showToast(errMsg, 4500);
         return;
       }
 
       setFormData(res.order);
+      setSelectedItem({ order: res.order });
       onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
       setFinishModalOpen(false);
       setFinishObs('');
+      setFinishError('');
+      setParecerError('');
       playScannerTone('valid');
-      setToastMsg('Enviado para AGUARDANDO CONFERÊNCIA! O responsável foi avisado.');
-      setTimeout(() => setToastMsg(''), 3500);
-    } catch {
-      setToastMsg('Erro ao enviar OS para conferência.');
-      setTimeout(() => setToastMsg(''), 3500);
+      showToast('Enviado para AGUARDANDO CONFERÊNCIA! O responsável foi avisado.', 4000);
+    } catch (err) {
+      const errMsg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Erro ao enviar OS para conferência.';
+      setFinishError(errMsg);
+      playScannerTone('not_found');
+      showToast(errMsg, 4500);
     } finally {
       setFinishBusy(false);
     }
@@ -2317,13 +2358,44 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         )}
       </header>
 
-      {/* Floating feedback toast */}
-      {toastMsg && (
-        <div className="fixed top-16 left-4 right-4 z-[80] p-3 rounded-xl bg-slate-900/95 text-white text-xs font-semibold shadow-2xl flex items-center gap-2 border border-slate-700">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span className="flex-1">{toastMsg}</span>
-        </div>
-      )}
+      {/* Floating feedback toast (rendered above OS sheet & confirmation modals) */}
+      {toastMsg && (() => {
+        const lowerToast = toastMsg.toLowerCase();
+        const isErrorToast =
+          lowerToast.includes('erro') ||
+          lowerToast.includes('obrigat') ||
+          lowerToast.includes('não foi poss') ||
+          lowerToast.includes('bloquead') ||
+          lowerToast.includes('negad') ||
+          lowerToast.includes('informe') ||
+          lowerToast.includes('não encontrad');
+        return (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`fixed top-16 left-4 right-4 z-[130] max-w-xl mx-auto p-3 rounded-xl text-white text-xs font-semibold shadow-2xl flex items-center gap-2 border ${
+              isErrorToast
+                ? 'bg-rose-950/95 border-rose-500'
+                : 'bg-slate-900/95 border-slate-700'
+            }`}
+          >
+            {isErrorToast ? (
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            )}
+            <span className="flex-1">{toastMsg}</span>
+            <button
+              type="button"
+              onClick={() => showToast('', 0)}
+              aria-label="Fechar aviso"
+              className="p-0.5 text-slate-300 hover:text-white shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        );
+      })()}
 
       {/* List of Equipments */}
       <main className="p-3.5 space-y-2.5 max-w-xl mx-auto">
@@ -3459,6 +3531,48 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <Camera className="w-4 h-4 text-blue-600" />
                     Fotos / Anexos da Oficina ({(formData.anexos || []).length}/7)
                   </label>
+                  {(formData.anexos || []).some((a) => a.pendingSync) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void retryPendingAttachmentUploadsDetailed().then((res) => {
+                          if (res.syncedCount > 0) {
+                            const syncedMap = new Map(
+                              res.syncedItems.map((it) => [`${it.orderId}::${it.slot}`, it])
+                            );
+                            setFormData((prev) => {
+                              if (!prev) return prev;
+                              return {
+                                ...prev,
+                                anexos: (prev.anexos || []).map((a) => {
+                                  const hit = syncedMap.get(`${prev.id}::${a.slot}`);
+                                  return hit
+                                    ? {
+                                        ...a,
+                                        fileName: hit.fileName,
+                                        mimeType: hit.mimeType,
+                                        size: hit.size,
+                                        uploadedAt: hit.uploadedAt,
+                                        pendingSync: false,
+                                        syncError: undefined,
+                                      }
+                                    : a;
+                                }),
+                              };
+                            });
+                            void refreshAttachmentLists({ orderId: formData.id, rg: formData.rg });
+                            setToastMsg(`${res.syncedCount} foto(s) pendente(s) enviada(s) ao servidor!`);
+                          } else {
+                            setToastMsg('Ainda não foi possível enviar as fotos pendentes ao servidor.');
+                          }
+                          setTimeout(() => setToastMsg(''), 3500);
+                        });
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shadow-xs"
+                    >
+                      Reenviar Pendentes
+                    </button>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-2 gap-2">
@@ -3466,12 +3580,21 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     const existing = (formData.anexos || []).find((a) => a.slot === slotDef.key);
                     const isUploading = uploadingSlot === slotDef.key;
                     const isLoadingPreview = loadingPreviewSlot === slotDef.key;
+                    const slotOwner = slotSourceOrderIds[slotDef.key];
+                    const isInheritedFromOtherOs = Boolean(
+                      existing &&
+                        slotOwner &&
+                        slotOwner !== formData.id &&
+                        !(formData.integratedSources || []).some((s) => s.id === slotOwner)
+                    );
 
                     return (
                       <div
                         key={slotDef.key}
                         className={`p-2.5 rounded-xl border flex flex-col justify-between gap-1.5 ${
-                          existing
+                          existing?.pendingSync
+                            ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-400 dark:border-amber-700'
+                            : existing
                             ? 'bg-blue-50/50 dark:bg-blue-950/20 border-blue-300 dark:border-blue-800'
                             : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700'
                         }`}
@@ -3490,11 +3613,24 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                           {existing ? (
                             <div className="space-y-0.5 mt-0.5">
                               <div
-                                className="text-[11px] font-mono font-semibold text-emerald-700 dark:text-emerald-300 truncate underline decoration-dotted"
+                                className={`text-[11px] font-mono font-semibold truncate underline decoration-dotted ${
+                                  existing.pendingSync
+                                    ? 'text-amber-700 dark:text-amber-300'
+                                    : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
                                 title={existing.fileName}
                               >
                                 {existing.fileName}
                               </div>
+                              {existing.pendingSync ? (
+                                <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                  Pendente neste aparelho (não enviada)
+                                </div>
+                              ) : isInheritedFromOtherOs ? (
+                                <div className="text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                  Histórico de outra OS deste RG
+                                </div>
+                              ) : null}
                               <div className="text-[10px] text-slate-500 dark:text-slate-400">
                                 {existing.size > 0 ? `${(existing.size / 1024).toFixed(0)} KB · ` : ''}Toque para ver
                               </div>
@@ -3563,7 +3699,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                             </button>
                           )}
 
-                          {existing && !isLockedForCurrentUser && (
+                          {existing && !isLockedForCurrentUser && !isInheritedFromOtherOs && (
                             <button
                               type="button"
                               onClick={() => handleRemoveSlotPhoto(slotDef.key)}
@@ -3685,6 +3821,21 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
             {/* Sheet Footer: Lock + Solicitar Reabertura OR Terminei + Parado + Peças + Salvar */}
             <div className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 space-y-2">
+              {parecerError && !isLockedForCurrentUser && (
+                <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 text-rose-800 dark:text-rose-200 text-xs font-bold flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span className="leading-snug">{parecerError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={focusParecerInput}
+                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-extrabold shrink-0"
+                  >
+                    Ir ao Parecer
+                  </button>
+                </div>
+              )}
               {isLockedForCurrentUser ? (
                 <button
                   type="button"
@@ -3721,6 +3872,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         onClick={() => {
                           if (!validateParecerBeforeSave()) return;
                           setFinishObs('');
+                          setFinishError('');
                           setFinishModalOpen(true);
                         }}
                         className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
@@ -3796,7 +3948,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       {finishModalOpen && formData && (
         <div
           className="fixed inset-0 z-[105] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
-          onClick={() => setFinishModalOpen(false)}
+          onClick={() => {
+            if (finishBusy) return;
+            setFinishError('');
+            setFinishModalOpen(false);
+          }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -3814,8 +3970,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setFinishModalOpen(false)}
-                className="p-1 text-slate-400 hover:text-slate-600"
+                disabled={finishBusy}
+                onClick={() => {
+                  setFinishError('');
+                  setFinishModalOpen(false);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-600 disabled:opacity-40"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -3824,6 +3984,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             <div className="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 text-xs text-purple-900 dark:text-purple-200">
               A OS será enviada para <strong>AGUARDANDO CONFERÊNCIA</strong> e o Administrador/Supervisor receberá um aviso na hora. O estoque não será alterado até a conferência final.
             </div>
+
+            {finishError && (
+              <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-700 text-xs font-bold text-rose-800 dark:text-rose-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span>{finishError}</span>
+              </div>
+            )}
 
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -3841,8 +4008,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setFinishModalOpen(false)}
-                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-xs text-slate-700 dark:text-slate-200"
+                disabled={finishBusy}
+                onClick={() => {
+                  setFinishError('');
+                  setFinishModalOpen(false);
+                }}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-xs text-slate-700 dark:text-slate-200 disabled:opacity-40"
               >
                 Cancelar
               </button>

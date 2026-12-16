@@ -52,11 +52,13 @@ import {
   deleteAttachmentFile,
   getAttachmentFile,
   isHeicAttachment,
+  retryPendingAttachmentUploadsDetailed,
   extractDroppedFile,
   extractPastedFileFromClipboard,
   readClipboardApiImage,
   getLinkedLocalFolder,
 } from '../utils/attachmentsDb';
+import { isServerAttachmentNewer } from '../utils/attachmentHydration';
 import {
   dismissOrderReopen,
   getServerAttachmentRawUrl,
@@ -440,19 +442,57 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   } | null>(null);
 
   const openedSessionKeyRef = useRef<string>('');
+  const removedSlotsInSessionRef = useRef<Set<AttachmentSlotKey>>(new Set());
 
   useEffect(() => {
     if (!isOpen) {
       openedSessionKeyRef.current = '';
+      removedSlotsInSessionRef.current.clear();
       return;
     }
     const sessionKey = initialOrder ? `edit::${initialOrder.id}` : 'new';
     const isNewOpen = openedSessionKeyRef.current !== sessionKey;
     if (!isNewOpen) {
-      // Same order already open: do not reset active tab or clobber unsaved fields on background sync
+      // Same order already open: sync incoming server attachment changes without clobbering typed fields
+      if (initialOrder && Array.isArray(initialOrder.anexos)) {
+        setFormData((prev) => {
+          if (prev.id !== initialOrder.id) return prev;
+          const prevList = Array.isArray(prev.anexos) ? prev.anexos : [];
+          const bySlot = new Map(prevList.map((a) => [a.slot, a]));
+          let changed = false;
+          for (const srvMeta of initialOrder.anexos || []) {
+            if (!srvMeta?.slot || removedSlotsInSessionRef.current.has(srvMeta.slot)) continue;
+            const cur = bySlot.get(srvMeta.slot);
+            if (!cur) {
+              bySlot.set(srvMeta.slot, srvMeta);
+              changed = true;
+            } else if (cur.pendingSync) {
+              if (!srvMeta.pendingSync && !isServerAttachmentNewer(cur.uploadedAt, srvMeta.uploadedAt, cur.fileName, srvMeta.fileName, cur.size, srvMeta.size)) {
+                bySlot.set(srvMeta.slot, srvMeta);
+                changed = true;
+              }
+            } else if (
+              isServerAttachmentNewer(
+                srvMeta.uploadedAt,
+                cur.uploadedAt,
+                srvMeta.fileName,
+                cur.fileName,
+                srvMeta.size,
+                cur.size
+              )
+            ) {
+              bySlot.set(srvMeta.slot, srvMeta);
+              changed = true;
+            }
+          }
+          if (!changed) return prev;
+          return { ...prev, anexos: Array.from(bySlot.values()) };
+        });
+      }
       return;
     }
     openedSessionKeyRef.current = sessionKey;
+    removedSlotsInSessionRef.current.clear();
     stockLookupSequenceRef.current += 1;
     setModalTab('dados');
     setStockAutoFill(null);
@@ -1044,6 +1084,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         formData.rg,
         altIds
       );
+      removedSlotsInSessionRef.current.delete(slot);
       const newMeta: OrderAttachmentMeta = {
         slot,
         fileName: saveRes.fileName,
@@ -1051,6 +1092,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         mimeType: saveRes.mimeType || 'application/octet-stream',
         size: saveRes.size,
         uploadedAt: saveRes.uploadedAt || new Date().toISOString(),
+        pendingSync: !saveRes.serverSynced,
+        ...(saveRes.serverSynced ? {} : { syncError: saveRes.serverError || 'Sem resposta do servidor.' }),
       };
       const updatedAnexos = [...(formData.anexos || []).filter(a => a.slot !== slot), newMeta];
       setFormData(prev => {
@@ -1060,7 +1103,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       onAttachmentChanged?.(formData.id, updatedAnexos);
       if (!saveRes.serverSynced) {
         setErrorMsg(
-          `Anexo salvo localmente, porém não foi possível sincronizar no servidor LAN: ${saveRes.serverError || 'verifique a conexão com o servidor.'}`
+          `Atenção: anexo salvo apenas neste computador, NÃO foi enviado ao servidor: ${saveRes.serverError || 'verifique a conexão com o servidor.'}`
         );
       } else {
         setAttachNotice(
@@ -1071,7 +1114,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       }
     } catch (err) {
       console.error(err);
-      setErrorMsg('Erro ao salvar o anexo no armazenamento local.');
+      setErrorMsg(err instanceof Error ? err.message : 'Erro ao preparar e salvar o anexo.');
     } finally {
       setUploadingSlot(null);
     }
@@ -1125,8 +1168,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const handleRemoveAttachment = async (slot: AttachmentSlotKey) => {
     if (!canEdit || uploadingSlot) return;
     try {
+      removedSlotsInSessionRef.current.add(slot);
       const altIds = (formData.integratedSources || []).map((s) => s.id).filter(Boolean);
-      await deleteAttachmentFile(formData.id, slot, formData.rg || '', altIds);
+      await deleteAttachmentFile(formData.id, slot, '', altIds);
       const updatedAnexos = (formData.anexos || []).filter(a => a.slot !== slot);
       setFormData(prev => ({
         ...prev,
@@ -2608,6 +2652,44 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
+                      {(formData.anexos || []).some((a) => a.pendingSync) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void retryPendingAttachmentUploadsDetailed().then((res) => {
+                              if (res.syncedCount > 0) {
+                                const syncedMap = new Map(
+                                  res.syncedItems.map((it) => [`${it.orderId}::${it.slot}`, it])
+                                );
+                                const nextAnexos = (formData.anexos || []).map((a) => {
+                                  const hit = syncedMap.get(`${formData.id}::${a.slot}`);
+                                  return hit
+                                    ? {
+                                        ...a,
+                                        fileName: hit.fileName,
+                                        mimeType: hit.mimeType,
+                                        size: hit.size,
+                                        uploadedAt: hit.uploadedAt,
+                                        pendingSync: false,
+                                        syncError: undefined,
+                                      }
+                                    : a;
+                                });
+                                setFormData((prev) => ({ ...prev, anexos: nextAnexos }));
+                                onAttachmentChanged?.(formData.id, nextAnexos);
+                                setErrorMsg('');
+                                setAttachNotice(`${res.syncedCount} anexo(s) pendente(s) enviado(s) ao servidor!`);
+                              } else {
+                                setErrorMsg('Não foi possível reenviar os anexos pendentes ao servidor.');
+                              }
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-amber-600 hover:bg-amber-700 text-white shadow-xs transition"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>Reenviar Pendentes</span>
+                        </button>
+                      )}
                       {(formData.anexos || []).length > 0 && (
                         <button
                           type="button"
@@ -2715,6 +2797,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           className={`rounded-xl border p-2.5 flex flex-col justify-between gap-2 transition ${
                             isDraggingHere
                               ? 'bg-blue-50 dark:bg-blue-950/30 border-blue-500 ring-1 ring-blue-500'
+                              : existing?.pendingSync
+                              ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-400 dark:border-amber-700'
                               : existing
                               ? 'bg-white dark:bg-slate-900 border-blue-300 dark:border-blue-800'
                               : targetPasteSlot === slotDef.key
@@ -2743,6 +2827,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                   meta={existing}
                                   onClick={() => onOpenAttachment(formData.id, existing)}
                                 />
+                                {existing.pendingSync && (
+                                  <div
+                                    className="text-[10px] font-bold text-amber-800 dark:text-amber-300 bg-amber-100/80 dark:bg-amber-900/40 px-1.5 py-0.5 rounded"
+                                    title={existing.syncError || 'Salvo apenas neste computador'}
+                                  >
+                                    Pendente (não está no servidor)
+                                  </div>
+                                )}
                                 <p
                                   className="text-[11px] font-medium text-blue-700 dark:text-blue-400 truncate"
                                   title={existing.fileName}

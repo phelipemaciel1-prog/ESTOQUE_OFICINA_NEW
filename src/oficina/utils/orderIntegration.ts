@@ -364,8 +364,17 @@ export function mergeOrdersWithChoices(
     ...(primary.pecasQuantidades || {}),
   };
   const mergedAnexosMap = new Map<string, NonNullable<ServiceOrder['anexos']>[number]>();
+  const parseTs = (iso?: string) => {
+    const ms = iso ? Date.parse(iso) : 0;
+    return Number.isFinite(ms) ? ms : 0;
+  };
   for (const a of secondary.anexos || []) mergedAnexosMap.set(a.slot, a);
-  for (const a of primary.anexos || []) mergedAnexosMap.set(a.slot, a);
+  for (const a of primary.anexos || []) {
+    const prev = mergedAnexosMap.get(a.slot);
+    if (!prev || parseTs(a.uploadedAt) >= parseTs(prev.uploadedAt)) {
+      mergedAnexosMap.set(a.slot, a);
+    }
+  }
 
   const combinedHistory = [
     ...(primary.historico || []),

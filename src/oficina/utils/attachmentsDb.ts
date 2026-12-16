@@ -168,20 +168,86 @@ export async function compressImageForUpload(
   initialQuality = 0.72,
   targetMaxBytes = 98 * 1024 // 98 KB (garante <= 100 KB, tipicamente 45-85 KB)
 ): Promise<{ blob: Blob; fileName: string; mimeType: string }> {
-  const mime = (blob.type || '').toLowerCase();
-  const isRasterImage =
-    mime.startsWith('image/') &&
-    !mime.includes('svg') &&
-    !mime.includes('gif') &&
-    !mime.includes('heic') &&
-    !mime.includes('heif');
+  let workingBlob: Blob = blob;
+  let workingName = fileName;
+  let mime = (workingBlob.type || '').toLowerCase();
+  const isHeic = isHeicAttachment(workingName, mime);
 
-  if (!isRasterImage || typeof document === 'undefined') {
-    return { blob, fileName, mimeType: blob.type || 'application/octet-stream' };
+  if (typeof document === 'undefined') {
+    return { blob: workingBlob, fileName: workingName, mimeType: mime || 'application/octet-stream' };
+  }
+
+  // Fotos HEIC/HEIF de iPhone precisam virar JPEG antes do upload para o servidor
+  if (isHeic) {
+    let decodedNatively = false;
+    try {
+      const testUrl = URL.createObjectURL(workingBlob);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const el = new Image();
+          const timer = window.setTimeout(() => reject(new Error('timeout')), 4000);
+          el.onload = () => {
+            window.clearTimeout(timer);
+            if ((el.naturalWidth || el.width) > 0) resolve();
+            else reject(new Error('empty'));
+          };
+          el.onerror = () => {
+            window.clearTimeout(timer);
+            reject(new Error('decode'));
+          };
+          el.src = testUrl;
+        });
+        decodedNatively = true;
+      } finally {
+        URL.revokeObjectURL(testUrl);
+      }
+    } catch {
+      decodedNatively = false;
+    }
+
+    if (!decodedNatively) {
+      try {
+        const heic2anyMod = await import('heic2any');
+        const convertFn = heic2anyMod.default || (heic2anyMod as unknown as (opts: unknown) => Promise<Blob | Blob[]>);
+        const converted = await convertFn({
+          blob: workingBlob,
+          toType: 'image/jpeg',
+          quality: 0.85,
+        });
+        const convertedBlob = Array.isArray(converted) ? converted[0] : converted;
+        if (!convertedBlob || convertedBlob.size === 0) {
+          throw new Error('Conversão HEIC retornou vazio.');
+        }
+        workingBlob = convertedBlob;
+        mime = 'image/jpeg';
+        workingName = workingName.replace(/\.(heic|heif)$/i, '.jpg');
+        if (!workingName.toLowerCase().endsWith('.jpg')) {
+          workingName = `${workingName}.jpg`;
+        }
+      } catch {
+        throw new Error(
+          'Não foi possível converter a foto HEIC do iPhone neste aparelho. Salve em JPG/PNG ou ajuste a câmera para "Mais Compatível".'
+        );
+      }
+    }
+  }
+
+  const isRasterImage =
+    isHeic ||
+    ((mime.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp)$/i.test(workingName)) &&
+      !mime.includes('svg') &&
+      !mime.includes('gif'));
+
+  if (!isRasterImage) {
+    return {
+      blob: workingBlob,
+      fileName: workingName,
+      mimeType: workingBlob.type || inferMimeTypeFromFileName(workingName) || 'application/octet-stream',
+    };
   }
 
   try {
-    const objectUrl = URL.createObjectURL(blob);
+    const objectUrl = URL.createObjectURL(workingBlob);
     try {
       const img = await new Promise<HTMLImageElement>((resolve, reject) => {
         const el = new Image();
@@ -214,12 +280,12 @@ export async function compressImageForUpload(
       const origW = img.naturalWidth || img.width;
       const origH = img.naturalHeight || img.height;
       if (!origW || !origH) {
-        return { blob, fileName, mimeType: mime };
+        return { blob: workingBlob, fileName: workingName, mimeType: mime || 'image/jpeg' };
       }
 
-      // Se já for JPEG menor que o alvo e com resolução razoável, mantém
-      if (blob.size <= targetMaxBytes && Math.max(origW, origH) <= maxDimension) {
-        return { blob, fileName, mimeType: mime };
+      // Se já for JPEG/PNG/WebP menor que o alvo e com resolução razoável, mantém (HEIC nativo sempre converte para JPEG)
+      if (!isHeic && workingBlob.size <= targetMaxBytes && Math.max(origW, origH) <= maxDimension) {
+        return { blob: workingBlob, fileName: workingName, mimeType: mime || 'image/jpeg' };
       }
 
       // Escala mantendo legibilidade de textos, etiquetas e placas
@@ -233,7 +299,7 @@ export async function compressImageForUpload(
       canvas.height = targetH;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
-        return { blob, fileName, mimeType: mime };
+        return { blob: workingBlob, fileName: workingName, mimeType: mime || 'image/jpeg' };
       }
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
@@ -281,10 +347,13 @@ export async function compressImageForUpload(
       }
 
       if (!bestBlob) {
-        return { blob, fileName, mimeType: mime };
+        if (isHeic) {
+          throw new Error('Não foi possível converter a foto HEIC do iPhone para JPG.');
+        }
+        return { blob: workingBlob, fileName: workingName, mimeType: mime || 'image/jpeg' };
       }
 
-      const nextName = fileName.replace(/\.[a-zA-Z0-9]+$/, '.jpg');
+      const nextName = workingName.replace(/\.[a-zA-Z0-9]+$/, '.jpg');
       return {
         blob: bestBlob,
         fileName: nextName.endsWith('.jpg') ? nextName : `${nextName}.jpg`,
@@ -293,8 +362,17 @@ export async function compressImageForUpload(
     } finally {
       URL.revokeObjectURL(objectUrl);
     }
-  } catch {
-    return { blob, fileName, mimeType: blob.type || 'application/octet-stream' };
+  } catch (err) {
+    if (isHeic) {
+      throw err instanceof Error
+        ? err
+        : new Error('Não foi possível converter a foto HEIC do iPhone para JPG.');
+    }
+    return {
+      blob: workingBlob,
+      fileName: workingName,
+      mimeType: workingBlob.type || 'application/octet-stream',
+    };
   }
 }
 
@@ -486,38 +564,84 @@ export async function saveAttachmentFile(
   };
 }
 
-export async function retryPendingAttachmentUploads(): Promise<number> {
+export interface SyncedPendingAttachmentItem {
+  orderId: string;
+  slot: AttachmentSlotKey;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  uploadedAt: string;
+}
+
+export async function retryPendingAttachmentUploadsDetailed(): Promise<{
+  syncedCount: number;
+  syncedItems: SyncedPendingAttachmentItem[];
+  pendingRemainingCount: number;
+}> {
   try {
     const records = await getAllAttachmentRecords();
     const pending = records.filter((r) => r.pendingSync && r.blob && r.blob.size > 0);
-    if (pending.length === 0) return 0;
+    if (pending.length === 0) {
+      return { syncedCount: 0, syncedItems: [], pendingRemainingCount: 0 };
+    }
 
-    let syncedCount = 0;
+    const syncedItems: SyncedPendingAttachmentItem[] = [];
+    let failedCount = 0;
     for (const rec of pending) {
       try {
-        await uploadServerAttachmentFile(
+        const prepared = isHeicAttachment(rec.fileName, rec.mimeType)
+          ? await compressImageForUpload(rec.blob, rec.fileName)
+          : { blob: rec.blob, fileName: rec.fileName, mimeType: rec.mimeType };
+        const srvRes = await uploadServerAttachmentFile(
           rec.orderId,
           rec.slot,
-          rec.fileName,
-          rec.blob,
+          prepared.fileName,
+          prepared.blob,
           rec.rg || ''
         );
+        const finalFileName = srvRes?.fileName || prepared.fileName;
+        const finalMime = srvRes?.mimeType || prepared.mimeType || 'image/jpeg';
+        const finalUploadedAt = srvRes?.uploadedAt || rec.uploadedAt || new Date().toISOString();
+        const finalSize = Number(srvRes?.size ?? prepared.blob.size);
         const writeDb = await openDB();
         await new Promise<void>(resolve => {
           const tx = writeDb.transaction(STORE_ATTACHMENTS, 'readwrite');
-          tx.objectStore(STORE_ATTACHMENTS).put({ ...rec, pendingSync: false });
+          tx.objectStore(STORE_ATTACHMENTS).put({
+            ...rec,
+            blob: prepared.blob,
+            fileName: finalFileName,
+            mimeType: finalMime,
+            uploadedAt: finalUploadedAt,
+            pendingSync: false,
+          });
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
         });
-        syncedCount += 1;
+        syncedItems.push({
+          orderId: rec.orderId,
+          slot: rec.slot,
+          fileName: finalFileName,
+          mimeType: finalMime,
+          size: finalSize,
+          uploadedAt: finalUploadedAt,
+        });
       } catch {
-        // will retry on next sync
+        failedCount += 1;
       }
     }
-    return syncedCount;
+    return {
+      syncedCount: syncedItems.length,
+      syncedItems,
+      pendingRemainingCount: failedCount,
+    };
   } catch {
-    return 0;
+    return { syncedCount: 0, syncedItems: [], pendingRemainingCount: 0 };
   }
+}
+
+export async function retryPendingAttachmentUploads(): Promise<number> {
+  const res = await retryPendingAttachmentUploadsDetailed();
+  return res.syncedCount;
 }
 
 export function isHeicAttachment(fileName: string, mimeType = ''): boolean {
@@ -782,13 +906,13 @@ export async function getAllAttachmentRecords(): Promise<StoredAttachmentRecord[
 export async function deleteAttachmentFile(
   orderId: string,
   slot: AttachmentSlotKey,
-  rg = '',
+  _rg = '',
   alternateOrderIds: string[] = []
 ): Promise<void> {
   const key = makeAttachmentId(orderId, slot);
-  const sourceOrderId = slotSourceOrderIdsRef[key] || '';
+  // Só exclui da OS atual e de seus IDs explicitamente integrados — nunca de outra OS histórica pelo RG!
   const allOrderIds = Array.from(
-    new Set([orderId, sourceOrderId, ...alternateOrderIds].map((id) => String(id || '').trim()).filter(Boolean))
+    new Set([orderId, ...alternateOrderIds].map((id) => String(id || '').trim()).filter(Boolean))
   );
 
   const db = await openDB();
@@ -804,7 +928,7 @@ export async function deleteAttachmentFile(
 
   delete slotSourceOrderIdsRef[key];
   for (const cid of allOrderIds) {
-    await deleteServerAttachment(cid, slot, rg);
+    await deleteServerAttachment(cid, slot, '');
   }
 }
 
@@ -858,11 +982,21 @@ export async function copyOrderAttachmentsLocally(
       req.onsuccess = () => resolve((req.result as StoredAttachmentRecord[]) || []);
       req.onerror = () => reject(req.error);
     });
-    const existingSlots = new Set(existingTargetRecords.map((r) => r.slot));
+    const existingBySlot = new Map(existingTargetRecords.map((r) => [r.slot, r]));
+    const parseTs = (iso?: string) => {
+      const ms = iso ? Date.parse(iso) : 0;
+      return Number.isFinite(ms) ? ms : 0;
+    };
 
     const toInsert: StoredAttachmentRecord[] = [];
     for (const rec of sourceRecords) {
-      if (existingSlots.has(rec.slot)) continue;
+      const existingTarget = existingBySlot.get(rec.slot);
+      if (existingTarget) {
+        const srcMs = parseTs(rec.uploadedAt);
+        const tgtMs = parseTs(existingTarget.uploadedAt);
+        const srcNewer = srcMs > tgtMs || (Boolean(rec.pendingSync) && !existingTarget.pendingSync);
+        if (!srcNewer) continue;
+      }
       const renamed = buildAttachmentFileName(targetOrder, rec.slot, rec.fileName);
       toInsert.push({
         ...rec,

@@ -67,7 +67,7 @@ import {
   copyOrderAttachmentsLocally,
   deleteAllOrderAttachments,
   renameOrderAttachmentsLocally,
-  retryPendingAttachmentUploads,
+  retryPendingAttachmentUploadsDetailed,
   saveAttachmentFile,
   saveAutoBackupSnapshot,
 } from './utils/attachmentsDb';
@@ -406,8 +406,42 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         setSyncStatus('connected');
         setSyncErrorMsg(null);
 
-        // Reenvia silenciosamente anexos locais que falharam ao subir antes
-        void retryPendingAttachmentUploads().catch(() => undefined);
+        // Reenvia silenciosamente anexos locais que falharam ao subir antes e limpa flags pendentes
+        void retryPendingAttachmentUploadsDetailed()
+          .then((retryRes) => {
+            if (retryRes.syncedCount > 0) {
+              const syncedMap = new Map(
+                retryRes.syncedItems.map((it) => [`${it.orderId}::${it.slot}`, it])
+              );
+              setOrders((prev) =>
+                prev.map((ord) => {
+                  const hasHit = (ord.anexos || []).some((a) => syncedMap.has(`${ord.id}::${a.slot}`));
+                  if (!hasHit) return ord;
+                  return {
+                    ...ord,
+                    anexos: (ord.anexos || []).map((a) => {
+                      const hit = syncedMap.get(`${ord.id}::${a.slot}`);
+                      return hit
+                        ? {
+                            ...a,
+                            fileName: hit.fileName,
+                            mimeType: hit.mimeType,
+                            size: hit.size,
+                            uploadedAt: hit.uploadedAt,
+                            pendingSync: false,
+                            syncError: undefined,
+                          }
+                        : a;
+                    }),
+                  };
+                })
+              );
+              void fetchServerAttachmentList().then((list) => {
+                if (Array.isArray(list)) setServerAttachmentList(list);
+              });
+            }
+          })
+          .catch(() => undefined);
 
         const maintList = Array.isArray(srv.stockMaintenanceEquipments) ? srv.stockMaintenanceEquipments : [];
         setStockMaintenance(maintList);
@@ -988,8 +1022,37 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       : [withHistory, ...orders];
 
     const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
-    const savedTarget = updatedOrders.find((o) => o.id === withHistory.id) || withHistory;
-    setOrders(updatedOrders);
+    const rawTarget = updatedOrders.find((o) => o.id === withHistory.id) || withHistory;
+    // Garante que anexos recém-enviados por outro aparelho para esta OS não sejam perdidos no payload
+    const liveSrvForOrder = serverAttachmentList.filter((s) => s.order_id === rawTarget.id);
+    const savedTarget: ServiceOrder =
+      liveSrvForOrder.length > 0
+        ? (() => {
+            const bySlot = new Map((rawTarget.anexos || []).map((a) => [a.slot, a]));
+            let mergedChanged = false;
+            for (const srv of liveSrvForOrder) {
+              const slotKey = srv.slot as OrderAttachmentMeta['slot'];
+              const cur = bySlot.get(slotKey);
+              const srvMs = srv.uploaded_at ? Date.parse(srv.uploaded_at) : 0;
+              const curMs = cur?.uploadedAt ? Date.parse(cur.uploadedAt) : 0;
+              if (!cur || (!cur.pendingSync && Number.isFinite(srvMs) && (!Number.isFinite(curMs) || srvMs >= curMs))) {
+                bySlot.set(slotKey, {
+                  ...(cur || {}),
+                  slot: slotKey,
+                  fileName: srv.file_name || cur?.fileName || `${rawTarget.id}_${slotKey}.jpg`,
+                  originalName: cur?.originalName || srv.file_name || `${slotKey}.jpg`,
+                  mimeType: srv.mime_type || cur?.mimeType || 'image/jpeg',
+                  size: Number(srv.size_bytes ?? cur?.size ?? 0),
+                  uploadedAt: srv.uploaded_at || cur?.uploadedAt || '',
+                  pendingSync: false,
+                });
+                mergedChanged = true;
+              }
+            }
+            return mergedChanged ? { ...rawTarget, anexos: Array.from(bySlot.values()) } : rawTarget;
+          })()
+        : rawTarget;
+    setOrders(updatedOrders.map((o) => (o.id === savedTarget.id ? savedTarget : o)));
     if (updatedConfig !== config) setConfig(updatedConfig);
 
     // Save this single OS individually with optimistic version tracking
@@ -1157,6 +1220,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         getNowTimestampPtBr(),
         user.full_name
       );
+      if (integration.incomingOrder.id && integration.incomingOrder.id !== integration.targetId) {
+        void copyOrderAttachmentsLocally(integration.incomingOrder.id, integration.targetId, mergedTarget);
+      }
       nextOrders = nextOrders
         .filter((order) => order.id !== integration.incomingOrder.id)
         .map((order) => (order.id === integration.targetId ? mergedTarget : order));

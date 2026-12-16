@@ -289,16 +289,17 @@ def _strip_accents_upper(value: Any) -> str:
 
 
 def is_order_concluded_state(order: Dict[str, Any]) -> bool:
+    if bool(order.get("concluidoManual")):
+        return True
     status_os = _strip_accents_upper(order.get("statusOS"))
     situacao_atual = _strip_accents_upper(order.get("situacaoAtual"))
     situacao_legacy = _strip_accents_upper(order.get("situacao"))
-    return (
-        bool(order.get("concluidoManual"))
-        or "CONCLU" in status_os
-        or "CONCLU" in situacao_atual
-        or "CONCLU" in situacao_legacy
-        or bool(str(order.get("dataFinalizacao") or "").strip())
-        or bool(str(order.get("dataConclusao") or "").strip())
+    if "CONCLU" in status_os or "CONCLU" in situacao_atual or "CONCLU" in situacao_legacy:
+        return True
+    if isinstance(order.get("concluidoManual"), bool) and order.get("concluidoManual") is False:
+        return False
+    return bool(str(order.get("dataFinalizacao") or "").strip()) or bool(
+        str(order.get("dataConclusao") or "").strip()
     )
 
 

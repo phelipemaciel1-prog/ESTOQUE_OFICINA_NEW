@@ -197,3 +197,50 @@ test('isServerAttachmentNewer detects newer timestamp and rejects identical time
     false
   );
 });
+
+test('hydrateOrdersWithServerAttachments preserves pendingSync slot until confirmed by matching orderId on server', () => {
+  const order = makeOrder({
+    id: 'os-pending',
+    anexos: [
+      {
+        slot: 'EQUIP',
+        fileName: '123456_EQUIP.jpg',
+        originalName: 'camera.jpg',
+        mimeType: 'image/jpeg',
+        size: 64000,
+        uploadedAt: '2026-12-16T10:00:00.000Z',
+        pendingSync: true,
+        syncError: 'Offline',
+      },
+    ],
+  });
+
+  // Older RG-fallback row from another order must NOT clear or overwrite pending local upload
+  const [stillPending] = hydrateOrdersWithServerAttachments([order], [
+    {
+      order_id: 'os-other',
+      slot: 'EQUIP',
+      file_name: '123456_EQUIP.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 64000,
+      uploaded_at: '2026-12-16T10:05:00.000Z',
+      rg: '551199',
+    },
+  ]);
+  assert.equal(stillPending.anexos?.[0].pendingSync, true);
+
+  // Matching orderId confirms upload and clears pendingSync
+  const [confirmed] = hydrateOrdersWithServerAttachments([order], [
+    {
+      order_id: 'os-pending',
+      slot: 'EQUIP',
+      file_name: '123456_EQUIP.jpg',
+      mime_type: 'image/jpeg',
+      size_bytes: 64000,
+      uploaded_at: '2026-12-16T10:01:00.000Z',
+      rg: '551199',
+    },
+  ]);
+  assert.equal(confirmed.anexos?.[0].pendingSync, false);
+});
+
