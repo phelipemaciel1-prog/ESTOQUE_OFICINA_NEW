@@ -331,21 +331,20 @@ app.use('/api', (req, res, next) => {
   }
 
   const originHeader = String(req.headers.origin || req.headers.referer || '').trim();
-  const allowedHosts = new Set(
-    [String(req.headers.host || ''), String(req.headers['x-forwarded-host'] || '')]
-      .flatMap((v) => v.split(','))
-      .map((v) => v.trim().toLowerCase())
-      .filter(Boolean)
-  );
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+  const reqHost = String(req.headers.host || '').split(',')[0].trim().toLowerCase();
+  const allowedHosts = new Set([reqHost, forwardedHost].filter(Boolean));
   let originMatchesHost = false;
   if (originHeader) {
     try {
-      const originHost = new URL(originHeader).host.toLowerCase();
-      if (allowedHosts.size > 0 && !allowedHosts.has(originHost)) {
+      const parsedOriginUrl = new URL(originHeader);
+      const originHost = parsedOriginUrl.host.toLowerCase();
+      const isTunnelHost = originHost.endsWith('.trycloudflare.com') || originHost.endsWith('.tunnel-cloudflare-ativo') || allowedHosts.has(originHost);
+      if (allowedHosts.size > 0 && !isTunnelHost) {
         res.status(403).json({ error: 'Origem da requisição não autorizada.' });
         return;
       }
-      originMatchesHost = allowedHosts.size > 0 && allowedHosts.has(originHost);
+      originMatchesHost = isTunnelHost;
     } catch {
       res.status(403).json({ error: 'Origem da requisição inválida.' });
       return;
