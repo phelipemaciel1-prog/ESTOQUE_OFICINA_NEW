@@ -324,6 +324,10 @@ export interface ServiceOrder {
   aguardandoConferenciaPor?: string;
   aguardandoConferenciaEm?: string;
   aguardandoConferenciaObs?: string;
+  aguardandoConferenciaOrigem?: 'TECNICO' | 'ESCRITORIO' | '';
+  conferido?: boolean;
+  conferidoEm?: string;
+  conferidoPor?: string;
   devolvidoAoTecnicoPor?: string;
   devolvidoAoTecnicoEm?: string;
   devolvidoAoTecnicoMotivo?: string;
@@ -415,6 +419,8 @@ export interface SituationColorsConfig {
   reprocesso: SituationColorPair;
   teste?: SituationColorPair;
   conferencia?: SituationColorPair;
+  conferenciaEscritorio?: SituationColorPair;
+  conferido?: SituationColorPair;
   antiga?: SituationColorPair;
   concluido: SituationColorPair;
   sucata: SituationColorPair;
@@ -524,6 +530,8 @@ export const DEFAULT_SITUATION_COLORS: SituationColorsConfig = {
   reprocesso: { bg: '#e0e7ff', border: '#4f46e5', text: '#3730a3' },
   teste: { bg: '#ccfbf1', border: '#0d9488', text: '#115e59' },
   conferencia: { bg: '#f3e8ff', border: '#9333ea', text: '#6b21a8' },
+  conferenciaEscritorio: { bg: '#cffafe', border: '#0891b2', text: '#155e75' },
+  conferido: { bg: '#ede9fe', border: '#7c3aed', text: '#5b21b6' },
   antiga: { bg: '#f5efe2', border: '#b45309', text: '#78350f' },
   concluido: { bg: '#d1fae5', border: '#10b981', text: '#065f46' },
   sucata: { bg: '#ffe4e6', border: '#f43f5e', text: '#9f1239' },
@@ -768,9 +776,12 @@ function normOficinaText(val?: string | null): string {
 }
 
 export function isOrderAwaitingConference(
-  order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'concluidoManual' | 'aguardandoConferenciaEm'>
+  order: Pick<
+    ServiceOrder,
+    'situacaoAtual' | 'statusOS' | 'concluidoManual' | 'aguardandoConferenciaEm' | 'conferido'
+  >
 ): boolean {
-  if (order.concluidoManual) return false;
+  if (order.concluidoManual || order.conferido) return false;
   const sit = normOficinaText(order.situacaoAtual);
   const st = normOficinaText(order.statusOS);
   return (
@@ -778,6 +789,16 @@ export function isOrderAwaitingConference(
     st.includes('CONFERENCIA') ||
     Boolean((order.aguardandoConferenciaEm || '').trim())
   );
+}
+
+export function getOrderConferenceOrigin(
+  order: Pick<ServiceOrder, 'aguardandoConferenciaOrigem'>
+): 'TECNICO' | 'ESCRITORIO' {
+  return order.aguardandoConferenciaOrigem === 'ESCRITORIO' ? 'ESCRITORIO' : 'TECNICO';
+}
+
+export function isOrderChecked(order: ServiceOrder): boolean {
+  return !isOrderCompleted(order) && Boolean(order.conferido);
 }
 
 export function isOrderAwaitingParts(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'motivoParada'>): boolean {
@@ -1014,11 +1035,17 @@ export function getRowSituationStyle(
   ) {
     key = 'naoIntegrou';
     label = 'Não Integrou';
-  } else if (
-    isOrderAwaitingConference(order)
-  ) {
-    key = 'conferencia';
-    label = 'Aguardando Conferência';
+  } else if (isOrderAwaitingConference(order)) {
+    if (getOrderConferenceOrigin(order) === 'ESCRITORIO') {
+      key = 'conferenciaEscritorio';
+      label = 'Conferência (Escritório)';
+    } else {
+      key = 'conferencia';
+      label = 'Aguardando Conferência (Técnico)';
+    }
+  } else if (isOrderChecked(order)) {
+    key = 'conferido';
+    label = 'Conferido';
   } else if (
     isLegacyEvaluationOrder(order)
   ) {
@@ -1363,7 +1390,7 @@ export function getOficinaKanbanColumn(order: ServiceOrder): OficinaKanbanColumn
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toUpperCase();
-  if (sit.includes('CONFERENCIA') || Boolean(String(order.aguardandoConferenciaEm || '').trim())) {
+  if (isOrderAwaitingConference(order)) {
     return 'CONFERENCIA';
   }
   if (

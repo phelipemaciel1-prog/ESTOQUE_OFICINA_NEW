@@ -38,6 +38,7 @@ import {
   TECH_PRIORITY_SEALS,
   canRoleEvaluateOrder,
   getNowTimestampPtBr,
+  getOrderConferenceOrigin,
   getOrderOpenDays,
   getTechPrioritySealMeta,
   getTodayFormatted,
@@ -48,6 +49,7 @@ import {
   isLegacyEvaluationOrder,
   isOrderAwaitingConference,
   isOrderAwaitingParts,
+  isOrderChecked,
   isOrderCompleted,
   isOrderOverdueEffective,
   isPlaceholderParecer,
@@ -155,6 +157,7 @@ type OficinaSubTab =
   | 'open'
   | 'evaluated'
   | 'budget_closed'
+  | 'checked'
   | 'legacy_eval'
   | 'completed'
   | 'catalog'
@@ -601,11 +604,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const openOrders = useMemo(
     () =>
       hydratedOrders.filter(
-        (o) => !isOrderCompleted(o) && !isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o)
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isOrderChecked(o) &&
+          !isBudgetClosedInCold(o) &&
+          !isLegacyEvaluationOrder(o)
       ),
     [hydratedOrders]
   );
   const openOrdersCount = openOrders.length;
+  const checkedOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderChecked(o)),
+    [hydratedOrders]
+  );
+  const checkedOrdersCount = checkedOrders.length;
   const evaluatedOrdersCount = useMemo(
     () =>
       hydratedOrders.filter(
@@ -625,7 +637,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
   const budgetClosedOrders = useMemo(
-    () => hydratedOrders.filter((o) => isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o)),
+    () =>
+      hydratedOrders.filter(
+        (o) => isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o) && !isOrderChecked(o)
+      ),
     [hydratedOrders]
   );
   const budgetClosedCount = budgetClosedOrders.length;
@@ -678,6 +693,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
   const awaitingConferenceCount = awaitingConferenceOrders.length;
+  const officeConferenceCount = useMemo(
+    () =>
+      awaitingConferenceOrders.filter((o) => getOrderConferenceOrigin(o) === 'ESCRITORIO').length,
+    [awaitingConferenceOrders]
+  );
+  const techConferenceCount = awaitingConferenceCount - officeConferenceCount;
 
   const quickDrawerOrders = useMemo(() => {
     if (quickConferenceSource !== 'selection') {
@@ -1287,22 +1308,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       field === 'parecerTecnico' && !isPlaceholderParecer(value) && canRoleEvaluateOrder(user.role);
     const nextList = orders.map((o) => {
       if (o.id !== orderId) return o;
-      const clearingConference =
+      // Editar Situação/Status inline NÃO retira a OS da conferência; apenas ativa conferência pelo PC se escolher explicitamente "AGUARDANDO CONFERÊNCIA"
+      const enteringConference =
         (field === 'situacaoAtual' || field === 'statusOS') &&
-        !String(value || '')
+        String(value || '')
           .normalize('NFD')
           .replace(/[\u0300-\u036f]/g, '')
           .toUpperCase()
-          .includes('CONFERENCIA');
+          .includes('CONFERENCIA') &&
+        !isOrderAwaitingConference(o);
       const updated: ServiceOrder = {
         ...o,
         [field]: value,
         ...(field === 'situacaoAtual' ? { statusOS: value } : {}),
-        ...(clearingConference
+        ...(enteringConference
           ? {
-              aguardandoConferenciaPor: '',
-              aguardandoConferenciaEm: '',
-              aguardandoConferenciaObs: '',
+              aguardandoConferenciaPor: o.aguardandoConferenciaPor || user.full_name,
+              aguardandoConferenciaEm: o.aguardandoConferenciaEm || stamp,
+              aguardandoConferenciaOrigem: o.aguardandoConferenciaOrigem || 'ESCRITORIO',
+              conferido: false,
+              conferidoEm: '',
+              conferidoPor: '',
             }
           : {}),
         concluidoManual: typeof o.concluidoManual === 'boolean' ? o.concluidoManual : isOrderCompleted(o),
@@ -1369,6 +1395,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             concluidoManual: true,
             concluidoEm: stamp,
             concluidoPor: user.full_name,
+            aguardandoConferenciaPor: '',
+            aguardandoConferenciaEm: '',
+            aguardandoConferenciaObs: '',
+            aguardandoConferenciaOrigem: '' as const,
             situacaoAtual: 'CONCLUÍDA',
             statusOS: 'CONCLUÍDA',
             dataFinalizacao: o.dataFinalizacao || today,
@@ -1501,6 +1531,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               concluidoManual: false,
               concluidoEm: '',
               concluidoPor: '',
+              conferido: false,
+              conferidoEm: '',
+              conferidoPor: '',
               situacaoAtual: 'PENDENTE',
               statusOS: 'PENDENTE',
               historico: [...(o.historico || []), { at: stamp, action: `Reaberta por ${user.full_name}` }],
@@ -1508,6 +1541,156 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           : o
       )
     );
+  };
+
+  const pushOrdersImmediately = (nextOrders: ServiceOrder[], toastMessage?: string) => {
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    isApplyingRemoteRef.current = true;
+    setOrders(nextOrders);
+    if (toastMessage) setToastMsg(toastMessage);
+    void pushServerSyncState({
+      orders: nextOrders,
+      parts,
+      config,
+    }).then((pushed) => {
+      if (pushed?.ok) {
+        lastServerUpdatedAtRef.current = pushed.updatedAt;
+        try {
+          localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+        } catch {
+          // ignore
+        }
+      } else {
+        setToastMsg('Atenção: alteração salva só neste navegador — falha ao sincronizar com o servidor.');
+      }
+    });
+  };
+
+  const handleBulkMarkAsConferido = (ids: string[]) => {
+    if (!canEditOs || ids.length === 0) return;
+    const idSet = new Set(ids.filter((id) => !id.startsWith('stock-virtual-')));
+    if (idSet.size === 0) return;
+    const stamp = getNowTimestampPtBr();
+    const nextList = orders.map((o) => {
+      if (!idSet.has(o.id)) return o;
+      const normSit = (o.situacaoAtual || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+      const nextSit = !o.situacaoAtual || normSit.includes('CONFERENCIA') ? 'CONFERIDO' : o.situacaoAtual;
+      return {
+        ...o,
+        concluidoManual: false,
+        conferido: true,
+        conferidoEm: stamp,
+        conferidoPor: user.full_name,
+        aguardandoConferenciaPor: '',
+        aguardandoConferenciaEm: '',
+        aguardandoConferenciaObs: '',
+        aguardandoConferenciaOrigem: '' as const,
+        situacaoAtual: nextSit,
+        statusOS: nextSit,
+        historico: [
+          ...(o.historico || []),
+          {
+            at: stamp,
+            action: `Marcada como Conferido por ${user.full_name}`,
+            detail: 'Movida para a aba Conferidos (aguardando decisão de conclusão)',
+          },
+        ],
+      };
+    });
+    pushOrdersImmediately(
+      nextList,
+      idSet.size === 1
+        ? 'OS marcada como Conferido e movida para a aba Conferidos!'
+        : `${idSet.size} OS marcadas como Conferido e movidas para a aba Conferidos!`
+    );
+  };
+
+  const handleMarkAsConferido = (order: ServiceOrder) => {
+    handleBulkMarkAsConferido([order.id]);
+  };
+
+  const handleUnmarkConferido = (order: ServiceOrder) => {
+    if (!canEditOs) return;
+    const stamp = getNowTimestampPtBr();
+    const nextList = orders.map((o) => {
+      if (o.id !== order.id) return o;
+      const normSit = (o.situacaoAtual || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+      const nextSit = normSit === 'CONFERIDO' ? 'PENDENTE' : o.situacaoAtual || 'PENDENTE';
+      return {
+        ...o,
+        conferido: false,
+        conferidoEm: '',
+        conferidoPor: '',
+        situacaoAtual: nextSit,
+        statusOS: nextSit,
+        historico: [
+          ...(o.historico || []),
+          {
+            at: stamp,
+            action: `Removida de Conferidos por ${user.full_name}`,
+            detail: 'Retornou para a fila Em Aberto',
+          },
+        ],
+      };
+    });
+    pushOrdersImmediately(nextList, `RG ${order.rg} voltou para a aba Em Aberto.`);
+  };
+
+  const handleBulkSendToOfficeConference = (ids: string[]) => {
+    if (!canEditOs || ids.length === 0) return;
+    const idSet = new Set(ids.filter((id) => !id.startsWith('stock-virtual-')));
+    if (idSet.size === 0) return;
+    const stamp = getNowTimestampPtBr();
+    const nextList = orders.map((o) => {
+      if (!idSet.has(o.id)) return o;
+      const normSit = (o.situacaoAtual || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+      const nextSit =
+        !o.situacaoAtual || normSit === 'PENDENTE' || normSit === 'CONFERIDO'
+          ? 'AGUARDANDO CONFERÊNCIA'
+          : o.situacaoAtual;
+      return {
+        ...o,
+        concluidoManual: false,
+        conferido: false,
+        conferidoEm: '',
+        conferidoPor: '',
+        aguardandoConferenciaPor: user.full_name,
+        aguardandoConferenciaEm: stamp,
+        aguardandoConferenciaOrigem: 'ESCRITORIO' as const,
+        situacaoAtual: nextSit,
+        statusOS: nextSit,
+        historico: [
+          ...(o.historico || []),
+          {
+            at: stamp,
+            action: `Enviada p/ Conferência (PC) por ${user.full_name}`,
+            detail: 'Marcada para conferência pelo escritório (cor ciano)',
+          },
+        ],
+      };
+    });
+    pushOrdersImmediately(
+      nextList,
+      idSet.size === 1
+        ? 'OS enviada para Conferência (PC · cor ciano)!'
+        : `${idSet.size} OS enviadas para Conferência (PC · cor ciano)!`
+    );
+  };
+
+  const handleSendToOfficeConference = (order: ServiceOrder) => {
+    handleBulkSendToOfficeConference([order.id]);
   };
 
   const handleDeleteOrder = (id: string) => {
@@ -1530,20 +1713,24 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const idSet = new Set(ids);
     const stamp = getNowTimestampPtBr();
     const sitVal = updates.situacaoAtual ?? updates.statusOS;
-    const clearingConference =
+    const enteringConference =
       sitVal !== undefined &&
-      !String(sitVal || '')
+      String(sitVal || '')
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .toUpperCase()
         .includes('CONFERENCIA');
     const enrichedUpdates: Partial<ServiceOrder> = {
       ...updates,
-      ...(clearingConference
+      // Alterar situação em massa NÃO tira a OS de conferência; só marca conferência pelo PC se escolher explicitamente "AGUARDANDO CONFERÊNCIA"
+      ...(enteringConference
         ? {
-            aguardandoConferenciaPor: '',
-            aguardandoConferenciaEm: '',
-            aguardandoConferenciaObs: '',
+            aguardandoConferenciaPor: user.full_name,
+            aguardandoConferenciaEm: stamp,
+            aguardandoConferenciaOrigem: 'ESCRITORIO',
+            conferido: false,
+            conferidoEm: '',
+            conferidoPor: '',
           }
         : {}),
       ...(updates.avaliacaoAntiga === true
@@ -1725,6 +1912,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             concluidoManual: true,
             concluidoEm: stamp,
             concluidoPor: user.full_name,
+            aguardandoConferenciaPor: '',
+            aguardandoConferenciaEm: '',
+            aguardandoConferenciaObs: '',
+            aguardandoConferenciaOrigem: '' as const,
             situacaoAtual: o.situacaoAtual || 'ENCERRADO',
             statusOS: o.statusOS || 'ENCERRADO',
             dataFinalizacao: o.dataFinalizacao || today,
@@ -1749,6 +1940,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               concluidoManual: false,
               concluidoEm: '',
               concluidoPor: '',
+              conferido: false,
+              conferidoEm: '',
+              conferidoPor: '',
               situacaoAtual: 'PENDENTE',
               statusOS: 'PENDENTE',
               historico: [...(o.historico || []), { at: stamp, action: `Reabertura em massa (${user.full_name})` }],
@@ -2105,6 +2299,26 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <span className="text-[10px] font-mono opacity-75">3.</span>
               <span>Orç. Encerrados</span>
               <span className="font-mono tabular-nums text-[11px] opacity-85">({budgetClosedCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSubTab('checked');
+                setKpiQuickFilter(null);
+              }}
+              title="Equipamentos já conferidos aguardando sua decisão final de concluir ou não"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'checked'
+                  ? 'bg-purple-600 text-white shadow-sm'
+                  : checkedOrdersCount > 0
+                  ? 'border border-purple-300 dark:border-purple-700 bg-purple-50/90 dark:bg-purple-950/30 text-purple-900 dark:text-purple-200 hover:bg-purple-100 dark:hover:bg-purple-900/40'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <FileCheck2 className="w-3.5 h-3.5" />
+              <span>Conferidos</span>
+              <span className="font-mono tabular-nums text-[11px] opacity-85">({checkedOrdersCount})</span>
             </button>
 
             <button
@@ -2683,8 +2897,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-purple-700 dark:text-purple-300">
                 {awaitingConferenceCount}
               </div>
-              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                Finalizadas pelo técnico p/ conferir
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                {officeConferenceCount > 0 ? (
+                  <>
+                    <span className="font-semibold text-purple-700 dark:text-purple-300">
+                      {techConferenceCount} Técnico
+                    </span>
+                    <span>·</span>
+                    <span className="font-semibold text-cyan-700 dark:text-cyan-300">
+                      {officeConferenceCount} PC
+                    </span>
+                  </>
+                ) : (
+                  <span>Finalizadas pelo técnico p/ conferir</span>
+                )}
               </div>
             </button>
           </div>
@@ -2979,6 +3205,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setQuickConferenceOrderId(order.id);
                 setQuickConferenceOpen(true);
               }}
+              onMarkConferido={handleMarkAsConferido}
               onReleasePart={(order) => void handleReleaseOrderPart(order)}
             />
           )}
@@ -3015,6 +3242,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setReturnTechTarget(order);
                 setReturnTechReason('');
               }}
+              onMarkConferido={handleMarkAsConferido}
+              onBulkMarkConferido={handleBulkMarkAsConferido}
+              onUnmarkConferido={handleUnmarkConferido}
+              onSendToOfficeConference={handleSendToOfficeConference}
+              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3056,6 +3288,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setQuickConferenceOrderId(order.id);
                 setQuickConferenceOpen(true);
               }}
+              onMarkConferido={handleMarkAsConferido}
               onReleasePart={(order) => void handleReleaseOrderPart(order)}
             />
           )}
@@ -3085,6 +3318,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setReturnTechTarget(order);
                 setReturnTechReason('');
               }}
+              onMarkConferido={handleMarkAsConferido}
+              onBulkMarkConferido={handleBulkMarkAsConferido}
+              onUnmarkConferido={handleUnmarkConferido}
+              onSendToOfficeConference={handleSendToOfficeConference}
+              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3135,6 +3373,64 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setReturnTechTarget(order);
                 setReturnTechReason('');
               }}
+              onMarkConferido={handleMarkAsConferido}
+              onBulkMarkConferido={handleBulkMarkAsConferido}
+              onUnmarkConferido={handleUnmarkConferido}
+              onSendToOfficeConference={handleSendToOfficeConference}
+              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onToggleConcludeManual={handleToggleConcludeManual}
+              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
+              onToggleColdFlag={handleToggleColdFlag}
+              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
+              onInlineUpdate={handleInlineUpdate}
+              onBulkUpdate={handleBulkUpdate}
+              onOpenPriorityDispatch={handleOpenPriorityDispatch}
+              onBulkConclude={handleBulkConclude}
+              onBulkDelete={handleBulkDelete}
+              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+              onOpenQuickView={handleOpenQuickViewForSelected}
+              tableZoom={tableZoom}
+              onChangeZoom={(z) => {
+                setTableZoom(z);
+                setConfig((prev) => ({ ...prev, tableZoom: z }));
+              }}
+              onOpenRgHistory={(rg, currentOrderId) =>
+                setRgHistoryState({ isOpen: true, rg, currentOrderId })
+              }
+              onOpenPartsTab={() => setSubTab('catalog')}
+              onOpenQrLabel={(order) => setQrLabelOrders([order])}
+              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+            />
+          )}
+
+          {subTab === 'checked' && (
+            <TableView
+              orders={hydratedOrders}
+              config={config}
+              tableMode="checked"
+              focusedRg={focusedRg}
+              stockMaintenanceEquipments={[]}
+              canEdit={canEditOs}
+              canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
+              canDelete={canDeleteOs}
+              onEdit={(order) => {
+                setEditingOrder(order);
+                setIsOrderModalOpen(true);
+              }}
+              onDelete={handleDeleteOrder}
+              onViewSummary={(order) => {
+                setSummaryOrder(order);
+                setIsSummaryOpen(true);
+              }}
+              onConclude={handleConcludeOrder}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason('');
+              }}
+              onUnmarkConferido={handleUnmarkConferido}
+              onSendToOfficeConference={handleSendToOfficeConference}
+              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3185,6 +3481,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setReturnTechTarget(order);
                 setReturnTechReason('');
               }}
+              onMarkConferido={handleMarkAsConferido}
+              onBulkMarkConferido={handleBulkMarkAsConferido}
+              onSendToOfficeConference={handleSendToOfficeConference}
+              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3354,6 +3654,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           handleConcludeOrder(order);
           setToastMsg(`OS ${order.osOrcamento || order.rg} aprovada e concluída!`);
         }}
+        onMarkConferido={canEditOs ? handleMarkAsConferido : undefined}
         onReturnOrderToTech={handleQuickReturnOrder}
         onOpenFullOrder={(order) => {
           setQuickConferenceOpen(false);

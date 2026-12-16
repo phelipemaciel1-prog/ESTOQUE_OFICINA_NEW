@@ -34,6 +34,9 @@ import {
   isParecerEmpty,
   parseBrDateToDate,
   isOrderCompleted,
+  isOrderAwaitingConference,
+  isOrderChecked,
+  getOrderConferenceOrigin,
   situationRequiresPauseReason,
 } from '../types';
 import {
@@ -98,6 +101,8 @@ import {
   Share2,
   Wrench,
   Flame,
+  FileCheck2,
+  Send,
 } from 'lucide-react';
 
 interface OrderModalProps {
@@ -705,11 +710,15 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       ...prev,
       situacaoAtual: newSit,
       statusOS: newSit,
-      ...(!isConfSit
+      // Mantém a OS em Conferência ao editar qualquer campo/situação (só sai ao clicar em Conferido, Devolver ou Concluir)
+      ...(isConfSit && !isOrderAwaitingConference(prev)
         ? {
-            aguardandoConferenciaPor: '',
-            aguardandoConferenciaEm: '',
-            aguardandoConferenciaObs: '',
+            aguardandoConferenciaPor: prev.aguardandoConferenciaPor || currentUserName || 'Escritório',
+            aguardandoConferenciaEm: prev.aguardandoConferenciaEm || getNowTimestampPtBr(),
+            aguardandoConferenciaOrigem: prev.aguardandoConferenciaOrigem || 'ESCRITORIO',
+            conferido: false,
+            conferidoEm: '',
+            conferidoPor: '',
           }
         : {}),
       ...(needsPause
@@ -778,25 +787,75 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   };
 
 
-  const buildFinalOrder = (forceConclude = false): ServiceOrder => {
+  const buildFinalOrder = (
+    mode: 'save' | 'conclude' | 'conferido' | 'office_conference' = 'save'
+  ): ServiceOrder => {
     const nowStamp = getNowTimestampPtBr();
-    const shouldConclude = forceConclude || Boolean(formData.concluidoManual);
-    const base: ServiceOrder = shouldConclude
-      ? {
-          ...formData,
-          concluidoManual: true,
-          concluidoEm: formData.concluidoEm || nowStamp,
-          concluidoPor: formData.concluidoPor || currentUserName || 'Usuário',
-          situacaoAtual: formData.situacaoAtual || 'ENCERRADO',
-          statusOS: formData.statusOS || formData.situacaoAtual || 'ENCERRADO',
-          dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
-        }
-      : {
-          ...formData,
-          concluidoManual: false,
-          statusOS: formData.statusOS || formData.situacaoAtual || 'PENDENTE',
-          situacaoAtual: formData.situacaoAtual || 'PENDENTE',
-        };
+    const forceConclude = mode === 'conclude';
+    const shouldConclude = forceConclude || (mode === 'save' && Boolean(formData.concluidoManual));
+    const normCurSit = (formData.situacaoAtual || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toUpperCase();
+
+    let base: ServiceOrder;
+    if (shouldConclude) {
+      base = {
+        ...formData,
+        concluidoManual: true,
+        concluidoEm: formData.concluidoEm || nowStamp,
+        concluidoPor: formData.concluidoPor || currentUserName || 'Usuário',
+        aguardandoConferenciaPor: '',
+        aguardandoConferenciaEm: '',
+        aguardandoConferenciaObs: '',
+        aguardandoConferenciaOrigem: '',
+        situacaoAtual: formData.situacaoAtual || 'ENCERRADO',
+        statusOS: formData.statusOS || formData.situacaoAtual || 'ENCERRADO',
+        dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
+      };
+    } else if (mode === 'conferido') {
+      const nextSit =
+        !formData.situacaoAtual || normCurSit.includes('CONFERENCIA')
+          ? 'CONFERIDO'
+          : formData.situacaoAtual;
+      base = {
+        ...formData,
+        concluidoManual: false,
+        conferido: true,
+        conferidoEm: nowStamp,
+        conferidoPor: currentUserName || 'Usuário',
+        aguardandoConferenciaPor: '',
+        aguardandoConferenciaEm: '',
+        aguardandoConferenciaObs: '',
+        aguardandoConferenciaOrigem: '',
+        situacaoAtual: nextSit,
+        statusOS: nextSit,
+      };
+    } else if (mode === 'office_conference') {
+      const nextSit =
+        !formData.situacaoAtual || normCurSit === 'PENDENTE' || normCurSit === 'CONFERIDO'
+          ? 'AGUARDANDO CONFERÊNCIA'
+          : formData.situacaoAtual;
+      base = {
+        ...formData,
+        concluidoManual: false,
+        conferido: false,
+        conferidoEm: '',
+        conferidoPor: '',
+        aguardandoConferenciaPor: currentUserName || 'Escritório',
+        aguardandoConferenciaEm: nowStamp,
+        aguardandoConferenciaOrigem: 'ESCRITORIO',
+        situacaoAtual: nextSit,
+        statusOS: nextSit,
+      };
+    } else {
+      base = {
+        ...formData,
+        concluidoManual: false,
+        statusOS: formData.statusOS || formData.situacaoAtual || 'PENDENTE',
+        situacaoAtual: formData.situacaoAtual || 'PENDENTE',
+      };
+    }
 
     if (evaluatorAllowed) {
       if (base.avaliado) {
@@ -825,7 +884,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         base.auditadoPor = currentUserName;
         base.auditadoEm = nowStamp;
         base.auditadoPorPerfil = userRole || '';
-        base.auditadoResumo = forceConclude ? 'Ficha concluída / auditada' : 'Ficha auditada / revisada';
+        base.auditadoResumo =
+          mode === 'conclude'
+            ? 'Ficha concluída / auditada'
+            : mode === 'conferido'
+            ? 'OS conferida (aguardando decisão de conclusão)'
+            : mode === 'office_conference'
+            ? 'Enviada para conferência pelo escritório (PC)'
+            : 'Ficha auditada / revisada';
       }
     }
 
@@ -856,11 +922,26 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         if ((initialOrder.tecnicoResponsavel || '') !== (base.tecnicoResponsavel || '')) {
           changes.push(`Técnico: ${base.tecnicoResponsavel || '-'}`);
         }
+        const actionLabel =
+          mode === 'conclude'
+            ? 'OS Concluída'
+            : mode === 'conferido'
+            ? 'OS Conferida'
+            : mode === 'office_conference'
+            ? 'Enviada p/ Conferência (PC)'
+            : 'OS Atualizada';
         base.historico = [
           {
             at: getNowTimestampPtBr(),
-            action: forceConclude ? 'OS Concluída' : 'OS Atualizada',
-            detail: changes.length > 0 ? changes.join(' | ') : 'Edição salva pelo usuário',
+            action: actionLabel,
+            detail:
+              changes.length > 0
+                ? changes.join(' | ')
+                : mode === 'conferido'
+                ? `Movida para Conferidos por ${currentUserName || 'Usuário'}`
+                : mode === 'office_conference'
+                ? `Marcada para conferência no PC por ${currentUserName || 'Escritório'}`
+                : 'Edição salva pelo usuário',
           },
           ...prevHist,
         ];
@@ -870,8 +951,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     return base;
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const commitOrderWithMode = (mode: 'save' | 'conclude' | 'conferido' | 'office_conference') => {
     if (!formData.osOrcamento.trim()) {
       setModalTab('dados');
       setErrorMsg('Informe o número da OS Orçamento na aba "1. Dados & Status" antes de salvar.');
@@ -882,18 +962,20 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       setErrorMsg('Informe o RG do equipamento na aba "1. Dados & Status" antes de salvar.');
       return;
     }
-    const activeSituation = formData.situacaoAtual || formData.statusOS;
-    if (situationRequiresPauseReason(activeSituation) && !formData.motivoParada) {
-      setModalTab('dados');
-      setErrorMsg('Quando a OS estiver parada ou aguardando peça, selecione o motivo obrigatório de parada antes de salvar.');
-      return;
+    if (mode === 'save') {
+      const activeSituation = formData.situacaoAtual || formData.statusOS;
+      if (situationRequiresPauseReason(activeSituation) && !formData.motivoParada) {
+        setModalTab('dados');
+        setErrorMsg('Quando a OS estiver parada ou aguardando peça, selecione o motivo obrigatório de parada antes de salvar.');
+        return;
+      }
+      if (canRoleEvaluateOrder(userRole) && isParecerEmpty(formData.parecerTecnico)) {
+        setModalTab('avaliacao');
+        setErrorMsg('Obrigatório: selecione o Parecer Técnico (pode ser "EM ANÁLISE") na aba "2. Avaliação & Peças" antes de salvar.');
+        return;
+      }
     }
-    if (canRoleEvaluateOrder(userRole) && isParecerEmpty(formData.parecerTecnico)) {
-      setModalTab('avaliacao');
-      setErrorMsg('Obrigatório: selecione o Parecer Técnico (pode ser "EM ANÁLISE") na aba "2. Avaliação & Peças" antes de salvar.');
-      return;
-    }
-    const order = buildFinalOrder(false);
+    const order = buildFinalOrder(mode);
     if (config.bloquearOsDuplicada) {
       const dupCheck = findOrderDuplicateCandidates(existingOrders, order);
       if (dupCheck.candidates.length > 0) {
@@ -905,22 +987,21 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     onClose();
   };
 
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    commitOrderWithMode('save');
+  };
+
   const handleSaveAndConclude = () => {
-    if (!formData.osOrcamento.trim() || !formData.rg.trim()) {
-      setModalTab('dados');
-      setErrorMsg('Preencha OS Orçamento e RG na aba "1. Dados & Status" antes de concluir.');
-      return;
-    }
-    const order = buildFinalOrder(true);
-    if (config.bloquearOsDuplicada) {
-      const dupCheck = findOrderDuplicateCandidates(existingOrders, order);
-      if (dupCheck.candidates.length > 0) {
-        onRequestMerge(order, dupCheck.candidates, dupCheck.reason);
-        return;
-      }
-    }
-    onSave(order);
-    onClose();
+    commitOrderWithMode('conclude');
+  };
+
+  const handleSaveAsConferido = () => {
+    commitOrderWithMode('conferido');
+  };
+
+  const handleSaveAndSendOfficeConference = () => {
+    commitOrderWithMode('office_conference');
   };
 
   const getNextAvailableSlot = (preferred?: AttachmentSlotKey): AttachmentSlotKey => {
@@ -2818,7 +2899,29 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
           {/* Sticky Footer — Mesmo padrão do Estoque */}
           <div className="shrink-0 px-3.5 py-3 sm:px-5 sm:py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-            <div>
+            <div className="flex flex-wrap items-center gap-2">
+              {canEdit && !willMoveToCompleted && formData.osOrcamento.trim() && isOrderAwaitingConference(formData) && (
+                <button
+                  type="button"
+                  onClick={handleSaveAsConferido}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold shadow-sm transition"
+                  title="Salvar e mover esta OS para a aba Conferidos (você decide depois se conclui)"
+                >
+                  <FileCheck2 className="w-3.5 h-3.5" />
+                  <span>Conferido</span>
+                </button>
+              )}
+              {canEdit && !willMoveToCompleted && formData.osOrcamento.trim() && !isOrderAwaitingConference(formData) && (
+                <button
+                  type="button"
+                  onClick={handleSaveAndSendOfficeConference}
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg text-xs font-semibold transition"
+                  title="Salvar e enviar esta OS para a fila de Conferência (marcada em ciano como Escritório/PC)"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Enviar p/ Conferência</span>
+                </button>
+              )}
               {canEdit && canConclude && !willMoveToCompleted && formData.osOrcamento.trim() && (
                 <button
                   type="button"
@@ -2828,6 +2931,24 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   <span>Salvar e Concluir OS</span>
                 </button>
+              )}
+              {isOrderAwaitingConference(formData) && (
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border ${
+                    getOrderConferenceOrigin(formData) === 'ESCRITORIO'
+                      ? 'bg-cyan-50 dark:bg-cyan-950/40 border-cyan-300 dark:border-cyan-700 text-cyan-800 dark:text-cyan-200'
+                      : 'bg-purple-50 dark:bg-purple-950/40 border-purple-300 dark:border-purple-700 text-purple-800 dark:text-purple-200'
+                  }`}
+                >
+                  {getOrderConferenceOrigin(formData) === 'ESCRITORIO'
+                    ? 'Em Conferência (PC) · permanece ao salvar'
+                    : 'Em Conferência (Técnico) · permanece ao salvar'}
+                </span>
+              )}
+              {isOrderChecked(formData) && (
+                <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border bg-violet-50 dark:bg-violet-950/40 border-violet-300 dark:border-violet-700 text-violet-800 dark:text-violet-200">
+                  Conferido{formData.conferidoPor ? ` por ${formData.conferidoPor}` : ''}
+                </span>
               )}
             </div>
             <div className="flex items-center justify-end gap-2">

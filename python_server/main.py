@@ -6179,7 +6179,7 @@ def get_operational_alerts(_user: Dict[str, Any] = Depends(require_any_perm(["vi
     try:
         import unicodedata as _ud
         for ord_item in _read_workshop_orders(conn):
-            if ord_item.get("concluidoManual"):
+            if ord_item.get("concluidoManual") or ord_item.get("conferido"):
                 continue
             raw_sit = f"{ord_item.get('situacaoAtual') or ''} {ord_item.get('statusOS') or ''}"
             norm_sit = "".join(c for c in _ud.normalize("NFD", raw_sit) if _ud.category(c) != "Mn").upper()
@@ -6194,6 +6194,7 @@ def get_operational_alerts(_user: Dict[str, Any] = Depends(require_any_perm(["vi
                         "finishedBy": str(ord_item.get("aguardandoConferenciaPor") or ord_item.get("tecnicoResponsavel") or ""),
                         "finishedAt": str(ord_item.get("aguardandoConferenciaEm") or ""),
                         "obs": str(ord_item.get("aguardandoConferenciaObs") or ""),
+                        "origin": "ESCRITORIO" if str(ord_item.get("aguardandoConferenciaOrigem") or "") == "ESCRITORIO" else "TECNICO",
                     }
                 )
     except Exception:
@@ -7001,6 +7002,10 @@ async def tech_finish_oficina_order(
         "aguardandoConferenciaPor": user["full_name"],
         "aguardandoConferenciaEm": stamp,
         "aguardandoConferenciaObs": obs,
+        "aguardandoConferenciaOrigem": "TECNICO",
+        "conferido": False,
+        "conferidoEm": "",
+        "conferidoPor": "",
         "tecnicoResponsavel": str(current.get("tecnicoResponsavel") or "").strip() or user["full_name"],
         "avaliado": True,
         "avaliadoPor": str(current.get("avaliadoPor") or "").strip() or user["full_name"],
@@ -7079,6 +7084,10 @@ async def tech_undo_oficina_order(
         "aguardandoConferenciaPor": "",
         "aguardandoConferenciaEm": "",
         "aguardandoConferenciaObs": "",
+        "aguardandoConferenciaOrigem": "",
+        "conferido": False,
+        "conferidoEm": "",
+        "conferidoPor": "",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"Envio para conferência desfeito por {user['full_name']}", "detail": "Voltou para EM CONSERTO"},
@@ -7129,6 +7138,10 @@ async def conclude_oficina_order(
         "concluidoManual": True,
         "concluidoPor": user["full_name"],
         "concluidoEm": stamp,
+        "aguardandoConferenciaPor": "",
+        "aguardandoConferenciaEm": "",
+        "aguardandoConferenciaObs": "",
+        "aguardandoConferenciaOrigem": "",
         "dataFinalizacao": str(current.get("dataFinalizacao") or "").strip() or today_br,
         "situacaoAtual": "CONCLUÍDA",
         "statusOS": "CONCLUÍDA",
@@ -7196,6 +7209,11 @@ async def return_oficina_order_to_tech(
         "statusOS": "EM CONSERTO",
         "aguardandoConferenciaPor": "",
         "aguardandoConferenciaEm": "",
+        "aguardandoConferenciaObs": "",
+        "aguardandoConferenciaOrigem": "",
+        "conferido": False,
+        "conferidoEm": "",
+        "conferidoPor": "",
         "devolvidoAoTecnicoPor": user["full_name"],
         "devolvidoAoTecnicoEm": stamp,
         "devolvidoAoTecnicoMotivo": motivo,

@@ -18,9 +18,11 @@ import {
   isTechPriorityOrder,
   isChecklistDone,
   isOrderAwaitingConference,
+  isOrderChecked,
   isOrderOverdueEffective,
   isOrderPaused,
   hasOrderBeenTouched,
+  getOrderConferenceOrigin,
   getOrderEvaluatorName,
   getOrderUnifiedStatus,
   getNowTimestampPtBr,
@@ -71,18 +73,24 @@ import {
   Archive,
   RotateCcw,
   Flame,
+  FileCheck2,
 } from 'lucide-react';
 import type { StockMaintenanceEquipment } from '../utils/networkSync';
 
 interface TableViewProps {
   orders: ServiceOrder[];
   config: AppConfig;
-  tableMode?: 'open' | 'evaluated' | 'budget_closed' | 'legacy_eval' | 'awaiting_conference';
+  tableMode?: 'open' | 'evaluated' | 'budget_closed' | 'legacy_eval' | 'awaiting_conference' | 'checked';
   onEdit: (order: ServiceOrder) => void;
   onDelete: (id: string) => void;
   onViewSummary: (order: ServiceOrder) => void;
   onConclude: (order: ServiceOrder) => void;
   onReturnToTech?: (order: ServiceOrder) => void;
+  onMarkConferido?: (order: ServiceOrder) => void;
+  onBulkMarkConferido?: (ids: string[]) => void;
+  onUnmarkConferido?: (order: ServiceOrder) => void;
+  onSendToOfficeConference?: (order: ServiceOrder) => void;
+  onBulkSendToOfficeConference?: (ids: string[]) => void;
   onToggleConcludeManual?: (order: ServiceOrder) => void;
   onToggleMetalfrioFlag?: (order: ServiceOrder) => void;
   onToggleColdFlag?: (
@@ -228,6 +236,11 @@ export const TableView: React.FC<TableViewProps> = ({
   onViewSummary,
   onConclude,
   onReturnToTech,
+  onMarkConferido,
+  onBulkMarkConferido,
+  onUnmarkConferido,
+  onSendToOfficeConference,
+  onBulkSendToOfficeConference,
   onToggleConcludeManual,
   onToggleMetalfrioFlag,
   onToggleColdFlag,
@@ -380,8 +393,11 @@ export const TableView: React.FC<TableViewProps> = ({
       }));
   }, [stockMaintenanceEquipments, openOficinaRgSet]);
 
-  // COMBINED: open, evaluated, budget_closed, legacy_eval (antigas / outro técnico), or awaiting_conference
+  // COMBINED: open, evaluated, budget_closed, legacy_eval (antigas / outro técnico), awaiting_conference, or checked (Conferidos)
   const activeOrders = useMemo(() => {
+    if (tableMode === 'checked') {
+      return orders.filter((o) => isOrderChecked(o));
+    }
     if (tableMode === 'awaiting_conference') {
       return orders.filter((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o));
     }
@@ -389,7 +405,7 @@ export const TableView: React.FC<TableViewProps> = ({
       return orders.filter((o) => isLegacyEvaluationOrder(o));
     }
     if (tableMode === 'budget_closed') {
-      return orders.filter((o) => isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o));
+      return orders.filter((o) => isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o) && !isOrderChecked(o));
     }
     if (tableMode === 'evaluated') {
       return orders.filter(
@@ -397,7 +413,11 @@ export const TableView: React.FC<TableViewProps> = ({
       );
     }
     const openOficina = orders.filter(
-      (o) => !isOrderCompleted(o) && !isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o)
+      (o) =>
+        !isOrderCompleted(o) &&
+        !isOrderChecked(o) &&
+        !isBudgetClosedInCold(o) &&
+        !isLegacyEvaluationOrder(o)
     );
     return [...openOficina, ...virtualStockOrders];
   }, [orders, virtualStockOrders, tableMode]);
@@ -1405,6 +1425,9 @@ export const TableView: React.FC<TableViewProps> = ({
                   { key: 'retorno', label: 'Ag. Retorno MTF' },
                   { key: 'pecas', label: 'Ag. Peças' },
                   { key: 'teste', label: 'Em Teste Final' },
+                  { key: 'conferencia', label: 'Ag. Conferência (Técnico)' },
+                  { key: 'conferenciaEscritorio', label: 'Ag. Conferência (Escritório/PC)' },
+                  { key: 'conferido', label: 'Conferido' },
                   { key: 'concluido', label: 'Encerrado (Ag. Concluir)' },
                   { key: 'sucata', label: 'Cancelado / Sucata' },
                 ] as { key: keyof SituationColorsConfig; label: string }[]
@@ -1604,6 +1627,36 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
+            {canEdit && onBulkMarkConferido && tableMode !== 'checked' && (
+              <button
+                type="button"
+                onClick={() => {
+                  onBulkMarkConferido(selectedIds);
+                  setSelectedIds([]);
+                }}
+                className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm whitespace-nowrap"
+                title="Marcar as OS selecionadas como Conferido e mover para a aba Conferidos"
+              >
+                <FileCheck2 className="w-3.5 h-3.5" />
+                <span>Conferido</span>
+              </button>
+            )}
+
+            {canEdit && onBulkSendToOfficeConference && tableMode !== 'awaiting_conference' && (
+              <button
+                type="button"
+                onClick={() => {
+                  onBulkSendToOfficeConference(selectedIds);
+                  setSelectedIds([]);
+                }}
+                className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm whitespace-nowrap"
+                title="Marcar as OS selecionadas para Conferência pelo PC (cor ciano, distinta das do técnico)"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Enviar p/ Conferência</span>
+              </button>
+            )}
+
             {canConclude && (
               <button
                 onClick={() => onBulkConclude(selectedIds)}
@@ -1618,7 +1671,7 @@ export const TableView: React.FC<TableViewProps> = ({
               <button
                 type="button"
                 onClick={() => onOpenQuickView(selectedOrders)}
-                className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
+                className="px-3 py-1.5 bg-violet-700 hover:bg-violet-800 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
                 title="Abrir visualização em Modo Rápido das OS selecionadas com fotos prontas para arrastar"
               >
                 <Eye className="w-3.5 h-3.5" />
@@ -1867,11 +1920,30 @@ export const TableView: React.FC<TableViewProps> = ({
                   </div>
                 )}
 
-                {isOrderAwaitingConference(order) && (
-                  <div className="px-2.5 py-1.5 rounded-lg bg-purple-100 border border-purple-300 text-[11px] text-purple-900 font-semibold">
-                    Aguardando conferência
-                    {order.aguardandoConferenciaPor ? ` · Técnico: ${order.aguardandoConferenciaPor}` : ''}
-                    {order.aguardandoConferenciaEm ? ` (${order.aguardandoConferenciaEm})` : ''}
+                {isOrderAwaitingConference(order) && (() => {
+                  const isOfficeConf = getOrderConferenceOrigin(order) === 'ESCRITORIO';
+                  return (
+                    <div
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold ${
+                        isOfficeConf
+                          ? 'bg-cyan-100 border-cyan-300 text-cyan-900'
+                          : 'bg-purple-100 border-purple-300 text-purple-900'
+                      }`}
+                    >
+                      {isOfficeConf ? 'Conferência (Escritório/PC)' : 'Aguardando conferência (Técnico)'}
+                      {order.aguardandoConferenciaPor
+                        ? ` · ${isOfficeConf ? 'Por' : 'Técnico'}: ${order.aguardandoConferenciaPor}`
+                        : ''}
+                      {order.aguardandoConferenciaEm ? ` (${order.aguardandoConferenciaEm})` : ''}
+                    </div>
+                  );
+                })()}
+
+                {isOrderChecked(order) && (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-violet-100 border border-violet-300 text-[11px] text-violet-900 font-semibold">
+                    Conferido
+                    {order.conferidoPor ? ` · Por: ${order.conferidoPor}` : ''}
+                    {order.conferidoEm ? ` (${order.conferidoEm})` : ''}
                   </div>
                 )}
 
@@ -2022,6 +2094,42 @@ export const TableView: React.FC<TableViewProps> = ({
                         title="Etiqueta QR"
                       >
                         <QrCode className="w-4 h-4" />
+                      </button>
+                    )}
+                    {canEdit && onMarkConferido && isOrderAwaitingConference(order) && (
+                      <button
+                        type="button"
+                        onClick={() => onMarkConferido(order)}
+                        className="px-2.5 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1"
+                        title="Marcar como Conferido e mover para a aba Conferidos"
+                      >
+                        <FileCheck2 className="w-3.5 h-3.5" />
+                        <span>Conferido</span>
+                      </button>
+                    )}
+                    {canEdit &&
+                      onSendToOfficeConference &&
+                      !isOrderAwaitingConference(order) &&
+                      !order.id.startsWith('stock-virtual-') && (
+                        <button
+                          type="button"
+                          onClick={() => onSendToOfficeConference(order)}
+                          className="px-2.5 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1"
+                          title="Enviar para Conferência pelo PC (cor ciano)"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>p/ Conferência</span>
+                        </button>
+                      )}
+                    {canEdit && onUnmarkConferido && isOrderChecked(order) && (
+                      <button
+                        type="button"
+                        onClick={() => onUnmarkConferido(order)}
+                        className="px-2.5 py-1.5 bg-slate-600 hover:bg-slate-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1"
+                        title="Tirar de Conferidos e voltar para Em Aberto"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Voltar p/ Abertas</span>
                       </button>
                     )}
                     {canConclude && (
@@ -2584,13 +2692,56 @@ export const TableView: React.FC<TableViewProps> = ({
                         </span>
                       )
                     )}
-                    {isOrderAwaitingConference(order) && (
-                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                        {order.aguardandoConferenciaPor && (
-                          <span className="text-[10px] font-semibold text-purple-800">
-                            Por {order.aguardandoConferenciaPor}
+                    {isOrderAwaitingConference(order) && (() => {
+                      const isOfficeConf = getOrderConferenceOrigin(order) === 'ESCRITORIO';
+                      return (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          <span
+                            className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border ${
+                              isOfficeConf
+                                ? 'bg-cyan-100 border-cyan-300 text-cyan-900'
+                                : 'bg-purple-100 border-purple-300 text-purple-900'
+                            }`}
+                          >
+                            {isOfficeConf ? 'PC' : 'Técnico'}
+                            {order.aguardandoConferenciaPor ? ` · ${order.aguardandoConferenciaPor}` : ''}
                           </span>
-                        )}
+                          {canEdit && onMarkConferido && (
+                            <button
+                              type="button"
+                              onClick={() => onMarkConferido(order)}
+                              className="px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-700 text-white text-[10px] font-extrabold shadow-xs"
+                              title="Marcar como Conferido e mover para a aba Conferidos"
+                            >
+                              Conferido
+                            </button>
+                          )}
+                          {canConclude && (
+                            <button
+                              type="button"
+                              onClick={() => onConclude(order)}
+                              className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                            >
+                              Concluir OS
+                            </button>
+                          )}
+                          {canReturnToTech && onReturnToTech && (
+                            <button
+                              type="button"
+                              onClick={() => onReturnToTech(order)}
+                              className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                            >
+                              Devolver
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })()}
+                    {isOrderChecked(order) && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 border border-violet-300 text-violet-900">
+                          Conferido{order.conferidoPor ? ` · ${order.conferidoPor}` : ''}
+                        </span>
                         {canConclude && (
                           <button
                             type="button"
@@ -2600,17 +2751,42 @@ export const TableView: React.FC<TableViewProps> = ({
                             Concluir OS
                           </button>
                         )}
-                        {canReturnToTech && onReturnToTech && (
+                        {canEdit && onSendToOfficeConference && (
                           <button
                             type="button"
-                            onClick={() => onReturnToTech(order)}
-                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                            onClick={() => onSendToOfficeConference(order)}
+                            className="px-1.5 py-0.5 rounded bg-cyan-600 hover:bg-cyan-700 text-white text-[10px] font-extrabold"
+                            title="Voltar para fila de Conferência (cor ciano)"
                           >
-                            Devolver
+                            p/ Conferência
+                          </button>
+                        )}
+                        {canEdit && onUnmarkConferido && (
+                          <button
+                            type="button"
+                            onClick={() => onUnmarkConferido(order)}
+                            className="px-1.5 py-0.5 rounded bg-slate-600 hover:bg-slate-700 text-white text-[10px] font-extrabold"
+                            title="Tirar de Conferidos e voltar para Em Aberto"
+                          >
+                            Voltar
                           </button>
                         )}
                       </div>
                     )}
+                    {!isOrderAwaitingConference(order) &&
+                      !isOrderChecked(order) &&
+                      !order.id.startsWith('stock-virtual-') &&
+                      canEdit &&
+                      onSendToOfficeConference && (
+                        <button
+                          type="button"
+                          onClick={() => onSendToOfficeConference(order)}
+                          className="w-fit px-1.5 py-0.5 rounded bg-cyan-600 hover:bg-cyan-700 text-white text-[10px] font-bold transition"
+                          title="Enviar esta OS para Conferência pelo PC (cor ciano, distinta do técnico)"
+                        >
+                          + Conferência (PC)
+                        </button>
+                      )}
                     {isOrderPaused(order) && order.motivoParada && (
                       <button
                         type="button"
@@ -2994,8 +3170,56 @@ export const TableView: React.FC<TableViewProps> = ({
                       </span>
                     )
                   )}
-                  {isOrderAwaitingConference(order) && (
+                  {isOrderAwaitingConference(order) && (() => {
+                    const isOfficeConf = getOrderConferenceOrigin(order) === 'ESCRITORIO';
+                    return (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span
+                          className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border ${
+                            isOfficeConf
+                              ? 'bg-cyan-100 border-cyan-300 text-cyan-900'
+                              : 'bg-purple-100 border-purple-300 text-purple-900'
+                          }`}
+                        >
+                          {isOfficeConf ? 'PC' : 'Técnico'}
+                          {order.aguardandoConferenciaPor ? ` · ${order.aguardandoConferenciaPor}` : ''}
+                        </span>
+                        {canEdit && onMarkConferido && (
+                          <button
+                            type="button"
+                            onClick={() => onMarkConferido(order)}
+                            className="px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-700 text-white text-[10px] font-extrabold shadow-xs"
+                            title="Marcar como Conferido e mover para a aba Conferidos"
+                          >
+                            Conferido
+                          </button>
+                        )}
+                        {canConclude && (
+                          <button
+                            type="button"
+                            onClick={() => onConclude(order)}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                          >
+                            Concluir OS
+                          </button>
+                        )}
+                        {canReturnToTech && onReturnToTech && (
+                          <button
+                            type="button"
+                            onClick={() => onReturnToTech(order)}
+                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                          >
+                            Devolver
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()}
+                  {isOrderChecked(order) && (
                     <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 border border-violet-300 text-violet-900">
+                        Conferido{order.conferidoPor ? ` · ${order.conferidoPor}` : ''}
+                      </span>
                       {canConclude && (
                         <button
                           type="button"
@@ -3005,17 +3229,42 @@ export const TableView: React.FC<TableViewProps> = ({
                           Concluir OS
                         </button>
                       )}
-                      {canReturnToTech && onReturnToTech && (
+                      {canEdit && onSendToOfficeConference && (
                         <button
                           type="button"
-                          onClick={() => onReturnToTech(order)}
-                          className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                          onClick={() => onSendToOfficeConference(order)}
+                          className="px-1.5 py-0.5 rounded bg-cyan-600 hover:bg-cyan-700 text-white text-[10px] font-extrabold"
+                          title="Voltar para fila de Conferência (cor ciano)"
                         >
-                          Devolver
+                          p/ Conferência
+                        </button>
+                      )}
+                      {canEdit && onUnmarkConferido && (
+                        <button
+                          type="button"
+                          onClick={() => onUnmarkConferido(order)}
+                          className="px-1.5 py-0.5 rounded bg-slate-600 hover:bg-slate-700 text-white text-[10px] font-extrabold"
+                          title="Tirar de Conferidos e voltar para Em Aberto"
+                        >
+                          Voltar
                         </button>
                       )}
                     </div>
                   )}
+                  {!isOrderAwaitingConference(order) &&
+                    !isOrderChecked(order) &&
+                    !isVirtual &&
+                    canEdit &&
+                    onSendToOfficeConference && (
+                      <button
+                        type="button"
+                        onClick={() => onSendToOfficeConference(order)}
+                        className="w-fit px-1.5 py-0.5 rounded bg-cyan-600 hover:bg-cyan-700 text-white text-[10px] font-bold transition"
+                        title="Enviar esta OS para Conferência pelo PC (cor ciano, distinta do técnico)"
+                      >
+                        + Conferência (PC)
+                      </button>
+                    )}
                   {isOrderPaused(order) && order.motivoParada && (
                     <button
                       type="button"

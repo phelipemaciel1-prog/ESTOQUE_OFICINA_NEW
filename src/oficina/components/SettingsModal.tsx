@@ -83,6 +83,9 @@ const SITUATION_COLOR_LABELS: { key: keyof SituationColorsConfig; label: string 
   { key: 'andamento', label: 'Em Andamento / Execução' },
   { key: 'reprocesso', label: 'Abrir OS Reprocesso / Reprocesso' },
   { key: 'teste', label: 'Em Testes Finais' },
+  { key: 'conferencia', label: 'Aguardando Conferência (Técnico)' },
+  { key: 'conferenciaEscritorio', label: 'Conferência (Escritório / PC)' },
+  { key: 'conferido', label: 'Conferido (Aguardando Concluir)' },
   { key: 'concluido', label: 'Encerrado / Concluído' },
   { key: 'sucata', label: 'Cancelado / Sucata' },
 ];

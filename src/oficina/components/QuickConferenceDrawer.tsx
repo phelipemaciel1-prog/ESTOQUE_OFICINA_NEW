@@ -20,7 +20,10 @@ import {
   type OrderAttachmentMeta,
   QUICK_RETURN_REASONS,
   type ServiceOrder,
+  getOrderConferenceOrigin,
   getOrderReadinessChecklist,
+  isOrderAwaitingConference,
+  isOrderChecked,
   isOrderCompleted,
 } from '../types';
 import { getAttachmentFile } from '../utils/attachmentsDb';
@@ -46,6 +49,7 @@ interface QuickConferenceDrawerProps {
   canReturnToTech: boolean;
   onClose: () => void;
   onConcludeOrder: (order: ServiceOrder) => void;
+  onMarkConferido?: (order: ServiceOrder) => void;
   onReturnOrderToTech: (order: ServiceOrder, motivo: string) => Promise<boolean>;
   onOpenFullOrder: (order: ServiceOrder) => void;
   onOpenAttachment: (orderId: string, meta: OrderAttachmentMeta) => void;
@@ -219,6 +223,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   canReturnToTech,
   onClose,
   onConcludeOrder,
+  onMarkConferido,
   onReturnOrderToTech,
   onOpenFullOrder,
   onOpenAttachment,
@@ -275,6 +280,9 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
 
   const currentOrder = orders[currentIndex] || null;
   const currentCompleted = currentOrder ? isOrderCompleted(currentOrder) : false;
+  const currentChecked = currentOrder ? isOrderChecked(currentOrder) : false;
+  const currentAwaitingConf = currentOrder ? isOrderAwaitingConference(currentOrder) : false;
+  const currentConfOrigin = currentOrder ? getOrderConferenceOrigin(currentOrder) : 'TECNICO';
   const readiness = useMemo(
     () => (currentOrder ? getOrderReadinessChecklist(currentOrder) : null),
     [currentOrder]
@@ -434,12 +442,49 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                   <div className="text-xs text-slate-600 dark:text-slate-300">
                     {[currentOrder.marca, currentOrder.modelo, currentOrder.cdd].filter(Boolean).join(' · ') || 'Sem detalhes do equipamento'}
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Finalizado por{' '}
-                    <strong className="text-slate-700 dark:text-slate-200">
-                      {currentOrder.aguardandoConferenciaPor || currentOrder.tecnicoResponsavel || 'Técnico'}
-                    </strong>
-                    {currentOrder.aguardandoConferenciaEm ? ` em ${currentOrder.aguardandoConferenciaEm}` : ''}
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {currentAwaitingConf ? (
+                      currentConfOrigin === 'ESCRITORIO' ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-100 dark:bg-cyan-950/60 border border-cyan-300 dark:border-cyan-700 text-cyan-900 dark:text-cyan-200 text-[11px] font-bold">
+                          Conferência · Escritório (PC)
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950/60 border border-purple-300 dark:border-purple-700 text-purple-900 dark:text-purple-200 text-[11px] font-bold">
+                          Conferência · Técnico
+                        </span>
+                      )
+                    ) : currentChecked ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-100 dark:bg-violet-950/60 border border-violet-300 dark:border-violet-700 text-violet-900 dark:text-violet-200 text-[11px] font-bold">
+                        Conferido
+                      </span>
+                    ) : null}
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {currentChecked ? (
+                        <>
+                          Conferido por{' '}
+                          <strong className="text-slate-700 dark:text-slate-200">
+                            {currentOrder.conferidoPor || 'Escritório'}
+                          </strong>
+                          {currentOrder.conferidoEm ? ` em ${currentOrder.conferidoEm}` : ''}
+                        </>
+                      ) : currentConfOrigin === 'ESCRITORIO' && currentAwaitingConf ? (
+                        <>
+                          Enviado p/ conferência por{' '}
+                          <strong className="text-slate-700 dark:text-slate-200">
+                            {currentOrder.aguardandoConferenciaPor || 'Escritório'}
+                          </strong>
+                          {currentOrder.aguardandoConferenciaEm ? ` em ${currentOrder.aguardandoConferenciaEm}` : ''}
+                        </>
+                      ) : (
+                        <>
+                          Finalizado por{' '}
+                          <strong className="text-slate-700 dark:text-slate-200">
+                            {currentOrder.aguardandoConferenciaPor || currentOrder.tecnicoResponsavel || 'Técnico'}
+                          </strong>
+                          {currentOrder.aguardandoConferenciaEm ? ` em ${currentOrder.aguardandoConferenciaEm}` : ''}
+                        </>
+                      )}
+                    </span>
                   </div>
                 </div>
                 <button
@@ -724,6 +769,22 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                     <span>Devolver ao Técnico</span>
                   </button>
                 )}
+                {!currentCompleted && !currentChecked && onMarkConferido && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      onMarkConferido(currentOrder);
+                      setReturningMode(false);
+                      setReturnReason('');
+                    }}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
+                    title="Marcar como Conferido e mover para a aba Conferidos (você decide depois se conclui)"
+                  >
+                    <FileCheck2 className="w-4 h-4" />
+                    <span>Conferido</span>
+                  </button>
+                )}
                 {!currentCompleted && canConclude && (
                   <button
                     type="button"
@@ -738,6 +799,12 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                     <CheckCircle2 className="w-4 h-4" />
                     <span>Aprovar e Concluir OS</span>
                   </button>
+                )}
+                {currentChecked && !currentCompleted && (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 text-violet-700 dark:text-violet-300 text-xs font-bold">
+                    <FileCheck2 className="w-4 h-4" />
+                    <span>Na aba Conferidos</span>
+                  </span>
                 )}
                 {currentCompleted && (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold">

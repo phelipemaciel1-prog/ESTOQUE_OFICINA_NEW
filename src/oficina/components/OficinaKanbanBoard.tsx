@@ -19,6 +19,7 @@ import {
   compareOrdersByPriorityAndAge,
   getOficinaKanbanColumn,
   getOrderBallOwner,
+  getOrderConferenceOrigin,
   getOrderOpenDays,
   getOrderOverdueDays,
   getOrderReadinessChecklist,
@@ -26,6 +27,7 @@ import {
   getUnreadNotesCountForSide,
   isBudgetClosedInCold,
   isLegacyEvaluationOrder,
+  isOrderChecked,
   isOrderCompleted,
   isTechPriorityOrder,
 } from '../types';
@@ -38,6 +40,7 @@ interface OficinaKanbanBoardProps {
   releasingOrderId?: string | null;
   onOpenOrder: (order: ServiceOrder) => void;
   onOpenQuickConference: (order: ServiceOrder) => void;
+  onMarkConferido?: (order: ServiceOrder) => void;
   onReleasePart: (order: ServiceOrder) => void;
 }
 
@@ -104,6 +107,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
   releasingOrderId,
   onOpenOrder,
   onOpenQuickConference,
+  onMarkConferido,
   onReleasePart,
 }) => {
   const [search, setSearch] = useState('');
@@ -113,7 +117,11 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
   const activeOrders = useMemo(
     () =>
       orders.filter(
-        (o) => !isOrderCompleted(o) && !isLegacyEvaluationOrder(o) && !isBudgetClosedInCold(o)
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isOrderChecked(o) &&
+          !isLegacyEvaluationOrder(o) &&
+          !isBudgetClosedInCold(o)
       ),
     [orders]
   );
@@ -310,11 +318,21 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                     const readiness = getOrderReadinessChecklist(order);
                     const seal = isTechPriorityOrder(order) ? getTechPrioritySealMeta(order) : null;
                     const isReleasing = releasingOrderId === order.id;
+                    const isOfficeConf =
+                      col.key === 'CONFERENCIA' && getOrderConferenceOrigin(order) === 'ESCRITORIO';
+                    const isTechConf =
+                      col.key === 'CONFERENCIA' && !isOfficeConf;
 
                     return (
                       <article
                         key={order.id}
-                        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700/90 hover:border-blue-400 dark:hover:border-blue-600 rounded-xl p-3 space-y-2 transition-colors"
+                        className={`bg-white dark:bg-slate-900 border rounded-xl p-3 space-y-2 transition-colors ${
+                          isOfficeConf
+                            ? 'border-cyan-300 dark:border-cyan-700 border-l-4 border-l-cyan-500 hover:border-cyan-500'
+                            : isTechConf
+                            ? 'border-purple-300 dark:border-purple-700 border-l-4 border-l-purple-500 hover:border-purple-500'
+                            : 'border-slate-200 dark:border-slate-700/90 hover:border-blue-400 dark:hover:border-blue-600'
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <button
@@ -394,16 +412,33 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                         )}
 
                         {col.key === 'CONFERENCIA' && (
-                          <div className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center justify-between gap-1">
-                            <span className="inline-flex items-center gap-1 font-medium text-purple-700 dark:text-purple-300">
-                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                              Prontidão {readiness.score}/{readiness.total}
-                            </span>
-                            {order.temperaturaFinal && (
-                              <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-300 font-semibold">
-                                {order.temperaturaFinal}
+                          <div className="space-y-1">
+                            <div
+                              className={`text-[10px] font-bold uppercase tracking-wide px-2 py-0.5 rounded-md inline-flex items-center gap-1 border ${
+                                isOfficeConf
+                                  ? 'bg-cyan-50 dark:bg-cyan-950/50 border-cyan-300 dark:border-cyan-700 text-cyan-800 dark:text-cyan-200'
+                                  : 'bg-purple-50 dark:bg-purple-950/50 border-purple-300 dark:border-purple-700 text-purple-800 dark:text-purple-200'
+                              }`}
+                            >
+                              <span>{isOfficeConf ? 'Escritório (PC)' : 'Técnico'}</span>
+                            </div>
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 flex items-center justify-between gap-1">
+                              <span
+                                className={`inline-flex items-center gap-1 font-medium ${
+                                  isOfficeConf
+                                    ? 'text-cyan-700 dark:text-cyan-300'
+                                    : 'text-purple-700 dark:text-purple-300'
+                                }`}
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                Prontidão {readiness.score}/{readiness.total}
                               </span>
-                            )}
+                              {order.temperaturaFinal && (
+                                <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-300 font-semibold">
+                                  {order.temperaturaFinal}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         )}
 
@@ -447,14 +482,31 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                               </button>
                             )}
                             {col.key === 'CONFERENCIA' ? (
-                              <button
-                                type="button"
-                                onClick={() => onOpenQuickConference(order)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-semibold transition-colors whitespace-nowrap"
-                              >
-                                <FileCheck2 className="w-3 h-3" />
-                                <span>Conferir</span>
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenQuickConference(order)}
+                                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                                    isOfficeConf
+                                      ? 'border-cyan-300 dark:border-cyan-700 bg-cyan-50 dark:bg-cyan-950/40 hover:bg-cyan-100 text-cyan-800 dark:text-cyan-200'
+                                      : 'border-purple-300 dark:border-purple-700 bg-purple-50 dark:bg-purple-950/40 hover:bg-purple-100 text-purple-800 dark:text-purple-200'
+                                  }`}
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  <span>Revisar</span>
+                                </button>
+                                {canEdit && onMarkConferido && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onMarkConferido(order)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-[11px] font-bold transition-colors whitespace-nowrap"
+                                    title="Marcar como Conferido e mover para a aba Conferidos"
+                                  >
+                                    <FileCheck2 className="w-3 h-3" />
+                                    <span>Conferido</span>
+                                  </button>
+                                )}
+                              </>
                             ) : (
                               <button
                                 type="button"

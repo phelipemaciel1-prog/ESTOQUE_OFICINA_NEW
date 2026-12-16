@@ -140,6 +140,15 @@ export function normalizeOrderRecord(
     aguardandoConferenciaPor: text('aguardandoConferenciaPor'),
     aguardandoConferenciaEm: text('aguardandoConferenciaEm'),
     aguardandoConferenciaObs: text('aguardandoConferenciaObs'),
+    aguardandoConferenciaOrigem:
+      text('aguardandoConferenciaOrigem') === 'ESCRITORIO'
+        ? 'ESCRITORIO'
+        : text('aguardandoConferenciaOrigem') === 'TECNICO'
+        ? 'TECNICO'
+        : '',
+    conferido: Boolean(value('conferido')),
+    conferidoEm: text('conferidoEm'),
+    conferidoPor: text('conferidoPor'),
     devolvidoAoTecnicoPor: text('devolvidoAoTecnicoPor'),
     devolvidoAoTecnicoEm: text('devolvidoAoTecnicoEm'),
     devolvidoAoTecnicoMotivo: text('devolvidoAoTecnicoMotivo'),

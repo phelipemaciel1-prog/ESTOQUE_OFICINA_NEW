@@ -7640,12 +7640,13 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
     finishedBy: string;
     finishedAt: string;
     obs: string;
+    origin?: string;
   }> = [];
   try {
     const state = getOficinaStateRows(db);
     for (const rawOrd of state.orders) {
       const o = rawOrd as Record<string, unknown>;
-      if (o.concluidoManual) continue;
+      if (o.concluidoManual || o.conferido) continue;
       const sit = `${String(o.situacaoAtual || '')} ${String(o.statusOS || '')}`
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
@@ -7660,6 +7661,7 @@ app.get('/api/alerts', authenticateMiddleware, requireAnyPermission(['view_stock
           finishedBy: String(o.aguardandoConferenciaPor || o.tecnicoResponsavel || ''),
           finishedAt: String(o.aguardandoConferenciaEm || ''),
           obs: String(o.aguardandoConferenciaObs || ''),
+          origin: String(o.aguardandoConferenciaOrigem || '') === 'ESCRITORIO' ? 'ESCRITORIO' : 'TECNICO',
         });
       }
     }
@@ -8576,6 +8578,10 @@ app.post(
       aguardandoConferenciaPor: req.user!.full_name,
       aguardandoConferenciaEm: stamp,
       aguardandoConferenciaObs: obs,
+      aguardandoConferenciaOrigem: 'TECNICO',
+      conferido: false,
+      conferidoEm: '',
+      conferidoPor: '',
       tecnicoResponsavel: String(current.tecnicoResponsavel || '').trim() || req.user!.full_name,
       avaliado: true,
       avaliadoPor: String(current.avaliadoPor || '').trim() || req.user!.full_name,
@@ -8680,6 +8686,10 @@ app.post(
       aguardandoConferenciaPor: '',
       aguardandoConferenciaEm: '',
       aguardandoConferenciaObs: '',
+      aguardandoConferenciaOrigem: '',
+      conferido: false,
+      conferidoEm: '',
+      conferidoPor: '',
       historico: [
         ...prevHist,
         {
@@ -8749,6 +8759,10 @@ app.post(
       concluidoManual: true,
       concluidoPor: req.user!.full_name,
       concluidoEm: stamp,
+      aguardandoConferenciaPor: '',
+      aguardandoConferenciaEm: '',
+      aguardandoConferenciaObs: '',
+      aguardandoConferenciaOrigem: '',
       dataFinalizacao: String(current.dataFinalizacao || '').trim() || todayBr,
       situacaoAtual: 'CONCLUÍDA',
       statusOS: 'CONCLUÍDA',
@@ -8835,6 +8849,11 @@ app.post(
       statusOS: 'EM CONSERTO',
       aguardandoConferenciaPor: '',
       aguardandoConferenciaEm: '',
+      aguardandoConferenciaObs: '',
+      aguardandoConferenciaOrigem: '',
+      conferido: false,
+      conferidoEm: '',
+      conferidoPor: '',
       devolvidoAoTecnicoPor: req.user!.full_name,
       devolvidoAoTecnicoEm: stamp,
       devolvidoAoTecnicoMotivo: motivo,
