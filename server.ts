@@ -13541,6 +13541,248 @@ app.delete('/api/admin/diarias/notes/:id', authenticateMiddleware, requirePermis
   res.json({ ok: true });
 });
 
+// ---------------------------------------------------------------------------
+// Central de Manuais Oficiais (PDFs individuais, Manual Completo e pacote ZIP)
+// ---------------------------------------------------------------------------
+interface ManualCatalogEntry {
+  code: string;
+  fileName: string;
+  title: string;
+  shortName: string;
+  category: 'Fundamentos' | 'Estoque & Controle' | 'Oficina & Peças' | 'Logística & Campo' | 'Fiscal & Gestão';
+  audience: string;
+  pages: number;
+  summary: string;
+  keywords: string;
+  kind: 'module' | 'master' | 'zip';
+}
+
+const OFFICIAL_MANUALS_CATALOG: ManualCatalogEntry[] = [
+  {
+    code: '00',
+    fileName: '00_Manual_Completo_Sistema_Refrimaxx.pdf',
+    title: 'Manual Oficial Completo do Sistema Refrimaxx',
+    shortName: 'Manual Completo (10 Módulos)',
+    category: 'Fundamentos',
+    audience: 'Toda a equipe (Escritório, Oficina, Logística, Campo e Gestão)',
+    pages: 36,
+    summary:
+      'Livro mestre unificado reunindo todos os 10 módulos operacionais, técnicos e administrativos em um único PDF A4 paginado.',
+    keywords: 'completo livro geral todos modulos guia mestre refrimaxx',
+    kind: 'master',
+  },
+  {
+    code: 'ZIP',
+    fileName: 'Manuais_Completos_Refrimaxx.zip',
+    title: 'Pacote Completo de Manuais (11 PDFs em ZIP)',
+    shortName: 'Pacote ZIP (Todos os PDFs)',
+    category: 'Fundamentos',
+    audience: 'Administradores, Supervisores e Distribuição Interna',
+    pages: 86,
+    summary:
+      'Arquivo compactado contendo o Manual Completo unificado + todos os 10 manuais individuais separados por setor.',
+    keywords: 'zip pacote baixar todos arquivo completo offline',
+    kind: 'zip',
+  },
+  {
+    code: '01',
+    fileName: '01_Manual_Visao_Geral_Inicio_e_Perfis.pdf',
+    title: 'Visão Geral do Sistema, Tela Inicial e Perfis de Acesso',
+    shortName: 'Visão Geral, Início e Perfis',
+    category: 'Fundamentos',
+    audience: 'Todos os colaboradores',
+    pages: 6,
+    summary:
+      'Arquitetura integrada pelo RG, Home Hub, Mural de Recados, Busca Global, Notificações, Matriz de Perfis e Regras de Segurança.',
+    keywords: 'inicio home hub mural recados busca global notificacoes perfis permissoes login senha tema',
+    kind: 'module',
+  },
+  {
+    code: '02',
+    fileName: '02_Manual_Painel_de_Estoque_e_Labasque.pdf',
+    title: 'Painel de Estoque Principal e Estoque Labasque',
+    shortName: 'Painel de Estoque e Labasque',
+    category: 'Estoque & Controle',
+    audience: 'Administradores, Supervisores e Operadores de Estoque',
+    pages: 5,
+    summary:
+      'Cadastro por RG, filtros combinados, marcações visuais (Observação, Retrabalho, Contingência), edição em lote, etiquetas e segregação Labasque.',
+    keywords: 'estoque labasque rg cadastro filtros observacao retrabalho contingencia lote etiquetas fotos',
+    kind: 'module',
+  },
+  {
+    code: '03',
+    fileName: '03_Manual_Oficina_Escritorio_e_OS.pdf',
+    title: 'Oficina Mecânica: Painel do Escritório e Gestão de OS',
+    shortName: 'Oficina — Escritório e OS',
+    category: 'Oficina & Peças',
+    audience: 'Administradores, Supervisores e Operadores da Oficina',
+    pages: 6,
+    summary:
+      'Esteira 1 a 4, Quadro Kanban, Barra "Depende do escritório agora", Conferência Rápida, Recados, Anti-Duplicidade/Fusão de RG, Metalfrio, Cold e KPIs.',
+    keywords: 'oficina os kanban tabela conferencia rapida recados duplicidade fusao metalfrio cold checklist kpi sla bola comigo',
+    kind: 'module',
+  },
+  {
+    code: '04',
+    fileName: '04_Manual_Painel_do_Tecnico_Celular.pdf',
+    title: 'Guia Prático do Técnico de Oficina (Uso no Celular)',
+    shortName: 'Painel do Técnico (Celular)',
+    category: 'Oficina & Peças',
+    audience: 'Técnicos de Oficina e Encarregados de Bancada',
+    pages: 6,
+    summary:
+      'As 3 filas no celular, Aviso Verde de Peça Separada, Leitor QR/RG, botão Iniciar Bancada, Barra de Prontidão, 7 fotos padronizadas, pedido de peças e paradas.',
+    keywords: 'tecnico celular mobile bancada filas prontidao 7 fotos parecer qr pecas parada terminei desfazer',
+    kind: 'module',
+  },
+  {
+    code: '05',
+    fileName: '05_Manual_Estoque_de_Pecas_Oficina.pdf',
+    title: 'Almoxarifado e Estoque de Peças da Oficina',
+    shortName: 'Estoque de Peças da Oficina',
+    category: 'Oficina & Peças',
+    audience: 'Almoxarifes, Operadores de Oficina e Supervisores',
+    pages: 5,
+    summary:
+      'Endereçamento físico Estante-Prateleira-Caixa, estoque mínimo, peças novas vs retiradas (RG origem), aba A Identificar, pedidos com destravamento automático e inventário.',
+    keywords: 'pecas almoxarifado prateleira estante caixa minimo retiradas rg origem identificar pedidos inventario contagem',
+    kind: 'module',
+  },
+  {
+    code: '06',
+    fileName: '06_Manual_Rotas_Logistica_e_PDVs.pdf',
+    title: 'Gestão de Rotas, Logística e Cadastro de PDVs',
+    shortName: 'Rotas, Logística e PDVs',
+    category: 'Logística & Campo',
+    audience: 'Equipe de Logística, Roteirizadores e Supervisores',
+    pages: 5,
+    summary:
+      'Rotas AMBEV e LABASQUE nos CDDs Brasília e Gama, Positivação (P) e Recolha (R), canais ON/OFF, 8 status oficiais, cadastro de PDVs e impressão separada PNG/PDF.',
+    keywords: 'rotas logistica pdv ambev labasque cdd brasilia gama positivacao recolha canal on off impressao png pdf',
+    kind: 'module',
+  },
+  {
+    code: '07',
+    fileName: '07_Manual_Importacao_LogSmart_Inventario_Scanner_e_Saidas.pdf',
+    title: 'Importação Log Smart, Scanner/OCR, Inventário Físico e Saídas',
+    shortName: 'Log Smart, Scanner, Inventário e Saídas',
+    category: 'Estoque & Controle',
+    audience: 'Administradores, Supervisores e Operadores de Estoque',
+    pages: 4,
+    summary:
+      'Conciliação Log Smart com campos protegidos, leitura de código de barras/QR/OCR pela câmera, contagem cíclica de inventário e Histórico de Saídas.',
+    keywords: 'log smart importar conciliacao scanner camera ocr qr codigo barras inventario fisico divergencias saidas',
+    kind: 'module',
+  },
+  {
+    code: '08',
+    fileName: '08_Manual_NF_Retorno_Sucatas_e_Coleta_Metalfrio.pdf',
+    title: 'Gestão Fiscal: NF de Retorno, Sucatas e Coleta Metalfrio',
+    shortName: 'NF Retorno, Sucatas e Metalfrio',
+    category: 'Fiscal & Gestão',
+    audience: 'Equipe Fiscal, Logística Reversa e Supervisores',
+    pages: 4,
+    summary:
+      'Importação em lote de XML/ZIP de NF-e, vínculo fiscal em massa, classificação de sucatas/retidos, etapas Metalfrio e Manifesto PDF com assinatura do motorista.',
+    keywords: 'nf retorno fiscal xml zip armazenagem vinculo sucatas retidos coleta metalfrio manifesto romaneio motorista',
+    kind: 'module',
+  },
+  {
+    code: '09',
+    fileName: '09_Manual_Auditoria_Campo_e_Diarias.pdf',
+    title: 'Auditoria de Campo e Controle de Diárias & Adiantamentos',
+    shortName: 'Auditoria de Campo e Diárias',
+    category: 'Logística & Campo',
+    audience: 'Auditores de Campo, Administrativo/Financeiro e Supervisores',
+    pages: 4,
+    summary:
+      'Formulário configurável de vistorias em PDVs com fotos e PDF/Excel + gestão de diárias (+), carga/descarga (+), adiantamentos (-), acertos e recibos.',
+    keywords: 'auditoria campo pdv vistoria formulario fotos diarias adiantamentos vales carga descarga acerto financeiro',
+    kind: 'module',
+  },
+  {
+    code: '10',
+    fileName: '10_Manual_Relatorios_Configuracoes_Backup_e_Acesso_Remoto.pdf',
+    title: 'Relatórios, Configurações, Backups, Acesso Remoto e FAQ',
+    shortName: 'Relatórios, Config., Backup e Remoto',
+    category: 'Fiscal & Gestão',
+    audience: 'Administradores do Sistema e Gestores',
+    pages: 5,
+    summary:
+      'Central de Relatórios PDF/Excel, usuários e senhas, 9 catálogos personalizáveis, backups automáticos/manuais anti-perda, Túnel Remoto seguro e FAQ geral.',
+    keywords: 'relatorios configuracoes usuarios senhas catalogos backup restauracao acesso remoto tunel cloudflare qr faq',
+    kind: 'module',
+  },
+];
+
+const ALLOWED_MANUAL_FILES = new Map(OFFICIAL_MANUALS_CATALOG.map((m) => [m.fileName, m]));
+
+function resolveManualFilePath(fileName: string): string | null {
+  if (!ALLOWED_MANUAL_FILES.has(fileName)) return null;
+  const candidates = [
+    path.resolve(process.cwd(), 'public', 'manuais', fileName),
+    path.resolve(process.cwd(), 'dist', 'manuais', fileName),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+app.get('/api/manuals', authenticateMiddleware, (_req: AuthenticatedRequest, res) => {
+  const enriched = OFFICIAL_MANUALS_CATALOG.map((entry) => {
+    const absPath = resolveManualFilePath(entry.fileName);
+    let sizeBytes = 0;
+    let updatedAt: string | null = null;
+    if (absPath) {
+      try {
+        const st = fs.statSync(absPath);
+        sizeBytes = st.size;
+        updatedAt = st.mtime.toISOString();
+      } catch {
+        // ignore stat errors
+      }
+    }
+    return {
+      ...entry,
+      available: Boolean(absPath && sizeBytes > 0),
+      sizeBytes,
+      updatedAt,
+    };
+  });
+
+  res.json({
+    ok: true,
+    master: enriched.find((e) => e.kind === 'master') || null,
+    zip: enriched.find((e) => e.kind === 'zip') || null,
+    modules: enriched.filter((e) => e.kind === 'module'),
+  });
+});
+
+app.get('/api/manuals/file/:fileName', authenticateMiddleware, (req: AuthenticatedRequest, res) => {
+  const fileName = path.basename(String(req.params.fileName || ''));
+  const entry = ALLOWED_MANUAL_FILES.get(fileName);
+  if (!entry) {
+    res.status(404).json({ error: 'Manual não encontrado.' });
+    return;
+  }
+  const absPath = resolveManualFilePath(fileName);
+  if (!absPath) {
+    res.status(404).json({ error: 'Arquivo do manual não disponível no servidor.' });
+    return;
+  }
+  const isZip = fileName.toLowerCase().endsWith('.zip');
+  const forceDownload = req.query.download === '1' || req.query.download === 'true' || isZip;
+  res.setHeader('Content-Type', isZip ? 'application/zip' : 'application/pdf');
+  res.setHeader(
+    'Content-Disposition',
+    `${forceDownload ? 'attachment' : 'inline'}; filename="${fileName}"`
+  );
+  res.setHeader('Cache-Control', 'private, max-age=300');
+  res.sendFile(absPath);
+});
+
 // Start daily automatic backup scheduler
 startBackupScheduler();
 

@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   BellRing,
+  BookOpen,
   ClipboardCheck,
   ClipboardList,
   FileClock,
@@ -107,6 +108,9 @@ const StockDashboard = lazyWithRetry(() =>
 const LabasqueStockView = lazyWithRetry(() =>
   import('./components/LabasqueStockView').then((m) => ({ default: m.LabasqueStockView }))
 );
+const ManualsCenterView = lazyWithRetry(() =>
+  import('./components/ManualsCenterView').then((m) => ({ default: m.ManualsCenterView }))
+);
 
 const ModuleLoadingFallback: React.FC = () => (
   <div className="min-h-[260px] flex flex-col items-center justify-center gap-2.5 text-slate-500 dark:text-slate-400">
@@ -135,6 +139,7 @@ type NavTab =
   | 'saidas'
   | 'relatorios'
   | 'diarias_admin'
+  | 'manuais'
   | 'configuracoes';
 
 const DEFAULT_COMPANY: CompanySettings = {
@@ -695,6 +700,15 @@ export default function App() {
       visible: hasPerm('view_diarias'),
     },
     {
+      id: 'manuais',
+      label: 'Central de Manuais',
+      shortDesc: 'Guias PDF por módulo e manual completo',
+      group: 'Relatórios & Sistema',
+      icon: BookOpen,
+      accentClass: 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-400',
+      visible: true,
+    },
+    {
       id: 'configuracoes',
       label: 'Configurações & Backup',
       shortDesc: 'Usuários, autorizações e backup',
@@ -1239,6 +1253,8 @@ export default function App() {
           {safeActiveTab === 'diarias_admin' && hasPerm('view_diarias') && (
             <AdminDiariasView company={company} syncTrigger={syncTrigger} />
           )}
+
+          {safeActiveTab === 'manuais' && <ManualsCenterView />}
 
           {safeActiveTab === 'configuracoes' && !isTecnico && hasAnyAdminSettingsPerm && (
             <SettingsBackupView

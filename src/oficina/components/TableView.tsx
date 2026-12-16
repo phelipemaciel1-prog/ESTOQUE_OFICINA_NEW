@@ -102,7 +102,7 @@ interface TableViewProps {
   onOpenPriorityDispatch?: (selectedOrders: ServiceOrder[]) => void;
   onBulkConclude: (ids: string[]) => void;
   onBulkDelete: (ids: string[]) => void;
-  onPrintSelected: (selectedOrders: ServiceOrder[]) => void;
+  onPrintSelected: (selectedOrders: ServiceOrder[], initialMode?: 'table' | 'cards' | 'summary') => void;
   tableZoom: number;
   onChangeZoom: (zoom: number) => void;
   onlyWithoutOs?: boolean;
@@ -1613,8 +1613,17 @@ export const TableView: React.FC<TableViewProps> = ({
             )}
 
             <button
-              onClick={() => onPrintSelected(selectedOrders)}
-              className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+              onClick={() => onPrintSelected(selectedOrders, 'summary')}
+              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
+              title="Imprimir ou gerar PDF com o Resumo Completo de cada OS selecionada (1 OS por página A4)"
+            >
+              <FileText className="w-3.5 h-3.5" />
+              <span>Resumos (1/pág)</span>
+            </button>
+
+            <button
+              onClick={() => onPrintSelected(selectedOrders, 'table')}
+              className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
             >
               <Printer className="w-3.5 h-3.5" />
               <span>Imprimir Linhas</span>

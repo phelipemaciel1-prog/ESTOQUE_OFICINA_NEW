@@ -124,7 +124,7 @@ import { OrderMergeReviewModal } from './components/OrderMergeReviewModal';
 import { OrderModal } from './components/OrderModal';
 import { OSSummaryModal } from './components/OSSummaryModal';
 import { PartsCatalogView } from './components/PartsCatalogView';
-import { PrintOrdersModal } from './components/PrintOrdersModal';
+import { PrintOrdersModal, type PrintOrdersLayoutMode } from './components/PrintOrdersModal';
 import { QrLabelModal } from './components/QrLabelModal';
 import { SettingsModal } from './components/SettingsModal';
 import { SystemManualModal } from './components/SystemManualModal';
@@ -307,6 +307,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     meta: OrderAttachmentMeta | null;
   }>({ isOpen: false, orderId: '', alternateOrderIds: [], rg: '', meta: null });
   const [printOrders, setPrintOrders] = useState<ServiceOrder[] | null>(null);
+  const [printInitialMode, setPrintInitialMode] = useState<PrintOrdersLayoutMode>('table');
+  const openPrintSelected = (selected: ServiceOrder[], mode: PrintOrdersLayoutMode = 'table') => {
+    setPrintInitialMode(mode);
+    setPrintOrders(selected);
+  };
   const [rgHistoryState, setRgHistoryState] = useState<{
     isOpen: boolean;
     rg: string;
@@ -2997,7 +3002,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected) => setPrintOrders(selected)}
+              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3065,7 +3070,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected) => setPrintOrders(selected)}
+              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3114,7 +3119,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected) => setPrintOrders(selected)}
+              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3163,7 +3168,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPriorityDispatch={handleOpenPriorityDispatch}
               onBulkConclude={handleBulkConclude}
               onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected) => setPrintOrders(selected)}
+              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
               tableZoom={tableZoom}
               onChangeZoom={(z) => {
                 setTableZoom(z);
@@ -3202,7 +3207,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           onBulkUpdate={handleBulkUpdate}
           onBulkReopen={handleBulkReopen}
           onBulkDelete={handleBulkDelete}
-          onPrintSelected={(selected) => setPrintOrders(selected)}
+          onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
           tableZoom={tableZoom}
           onChangeZoom={(z) => {
             setTableZoom(z);
@@ -3535,6 +3540,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         isOpen={!!printOrders}
         onClose={() => setPrintOrders(null)}
         orders={printOrders || []}
+        initialMode={printInitialMode}
+        config={config}
         systemTitle={company?.name || config.tituloSistema || DEFAULT_CONFIG.tituloSistema}
         customLogo={company?.logoDataUrl || config.customLogo}
       />
