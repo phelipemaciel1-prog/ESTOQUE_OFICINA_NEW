@@ -331,6 +331,10 @@ export interface ServiceOrder {
   devolvidoAoTecnicoPor?: string;
   devolvidoAoTecnicoEm?: string;
   devolvidoAoTecnicoMotivo?: string;
+  solicitacaoReabertura?: boolean;
+  solicitacaoReaberturaPor?: string;
+  solicitacaoReaberturaEm?: string;
+  solicitacaoReaberturaMotivo?: string;
   anexos?: OrderAttachmentMeta[];
   tecnicoResponsavel?: string;
   checklistTecnico?: string[];
@@ -799,6 +803,14 @@ export function getOrderConferenceOrigin(
 
 export function isOrderChecked(order: ServiceOrder): boolean {
   return !isOrderCompleted(order) && Boolean(order.conferido);
+}
+
+export function isOrderLockedForTechnician(order: ServiceOrder): boolean {
+  return isOrderCompleted(order) || isOrderChecked(order) || isOrderAwaitingConference(order);
+}
+
+export function hasReopenRequest(order: Pick<ServiceOrder, 'solicitacaoReabertura'>): boolean {
+  return Boolean(order.solicitacaoReabertura);
 }
 
 export function isOrderAwaitingParts(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'motivoParada'>): boolean {

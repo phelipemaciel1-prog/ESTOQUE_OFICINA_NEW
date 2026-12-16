@@ -7,6 +7,7 @@ export type BrowserNotificationEventKey =
   | 'tech_part_request'
   | 'tech_attachment'
   | 'tech_undo'
+  | 'tech_reopen_request'
   | 'tech_presence'
   // Envios da Gestão -> Técnico
   | 'admin_priority_sent'
@@ -64,6 +65,14 @@ export const BROWSER_NOTIFICATION_EVENTS: BrowserNotificationEventMeta[] = [
     group: 'technician_to_office',
     label: 'Conferência desfeita pelo técnico',
     description: 'Quando o técnico puxa a OS de volta para "Em Conserto".',
+    defaultForOffice: true,
+    defaultForTech: false,
+  },
+  {
+    key: 'tech_reopen_request',
+    group: 'technician_to_office',
+    label: 'Solicitação de reabertura pelo técnico',
+    description: 'Quando o técnico solicita reabrir uma OS já finalizada ou concluída.',
     defaultForOffice: true,
     defaultForTech: false,
   },
@@ -385,6 +394,21 @@ export function resolveBrowserNotificationForSync(
         `${actor} retornou ${osCode ? `a OS ${osCode}` : 'a OS'}${rg ? ` (RG ${rg})` : ''} para Em Conserto.`,
       tag: `tech-undo-${orderId || rg || Date.now()}`,
       rg,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'reopen_requested') {
+    if (!prefs.events.tech_reopen_request) return null;
+    const motivo = cleanText(details.motivo);
+    return {
+      eventKey: 'tech_reopen_request',
+      title: 'Solicitação de reabertura de OS',
+      body:
+        summary ||
+        `${actor} solicitou reabertura ${osCode ? `da OS ${osCode}` : 'da OS'}${rg ? ` (RG ${rg})` : ''}${motivo ? `: ${motivo}` : ''}.`,
+      tag: `tech-reopen-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
     };
   }
 

@@ -85,10 +85,13 @@ import {
   getTodayFormatted,
   getUnreadNotesCountForSide,
   hasOrderBeenTouched,
+  hasReopenRequest,
   isChecklistDone,
   isLegacyEvaluationOrder,
   isOrderAwaitingConference,
+  isOrderChecked,
   isOrderCompleted,
+  isOrderLockedForTechnician,
   isOrderPaused,
   isParecerEmpty,
   isTechPriorityAssignedToUser,
@@ -110,6 +113,7 @@ import {
   StockMaintenanceEquipment,
   fetchServerAttachmentListBundle,
   notifyTechnicianPresence,
+  requestOrderReopen,
   startOrderBenchOnServer,
   syncTechnicianFullUpdate,
   techFinishOrder,
@@ -215,6 +219,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     | 'FAZER_AGORA'
     | 'EM_ANDAMENTO'
     | 'PARADAS_ENVIADAS'
+    | 'CONCLUIDAS'
     | 'PRIORIDADES'
     | 'MINHAS_OS'
     | 'TODOS'
@@ -236,6 +241,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         | 'FAZER_AGORA'
         | 'EM_ANDAMENTO'
         | 'PARADAS_ENVIADAS'
+        | 'CONCLUIDAS'
         | 'PRIORIDADES'
         | 'MINHAS_OS'
         | 'TODOS'
@@ -259,10 +265,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     stockEq?: StockMaintenanceEquipment;
   } | null>(null);
 
-  // Etapa 5 modals: Terminei, Parado, Ver/Pedir Peças
+  // Etapa 5 modals: Terminei, Parado, Ver/Pedir Peças, Solicitar Reabertura
   const [finishModalOpen, setFinishModalOpen] = useState(false);
   const [finishObs, setFinishObs] = useState('');
   const [finishBusy, setFinishBusy] = useState(false);
+  const [reopenModalOpen, setReopenModalOpen] = useState(false);
+  const [reopenReason, setReopenReason] = useState('');
+  const [reopenBusy, setReopenBusy] = useState(false);
   const [parecerError, setParecerError] = useState('');
   const parecerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [pauseModalOpen, setPauseModalOpen] = useState(false);
@@ -564,10 +573,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     [liveStockAttachments]
   );
 
-  const baseItems = useMemo<UnifiedTechItem[]>(() => {
-    const list: UnifiedTechItem[] = [];
+  const completedOrders = useMemo(
+    () => orders.filter((o) => isOrderCompleted(o)),
+    [orders]
+  );
 
-    for (const o of openOrders) {
+  const mapOrderToUnifiedItem = useCallback(
+    (o: ServiceOrder): UnifiedTechItem => {
       const oficinaAnexos = resolveOficinaAttachments(
         o.id,
         o.rg,
@@ -575,7 +587,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         o.integratedSources
       );
       const stockAnexos = resolveStockAttachments(o.rg);
-      list.push({
+      return {
         key: `os-${o.id}`,
         rg: o.rg || '',
         etiqueta: o.referenciaAmbev || '',
@@ -601,8 +613,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         sucataMotivos: Array.isArray(o.checklistPdfData?.sucataMotivos)
           ? o.checklistPdfData!.sucataMotivos!
           : [],
-      });
-    }
+      };
+    },
+    [resolveOficinaAttachments, resolveStockAttachments]
+  );
+
+  const baseItems = useMemo<UnifiedTechItem[]>(() => {
+    const list: UnifiedTechItem[] = openOrders.map(mapOrderToUnifiedItem);
 
     for (const eq of stockMaintWithoutOs) {
       const oficinaAnexos = resolveOficinaAttachments(undefined, eq.rg, []);
@@ -638,13 +655,25 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         adminRgFilterSet.has(item.rg.trim().toUpperCase()) ||
         (item.order ? isTechPriorityAssignedToUser(item.order, user) : false)
     );
-  }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, user, resolveOficinaAttachments, resolveStockAttachments]);
+  }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, user, mapOrderToUnifiedItem, resolveOficinaAttachments, resolveStockAttachments]);
+
+  const completedItems = useMemo<UnifiedTechItem[]>(() => {
+    const list = completedOrders.map(mapOrderToUnifiedItem);
+    if (!adminRgFilterSet) return list;
+    return list.filter(
+      (item) =>
+        adminRgFilterSet.has(item.rg.trim().toUpperCase()) ||
+        (item.order ? isTechPriorityAssignedToUser(item.order, user) : false)
+    );
+  }, [completedOrders, mapOrderToUnifiedItem, adminRgFilterSet, user]);
 
   useEffect(() => {
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (previewPhoto) {
         setPreviewPhoto(null);
+      } else if (reopenModalOpen) {
+        setReopenModalOpen(false);
       } else if (finishModalOpen) {
         setFinishModalOpen(false);
       } else if (pauseModalOpen) {
@@ -662,7 +691,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     };
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
-  }, [previewPhoto, finishModalOpen, pauseModalOpen, partsDrawerOpen, qrModalItem, isScannerOpen, selectedItem]);
+  }, [previewPhoto, reopenModalOpen, finishModalOpen, pauseModalOpen, partsDrawerOpen, qrModalItem, isScannerOpen, selectedItem]);
 
   const isPriorityForCurrentView = useCallback(
     (item: UnifiedTechItem) => {
@@ -701,10 +730,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const isDoNowItem = useCallback(
     (item: UnifiedTechItem) => {
       if (!item.order) return false;
-      const awaitingConf = isOrderAwaitingConference(item.order);
+      const locked = isOrderLockedForTechnician(item.order);
       if (isPriorityForCurrentView(item)) return true;
-      if (!awaitingConf && Boolean(item.order.devolvidoAoTecnicoMotivo)) return true;
-      if (!awaitingConf && !isOrderPaused(item.order) && Boolean(item.order.pecaLiberadaNome)) return true;
+      if (!locked && Boolean(item.order.devolvidoAoTecnicoMotivo)) return true;
+      if (!locked && !isOrderPaused(item.order) && Boolean(item.order.pecaLiberadaNome)) return true;
       return false;
     },
     [isPriorityForCurrentView]
@@ -712,12 +741,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const isInProgressItem = useCallback((item: UnifiedTechItem) => {
     if (!item.order) return true;
-    return !isOrderPaused(item.order) && !isOrderAwaitingConference(item.order);
+    return !isOrderPaused(item.order) && !isOrderLockedForTechnician(item.order);
   }, []);
 
   const isPausedOrSentItem = useCallback((item: UnifiedTechItem) => {
     if (!item.order) return false;
-    return isOrderPaused(item.order) || isOrderAwaitingConference(item.order);
+    return isOrderPaused(item.order) || isOrderAwaitingConference(item.order) || isOrderChecked(item.order);
   }, []);
 
   const doNowCount = useMemo(() => baseItems.filter(isDoNowItem).length, [baseItems, isDoNowItem]);
@@ -754,6 +783,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     () => baseItems.filter((i) => i.order && isOrderPaused(i.order)).length,
     [baseItems]
   );
+  const completedCount = completedItems.length;
   const withOsCount = useMemo(() => baseItems.filter((i) => !i.isStockOnly).length, [baseItems]);
   const stockOnlyCount = useMemo(() => baseItems.filter((i) => i.isStockOnly).length, [baseItems]);
   const touchedCount = useMemo(() => baseItems.filter((i) => i.touched).length, [baseItems]);
@@ -850,8 +880,47 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     return availablePartsList.filter((p) => p.toLowerCase().includes(q));
   }, [availablePartsList, partSearch]);
 
+  const matchesSearchTerm = useCallback((item: UnifiedTechItem, q: string) => {
+    if (!q) return true;
+    return (
+      item.rg.toLowerCase().includes(q) ||
+      item.etiqueta.toLowerCase().includes(q) ||
+      item.osNumber.toLowerCase().includes(q) ||
+      item.cdd.toLowerCase().includes(q) ||
+      item.marca.toLowerCase().includes(q) ||
+      item.modelo.toLowerCase().includes(q) ||
+      item.parecer.toLowerCase().includes(q) ||
+      item.resumoPecas.toLowerCase().includes(q) ||
+      item.observacoes.toLowerCase().includes(q) ||
+      (item.order?.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
+      (item.order?.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
+      (item.order && isTechPriorityOrder(item.order)
+        ? getTechPrioritySealMeta(item.order).label.toLowerCase().includes(q)
+        : false) ||
+      item.oficinaAnexos.some((a) => a.fileName.toLowerCase().includes(q) || a.slotShortLabel.toLowerCase().includes(q)) ||
+      item.stockAnexos.some((s) => s.original_name.toLowerCase().includes(q))
+    );
+  }, []);
+
+  const completedSearchMatches = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q || filterMode === 'CONCLUIDAS') return [];
+    return completedItems.filter((item) => matchesSearchTerm(item, q));
+  }, [completedItems, filterMode, matchesSearchTerm, search]);
+
   const unifiedList = useMemo<UnifiedTechItem[]>(() => {
     const q = search.trim().toLowerCase();
+    if (filterMode === 'CONCLUIDAS') {
+      const filteredCompleted = completedItems.filter((item) => matchesSearchTerm(item, q));
+      return [...filteredCompleted].sort((a, b) => {
+        const aReq = a.order && hasReopenRequest(a.order) ? 0 : 1;
+        const bReq = b.order && hasReopenRequest(b.order) ? 0 : 1;
+        if (aReq !== bReq) return aReq - bReq;
+        if (a.order && b.order) return compareOrdersByPriorityAndAge(a.order, b.order);
+        return a.updatedAt.localeCompare(b.updatedAt);
+      });
+    }
+
     const filtered = baseItems.filter((item) => {
       if (filterMode === 'FAZER_AGORA' && !isDoNowItem(item)) return false;
       if (filterMode === 'EM_ANDAMENTO' && !isInProgressItem(item)) return false;
@@ -865,35 +934,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (filterMode === 'AVALIADO' && !item.touched) return false;
       if (filterMode === 'PENDENTES' && item.touched) return false;
       if (filterMode === 'CHECKLIST_FEITO' && !item.checklistDone) return false;
-      if (!q) return true;
-      return (
-        item.rg.toLowerCase().includes(q) ||
-        item.etiqueta.toLowerCase().includes(q) ||
-        item.osNumber.toLowerCase().includes(q) ||
-        item.cdd.toLowerCase().includes(q) ||
-        item.marca.toLowerCase().includes(q) ||
-        item.modelo.toLowerCase().includes(q) ||
-        item.parecer.toLowerCase().includes(q) ||
-        item.resumoPecas.toLowerCase().includes(q) ||
-        item.observacoes.toLowerCase().includes(q) ||
-        (item.order?.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
-        (item.order?.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
-        (item.order && isTechPriorityOrder(item.order)
-          ? getTechPrioritySealMeta(item.order).label.toLowerCase().includes(q)
-          : false) ||
-        item.oficinaAnexos.some((a) => a.fileName.toLowerCase().includes(q) || a.slotShortLabel.toLowerCase().includes(q)) ||
-        item.stockAnexos.some((s) => s.original_name.toLowerCase().includes(q))
-      );
+      return matchesSearchTerm(item, q);
     });
 
     // Devolvidas, Peça Liberada e Prioridades atribuídas primeiro; depois urgentes/atrasadas e mais antigas
     return [...filtered].sort((a, b) => {
-      const aReturned = a.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(a.order) ? 0 : 1;
-      const bReturned = b.order?.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(b.order) ? 0 : 1;
+      const aReturned = a.order?.devolvidoAoTecnicoMotivo && !isOrderLockedForTechnician(a.order) ? 0 : 1;
+      const bReturned = b.order?.devolvidoAoTecnicoMotivo && !isOrderLockedForTechnician(b.order) ? 0 : 1;
       if (aReturned !== bReturned) return aReturned - bReturned;
 
-      const aPartReleased = a.order?.pecaLiberadaNome && !isOrderPaused(a.order) && !isOrderAwaitingConference(a.order) ? 0 : 1;
-      const bPartReleased = b.order?.pecaLiberadaNome && !isOrderPaused(b.order) && !isOrderAwaitingConference(b.order) ? 0 : 1;
+      const aPartReleased = a.order?.pecaLiberadaNome && !isOrderPaused(a.order) && !isOrderLockedForTechnician(a.order) ? 0 : 1;
+      const bPartReleased = b.order?.pecaLiberadaNome && !isOrderPaused(b.order) && !isOrderLockedForTechnician(b.order) ? 0 : 1;
       if (aPartReleased !== bPartReleased) return aPartReleased - bPartReleased;
 
       const aTechPrio = a.order && isTechPriorityOrder(a.order) ? 0 : 1;
@@ -909,8 +960,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     });
   }, [
     baseItems,
+    completedItems,
     search,
     filterMode,
+    matchesSearchTerm,
     isDoNowItem,
     isInProgressItem,
     isPausedOrSentItem,
@@ -921,6 +974,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const handleStartBench = useCallback(
     async (e: React.MouseEvent, order: ServiceOrder) => {
       e.stopPropagation();
+      if (isRestrictedTech && isOrderLockedForTechnician(order)) {
+        setToastMsg('OS bloqueada após conclusão/conferência. Solicite reabertura se precisar ajustar.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
       if (startingBenchId) return;
       setStartingBenchId(order.id);
       try {
@@ -935,7 +993,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         setStartingBenchId(null);
       }
     },
-    [startingBenchId, onSaveOrder]
+    [isRestrictedTech, startingBenchId, onSaveOrder]
   );
 
   const handleOpenItem = (item: UnifiedTechItem) => {
@@ -1097,16 +1155,25 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setIsScannerOpen(false);
       setScanRgInput('');
 
-      const exact = baseItems.find(
-        (i) =>
-          i.rg.trim().toUpperCase() === target.toUpperCase() ||
-          i.etiqueta.trim().toUpperCase() === target.toUpperCase()
-      );
+      const exact =
+        baseItems.find(
+          (i) =>
+            i.rg.trim().toUpperCase() === target.toUpperCase() ||
+            i.etiqueta.trim().toUpperCase() === target.toUpperCase()
+        ) ||
+        completedItems.find(
+          (i) =>
+            i.rg.trim().toUpperCase() === target.toUpperCase() ||
+            i.etiqueta.trim().toUpperCase() === target.toUpperCase()
+        );
       if (exact) {
+        if (exact.order && isOrderCompleted(exact.order)) {
+          selectFilterMode('CONCLUIDAS');
+        }
         handleOpenItem(exact);
       }
     },
-    [baseItems, stopScanCamera]
+    [baseItems, completedItems, selectFilterMode, stopScanCamera]
   );
 
   const startScanCamera = async () => {
@@ -1209,8 +1276,26 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const isLockedForCurrentUser = Boolean(
+    isRestrictedTech &&
+      formData &&
+      isOrderLockedForTechnician(formData)
+  );
+
+  const ensureOrderEditable = (): boolean => {
+    if (isRestrictedTech && formData && isOrderLockedForTechnician(formData)) {
+      const msg = 'OS bloqueada após conclusão/conferência. Use "Solicitar Reabertura" para pedir devolução ao escritório.';
+      setToastMsg(msg);
+      playScannerTone('not_found');
+      setTimeout(() => setToastMsg(''), 3500);
+      return false;
+    }
+    return true;
+  };
+
   const handleAttachCameraOrGallery = async (slot: AttachmentSlotKey, file: File | null) => {
     if (!file || !formData || uploadingSlot) return;
+    if (!ensureOrderEditable()) return;
     const techPerms = config.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS;
     if (!techPerms.canUploadPhotos) {
       setToastMsg('Permissão negada: Envio de fotos desativado pelo administrador.');
@@ -1353,6 +1438,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleRemoveSlotPhoto = async (slot: AttachmentSlotKey) => {
     if (!formData || uploadingSlot) return;
+    if (!ensureOrderEditable()) return;
     const techPerms = config.technicianPermissions || DEFAULT_TECHNICIAN_PERMISSIONS;
     if (!techPerms.canDeletePhotos) {
       setToastMsg('Permissão negada: Exclusão de fotos desativada pelo administrador.');
@@ -1416,9 +1502,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleSaveModal = async (forceConclude = false) => {
     if (!formData) return;
+    if (!ensureOrderEditable()) return;
     if (!forceConclude || isRestrictedTech) {
       if (!validateParecerBeforeSave()) return;
     }
+    const wasReturned = Boolean(formData.devolvidoAoTecnicoMotivo);
     setSaving(true);
     try {
       const nowStamp = getNowTimestampPtBr();
@@ -1463,6 +1551,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         pecasSelecionadas: normalizedParts,
         pecasQuantidades: normalizedQty,
         resumoPecas: formattedParts,
+        ...(isRestrictedTech || wasReturned
+          ? {
+              devolvidoAoTecnicoPor: '',
+              devolvidoAoTecnicoEm: '',
+              devolvidoAoTecnicoMotivo: '',
+              solicitacaoReabertura: false,
+              solicitacaoReaberturaPor: '',
+              solicitacaoReaberturaEm: '',
+              solicitacaoReaberturaMotivo: '',
+            }
+          : {}),
         checklistPdfData: evaluatorAllowed
           ? {
               ...(formData.checklistPdfData || {}),
@@ -1586,7 +1685,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         updatedAt: syncRes.updatedAt,
       });
       playScannerTone('valid');
-      setToastMsg('Parecer, peças e fotos salvos e sincronizados!');
+      setToastMsg(
+        wasReturned
+          ? 'Tratativa salva e sincronizada! A OS não consta mais como devolvida.'
+          : 'Parecer, peças e fotos salvos e sincronizados!'
+      );
       setTimeout(() => {
         setToastMsg('');
         setSelectedItem(null);
@@ -1601,6 +1704,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleConfirmTechFinish = async () => {
     if (!formData) return;
+    if (!ensureOrderEditable()) {
+      setFinishModalOpen(false);
+      return;
+    }
     if (!validateParecerBeforeSave()) {
       setFinishModalOpen(false);
       return;
@@ -1622,6 +1729,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         pecasQuantidades: normalizedQty,
         resumoPecas: formattedParts,
         concluidoManual: false,
+        devolvidoAoTecnicoPor: '',
+        devolvidoAoTecnicoEm: '',
+        devolvidoAoTecnicoMotivo: '',
+        solicitacaoReabertura: false,
+        solicitacaoReaberturaPor: '',
+        solicitacaoReaberturaEm: '',
+        solicitacaoReaberturaMotivo: '',
       };
 
       // Save current form edits first so parecer/fotos/peças are preserved
@@ -1631,6 +1745,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         patch: preparedOrder,
         summary: `RG ${preparedOrder.rg}: Dados salvos antes de enviar para conferência`,
       });
+      if (!syncRes.ok) {
+        setToastMsg(syncRes.error || 'Não foi possível salvar antes de finalizar.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
       const resolvedId =
         syncRes.ok && syncRes.order?.id ? String(syncRes.order.id) : preparedOrder.id;
       const targetOrder: ServiceOrder =
@@ -1666,6 +1785,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleUndoTechFinish = async () => {
     if (!formData) return;
+    if (isRestrictedTech) {
+      setToastMsg('Após marcar Terminei, o técnico não pode desfazer sozinho. Use "Solicitar Reabertura".');
+      setTimeout(() => setToastMsg(''), 3500);
+      return;
+    }
     setFinishBusy(true);
     try {
       const res = await techUndoOrder(formData.id);
@@ -1686,6 +1810,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleConfirmPause = async () => {
     if (!formData || !pauseReason) return;
+    if (!ensureOrderEditable()) {
+      setPauseModalOpen(false);
+      return;
+    }
     setPauseBusy(true);
     try {
       const nowStamp = getNowTimestampPtBr();
@@ -1707,6 +1835,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         aguardandoConferenciaPor: '',
         aguardandoConferenciaEm: '',
         aguardandoConferenciaObs: '',
+        devolvidoAoTecnicoPor: '',
+        devolvidoAoTecnicoEm: '',
+        devolvidoAoTecnicoMotivo: '',
+        solicitacaoReabertura: false,
+        solicitacaoReaberturaPor: '',
+        solicitacaoReaberturaEm: '',
+        solicitacaoReaberturaMotivo: '',
         motivoParada: pauseReason,
         motivoParadaDetalhe: detailTxt,
         motivoParadaPecaNome: partTxt,
@@ -1724,9 +1859,15 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         historyEntry: pauseHistoryEntry,
       });
 
-      const saved = syncRes.ok && syncRes.order ? { ...pausedOrder, ...syncRes.order } : pausedOrder;
+      if (!syncRes.ok) {
+        setToastMsg(syncRes.error || 'Não foi possível registrar parada da OS.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+
+      const saved = syncRes.order ? { ...pausedOrder, ...syncRes.order } : pausedOrder;
       setFormData(saved);
-      onSaveOrder(saved);
+      onSaveOrder(saved, { alreadySavedOnServer: true, updatedAt: syncRes.updatedAt });
       setPauseModalOpen(false);
       setPauseReason('');
       setPauseDetail('');
@@ -1742,9 +1883,41 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const handleSubmitReopenRequest = async () => {
+    if (!formData) return;
+    const cleanReason = reopenReason.trim();
+    if (!cleanReason) {
+      setToastMsg('Informe o motivo para solicitar a reabertura.');
+      setTimeout(() => setToastMsg(''), 3000);
+      return;
+    }
+    setReopenBusy(true);
+    try {
+      const res = await requestOrderReopen(formData.id, cleanReason);
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Não foi possível enviar a solicitação de reabertura.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+      setFormData(res.order);
+      onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
+      setReopenModalOpen(false);
+      setReopenReason('');
+      playScannerTone('valid');
+      setToastMsg('Solicitação de reabertura enviada ao escritório!');
+      setTimeout(() => setToastMsg(''), 3500);
+    } catch {
+      setToastMsg('Erro ao enviar solicitação de reabertura.');
+      setTimeout(() => setToastMsg(''), 3500);
+    } finally {
+      setReopenBusy(false);
+    }
+  };
+
   const handleRequestPart = async (partName: string, partId?: number) => {
     const clean = partName.trim();
     if (!clean) return;
+    if (formData && !ensureOrderEditable()) return;
     setPartRequestSending(clean);
     try {
       // Try server parts request endpoint (live in Etapa 7)
@@ -2065,6 +2238,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => selectFilterMode('CONCLUIDAS')}
+              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'CONCLUIDAS'
+                  ? 'bg-emerald-700 text-white shadow-sm'
+                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800'
+              }`}
+            >
+              Concluídas ({completedCount})
+            </button>
+            <button
+              type="button"
               onClick={() => selectFilterMode('PARADAS')}
               className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
                 filterMode === 'PARADAS'
@@ -2198,19 +2382,28 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           unifiedList.map((item) => {
             const dueOverdue = item.order ? getOrderOverdueDays(item.order) : 0;
             const awaitingConf = Boolean(item.order && isOrderAwaitingConference(item.order));
+            const checked = Boolean(item.order && isOrderChecked(item.order));
+            const completed = Boolean(item.order && isOrderCompleted(item.order));
+            const reopenReq = Boolean(item.order && hasReopenRequest(item.order));
+            const cardLocked = Boolean(isRestrictedTech && item.order && isOrderLockedForTechnician(item.order));
             const paused = Boolean(item.order && isOrderPaused(item.order));
             const techPriority = Boolean(item.order && isTechPriorityOrder(item.order));
             const sealMeta = techPriority && item.order ? getTechPrioritySealMeta(item.order) : null;
-            const returnedMotivo = !awaitingConf ? item.order?.devolvidoAoTecnicoMotivo : '';
+            const returnedMotivo =
+              item.order && !isOrderLockedForTechnician(item.order) ? item.order.devolvidoAoTecnicoMotivo : '';
             return (
             <div
               key={item.key}
               onClick={() => handleOpenItem(item)}
               className={`p-3.5 bg-white dark:bg-slate-900 rounded-2xl border active:scale-[0.99] transition shadow-sm space-y-2 cursor-pointer hover:border-blue-400 ${
-                returnedMotivo
+                reopenReq
+                  ? 'border-amber-400 dark:border-amber-600 ring-1 ring-amber-300 dark:ring-amber-700'
+                  : returnedMotivo
                   ? 'border-rose-400 dark:border-rose-700 ring-1 ring-rose-300 dark:ring-rose-800'
-                  : awaitingConf
+                  : awaitingConf || checked
                   ? 'border-purple-400 dark:border-purple-700 bg-purple-50/40 dark:bg-purple-950/20'
+                  : completed
+                  ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/30 dark:bg-emerald-950/15'
                   : techPriority && sealMeta
                   ? sealMeta.cardBorderClass
                   : dueOverdue > 0 || item.order?.prioridade === 'URGENTE'
@@ -2342,6 +2535,24 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     AGUARDANDO CONFERÊNCIA
                   </span>
                 )}
+                {checked && !completed && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-700 text-white font-extrabold uppercase tracking-wide">
+                    <CheckCircle2 className="w-3 h-3" />
+                    CONFERIDA
+                  </span>
+                )}
+                {completed && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-700 text-white font-extrabold uppercase tracking-wide">
+                    <Lock className="w-3 h-3" />
+                    CONCLUÍDA
+                  </span>
+                )}
+                {reopenReq && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500 text-white font-extrabold uppercase tracking-wide">
+                    <RotateCcw className="w-3 h-3" />
+                    REABERTURA SOLICITADA
+                  </span>
+                )}
                 {paused && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-orange-100 dark:bg-orange-950/70 text-orange-900 dark:text-orange-200 font-extrabold border border-orange-300 dark:border-orange-700">
                     <PauseCircle className="w-3 h-3" />
@@ -2409,11 +2620,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </span>
               </div>
 
-              {/* Botão 1 toque: Iniciar Bancada (quando ainda não iniciada) */}
+              {/* Botão 1 toque: Iniciar Bancada (quando ainda não iniciada e OS editável) */}
               {item.order &&
                 !item.isStockOnly &&
                 !paused &&
                 !awaitingConf &&
+                !cardLocked &&
+                !checked &&
+                !completed &&
                 !item.order.bancadaIniciadaEm && (
                   <div className="pt-1 flex justify-end">
                     <button
@@ -2458,6 +2672,21 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             </div>
             );
           })
+        )}
+
+        {completedSearchMatches.length > 0 && (
+          <div className="p-3 rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 flex items-center justify-between gap-2 text-xs">
+            <div className="min-w-0 text-emerald-950 dark:text-emerald-100 font-semibold">
+              Encontramos <strong>{completedSearchMatches.length}</strong> OS concluída(s) com &quot;{search.trim()}&quot;.
+            </div>
+            <button
+              type="button"
+              onClick={() => selectFilterMode('CONCLUIDAS')}
+              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold shrink-0"
+            >
+              Ver Concluídas
+            </button>
+          </div>
         )}
       </main>
 
@@ -2545,9 +2774,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 );
               })()}
 
-              {/* Banner: OS devolvida ao técnico */}
-              {formData.devolvidoAoTecnicoMotivo && !isOrderAwaitingConference(formData) && (
-                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 space-y-1">
+              {/* Banner: OS devolvida ao técnico (só aparece enquanto não bloqueada/finalizada) */}
+              {!isOrderLockedForTechnician(formData) && formData.devolvidoAoTecnicoMotivo && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-100 space-y-1">
                   <div className="font-extrabold flex items-center gap-1.5 text-xs">
                     <RotateCcw className="w-4 h-4 text-rose-600" />
                     <span>Devolvida ao técnico para correção</span>
@@ -2562,7 +2791,56 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
 
-              {/* Banner: Aguardando Conferência com botão Desfazer */}
+              {/* Banner: OS bloqueada após Terminei / Conferido / Concluída */}
+              {isLockedForCurrentUser && (
+                <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-extrabold flex items-center gap-1.5 text-xs">
+                      <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span>
+                        {isOrderCompleted(formData)
+                          ? 'OS Concluída — Edição bloqueada'
+                          : isOrderChecked(formData)
+                          ? 'OS Conferida — Edição bloqueada'
+                          : 'Serviço enviado para conferência — Edição bloqueada'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReopenReason(formData.solicitacaoReaberturaMotivo || '');
+                        setReopenModalOpen(true);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] inline-flex items-center gap-1 shadow-xs"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>{hasReopenRequest(formData) ? 'Atualizar Reabertura' : 'Solicitar Reabertura'}</span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    Para alterar parecer, peças ou fotos novamente, solicite a reabertura ao escritório. Só libera edição quando o escritório devolver a OS para você.
+                  </p>
+                </div>
+              )}
+
+              {/* Banner: Solicitação de reabertura pendente */}
+              {hasReopenRequest(formData) && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-100 space-y-1">
+                  <div className="font-extrabold flex items-center gap-1.5 text-xs">
+                    <RotateCcw className="w-4 h-4 text-amber-600" />
+                    <span>Solicitação de reabertura enviada ao escritório</span>
+                  </div>
+                  <div className="text-xs font-medium">{formData.solicitacaoReaberturaMotivo}</div>
+                  {(formData.solicitacaoReaberturaPor || formData.solicitacaoReaberturaEm) && (
+                    <div className="text-[11px] opacity-80">
+                      Por {formData.solicitacaoReaberturaPor || user.full_name}
+                      {formData.solicitacaoReaberturaEm ? ` em ${formData.solicitacaoReaberturaEm}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Banner: Aguardando Conferência (Desfazer apenas para escritório/admin) */}
               {isOrderAwaitingConference(formData) && (
                 <div className="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/50 border border-purple-300 dark:border-purple-700 text-purple-900 dark:text-purple-100 flex flex-wrap items-center justify-between gap-2">
                   <div className="space-y-0.5">
@@ -2578,15 +2856,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       <div className="text-[11px] italic">Obs: {formData.aguardandoConferenciaObs}</div>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    disabled={finishBusy}
-                    onClick={() => void handleUndoTechFinish()}
-                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-purple-400 text-purple-800 dark:text-purple-200 font-bold text-xs inline-flex items-center gap-1.5 hover:bg-purple-100 disabled:opacity-50"
-                  >
-                    <Undo2 className="w-3.5 h-3.5" />
-                    <span>{finishBusy ? 'Desfazendo...' : 'Desfazer Terminei'}</span>
-                  </button>
+                  {!isRestrictedTech && (
+                    <button
+                      type="button"
+                      disabled={finishBusy}
+                      onClick={() => void handleUndoTechFinish()}
+                      className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-purple-400 text-purple-800 dark:text-purple-200 font-bold text-xs inline-flex items-center gap-1.5 hover:bg-purple-100 disabled:opacity-50"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                      <span>{finishBusy ? 'Desfazendo...' : 'Desfazer Terminei'}</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -2731,6 +3011,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
                 <button
                   type="button"
+                  disabled={isLockedForCurrentUser}
                   onClick={() =>
                     setFormData((prev) =>
                       prev
@@ -2744,7 +3025,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         : prev
                     )
                   }
-                  className={`px-2.5 py-1 rounded-lg font-bold text-[11px] border transition ${
+                  className={`px-2.5 py-1 rounded-lg font-bold text-[11px] border transition disabled:opacity-50 disabled:cursor-not-allowed ${
                     formData.statusChecklist === 'CHECKLIST FEITO'
                       ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700'
                       : 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600'
@@ -2802,8 +3083,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 <textarea
                   ref={parecerInputRef}
                   rows={2}
+                  readOnly={isLockedForCurrentUser}
                   value={formData.parecerTecnico}
                   onChange={(e) => {
+                    if (isLockedForCurrentUser) return;
                     const nextVal = e.target.value;
                     setFormData({ ...formData, parecerTecnico: nextVal });
                     if (parecerError && !isParecerEmpty(nextVal)) {
@@ -2811,10 +3094,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     }
                   }}
                   placeholder='Obrigatório: marque um atalho (ex.: EM ANÁLISE) ou digite o parecer antes de salvar...'
-                  className={`w-full px-3 py-2 text-sm rounded-xl border bg-white dark:bg-slate-800 focus:outline-none focus:ring-2 ${
-                    parecerError
-                      ? 'border-rose-500 ring-2 ring-rose-300 dark:ring-rose-800 focus:ring-rose-500'
-                      : 'border-slate-300 dark:border-slate-700 focus:ring-blue-500'
+                  className={`w-full px-3 py-2 text-sm rounded-xl border focus:outline-none focus:ring-2 ${
+                    isLockedForCurrentUser
+                      ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-500 border-slate-200 dark:border-slate-700'
+                      : parecerError
+                      ? 'bg-white dark:bg-slate-800 border-rose-500 ring-2 ring-rose-300 dark:ring-rose-800 focus:ring-rose-500'
+                      : 'bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 focus:ring-blue-500'
                   }`}
                 />
                 {parecerError && (
@@ -2823,7 +3108,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <span>{parecerError}</span>
                   </div>
                 )}
-                {parecerCatalog.length > 0 && (
+                {parecerCatalog.length > 0 && !isLockedForCurrentUser && (
                   <div className="pt-0.5">
                     <span className="text-[10px] text-slate-400 uppercase font-semibold block mb-1">
                       Atalhos rápidos:
@@ -2874,6 +3159,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         <button
                           key={tipo}
                           type="button"
+                          disabled={isLockedForCurrentUser}
                           onClick={() =>
                             setFormData((prev) =>
                               prev
@@ -2887,7 +3173,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                                 : prev
                             )
                           }
-                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold border transition ${
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold border transition disabled:opacity-60 disabled:cursor-not-allowed ${
                             active
                               ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
                               : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-indigo-400'
@@ -2906,8 +3192,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    readOnly={isLockedForCurrentUser}
                     value={formData.checklistPdfData?.fabricante || ''}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      if (isLockedForCurrentUser) return;
                       setFormData((prev) =>
                         prev
                           ? {
@@ -2918,43 +3206,47 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                               },
                             }
                           : prev
-                      )
-                    }
-                    placeholder="Ex: METALFRIO, IMBERA, GELOPAR, FRICON..."
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold uppercase"
-                  />
-                  <div className="flex flex-wrap gap-1 mt-1.5">
-                    {['METALFRIO', 'IMBERA', 'GELOPAR', 'FRICON', 'HUSSMANN'].map((fab) => {
-                      const active =
-                        (formData.checklistPdfData?.fabricante || '').trim().toUpperCase() === fab;
-                      return (
-                        <button
-                          key={fab}
-                          type="button"
-                          onClick={() =>
-                            setFormData((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    checklistPdfData: {
-                                      ...(prev.checklistPdfData || {}),
-                                      fabricante: active ? '' : fab,
-                                    },
-                                  }
-                                : prev
-                            )
-                          }
-                          className={`px-2 py-0.5 rounded text-[10px] font-bold border transition ${
-                            active
-                              ? 'bg-indigo-600 text-white border-indigo-700'
-                              : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          {fab}
-                        </button>
                       );
-                    })}
-                  </div>
+                    }}
+                    placeholder="Ex: METALFRIO, IMBERA, GELOPAR, FRICON..."
+                    className={`w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold uppercase ${
+                      isLockedForCurrentUser ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-500' : 'bg-white dark:bg-slate-900'
+                    }`}
+                  />
+                  {!isLockedForCurrentUser && (
+                    <div className="flex flex-wrap gap-1 mt-1.5">
+                      {['METALFRIO', 'IMBERA', 'GELOPAR', 'FRICON', 'HUSSMANN'].map((fab) => {
+                        const active =
+                          (formData.checklistPdfData?.fabricante || '').trim().toUpperCase() === fab;
+                        return (
+                          <button
+                            key={fab}
+                            type="button"
+                            onClick={() =>
+                              setFormData((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      checklistPdfData: {
+                                        ...(prev.checklistPdfData || {}),
+                                        fabricante: active ? '' : fab,
+                                      },
+                                    }
+                                  : prev
+                              )
+                            }
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold border transition ${
+                              active
+                                ? 'bg-indigo-600 text-white border-indigo-700'
+                                : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            {fab}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -2986,23 +3278,27 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500 text-white text-[11px] font-bold"
                         >
                           <span className="truncate max-w-[160px]">{part}</span>
-                          <button
-                            type="button"
-                            onClick={() => changePartQuantity(part, -1)}
-                            className="p-0.5 rounded bg-black/15 hover:bg-black/25"
-                            title="Diminuir quantidade"
-                          >
-                            <Minus className="w-3 h-3" />
-                          </button>
+                          {!isLockedForCurrentUser && (
+                            <button
+                              type="button"
+                              onClick={() => changePartQuantity(part, -1)}
+                              className="p-0.5 rounded bg-black/15 hover:bg-black/25"
+                              title="Diminuir quantidade"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                          )}
                           <span className="px-1 font-mono">{q}</span>
-                          <button
-                            type="button"
-                            onClick={() => changePartQuantity(part, 1)}
-                            className="p-0.5 rounded bg-black/15 hover:bg-black/25"
-                            title="Aumentar quantidade"
-                          >
-                            <Plus className="w-3 h-3" />
-                          </button>
+                          {!isLockedForCurrentUser && (
+                            <button
+                              type="button"
+                              onClick={() => changePartQuantity(part, 1)}
+                              className="p-0.5 rounded bg-black/15 hover:bg-black/25"
+                              title="Aumentar quantidade"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       );
                     })}
@@ -3011,74 +3307,84 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
                 {showPartsSection && (
                   <div className="space-y-2">
-                    <div className="relative">
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
-                      <input
-                        type="text"
-                        value={partSearch}
-                        onChange={(e) => setPartSearch(e.target.value)}
-                        placeholder="Buscar peça do checklist Ambev..."
-                        className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                      />
-                    </div>
-                    <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
-                      {filteredPartsForSheet.map((part) => {
-                        const selected = (formData.pecasSelecionadas || []).includes(part);
-                        const qty = Math.max(1, formData.pecasQuantidades?.[part] || 1);
-                        return (
-                          <div
-                            key={part}
-                            className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-[11px] font-semibold ${
-                              selected
-                                ? 'bg-amber-100/90 dark:bg-amber-950/60 border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100'
-                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => togglePartSelection(part)}
-                              className="flex items-center gap-2 flex-1 min-w-0 text-left"
-                            >
-                              <span
-                                className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                    {!isLockedForCurrentUser && (
+                      <>
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+                          <input
+                            type="text"
+                            value={partSearch}
+                            onChange={(e) => setPartSearch(e.target.value)}
+                            placeholder="Buscar peça do checklist Ambev..."
+                            className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                          />
+                        </div>
+                        <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
+                          {filteredPartsForSheet.map((part) => {
+                            const selected = (formData.pecasSelecionadas || []).includes(part);
+                            const qty = Math.max(1, formData.pecasQuantidades?.[part] || 1);
+                            return (
+                              <div
+                                key={part}
+                                className={`flex items-center justify-between gap-2 p-2 rounded-lg border text-[11px] font-semibold ${
                                   selected
-                                    ? 'bg-amber-500 border-amber-600 text-white'
-                                    : 'border-slate-300 dark:border-slate-600'
+                                    ? 'bg-amber-100/90 dark:bg-amber-950/60 border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100'
+                                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700'
                                 }`}
                               >
-                                {selected && <Check className="w-3 h-3" />}
-                              </span>
-                              <span className="truncate">{part}</span>
-                            </button>
-                            {selected && (
-                              <div className="flex items-center gap-1 shrink-0">
                                 <button
                                   type="button"
-                                  onClick={() => changePartQuantity(part, -1)}
-                                  className="w-6 h-6 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 flex items-center justify-center"
+                                  onClick={() => togglePartSelection(part)}
+                                  className="flex items-center gap-2 flex-1 min-w-0 text-left"
                                 >
-                                  <Minus className="w-3 h-3" />
+                                  <span
+                                    className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                                      selected
+                                        ? 'bg-amber-500 border-amber-600 text-white'
+                                        : 'border-slate-300 dark:border-slate-600'
+                                    }`}
+                                  >
+                                    {selected && <Check className="w-3 h-3" />}
+                                  </span>
+                                  <span className="truncate">{part}</span>
                                 </button>
-                                <span className="w-5 text-center font-mono font-bold">{qty}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => changePartQuantity(part, 1)}
-                                  className="w-6 h-6 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 flex items-center justify-center"
-                                >
-                                  <Plus className="w-3 h-3" />
-                                </button>
+                                {selected && (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => changePartQuantity(part, -1)}
+                                      className="w-6 h-6 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 flex items-center justify-center"
+                                    >
+                                      <Minus className="w-3 h-3" />
+                                    </button>
+                                    <span className="w-5 text-center font-mono font-bold">{qty}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => changePartQuantity(part, 1)}
+                                      className="w-6 h-6 rounded bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-600 flex items-center justify-center"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                            );
+                          })}
+                        </div>
+                      </>
+                    )}
                     <input
                       type="text"
+                      readOnly={isLockedForCurrentUser}
                       value={formData.pecasObservacao || ''}
-                      onChange={(e) => setFormData({ ...formData, pecasObservacao: e.target.value })}
+                      onChange={(e) => {
+                        if (isLockedForCurrentUser) return;
+                        setFormData({ ...formData, pecasObservacao: e.target.value });
+                      }}
                       placeholder="Detalhe / observação sobre as peças (ex: dobradiça direita quebrada)..."
-                      className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                      className={`w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs ${
+                        isLockedForCurrentUser ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-500' : 'bg-white dark:bg-slate-900'
+                      }`}
                     />
                   </div>
                 )}
@@ -3100,8 +3406,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       <button
                         key={motivo}
                         type="button"
+                        disabled={isLockedForCurrentUser}
                         onClick={() => toggleSucataMotivo(motivo)}
-                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold border transition ${
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-extrabold border transition disabled:opacity-60 disabled:cursor-not-allowed ${
                           active
                             ? 'bg-rose-600 text-white border-rose-700 shadow-sm'
                             : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
@@ -3198,46 +3505,50 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1 pt-1">
-                          <label
-                            className={`flex-1 py-1.5 px-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-center font-bold text-[11px] flex items-center justify-center gap-1 shadow-sm active:scale-95 transition ${
-                              uploadingSlot ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
-                            }`}
-                          >
-                            <Camera className="w-3.5 h-3.5" />
-                            <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Foto'}</span>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              capture="environment"
-                              className="hidden"
-                              disabled={Boolean(uploadingSlot)}
-                              onChange={(e) => {
-                                const f = e.target.files?.[0] || null;
-                                e.target.value = '';
-                                if (f) void handleAttachCameraOrGallery(slotDef.key, f);
-                              }}
-                            />
-                          </label>
+                          {!isLockedForCurrentUser && (
+                            <>
+                              <label
+                                className={`flex-1 py-1.5 px-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-center font-bold text-[11px] flex items-center justify-center gap-1 shadow-sm active:scale-95 transition ${
+                                  uploadingSlot ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                                }`}
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span>{isUploading ? 'Salvando...' : existing ? 'Trocar' : 'Foto'}</span>
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  capture="environment"
+                                  className="hidden"
+                                  disabled={Boolean(uploadingSlot) || isLockedForCurrentUser}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = '';
+                                    if (f) void handleAttachCameraOrGallery(slotDef.key, f);
+                                  }}
+                                />
+                              </label>
 
-                          <label
-                            className={`p-1.5 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg hover:bg-slate-200 transition ${
-                              uploadingSlot ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
-                            }`}
-                            title="Escolher da galeria"
-                          >
-                            <ImageIcon className="w-3.5 h-3.5" />
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              disabled={Boolean(uploadingSlot)}
-                              onChange={(e) => {
-                                const f = e.target.files?.[0] || null;
-                                e.target.value = '';
-                                if (f) void handleAttachCameraOrGallery(slotDef.key, f);
-                              }}
-                            />
-                          </label>
+                              <label
+                                className={`p-1.5 bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg hover:bg-slate-200 transition ${
+                                  uploadingSlot ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                                }`}
+                                title="Escolher da galeria"
+                              >
+                                <ImageIcon className="w-3.5 h-3.5" />
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  disabled={Boolean(uploadingSlot) || isLockedForCurrentUser}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = '';
+                                    if (f) void handleAttachCameraOrGallery(slotDef.key, f);
+                                  }}
+                                />
+                              </label>
+                            </>
+                          )}
 
                           {existing && (
                             <button
@@ -3252,7 +3563,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                             </button>
                           )}
 
-                          {existing && (
+                          {existing && !isLockedForCurrentUser && (
                             <button
                               type="button"
                               onClick={() => handleRemoveSlotPhoto(slotDef.key)}
@@ -3322,10 +3633,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   </label>
                   <input
                     type="text"
+                    readOnly={isLockedForCurrentUser}
                     value={formData.temperaturaFinal || ''}
-                    onChange={(e) => setFormData({ ...formData, temperaturaFinal: e.target.value })}
+                    onChange={(e) => {
+                      if (isLockedForCurrentUser) return;
+                      setFormData({ ...formData, temperaturaFinal: e.target.value });
+                    }}
                     placeholder="Ex: 3.5 °C"
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono"
+                    className={`w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-mono ${
+                      isLockedForCurrentUser ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-500' : 'bg-white dark:bg-slate-800'
+                    }`}
                   />
                 </div>
                 <div>
@@ -3352,92 +3669,124 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </label>
                 <textarea
                   rows={2}
+                  readOnly={isLockedForCurrentUser}
                   value={formData.observacoes || ''}
-                  onChange={(e) => setFormData({ ...formData, observacoes: e.target.value })}
+                  onChange={(e) => {
+                    if (isLockedForCurrentUser) return;
+                    setFormData({ ...formData, observacoes: e.target.value });
+                  }}
                   placeholder="Observações extras..."
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                  className={`w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs ${
+                    isLockedForCurrentUser ? 'bg-slate-100 dark:bg-slate-800/60 text-slate-500' : 'bg-white dark:bg-slate-800'
+                  }`}
                 />
               </div>
             </div>
 
-            {/* Sheet Footer: Terminei (conferência) + Parado + Peças + Salvar */}
+            {/* Sheet Footer: Lock + Solicitar Reabertura OR Terminei + Parado + Peças + Salvar */}
             <div className="p-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 space-y-2">
-              <div className="grid grid-cols-2 gap-2">
-                {isOrderAwaitingConference(formData) ? (
-                  <button
-                    type="button"
-                    disabled={finishBusy}
-                    onClick={() => void handleUndoTechFinish()}
-                    className="min-h-[48px] px-3 rounded-xl bg-purple-100 dark:bg-purple-950/60 border-2 border-purple-400 text-purple-900 dark:text-purple-100 font-extrabold text-sm flex items-center justify-center gap-1.5 active:scale-95 transition disabled:opacity-50"
-                  >
-                    <Undo2 className="w-4 h-4" />
-                    <span>Desfazer Terminei</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={saving || finishBusy}
-                    onClick={() => {
-                      if (!validateParecerBeforeSave()) return;
-                      setFinishObs('');
-                      setFinishModalOpen(true);
-                    }}
-                    className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="w-5 h-5" />
-                    <span>Terminei</span>
-                  </button>
-                )}
-
+              {isLockedForCurrentUser ? (
                 <button
                   type="button"
-                  disabled={saving || pauseBusy}
                   onClick={() => {
-                    setPauseReason((formData.motivoParada as OrderPauseReason) || '');
-                    setPauseDetail(formData.motivoParadaDetalhe || '');
-                    setPausePartName(formData.motivoParadaPecaNome || '');
-                    setPauseModalOpen(true);
+                    setReopenReason(formData.solicitacaoReaberturaMotivo || '');
+                    setReopenModalOpen(true);
                   }}
-                  className="min-h-[48px] px-3 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-md active:scale-95 transition"
                 >
-                  <PauseCircle className="w-5 h-5" />
-                  <span>Parado</span>
+                  <RotateCcw className="w-4 h-4" />
+                  <span>
+                    {hasReopenRequest(formData)
+                      ? 'Reabertura já solicitada · Enviar novo motivo'
+                      : 'Solicitar Reabertura ao Escritório'}
+                  </span>
                 </button>
-              </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    {isOrderAwaitingConference(formData) ? (
+                      <button
+                        type="button"
+                        disabled={finishBusy}
+                        onClick={() => void handleUndoTechFinish()}
+                        className="min-h-[48px] px-3 rounded-xl bg-purple-100 dark:bg-purple-950/60 border-2 border-purple-400 text-purple-900 dark:text-purple-100 font-extrabold text-sm flex items-center justify-center gap-1.5 active:scale-95 transition disabled:opacity-50"
+                      >
+                        <Undo2 className="w-4 h-4" />
+                        <span>Desfazer Terminei</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={saving || finishBusy}
+                        onClick={() => {
+                          if (!validateParecerBeforeSave()) return;
+                          setFinishObs('');
+                          setFinishModalOpen(true);
+                        }}
+                        className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-5 h-5" />
+                        <span>Terminei</span>
+                      </button>
+                    )}
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPartsDrawerOpen(true)}
-                  className="min-h-[44px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 font-bold text-xs flex items-center justify-center gap-1.5"
-                >
-                  <Package className="w-4 h-4" />
-                  <span>Pedir Peça</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => handleSaveModal(false)}
-                  className="flex-1 min-h-[44px] px-4 rounded-xl text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 active:scale-95 transition"
-                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                >
-                  <Check className="w-4 h-4" />
-                  <span>{saving ? 'Salvando...' : 'Salvar Rascunho'}</span>
-                </button>
+                    <button
+                      type="button"
+                      disabled={saving || pauseBusy}
+                      onClick={() => {
+                        setPauseReason((formData.motivoParada as OrderPauseReason) || '');
+                        setPauseDetail(formData.motivoParadaDetalhe || '');
+                        setPausePartName(formData.motivoParadaPecaNome || '');
+                        setPauseModalOpen(true);
+                      }}
+                      className="min-h-[48px] px-3 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
+                    >
+                      <PauseCircle className="w-5 h-5" />
+                      <span>Parado</span>
+                    </button>
+                  </div>
 
-                {canConcludeHere && (
-                  <button
-                    type="button"
-                    disabled={saving}
-                    onClick={() => handleSaveModal(true)}
-                    className="min-h-[44px] px-3 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs flex items-center justify-center gap-1 shadow-sm disabled:opacity-50"
-                    title="Concluir Ordem de Serviço (Admin/Supervisor)"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>Concluir</span>
-                  </button>
-                )}
-              </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPartsDrawerOpen(true)}
+                      className="min-h-[44px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 font-bold text-xs flex items-center justify-center gap-1.5"
+                    >
+                      <Package className="w-4 h-4" />
+                      <span>Pedir Peça</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => handleSaveModal(false)}
+                      className="flex-1 min-h-[44px] px-4 rounded-xl text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 active:scale-95 transition"
+                      style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                    >
+                      <Check className="w-4 h-4" />
+                      <span>
+                        {saving
+                          ? 'Salvando...'
+                          : formData.devolvidoAoTecnicoMotivo
+                          ? 'Salvar Tratativa'
+                          : 'Salvar Rascunho'}
+                      </span>
+                    </button>
+
+                    {canConcludeHere && (
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleSaveModal(true)}
+                        className="min-h-[44px] px-3 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-bold text-xs flex items-center justify-center gap-1 shadow-sm disabled:opacity-50"
+                        title="Concluir Ordem de Serviço (Admin/Supervisor)"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Concluir</span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -3504,6 +3853,98 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 className="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md disabled:opacity-50"
               >
                 {finishBusy ? 'Enviando...' : 'Sim, Terminei'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Solicitar Reabertura ao Escritório */}
+      {reopenModalOpen && formData && (
+        <div
+          className="fixed inset-0 z-[106] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setReopenModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-amber-300 dark:border-amber-700"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <RotateCcw className="w-5 h-5 text-amber-600" />
+                  <span>Solicitar Reabertura ao Escritório</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  RG <strong className="font-mono">{formData.rg}</strong> · {formData.marca} {formData.modelo}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReopenModalOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-600"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+              O escritório receberá um alerta imediato com o motivo abaixo. Assim que o responsável devolver a OS para você, a edição será liberada novamente.
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-bold uppercase text-slate-500">Atalhos rápidos</div>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Faltou foto / anexo',
+                  'Ajustar parecer ou peças',
+                  'Corrigir temperatura / checklist',
+                  'Peça adicional necessária',
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setReopenReason(preset)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                      reopenReason === preset
+                        ? 'bg-amber-600 text-white border-amber-700'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Motivo da solicitação <span className="text-rose-600">*</span>
+              </label>
+              <textarea
+                rows={3}
+                value={reopenReason}
+                onChange={(e) => setReopenReason(e.target.value)}
+                placeholder="Descreva o que precisa ajustar nesta OS..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setReopenModalOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-xs text-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={reopenBusy || !reopenReason.trim()}
+                onClick={() => void handleSubmitReopenRequest()}
+                className="flex-1 min-h-[44px] rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-sm shadow-md disabled:opacity-40"
+              >
+                {reopenBusy ? 'Enviando...' : 'Enviar Solicitação'}
               </button>
             </div>
           </div>

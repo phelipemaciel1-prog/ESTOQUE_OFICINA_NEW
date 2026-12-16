@@ -9,6 +9,7 @@ import {
   MessageSquare,
   PackageCheck,
   Paperclip,
+  RotateCcw,
   Search,
   Wrench,
   X,
@@ -25,6 +26,7 @@ import {
   getOrderReadinessChecklist,
   getTechPrioritySealMeta,
   getUnreadNotesCountForSide,
+  hasReopenRequest,
   isBudgetClosedInCold,
   isLegacyEvaluationOrder,
   isOrderChecked,
@@ -37,10 +39,13 @@ interface OficinaKanbanBoardProps {
   slaLimitDays: number;
   canEdit: boolean;
   canConclude: boolean;
+  canReturnToTech?: boolean;
   releasingOrderId?: string | null;
   onOpenOrder: (order: ServiceOrder) => void;
   onOpenQuickConference: (order: ServiceOrder) => void;
   onMarkConferido?: (order: ServiceOrder) => void;
+  onReturnToTech?: (order: ServiceOrder) => void;
+  onDismissReopenRequest?: (order: ServiceOrder) => void;
   onReleasePart: (order: ServiceOrder) => void;
 }
 
@@ -104,10 +109,13 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
   orders,
   slaLimitDays,
   canEdit,
+  canReturnToTech = false,
   releasingOrderId,
   onOpenOrder,
   onOpenQuickConference,
   onMarkConferido,
+  onReturnToTech,
+  onDismissReopenRequest,
   onReleasePart,
 }) => {
   const [search, setSearch] = useState('');
@@ -322,12 +330,15 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                       col.key === 'CONFERENCIA' && getOrderConferenceOrigin(order) === 'ESCRITORIO';
                     const isTechConf =
                       col.key === 'CONFERENCIA' && !isOfficeConf;
+                    const reopenReq = hasReopenRequest(order);
 
                     return (
                       <article
                         key={order.id}
                         className={`bg-white dark:bg-slate-900 border rounded-xl p-3 space-y-2 transition-colors ${
-                          isOfficeConf
+                          reopenReq
+                            ? 'border-amber-400 dark:border-amber-600 ring-1 ring-amber-300 dark:ring-amber-700'
+                            : isOfficeConf
                             ? 'border-cyan-300 dark:border-cyan-700 border-l-4 border-l-cyan-500 hover:border-cyan-500'
                             : isTechConf
                             ? 'border-purple-300 dark:border-purple-700 border-l-4 border-l-purple-500 hover:border-purple-500'
@@ -397,6 +408,46 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                           <div className="text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-1 font-medium">
                             <PackageCheck className="w-3.5 h-3.5 shrink-0" />
                             <span className="truncate">Peça liberada: {order.pecaLiberadaNome}</span>
+                          </div>
+                        )}
+
+                        {reopenReq && (
+                          <div className="rounded-lg bg-amber-50/90 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 px-2.5 py-2 text-[11px] text-amber-950 dark:text-amber-100 space-y-1.5">
+                            <div className="font-bold flex items-center gap-1 text-amber-800 dark:text-amber-200">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-600" />
+                              <span className="truncate">
+                                Reabertura solicitada
+                                {order.solicitacaoReaberturaPor ? ` · ${order.solicitacaoReaberturaPor}` : ''}
+                              </span>
+                            </div>
+                            {order.solicitacaoReaberturaMotivo && (
+                              <div className="text-[10px] text-amber-900 dark:text-amber-200 line-clamp-2">
+                                {order.solicitacaoReaberturaMotivo}
+                              </div>
+                            )}
+                            {(canReturnToTech && onReturnToTech) || onDismissReopenRequest ? (
+                              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                {canReturnToTech && onReturnToTech && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onReturnToTech(order)}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-bold"
+                                  >
+                                    <RotateCcw className="w-2.5 h-2.5" />
+                                    <span>Devolver</span>
+                                  </button>
+                                )}
+                                {onDismissReopenRequest && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onDismissReopenRequest(order)}
+                                    className="px-2 py-0.5 rounded border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 text-[10px] font-semibold hover:bg-amber-100"
+                                  >
+                                    Dispensar
+                                  </button>
+                                )}
+                              </div>
+                            ) : null}
                           </div>
                         )}
 

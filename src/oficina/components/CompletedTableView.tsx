@@ -9,6 +9,7 @@ import {
   DEFAULT_OFICINA_COLUMNS,
   OficinaColumnConfig,
   isOrderCompleted,
+  hasReopenRequest,
   hasOrderBeenTouched,
   getOrderEvaluatorName,
   getOrderUnifiedStatus,
@@ -54,6 +55,8 @@ interface CompletedTableViewProps {
   onDelete: (id: string) => void;
   onViewSummary: (order: ServiceOrder) => void;
   onReopen: (order: ServiceOrder) => void;
+  onReturnToTech?: (order: ServiceOrder) => void;
+  onDismissReopenRequest?: (order: ServiceOrder) => void;
   onToggleMetalfrioFlag?: (order: ServiceOrder) => void;
   onToggleColdFlag?: (
     order: ServiceOrder,
@@ -80,6 +83,7 @@ interface CompletedTableViewProps {
   focusedRg?: string | null;
   canEdit?: boolean;
   canReopen?: boolean;
+  canReturnToTech?: boolean;
   canDelete?: boolean;
 }
 
@@ -130,6 +134,8 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   onDelete,
   onViewSummary,
   onReopen,
+  onReturnToTech,
+  onDismissReopenRequest,
   onToggleMetalfrioFlag,
   onToggleColdFlag,
   onInlineUpdate,
@@ -146,6 +152,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   focusedRg,
   canEdit = true,
   canReopen = true,
+  canReturnToTech = false,
   canDelete = true,
 }) => {
   const [searchQuery, setSearchQuery] = useState(focusedRg || '');
@@ -1055,6 +1062,38 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                   </button>
                 </div>
 
+                {hasReopenRequest(order) && (
+                  <div className="p-2.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-[11px] space-y-1.5">
+                    <div className="font-bold">
+                      Reabertura solicitada
+                      {order.solicitacaoReaberturaPor ? ` · ${order.solicitacaoReaberturaPor}` : ''}
+                    </div>
+                    {order.solicitacaoReaberturaMotivo && (
+                      <div className="text-amber-900 break-words">{order.solicitacaoReaberturaMotivo}</div>
+                    )}
+                    <div className="flex flex-wrap gap-1.5">
+                      {canReturnToTech && onReturnToTech && (
+                        <button
+                          type="button"
+                          onClick={() => onReturnToTech(order)}
+                          className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold text-[10px]"
+                        >
+                          Devolver ao Técnico
+                        </button>
+                      )}
+                      {onDismissReopenRequest && (
+                        <button
+                          type="button"
+                          onClick={() => onDismissReopenRequest(order)}
+                          className="px-2 py-1 rounded border border-amber-400 bg-white text-amber-900 font-semibold text-[10px]"
+                        >
+                          Dispensar
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-slate-200/70">
                   <span className="text-[11px] font-semibold text-slate-500 flex items-center space-x-1">
                     <Paperclip className="w-3.5 h-3.5" />
@@ -1534,17 +1573,48 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
             case 'situacaoAtual':
               return (
                 <td key={col.key} className="py-2 px-2 whitespace-nowrap">
-                  {renderInlineSelect(
-                    order,
-                    'situacaoAtual',
-                    config.situacoes,
-                    <span
-                      style={rowStyle.badgeStyle}
-                      className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold"
-                    >
-                      {getOrderUnifiedStatus(order)}
-                    </span>
-                  )}
+                  <div className="flex flex-col gap-1">
+                    {renderInlineSelect(
+                      order,
+                      'situacaoAtual',
+                      config.situacoes,
+                      <span
+                        style={rowStyle.badgeStyle}
+                        className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold"
+                      >
+                        {getOrderUnifiedStatus(order)}
+                      </span>
+                    )}
+                    {hasReopenRequest(order) && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span
+                          title={order.solicitacaoReaberturaMotivo || 'Técnico solicitou reabertura'}
+                          className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950"
+                        >
+                          Reabertura{order.solicitacaoReaberturaPor ? ` · ${order.solicitacaoReaberturaPor}` : ''}
+                        </span>
+                        {canReturnToTech && onReturnToTech && (
+                          <button
+                            type="button"
+                            onClick={() => onReturnToTech(order)}
+                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                            title={order.solicitacaoReaberturaMotivo || 'Devolver ao Técnico'}
+                          >
+                            Devolver
+                          </button>
+                        )}
+                        {onDismissReopenRequest && (
+                          <button
+                            type="button"
+                            onClick={() => onDismissReopenRequest(order)}
+                            className="px-1.5 py-0.5 rounded border border-amber-400 bg-white text-amber-900 text-[10px] font-bold hover:bg-amber-100"
+                          >
+                            Dispensar
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </td>
               );
             case 'tecnicoResponsavel':
@@ -1707,6 +1777,16 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                             <Paperclip className="w-3 h-3" />
                             <span>{attCount}</span>
                           </button>
+                          {canReturnToTech && onReturnToTech && hasReopenRequest(order) && (
+                            <button
+                              type="button"
+                              onClick={() => onReturnToTech(order)}
+                              className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-extrabold transition"
+                              title={order.solicitacaoReaberturaMotivo || 'Devolver ao técnico (atendendo solicitação de reabertura)'}
+                            >
+                              Devolver
+                            </button>
+                          )}
                           {canReopen && (
                             <button
                               onClick={() => onReopen(order)}

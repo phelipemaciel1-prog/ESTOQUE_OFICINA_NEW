@@ -479,6 +479,8 @@ export default function App() {
         title:
           msg.action === 'presence' || msg.action === 'entry'
             ? 'Técnico entrou na Oficina'
+            : msg.action === 'reopen_requested'
+            ? 'Solicitação de Reabertura de OS'
             : 'Atualização do Técnico',
         summary: msg.summary || 'Atividade registrada na área do técnico.',
         rg: typeof details.rg === 'string' && details.rg.trim() ? details.rg.trim() : undefined,

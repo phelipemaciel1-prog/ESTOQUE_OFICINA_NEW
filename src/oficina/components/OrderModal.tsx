@@ -36,6 +36,7 @@ import {
   isOrderCompleted,
   isOrderAwaitingConference,
   isOrderChecked,
+  hasReopenRequest,
   getOrderConferenceOrigin,
   situationRequiresPauseReason,
 } from '../types';
@@ -56,7 +57,11 @@ import {
   readClipboardApiImage,
   getLinkedLocalFolder,
 } from '../utils/attachmentsDb';
-import { getServerAttachmentRawUrl } from '../utils/networkSync';
+import {
+  dismissOrderReopen,
+  getServerAttachmentRawUrl,
+  returnOrderToTech,
+} from '../utils/networkSync';
 import {
   canNativeShareFile,
   copyOrderAttachmentImage,
@@ -102,6 +107,7 @@ import {
   Wrench,
   Flame,
   FileCheck2,
+  RotateCcw,
   Send,
 } from 'lucide-react';
 
@@ -133,6 +139,7 @@ interface OrderModalProps {
   onOrderUpdated?: (order: ServiceOrder, updatedAt?: number) => void;
   canEdit?: boolean;
   canConclude?: boolean;
+  canReturnToTech?: boolean;
   userRole?: string;
   currentUserName?: string;
   technicianUsers?: TechnicianUserOption[];
@@ -346,6 +353,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   onOpenChecklistPdf,
   canEdit = true,
   canConclude = true,
+  canReturnToTech = false,
   userRole,
   currentUserName,
   technicianUsers = [],
@@ -408,6 +416,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const [formData, setFormData] = useState<ServiceOrder>(createEmptyOrder);
   const [modalTab, setModalTab] = useState<'dados' | 'avaliacao' | 'anexos' | 'historico'>('dados');
   const [partSearch, setPartSearch] = useState('');
+  const [reopenBannerBusy, setReopenBannerBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [attachNotice, setAttachNotice] = useState('');
   const [uploadingSlot, setUploadingSlot] = useState<AttachmentSlotKey | null>(null);
@@ -809,6 +818,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         aguardandoConferenciaEm: '',
         aguardandoConferenciaObs: '',
         aguardandoConferenciaOrigem: '',
+        solicitacaoReabertura: false,
+        solicitacaoReaberturaPor: '',
+        solicitacaoReaberturaEm: '',
+        solicitacaoReaberturaMotivo: '',
         situacaoAtual: formData.situacaoAtual || 'ENCERRADO',
         statusOS: formData.statusOS || formData.situacaoAtual || 'ENCERRADO',
         dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
@@ -828,6 +841,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         aguardandoConferenciaEm: '',
         aguardandoConferenciaObs: '',
         aguardandoConferenciaOrigem: '',
+        solicitacaoReabertura: false,
+        solicitacaoReaberturaPor: '',
+        solicitacaoReaberturaEm: '',
+        solicitacaoReaberturaMotivo: '',
         situacaoAtual: nextSit,
         statusOS: nextSit,
       };
@@ -1390,6 +1407,79 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 <span>
                   Opção <strong>Concluído</strong> marcada — esta OS ficará registrada na aba <strong>OS Concluídas</strong>.
                 </span>
+              </div>
+            )}
+
+            {hasReopenRequest(formData) && (
+              <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-bold">
+                      Técnico solicitou reabertura desta OS
+                      {formData.solicitacaoReaberturaPor ? ` · ${formData.solicitacaoReaberturaPor}` : ''}
+                      {formData.solicitacaoReaberturaEm ? ` (${formData.solicitacaoReaberturaEm})` : ''}
+                    </div>
+                    {formData.solicitacaoReaberturaMotivo && (
+                      <div className="text-[11px] text-amber-900 dark:text-amber-200 break-words">
+                        <strong>Motivo:</strong> {formData.solicitacaoReaberturaMotivo}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {userRole !== 'TECNICO' && (
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {canReturnToTech && (
+                      <button
+                        type="button"
+                        disabled={reopenBannerBusy}
+                        onClick={async () => {
+                          setReopenBannerBusy(true);
+                          try {
+                            const motivo =
+                              (formData.solicitacaoReaberturaMotivo || '').trim() ||
+                              'Reabertura aprovada pelo escritório';
+                            const res = await returnOrderToTech(formData.id, motivo);
+                            if (res.ok && res.order) {
+                              setFormData(res.order);
+                              onOrderUpdated?.(res.order, res.updatedAt);
+                              setErrorMsg('');
+                            } else {
+                              setErrorMsg(res.error || 'Não foi possível devolver a OS ao técnico.');
+                            }
+                          } finally {
+                            setReopenBannerBusy(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>{reopenBannerBusy ? 'Devolvendo...' : 'Devolver ao Técnico'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={reopenBannerBusy}
+                      onClick={async () => {
+                        setReopenBannerBusy(true);
+                        try {
+                          const res = await dismissOrderReopen(formData.id);
+                          if (res.ok && res.order) {
+                            setFormData(res.order);
+                            onOrderUpdated?.(res.order, res.updatedAt);
+                          } else {
+                            setErrorMsg(res.error || 'Falha ao dispensar solicitação.');
+                          }
+                        } finally {
+                          setReopenBannerBusy(false);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-50"
+                    >
+                      Dispensar
+                    </button>
+                  </div>
+                )}
               </div>
             )}
 

@@ -22,6 +22,7 @@ import {
   type ServiceOrder,
   getOrderConferenceOrigin,
   getOrderReadinessChecklist,
+  hasReopenRequest,
   isOrderAwaitingConference,
   isOrderChecked,
   isOrderCompleted,
@@ -51,6 +52,7 @@ interface QuickConferenceDrawerProps {
   onConcludeOrder: (order: ServiceOrder) => void;
   onMarkConferido?: (order: ServiceOrder) => void;
   onReturnOrderToTech: (order: ServiceOrder, motivo: string) => Promise<boolean>;
+  onDismissReopenRequest?: (order: ServiceOrder) => Promise<void> | void;
   onOpenFullOrder: (order: ServiceOrder) => void;
   onOpenAttachment: (orderId: string, meta: OrderAttachmentMeta) => void;
   onOrderUpdated: (updatedOrder: ServiceOrder, updatedAt?: number) => void;
@@ -225,6 +227,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   onConcludeOrder,
   onMarkConferido,
   onReturnOrderToTech,
+  onDismissReopenRequest,
   onOpenFullOrder,
   onOpenAttachment,
   onOrderUpdated,
@@ -497,6 +500,55 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                 </button>
               </div>
 
+              {hasReopenRequest(currentOrder) && (
+                <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-bold">
+                        Solicitação de reabertura pelo técnico
+                        {currentOrder.solicitacaoReaberturaPor ? ` · ${currentOrder.solicitacaoReaberturaPor}` : ''}
+                        {currentOrder.solicitacaoReaberturaEm ? ` (${currentOrder.solicitacaoReaberturaEm})` : ''}
+                      </div>
+                      {currentOrder.solicitacaoReaberturaMotivo && (
+                        <p className="text-[11px] text-amber-900 dark:text-amber-200 break-words">
+                          <strong>Motivo:</strong> {currentOrder.solicitacaoReaberturaMotivo}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {canReturnToTech && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          setReturnReason(
+                            (currentOrder.solicitacaoReaberturaMotivo || '').trim() ||
+                              'Reabertura aprovada pelo escritório'
+                          );
+                          setReturningMode(true);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Devolver ao Técnico</span>
+                      </button>
+                    )}
+                    {onDismissReopenRequest && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void onDismissReopenRequest(currentOrder)}
+                        className="px-2.5 py-1.5 rounded-lg border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40 disabled:opacity-50"
+                      >
+                        Dispensar
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Semáforo de Prontidão */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                 <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/40">
@@ -758,11 +810,19 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
             {/* Rodapé fixo com ações contextuais e navegação rápida */}
             <footer className="px-5 py-3.5 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex flex-wrap items-center gap-2">
-                {!currentCompleted && canReturnToTech && (
+                {(!currentCompleted || hasReopenRequest(currentOrder)) && canReturnToTech && (
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => setReturningMode((v) => !v)}
+                    onClick={() => {
+                      if (!returnReason.trim() && hasReopenRequest(currentOrder)) {
+                        setReturnReason(
+                          (currentOrder.solicitacaoReaberturaMotivo || '').trim() ||
+                            'Reabertura aprovada pelo escritório'
+                        );
+                      }
+                      setReturningMode((v) => !v);
+                    }}
                     className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-700 dark:text-rose-200 text-xs font-bold transition-colors disabled:opacity-50"
                   >
                     <RotateCcw className="w-4 h-4" />

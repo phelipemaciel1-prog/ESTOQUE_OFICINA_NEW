@@ -40,6 +40,7 @@ import {
   getSafeServingMeta,
   inspectAndValidateUpload,
   isOrderConcludedState,
+  isOrderLockedForTechnicianState,
   normalizeOrderRgKey,
   OFICINA_UPLOAD_FORMATS,
   sanitizeUpdateFilename,
@@ -8224,6 +8225,12 @@ app.put(
     }
 
     const prevParsed = existing ? (() => { try { return JSON.parse(existing.data_json) as Record<string, unknown>; } catch { return {}; } })() : {};
+    if (existing && String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(prevParsed)) {
+      res.status(403).json({
+        error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+      });
+      return;
+    }
     const wasConcl = existing ? isOrderConcludedState(prevParsed) : false;
     const isConcl = isOrderConcludedState(incomingOrder);
     if (!wasConcl && isConcl && !canConcludeNow) {
@@ -8528,6 +8535,12 @@ app.post(
       } catch {
         current = { id: oid };
       }
+      if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(current)) {
+        res.status(403).json({
+          error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+        });
+        return;
+      }
       if (body.order && typeof body.order === 'object') {
         const mergeFields = [
           'parecerTecnico',
@@ -8568,6 +8581,12 @@ app.post(
     const nowIso = new Date().toISOString();
     const nextVersion = existing ? Number(existing.version) + 1 : 1;
     const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const wasReturned = Boolean(String(current.devolvidoAoTecnicoMotivo || '').trim() || String(current.devolvidoAoTecnicoEm || '').trim());
+    const finishDetail = obs
+      ? `${wasReturned ? 'Tratativa concluída · ' : ''}Aguardando conferência · Obs: ${obs}`
+      : wasReturned
+        ? 'Tratativa da devolução concluída · Enviada para Aguardando Conferência'
+        : 'Enviada para Aguardando Conferência';
     const updatedOrder: Record<string, unknown> = {
       ...current,
       id: oid,
@@ -8582,6 +8601,13 @@ app.post(
       conferido: false,
       conferidoEm: '',
       conferidoPor: '',
+      devolvidoAoTecnicoPor: '',
+      devolvidoAoTecnicoEm: '',
+      devolvidoAoTecnicoMotivo: '',
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
       tecnicoResponsavel: String(current.tecnicoResponsavel || '').trim() || req.user!.full_name,
       avaliado: true,
       avaliadoPor: String(current.avaliadoPor || '').trim() || req.user!.full_name,
@@ -8591,7 +8617,7 @@ app.post(
         {
           at: stamp,
           action: `Técnico finalizou ("Terminei") — ${req.user!.full_name}`,
-          detail: obs ? `Aguardando conferência · Obs: ${obs}` : 'Enviada para Aguardando Conferência',
+          detail: finishDetail,
         },
       ],
     };
@@ -8658,6 +8684,12 @@ app.post(
   authenticateMiddleware,
   requireAnyPermission(['edit_os', 'create_os']),
   (req: AuthenticatedRequest, res) => {
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      res.status(403).json({
+        error: 'Após marcar "Terminei", apenas o escritório pode devolver ou reabrir a OS. Use "Solicitar Reabertura".',
+      });
+      return;
+    }
     const oid = String(req.params.id || '').trim();
     const db = getDb();
     const existing = db
@@ -8669,7 +8701,7 @@ app.post(
     }
     const current = JSON.parse(existing.data_json) as Record<string, unknown>;
     if (Boolean(current.concluidoManual)) {
-      res.status(400).json({ error: 'Esta OS já foi concluída e não pode ser desfeita pelo técnico.' });
+      res.status(400).json({ error: 'Esta OS já foi concluída e não pode ser desfeita.' });
       return;
     }
     const stamp = getNowBrSp();
@@ -8763,6 +8795,13 @@ app.post(
       aguardandoConferenciaEm: '',
       aguardandoConferenciaObs: '',
       aguardandoConferenciaOrigem: '',
+      devolvidoAoTecnicoPor: '',
+      devolvidoAoTecnicoEm: '',
+      devolvidoAoTecnicoMotivo: '',
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
       dataFinalizacao: String(current.dataFinalizacao || '').trim() || todayBr,
       situacaoAtual: 'CONCLUÍDA',
       statusOS: 'CONCLUÍDA',
@@ -8845,6 +8884,10 @@ app.post(
       id: oid,
       version: nextVersion,
       concluidoManual: false,
+      concluidoPor: '',
+      concluidoEm: '',
+      dataFinalizacao: '',
+      dataConclusao: '',
       situacaoAtual: 'EM CONSERTO',
       statusOS: 'EM CONSERTO',
       aguardandoConferenciaPor: '',
@@ -8854,6 +8897,10 @@ app.post(
       conferido: false,
       conferidoEm: '',
       conferidoPor: '',
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
       devolvidoAoTecnicoPor: req.user!.full_name,
       devolvidoAoTecnicoEm: stamp,
       devolvidoAoTecnicoMotivo: motivo,
@@ -8904,6 +8951,167 @@ app.post(
         actorUsername: req.user!.username,
       },
     });
+    res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/request-reopen',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'create_os', 'view_oficina']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const motivo = String(((req.body || {}) as { motivo?: string }).motivo || '').trim().slice(0, 500);
+    if (!motivo) {
+      res.status(400).json({ error: 'Informe o motivo para solicitar a reabertura da OS.' });
+      return;
+    }
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      solicitacaoReabertura: true,
+      solicitacaoReaberturaPor: req.user!.full_name,
+      solicitacaoReaberturaEm: stamp,
+      solicitacaoReaberturaMotivo: motivo,
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Solicitação de reabertura por ${req.user!.full_name}`,
+          detail: `Motivo: ${motivo}`,
+        },
+      ],
+    };
+    const rg = String(updatedOrder.rg || '').trim();
+    const osLabel = String(updatedOrder.osOrcamento || oid);
+    const summaryText = `${req.user!.full_name} solicitou reabertura da OS ${osLabel}${rg ? ` (RG ${rg})` : ''}: ${motivo}`;
+    let nextUpdatedAt = Date.now();
+    let techLogId: number | bigint = 0;
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      const logRes = db.prepare(`
+        INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at)
+        VALUES (?, ?, 'REABERTURA', ?, ?, ?, ?, 0, ?)
+      `).run(
+        req.user!.id,
+        req.user!.full_name,
+        oid,
+        rg,
+        summaryText,
+        JSON.stringify({ orderId: oid, osOrcamento: osLabel, rg, motivo, requestedAt: stamp }),
+        nowIso
+      );
+      techLogId = logRes.lastInsertRowid;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'SOLICITACAO_REABERTURA',
+        entityRg: rg,
+        entityId: oid,
+        summary: summaryText,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'reopen_requested', oid, req.user!.full_name, {
+      summary: summaryText,
+      details: {
+        orderId: oid,
+        osOrcamento: osLabel,
+        rg,
+        motivo,
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
+    broadcastSync('technician_activity', 'reopen_requested', Number(techLogId) || oid, req.user!.full_name, {
+      summary: summaryText,
+      details: {
+        orderId: oid,
+        osOrcamento: osLabel,
+        rg,
+        motivo,
+        actionType: 'REABERTURA',
+        actorId: req.user!.id,
+        actorUsername: req.user!.username,
+      },
+    });
+    res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/dismiss-reopen',
+  authenticateMiddleware,
+  requireAnyPermission(['return_os_to_tech', 'reopen_os', 'edit_os']),
+  (req: AuthenticatedRequest, res) => {
+    const oid = String(req.params.id || '').trim();
+    const motivo = String(((req.body || {}) as { motivo?: string }).motivo || '').trim().slice(0, 300);
+    const db = getDb();
+    const existing = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    if (!existing) {
+      res.status(404).json({ error: 'OS não encontrada.' });
+      return;
+    }
+    const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    const stamp = getNowBrSp();
+    const nowIso = new Date().toISOString();
+    const nextVersion = Number(existing.version) + 1;
+    const prevHist = Array.isArray(current.historico) ? current.historico : [];
+    const updatedOrder: Record<string, unknown> = {
+      ...current,
+      id: oid,
+      version: nextVersion,
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
+      historico: [
+        ...prevHist,
+        {
+          at: stamp,
+          action: `Solicitação de reabertura dispensada por ${req.user!.full_name}`,
+          detail: motivo || 'OS mantida no status atual',
+        },
+      ],
+    };
+    let nextUpdatedAt = Date.now();
+    const tx = db.transaction(() => {
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
+      nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: 'REABERTURA_DISPENSADA',
+        entityRg: String(updatedOrder.rg || ''),
+        entityId: oid,
+        summary: `Solicitação de reabertura da OS ${String(updatedOrder.osOrcamento || oid)} dispensada por ${req.user!.full_name}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+    });
+    tx();
+    broadcastSync('oficina', 'reopen_dismissed', oid, req.user!.full_name);
     res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
   }
 );
@@ -9045,6 +9253,12 @@ app.post(
       return;
     }
     const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(current)) {
+      res.status(403).json({
+        error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+      });
+      return;
+    }
     const stamp = getNowBrSp();
     const nowIso = new Date().toISOString();
     const nextVersion = Number(existing.version) + 1;
@@ -10625,6 +10839,12 @@ app.post(
     ];
 
     if (idx >= 0) {
+      if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(orders[idx])) {
+        res.status(403).json({
+          error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+        });
+        return;
+      }
       updatedOrder = { ...orders[idx] };
     } else {
       const eq = cleanRg
@@ -10690,6 +10910,12 @@ app.post(
       });
       return;
     }
+    const prevReturnMotivo = String(updatedOrder.devolvidoAoTecnicoMotivo || '').trim();
+    const wasReturned = Boolean(
+      prevReturnMotivo ||
+        String(updatedOrder.devolvidoAoTecnicoEm || '').trim() ||
+        String(updatedOrder.devolvidoAoTecnicoPor || '').trim()
+    );
     if (canEvaluate && patch.avaliado !== false) {
       updatedOrder.avaliado = true;
       updatedOrder.avaliadoPor = String(patch.avaliadoPor || req.user!.full_name);
@@ -10709,6 +10935,15 @@ app.post(
       if (summaryText) {
         updatedOrder.lastTouchedSummary = summaryText;
       }
+      if (wasReturned) {
+        updatedOrder.devolvidoAoTecnicoPor = '';
+        updatedOrder.devolvidoAoTecnicoEm = '';
+        updatedOrder.devolvidoAoTecnicoMotivo = '';
+      }
+      updatedOrder.solicitacaoReabertura = false;
+      updatedOrder.solicitacaoReaberturaPor = '';
+      updatedOrder.solicitacaoReaberturaEm = '';
+      updatedOrder.solicitacaoReaberturaMotivo = '';
     } else if (!canEvaluate) {
       const existing = idx >= 0 ? orders[idx] : undefined;
       updatedOrder.avaliado = Boolean(existing?.avaliado);
@@ -10726,6 +10961,16 @@ app.post(
     if (histEntry && typeof histEntry === 'object') {
       const prevHist = Array.isArray(updatedOrder.historico) ? updatedOrder.historico : [];
       updatedOrder.historico = [histEntry, ...prevHist].slice(0, 80);
+    } else if (canEvaluate && wasReturned) {
+      const prevHist = Array.isArray(updatedOrder.historico) ? updatedOrder.historico : [];
+      updatedOrder.historico = [
+        {
+          at: getNowBrSp(),
+          action: `Tratativa de devolução salva por ${req.user!.full_name}`,
+          detail: prevReturnMotivo ? `Motivo tratado: ${prevReturnMotivo}` : 'Devolução tratada pelo técnico',
+        },
+        ...prevHist,
+      ].slice(0, 80);
     }
 
     const finalOrderId = String(updatedOrder.id || cleanOrderId);
@@ -11259,6 +11504,25 @@ function saveOficinaAttachmentToDisk(
   const storedRel = `${sanitizeOficinaPart(orderId)}_${sanitizeOficinaPart(slot)}_${safeFileName}`;
   const oficinaImagesDir = getOficinaImagesDirectory();
   const db = getDb();
+  if (String(actorMeta?.role || '').trim().toUpperCase() === 'TECNICO') {
+    const orderRow = db.prepare('SELECT data_json FROM workshop_orders WHERE id = ?').get(orderId) as
+      | { data_json: string }
+      | undefined;
+    if (orderRow?.data_json) {
+      try {
+        const orderObj = JSON.parse(orderRow.data_json) as Record<string, unknown>;
+        if (isOrderLockedForTechnicianState(orderObj)) {
+          throw new Error(
+            'FORBIDDEN:OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".'
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.startsWith('FORBIDDEN:')) {
+          throw err;
+        }
+      }
+    }
+  }
   const prevRow = db
     .prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ? AND slot = ?')
     .get(orderId, slot) as { rel_path?: string } | undefined;
@@ -11354,7 +11618,12 @@ app.post(
       );
       res.json(saved);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar anexo.' });
+      const msg = err instanceof Error ? err.message : 'Erro ao salvar anexo.';
+      if (msg.startsWith('FORBIDDEN:')) {
+        res.status(403).json({ error: msg.slice('FORBIDDEN:'.length) });
+        return;
+      }
+      res.status(400).json({ error: msg });
     }
   }
 );
@@ -11392,7 +11661,12 @@ app.put(
       );
       res.json(saved);
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao salvar anexo.' });
+      const msg = err instanceof Error ? err.message : 'Erro ao salvar anexo.';
+      if (msg.startsWith('FORBIDDEN:')) {
+        res.status(403).json({ error: msg.slice('FORBIDDEN:'.length) });
+        return;
+      }
+      res.status(400).json({ error: msg });
     }
   }
 );
@@ -11404,6 +11678,23 @@ app.delete(
   (req: AuthenticatedRequest, res) => {
     const orderId = String(req.params.orderId || '').trim();
     const db = getDb();
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      const orderRow = db.prepare('SELECT data_json FROM workshop_orders WHERE id = ?').get(orderId) as
+        | { data_json: string }
+        | undefined;
+      if (orderRow?.data_json) {
+        try {
+          if (isOrderLockedForTechnicianState(JSON.parse(orderRow.data_json) as Record<string, unknown>)) {
+            res.status(403).json({
+              error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+            });
+            return;
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
     const rows = db.prepare('SELECT rel_path FROM oficina_attachments WHERE order_id = ?').all(orderId) as Array<{ rel_path: string }>;
     const oficinaImagesDir = getOficinaImagesDirectory();
     for (const r of rows) {
@@ -11436,6 +11727,26 @@ app.delete(
       row = db.prepare(`SELECT order_id, rel_path FROM oficina_attachments WHERE TRIM(rg) != '' AND ${SQL_NORM_RG_COL} = ? AND slot = ? ORDER BY uploaded_at DESC LIMIT 1`).get(rgNorm, slot) as
         | { order_id: string; rel_path: string }
         | undefined;
+    }
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      const targetOrderId = String(row?.order_id || orderId).trim();
+      const orderRow = targetOrderId
+        ? (db.prepare('SELECT data_json FROM workshop_orders WHERE id = ?').get(targetOrderId) as
+            | { data_json: string }
+            | undefined)
+        : undefined;
+      if (orderRow?.data_json) {
+        try {
+          if (isOrderLockedForTechnicianState(JSON.parse(orderRow.data_json) as Record<string, unknown>)) {
+            res.status(403).json({
+              error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+            });
+            return;
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
     }
     if (row) {
       try {

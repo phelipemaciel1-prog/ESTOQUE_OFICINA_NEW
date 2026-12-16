@@ -10,6 +10,7 @@ import {
   getSafeServingMeta,
   inspectAndValidateUpload,
   isOrderConcludedState,
+  isOrderLockedForTechnicianState,
   OFICINA_UPLOAD_FORMATS,
   sanitizeUpdateFilename,
   SEGREGATED_UPLOAD_FORMATS,
@@ -319,6 +320,28 @@ describe('authorizeAndPrepareOficinaState', () => {
       situacaoAtual: 'PENDENTE',
     });
     assert.equal(dupOrc?.code, 'DUPLICATE_OS_ORCAMENTO');
+  });
+
+  it('bloqueia alteração por TÉCNICO quando OS está aguardando conferência, conferida ou concluída', () => {
+    assert.equal(isOrderLockedForTechnicianState({ id: '1', situacaoAtual: 'AGUARDANDO CONFERÊNCIA' }), true);
+    assert.equal(isOrderLockedForTechnicianState({ id: '2', conferido: true, situacaoAtual: 'CONFERIDO' }), true);
+    assert.equal(isOrderLockedForTechnicianState({ id: '3', concluidoManual: true, situacaoAtual: 'CONCLUÍDA' }), true);
+    assert.equal(isOrderLockedForTechnicianState({ id: '4', situacaoAtual: 'EM CONSERTO' }), false);
+
+    assert.throws(
+      () =>
+        authorizeAndPrepareOficinaState({
+          role: 'TECNICO',
+          permissions: ['view_oficina', 'edit_os'],
+          prevOrders: [{ id: 'os-locked', rg: 'RG-9', situacaoAtual: 'AGUARDANDO CONFERÊNCIA' }],
+          nextOrders: [{ id: 'os-locked', rg: 'RG-9', situacaoAtual: 'EM CONSERTO' }],
+          prevParts: [],
+          nextParts: [],
+          prevConfig: baseConfig,
+          nextConfig: baseConfig,
+        }),
+      /bloqueada para edição pelo técnico/i
+    );
   });
 });
 

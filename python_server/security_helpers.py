@@ -305,6 +305,22 @@ def is_order_concluded_state(order: Dict[str, Any]) -> bool:
 _is_order_concluded = is_order_concluded_state
 
 
+def is_order_locked_for_technician_state(order: Dict[str, Any]) -> bool:
+    if is_order_concluded_state(order):
+        return True
+    if bool(order.get("conferido")):
+        return True
+    status_os = _strip_accents_upper(order.get("statusOS"))
+    situacao_atual = _strip_accents_upper(order.get("situacaoAtual"))
+    situacao_legacy = _strip_accents_upper(order.get("situacao"))
+    return (
+        "CONFERENCIA" in status_os
+        or "CONFERENCIA" in situacao_atual
+        or "CONFERENCIA" in situacao_legacy
+        or bool(str(order.get("aguardandoConferenciaEm") or "").strip())
+    )
+
+
 def find_backend_order_duplicate_conflict(
     existing_orders: List[Dict[str, Any]],
     incoming_order: Dict[str, Any],
@@ -408,6 +424,10 @@ def authorize_and_prepare_oficina_state(
             orders_changed = True
             continue
         if _norm_order(prev_o) != _norm_order(next_o):
+            if role == "TECNICO" and is_order_locked_for_technician_state(prev_o):
+                raise PermissionError(
+                    'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.'
+                )
             was_concl = _is_order_concluded(prev_o)
             is_concl = _is_order_concluded(next_o)
             if not was_concl and is_concl and not can_conclude_os:

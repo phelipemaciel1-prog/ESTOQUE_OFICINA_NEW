@@ -19,6 +19,7 @@ import {
   isChecklistDone,
   isOrderAwaitingConference,
   isOrderChecked,
+  hasReopenRequest,
   isOrderOverdueEffective,
   isOrderPaused,
   hasOrderBeenTouched,
@@ -86,6 +87,8 @@ interface TableViewProps {
   onViewSummary: (order: ServiceOrder) => void;
   onConclude: (order: ServiceOrder) => void;
   onReturnToTech?: (order: ServiceOrder) => void;
+  onDismissReopenRequest?: (order: ServiceOrder) => void;
+  showReopenRequests?: boolean;
   onMarkConferido?: (order: ServiceOrder) => void;
   onBulkMarkConferido?: (ids: string[]) => void;
   onUnmarkConferido?: (order: ServiceOrder) => void;
@@ -236,6 +239,8 @@ export const TableView: React.FC<TableViewProps> = ({
   onViewSummary,
   onConclude,
   onReturnToTech,
+  onDismissReopenRequest,
+  showReopenRequests = false,
   onMarkConferido,
   onBulkMarkConferido,
   onUnmarkConferido,
@@ -395,6 +400,9 @@ export const TableView: React.FC<TableViewProps> = ({
 
   // COMBINED: open, evaluated, budget_closed, legacy_eval (antigas / outro técnico), awaiting_conference, or checked (Conferidos)
   const activeOrders = useMemo(() => {
+    if (showReopenRequests) {
+      return orders.filter((o) => hasReopenRequest(o));
+    }
     if (tableMode === 'checked') {
       return orders.filter((o) => isOrderChecked(o));
     }
@@ -420,7 +428,7 @@ export const TableView: React.FC<TableViewProps> = ({
         !isLegacyEvaluationOrder(o)
     );
     return [...openOficina, ...virtualStockOrders];
-  }, [orders, virtualStockOrders, tableMode]);
+  }, [orders, virtualStockOrders, tableMode, showReopenRequests]);
   const situationColors = config.situationColors || DEFAULT_SITUATION_COLORS;
   const themeColors = config.themeColors || DEFAULT_THEME_COLORS;
   const features = useMemo(() => getEffectiveFeatures(config), [config]);
@@ -2141,12 +2149,22 @@ export const TableView: React.FC<TableViewProps> = ({
                         <span>Concluir</span>
                       </button>
                     )}
-                    {canReturnToTech && onReturnToTech && isOrderAwaitingConference(order) && (
+                    {canReturnToTech && onReturnToTech && (isOrderAwaitingConference(order) || hasReopenRequest(order)) && (
                       <button
                         onClick={() => onReturnToTech(order)}
                         className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold"
                       >
                         Devolver ao técnico
+                      </button>
+                    )}
+                    {hasReopenRequest(order) && onDismissReopenRequest && (
+                      <button
+                        type="button"
+                        onClick={() => onDismissReopenRequest(order)}
+                        className="px-2.5 py-1.5 bg-amber-100 border border-amber-400 hover:bg-amber-200 text-amber-950 rounded-lg text-xs font-bold"
+                        title={order.solicitacaoReaberturaMotivo || 'Dispensar solicitação de reabertura'}
+                      >
+                        Dispensar Reabertura
                       </button>
                     )}
                     <button
@@ -2773,6 +2791,35 @@ export const TableView: React.FC<TableViewProps> = ({
                         )}
                       </div>
                     )}
+                    {hasReopenRequest(order) && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span
+                          title={order.solicitacaoReaberturaMotivo || 'Técnico solicitou reabertura'}
+                          className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950"
+                        >
+                          Reabertura solicitada
+                          {order.solicitacaoReaberturaPor ? ` · ${order.solicitacaoReaberturaPor}` : ''}
+                        </span>
+                        {canReturnToTech && onReturnToTech && (
+                          <button
+                            type="button"
+                            onClick={() => onReturnToTech(order)}
+                            className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                          >
+                            Devolver
+                          </button>
+                        )}
+                        {onDismissReopenRequest && (
+                          <button
+                            type="button"
+                            onClick={() => onDismissReopenRequest(order)}
+                            className="px-1.5 py-0.5 rounded border border-amber-400 bg-white text-amber-900 text-[10px] font-bold hover:bg-amber-100"
+                          >
+                            Dispensar
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {!isOrderAwaitingConference(order) &&
                       !isOrderChecked(order) &&
                       !order.id.startsWith('stock-virtual-') &&
@@ -3247,6 +3294,35 @@ export const TableView: React.FC<TableViewProps> = ({
                           title="Tirar de Conferidos e voltar para Em Aberto"
                         >
                           Voltar
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {hasReopenRequest(order) && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span
+                        title={order.solicitacaoReaberturaMotivo || 'Técnico solicitou reabertura'}
+                        className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950"
+                      >
+                        Reabertura solicitada
+                        {order.solicitacaoReaberturaPor ? ` · ${order.solicitacaoReaberturaPor}` : ''}
+                      </span>
+                      {canReturnToTech && onReturnToTech && (
+                        <button
+                          type="button"
+                          onClick={() => onReturnToTech(order)}
+                          className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                        >
+                          Devolver
+                        </button>
+                      )}
+                      {onDismissReopenRequest && (
+                        <button
+                          type="button"
+                          onClick={() => onDismissReopenRequest(order)}
+                          className="px-1.5 py-0.5 rounded border border-amber-400 bg-white text-amber-900 text-[10px] font-bold hover:bg-amber-100"
+                        >
+                          Dispensar
                         </button>
                       )}
                     </div>

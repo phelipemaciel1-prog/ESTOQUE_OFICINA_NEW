@@ -22,6 +22,7 @@ import {
   PackageCheck,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Settings,
@@ -45,6 +46,7 @@ import {
   getUnreadNotesCountForSide,
   getWeeklyWorkshopSummary,
   hasOrderBeenTouched,
+  hasReopenRequest,
   isBudgetClosedInCold,
   isLegacyEvaluationOrder,
   isOrderAwaitingConference,
@@ -72,6 +74,7 @@ import {
 import {
   concludeOficinaOrder,
   deleteSingleOficinaOrder,
+  dismissOrderReopen,
   fetchOficinaTechnicianUsers,
   fetchPendingPartRequestsCount,
   fetchServerAttachmentList,
@@ -206,7 +209,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [maintSearch, setMaintSearch] = useState('');
   const [onlyWithoutOs, setOnlyWithoutOs] = useState(false);
   const [kpiQuickFilter, setKpiQuickFilter] = useState<
-    null | 'awaiting_return' | 'overdue' | 'no_tech' | 'awaiting_parts' | 'awaiting_conference' | 'unread_notes'
+    | null
+    | 'awaiting_return'
+    | 'overdue'
+    | 'no_tech'
+    | 'awaiting_parts'
+    | 'awaiting_conference'
+    | 'unread_notes'
+    | 'reopen_requests'
   >(null);
   const [viewLayout, setViewLayout] = useState<'table' | 'kanban'>(() => {
     try {
@@ -727,6 +737,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [unreadOfficeNotesOrders]
   );
 
+  const reopenRequestsOrders = useMemo(
+    () => hydratedOrders.filter((o) => hasReopenRequest(o)),
+    [hydratedOrders]
+  );
+  const reopenRequestsCount = reopenRequestsOrders.length;
+
   const evaluatedWithoutOsCount = useMemo(
     () =>
       hydratedOrders.filter(
@@ -750,6 +766,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     if (!kpiQuickFilter) return hydratedOrders;
     if (kpiQuickFilter === 'awaiting_conference') return awaitingConferenceOrders;
     if (kpiQuickFilter === 'unread_notes') return unreadOfficeNotesOrders;
+    if (kpiQuickFilter === 'reopen_requests') return reopenRequestsOrders;
     return hydratedOrders.filter((o) => {
       if (isOrderCompleted(o) || isBudgetClosedInCold(o) || isLegacyEvaluationOrder(o)) return false;
       if (kpiQuickFilter === 'awaiting_return') return isOrderAwaitingReturn(o);
@@ -763,6 +780,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     kpiQuickFilter,
     awaitingConferenceOrders,
     unreadOfficeNotesOrders,
+    reopenRequestsOrders,
     isOrderAwaitingReturn,
     isOrderOverdue,
   ]);
@@ -1399,6 +1417,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             aguardandoConferenciaEm: '',
             aguardandoConferenciaObs: '',
             aguardandoConferenciaOrigem: '' as const,
+            solicitacaoReabertura: false,
+            solicitacaoReaberturaPor: '',
+            solicitacaoReaberturaEm: '',
+            solicitacaoReaberturaMotivo: '',
             situacaoAtual: 'CONCLUÍDA',
             statusOS: 'CONCLUÍDA',
             dataFinalizacao: o.dataFinalizacao || today,
@@ -1506,6 +1528,19 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
   };
 
+  const handleDismissReopenRequest = useCallback(
+    async (order: ServiceOrder) => {
+      const res = await dismissOrderReopen(order.id);
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Falha ao dispensar solicitação de reabertura.');
+        return;
+      }
+      applySingleServerOrder(res.order, res.updatedAt);
+      setToastMsg(`Solicitação de reabertura dispensada para RG ${order.rg || order.osOrcamento}.`);
+    },
+    [applySingleServerOrder]
+  );
+
   const handleToggleConcludeManual = (order: ServiceOrder) => {
     const currentlyCompleted = isOrderCompleted(order);
     if (!currentlyCompleted && !canConcludeOs) return;
@@ -1531,9 +1566,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               concluidoManual: false,
               concluidoEm: '',
               concluidoPor: '',
+              dataFinalizacao: '',
+              dataConclusao: '',
               conferido: false,
               conferidoEm: '',
               conferidoPor: '',
+              solicitacaoReabertura: false,
+              solicitacaoReaberturaPor: '',
+              solicitacaoReaberturaEm: '',
+              solicitacaoReaberturaMotivo: '',
               situacaoAtual: 'PENDENTE',
               statusOS: 'PENDENTE',
               historico: [...(o.historico || []), { at: stamp, action: `Reaberta por ${user.full_name}` }],
@@ -1591,6 +1632,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         aguardandoConferenciaEm: '',
         aguardandoConferenciaObs: '',
         aguardandoConferenciaOrigem: '' as const,
+        solicitacaoReabertura: false,
+        solicitacaoReaberturaPor: '',
+        solicitacaoReaberturaEm: '',
+        solicitacaoReaberturaMotivo: '',
         situacaoAtual: nextSit,
         statusOS: nextSit,
         historico: [
@@ -1916,6 +1961,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             aguardandoConferenciaEm: '',
             aguardandoConferenciaObs: '',
             aguardandoConferenciaOrigem: '' as const,
+            solicitacaoReabertura: false,
+            solicitacaoReaberturaPor: '',
+            solicitacaoReaberturaEm: '',
+            solicitacaoReaberturaMotivo: '',
             situacaoAtual: o.situacaoAtual || 'ENCERRADO',
             statusOS: o.statusOS || 'ENCERRADO',
             dataFinalizacao: o.dataFinalizacao || today,
@@ -1940,9 +1989,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               concluidoManual: false,
               concluidoEm: '',
               concluidoPor: '',
+              dataFinalizacao: '',
+              dataConclusao: '',
               conferido: false,
               conferidoEm: '',
               conferidoPor: '',
+              solicitacaoReabertura: false,
+              solicitacaoReaberturaPor: '',
+              solicitacaoReaberturaEm: '',
+              solicitacaoReaberturaMotivo: '',
               situacaoAtual: 'PENDENTE',
               statusOS: 'PENDENTE',
               historico: [...(o.historico || []), { at: stamp, action: `Reabertura em massa (${user.full_name})` }],
@@ -2725,11 +2780,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           (evaluatedWithoutOsCount > 0 ||
             awaitingConferenceCount > 0 ||
             pendingPartRequestsCount > 0 ||
-            unreadOfficeNotesCount > 0) && (
+            unreadOfficeNotesCount > 0 ||
+            reopenRequestsCount > 0) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 rounded-lg border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/20 text-xs">
               <span className="font-bold text-slate-700 dark:text-slate-200 shrink-0">
                 Depende do escritório agora:
               </span>
+              {reopenRequestsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSubTab('open');
+                    handleSelectViewLayout('table');
+                    setOnlyWithoutOs(false);
+                    setKpiQuickFilter((prev) => (prev === 'reopen_requests' ? null : 'reopen_requests'));
+                  }}
+                  className="inline-flex items-center gap-1 font-bold text-amber-700 dark:text-amber-300 hover:underline tabular-nums"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>{reopenRequestsCount} solicitação(ões) de reabertura</span>
+                </button>
+              )}
               {evaluatedWithoutOsCount > 0 && (
                 <button
                   type="button"
@@ -2789,6 +2860,86 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               )}
             </div>
           )}
+
+        {reopenRequestsCount > 0 && (
+          <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>Solicitações de Reabertura do Técnico ({reopenRequestsCount})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubTab('open');
+                  handleSelectViewLayout('table');
+                  setOnlyWithoutOs(false);
+                  setKpiQuickFilter((prev) => (prev === 'reopen_requests' ? null : 'reopen_requests'));
+                }}
+                className="text-[11px] font-bold text-amber-800 dark:text-amber-300 hover:underline"
+              >
+                {kpiQuickFilter === 'reopen_requests' ? 'Mostrar todas as OS' : 'Filtrar na tabela'}
+              </button>
+            </div>
+            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+              {reopenRequestsOrders.map((reqOrder) => (
+                <div
+                  key={reqOrder.id}
+                  className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                      RG {reqOrder.rg || '—'} ·{' '}
+                      {reqOrder.osOrcamento ? `OS ${reqOrder.osOrcamento}` : 'Sem OS'}
+                      {reqOrder.solicitacaoReaberturaPor ? (
+                        <span className="font-sans font-semibold text-amber-800 dark:text-amber-300 ml-1.5">
+                          · {reqOrder.solicitacaoReaberturaPor}
+                        </span>
+                      ) : null}
+                    </div>
+                    {reqOrder.solicitacaoReaberturaMotivo && (
+                      <div className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
+                        <strong>Motivo:</strong> {reqOrder.solicitacaoReaberturaMotivo}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {canReturnOsToTech && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReturnTechTarget(reqOrder);
+                          setReturnTechReason(reqOrder.solicitacaoReaberturaMotivo || '');
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Devolver ao Técnico</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingOrder(reqOrder);
+                        setIsOrderModalOpen(true);
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-50"
+                    >
+                      Abrir OS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDismissReopenRequest(reqOrder)}
+                      className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                    >
+                      Dispensar
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Painel do Dia: Atrasadas, Sem técnico, Esperando peça e Aguardando conferência */}
         {showKpiStrip && (subTab === 'open' || subTab === 'evaluated' || subTab === 'budget_closed') && (
@@ -2973,6 +3124,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   ? 'OS Aguardando Conferência'
                   : kpiQuickFilter === 'unread_notes'
                   ? 'OS com recados não lidos do técnico'
+                  : kpiQuickFilter === 'reopen_requests'
+                  ? 'OS com solicitação de reabertura do técnico'
                   : `Atrasadas (prazo vencido ou ${slaLimitDays}+ dias)`}
               </strong>
             </span>
@@ -3195,6 +3348,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               slaLimitDays={slaLimitDays}
               canEdit={canEditOs}
               canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
               releasingOrderId={releasingOrderId}
               onOpenOrder={(order) => {
                 setEditingOrder(order);
@@ -3206,6 +3360,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setQuickConferenceOpen(true);
               }}
               onMarkConferido={handleMarkAsConferido}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
+              }}
+              onDismissReopenRequest={handleDismissReopenRequest}
               onReleasePart={(order) => void handleReleaseOrderPart(order)}
             />
           )}
@@ -3215,9 +3374,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               orders={openTableOrders}
               config={config}
               tableMode={kpiQuickFilter === 'awaiting_conference' ? 'awaiting_conference' : 'open'}
+              showReopenRequests={kpiQuickFilter === 'reopen_requests'}
               focusedRg={focusedRg}
               stockMaintenanceEquipments={
-                kpiQuickFilter === 'awaiting_conference' || kpiQuickFilter === 'unread_notes'
+                kpiQuickFilter === 'awaiting_conference' ||
+                kpiQuickFilter === 'unread_notes' ||
+                kpiQuickFilter === 'reopen_requests'
                   ? []
                   : stockMaintWithoutOs
               }
@@ -3240,8 +3402,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onConclude={handleConcludeOrder}
               onReturnToTech={(order) => {
                 setReturnTechTarget(order);
-                setReturnTechReason('');
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
               }}
+              onDismissReopenRequest={handleDismissReopenRequest}
               onMarkConferido={handleMarkAsConferido}
               onBulkMarkConferido={handleBulkMarkAsConferido}
               onUnmarkConferido={handleUnmarkConferido}
@@ -3278,6 +3441,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               slaLimitDays={slaLimitDays}
               canEdit={canEditOs}
               canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
               releasingOrderId={releasingOrderId}
               onOpenOrder={(order) => {
                 setEditingOrder(order);
@@ -3289,6 +3453,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setQuickConferenceOpen(true);
               }}
               onMarkConferido={handleMarkAsConferido}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
+              }}
+              onDismissReopenRequest={handleDismissReopenRequest}
               onReleasePart={(order) => void handleReleaseOrderPart(order)}
             />
           )}
@@ -3316,8 +3485,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onConclude={handleConcludeOrder}
               onReturnToTech={(order) => {
                 setReturnTechTarget(order);
-                setReturnTechReason('');
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
               }}
+              onDismissReopenRequest={handleDismissReopenRequest}
               onMarkConferido={handleMarkAsConferido}
               onBulkMarkConferido={handleBulkMarkAsConferido}
               onUnmarkConferido={handleUnmarkConferido}
@@ -3371,8 +3541,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onConclude={handleConcludeOrder}
               onReturnToTech={(order) => {
                 setReturnTechTarget(order);
-                setReturnTechReason('');
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
               }}
+              onDismissReopenRequest={handleDismissReopenRequest}
               onMarkConferido={handleMarkAsConferido}
               onBulkMarkConferido={handleBulkMarkAsConferido}
               onUnmarkConferido={handleUnmarkConferido}
@@ -3426,8 +3597,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onConclude={handleConcludeOrder}
               onReturnToTech={(order) => {
                 setReturnTechTarget(order);
-                setReturnTechReason('');
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
               }}
+              onDismissReopenRequest={handleDismissReopenRequest}
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
@@ -3479,8 +3651,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onConclude={handleConcludeOrder}
               onReturnToTech={(order) => {
                 setReturnTechTarget(order);
-                setReturnTechReason('');
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
               }}
+              onDismissReopenRequest={handleDismissReopenRequest}
               onMarkConferido={handleMarkAsConferido}
               onBulkMarkConferido={handleBulkMarkAsConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
@@ -3517,6 +3690,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           focusedRg={focusedRg}
           canEdit={canEditOs}
           canReopen={canReopenOs}
+          canReturnToTech={canReturnOsToTech}
           canDelete={canDeleteOs}
           onEdit={(order) => {
             setEditingOrder(order);
@@ -3528,6 +3702,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             setIsSummaryOpen(true);
           }}
           onReopen={handleReopenOrder}
+          onReturnToTech={(order) => {
+            setReturnTechTarget(order);
+            setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
+          }}
+          onDismissReopenRequest={handleDismissReopenRequest}
           onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
           onToggleColdFlag={handleToggleColdFlag}
           onInlineUpdate={handleInlineUpdate}
@@ -3640,6 +3819,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
         onOpenPartsTab={() => setSubTab('catalog')}
         onOrderUpdated={applySingleServerOrder}
+        canReturnToTech={canReturnOsToTech}
       />
 
       <QuickConferenceDrawer
@@ -3656,6 +3836,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         }}
         onMarkConferido={canEditOs ? handleMarkAsConferido : undefined}
         onReturnOrderToTech={handleQuickReturnOrder}
+        onDismissReopenRequest={handleDismissReopenRequest}
         onOpenFullOrder={(order) => {
           setQuickConferenceOpen(false);
           setEditingOrder(order);

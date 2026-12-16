@@ -609,6 +609,46 @@ export async function returnOrderToTech(
   }
 }
 
+export async function requestOrderReopen(
+  orderId: string,
+  motivo: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/request-reopen`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ motivo }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao solicitar reabertura da OS.',
+    };
+  }
+}
+
+export async function dismissOrderReopen(
+  orderId: string,
+  motivo?: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/dismiss-reopen`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ motivo: motivo || '' }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao dispensar solicitação de reabertura.',
+    };
+  }
+}
+
 export async function fetchOficinaTechnicianUsers(): Promise<
   Array<{ id: number; username: string; full_name: string; role: string }>
 > {

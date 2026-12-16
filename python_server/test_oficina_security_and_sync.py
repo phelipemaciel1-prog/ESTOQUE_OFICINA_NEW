@@ -423,6 +423,178 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
         self.assertEqual(r_rel.status_code, 200, r_rel.text)
         self.assertEqual(r_rel.json()["order"]["pecaLiberadaNome"], "GAXETA PORTA")
 
+    def test_technician_lock_devolvida_clear_and_reopen_request_lifecycle(self):
+        admin_res = self.client.post("/api/auth/login", json={"username": "admin", "password": "tec1234"})
+        self.assertEqual(admin_res.status_code, 200, admin_res.text)
+        admin_headers = {
+            "Authorization": f"Bearer {admin_res.json()['token']}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        tech_token, _ = self._create_user_and_login("tecnico_lock", "senha123", "TECNICO")
+        tech_headers = {
+            "Authorization": f"Bearer {tech_token}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+        # 1. Create open OS
+        order_seed = {
+            "id": "os-lock-001",
+            "rg": "77889900",
+            "osOrcamento": "654321",
+            "parecerTecnico": "MANUTENÇÃO",
+            "situacaoAtual": "AGUARDANDO CONFERÊNCIA",
+            "statusOS": "AGUARDANDO CONFERÊNCIA",
+            "aguardandoConferenciaEm": "16/12/2026 09:00",
+            "aguardandoConferenciaPor": "Teste TECNICO",
+            "concluidoManual": False,
+        }
+        r_create = self.client.post("/api/oficina/orders", headers=admin_headers, json={"order": order_seed})
+        self.assertEqual(r_create.status_code, 200, r_create.text)
+
+        # 2. Office returns OS to tech -> devolvidoAoTecnico* is set
+        r_ret = self.client.post(
+            "/api/oficina/orders/os-lock-001/return-to-tech",
+            headers=admin_headers,
+            json={"motivo": "Faltou foto da etiqueta"},
+        )
+        self.assertEqual(r_ret.status_code, 200, r_ret.text)
+        self.assertEqual(r_ret.json()["order"].get("devolvidoAoTecnicoMotivo"), "Faltou foto da etiqueta")
+
+        # 3. Technician treats the OS (technician-update) -> devolvidoAoTecnico* MUST clear automatically
+        r_treat = self.client.post(
+            "/api/oficina/technician-update",
+            headers=tech_headers,
+            json={
+                "orderId": "os-lock-001",
+                "rg": "77889900",
+                "patch": {"parecerTecnico": "MANUTENÇÃO", "observacoes": "Foto adicionada"},
+            },
+        )
+        self.assertEqual(r_treat.status_code, 200, r_treat.text)
+        treated = r_treat.json()["order"]
+        self.assertEqual(treated.get("devolvidoAoTecnicoMotivo", ""), "")
+        self.assertEqual(treated.get("devolvidoAoTecnicoPor", ""), "")
+        self.assertEqual(treated.get("devolvidoAoTecnicoEm", ""), "")
+
+        # 4. Technician clicks "Terminei" -> OS is locked for technician
+        r_fin = self.client.post(
+            "/api/oficina/orders/os-lock-001/tech-finish",
+            headers=tech_headers,
+            json={"obs": "Tudo ajustado"},
+        )
+        self.assertEqual(r_fin.status_code, 200, r_fin.text)
+        self.assertEqual(r_fin.json()["order"]["situacaoAtual"], "AGUARDANDO CONFERÊNCIA")
+
+        # Locked: tech-undo, technician-update, start-bench, PUT /orders/:id, and tech-finish must all return 403
+        self.assertEqual(
+            self.client.post("/api/oficina/orders/os-lock-001/tech-undo", headers=tech_headers, json={}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/oficina/technician-update",
+                headers=tech_headers,
+                json={"orderId": "os-lock-001", "rg": "77889900", "patch": {"parecerTecnico": "CONDENADO"}},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post("/api/oficina/orders/os-lock-001/start-bench", headers=tech_headers, json={}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post("/api/oficina/orders/os-lock-001/tech-finish", headers=tech_headers, json={}).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/api/oficina/orders/os-lock-001",
+                headers=tech_headers,
+                json={"order": {**r_fin.json()["order"], "observacoes": "Tentativa bloqueada"}},
+            ).status_code,
+            403,
+        )
+
+        # 5. Request reopen requires non-empty reason (400 if empty, 200 if provided)
+        self.assertEqual(
+            self.client.post("/api/oficina/orders/os-lock-001/request-reopen", headers=tech_headers, json={"motivo": "   "}).status_code,
+            400,
+        )
+        r_req_reopen = self.client.post(
+            "/api/oficina/orders/os-lock-001/request-reopen",
+            headers=tech_headers,
+            json={"motivo": "Esqueci de lançar uma gaxeta"},
+        )
+        self.assertEqual(r_req_reopen.status_code, 200, r_req_reopen.text)
+        self.assertTrue(r_req_reopen.json()["order"].get("solicitacaoReabertura"))
+        self.assertEqual(r_req_reopen.json()["order"].get("solicitacaoReaberturaMotivo"), "Esqueci de lançar uma gaxeta")
+
+        # Check REABERTURA was logged in technician_activity_logs
+        conn = self.database.get_connection()
+        reopen_log = conn.execute(
+            "SELECT action_type, summary FROM technician_activity_logs WHERE order_id = ? AND action_type = 'REABERTURA'",
+            ("os-lock-001",),
+        ).fetchone()
+        conn.close()
+        self.assertIsNotNone(reopen_log)
+
+        # 6. Office dismiss-reopen clears request flag without unlocking
+        r_dismiss = self.client.post(
+            "/api/oficina/orders/os-lock-001/dismiss-reopen",
+            headers=admin_headers,
+            json={},
+        )
+        self.assertEqual(r_dismiss.status_code, 200, r_dismiss.text)
+        self.assertFalse(r_dismiss.json()["order"].get("solicitacaoReabertura"))
+        self.assertEqual(
+            self.client.post("/api/oficina/orders/os-lock-001/start-bench", headers=tech_headers, json={}).status_code,
+            403,
+        )
+
+        # 7. Office concludes OS -> technician stays locked, can request reopen, and return-to-tech unlocks concluded OS
+        r_conclude = self.client.post("/api/oficina/orders/os-lock-001/conclude", headers=admin_headers)
+        self.assertEqual(r_conclude.status_code, 200, r_conclude.text)
+        self.assertEqual(
+            self.client.post(
+                "/api/oficina/technician-update",
+                headers=tech_headers,
+                json={"orderId": "os-lock-001", "rg": "77889900", "patch": {"parecerTecnico": "MANUTENÇÃO"}},
+            ).status_code,
+            403,
+        )
+        r_req_reopen2 = self.client.post(
+            "/api/oficina/orders/os-lock-001/request-reopen",
+            headers=tech_headers,
+            json={"motivo": "Revisar temperatura final"},
+        )
+        self.assertEqual(r_req_reopen2.status_code, 200, r_req_reopen2.text)
+
+        # Office returns concluded OS to tech -> unlocks & clears concluido/dataFinalizacao/solicitacaoReabertura
+        r_ret2 = self.client.post(
+            "/api/oficina/orders/os-lock-001/return-to-tech",
+            headers=admin_headers,
+            json={"motivo": "Liberado para revisar temperatura"},
+        )
+        self.assertEqual(r_ret2.status_code, 200, r_ret2.text)
+        unlocked = r_ret2.json()["order"]
+        self.assertFalse(unlocked.get("concluidoManual"))
+        self.assertEqual(unlocked.get("dataFinalizacao", ""), "")
+        self.assertFalse(unlocked.get("solicitacaoReabertura"))
+        self.assertEqual(unlocked.get("situacaoAtual"), "EM CONSERTO")
+
+        # Technician can edit again!
+        r_edit_ok = self.client.post(
+            "/api/oficina/technician-update",
+            headers=tech_headers,
+            json={
+                "orderId": "os-lock-001",
+                "rg": "77889900",
+                "patch": {"parecerTecnico": "MANUTENÇÃO", "temperaturaFinal": "-2.5°C"},
+            },
+        )
+        self.assertEqual(r_edit_ok.status_code, 200, r_edit_ok.text)
+        self.assertEqual(r_edit_ok.json()["order"].get("temperaturaFinal"), "-2.5°C")
+
 
 if __name__ == "__main__":
     unittest.main()

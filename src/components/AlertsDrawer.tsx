@@ -316,6 +316,8 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                           ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 opacity-85'
                           : act.action_type === 'CONFERENCIA'
                           ? 'border-purple-300 dark:border-purple-700 bg-purple-50/80 dark:bg-purple-950/30'
+                          : act.action_type === 'REABERTURA'
+                          ? 'border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/30'
                           : 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/30'
                       }`}
                     >
@@ -325,6 +327,8 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
                               act.action_type === 'CONFERENCIA'
                                 ? 'bg-purple-200 text-purple-900 dark:bg-purple-900 dark:text-purple-100'
+                                : act.action_type === 'REABERTURA'
+                                ? 'bg-amber-200 text-amber-950 dark:bg-amber-900 dark:text-amber-100'
                                 : act.action_type === 'ENTRADA'
                                 ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                                 : act.action_type === 'ANEXO'
@@ -332,7 +336,11 @@ export const AlertsDrawer: React.FC<AlertsDrawerProps> = ({
                                 : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                             }`}
                           >
-                            {act.action_type === 'CONFERENCIA' ? 'CONFERÊNCIA' : act.action_type}
+                            {act.action_type === 'CONFERENCIA'
+                              ? 'CONFERÊNCIA'
+                              : act.action_type === 'REABERTURA'
+                              ? 'REABERTURA'
+                              : act.action_type}
                           </span>
                           <span className="font-bold text-slate-900 dark:text-slate-100 truncate">
                             {act.user_name}

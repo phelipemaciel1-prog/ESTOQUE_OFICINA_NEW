@@ -580,6 +580,29 @@ export function isOrderConcludedState(order: Record<string, unknown>): boolean {
   );
 }
 
+export function isOrderLockedForTechnicianState(order: Record<string, unknown>): boolean {
+  if (isOrderConcludedState(order)) return true;
+  if (Boolean(order.conferido)) return true;
+  const statusOs = String(order.statusOS || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  const situacaoAtual = String(order.situacaoAtual || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  const situacaoLegacy = String(order.situacao || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase();
+  return (
+    statusOs.includes('CONFERENCIA') ||
+    situacaoAtual.includes('CONFERENCIA') ||
+    situacaoLegacy.includes('CONFERENCIA') ||
+    Boolean(String(order.aguardandoConferenciaEm || '').trim())
+  );
+}
+
 export interface BackendOrderDuplicateConflict {
   code: 'DUPLICATE_OS_ORCAMENTO' | 'DUPLICATE_OS_REPROCESSO' | 'DUPLICATE_OPEN_RG';
   message: string;
@@ -695,6 +718,11 @@ export function authorizeAndPrepareOficinaState(params: {
       continue;
     }
     if (normalizeOrderForCompare(prevO) !== normalizeOrderForCompare(nextO)) {
+      if (params.role === 'TECNICO' && isOrderLockedForTechnicianState(prevO)) {
+        throw new Error(
+          'FORBIDDEN:OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.'
+        );
+      }
       const wasConcl = isOrderConcludedState(prevO);
       const isConcl = isOrderConcludedState(nextO);
       if (!wasConcl && isConcl && !canConcludeOs) {
