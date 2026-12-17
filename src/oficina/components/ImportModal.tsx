@@ -633,15 +633,23 @@ export const ImportModal: React.FC<ImportModalProps> = ({
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800"
                       >
                         <option value="">Escolher destino ou marcar para ignorar</option>
-                        {candidates.map((candidate) => {
-                          const rgMismatch = orderRgsConflict(candidate, incomingOrder);
-                          return (
-                            <option key={candidate.id} value={candidate.id} disabled={rgMismatch}>
-                              OS {candidate.osOrcamento || '-'} · RG {candidate.rg || 'não informado'} · {candidate.cdd || '-'}
-                              {rgMismatch ? ' (RG divergente — bloqueada)' : ''}
-                            </option>
-                          );
-                        })}
+                        {[...candidates]
+                          .sort((a, b) =>
+                            (a.osOrcamento || a.rg || '').localeCompare(
+                              b.osOrcamento || b.rg || '',
+                              'pt-BR',
+                              { numeric: true, sensitivity: 'base' }
+                            )
+                          )
+                          .map((candidate) => {
+                            const rgMismatch = orderRgsConflict(candidate, incomingOrder);
+                            return (
+                              <option key={candidate.id} value={candidate.id} disabled={rgMismatch}>
+                                OS {candidate.osOrcamento || '-'} · RG {candidate.rg || 'não informado'} · {candidate.cdd || '-'}
+                                {rgMismatch ? ' (RG divergente — bloqueada)' : ''}
+                              </option>
+                            );
+                          })}
                       </select>
                     </label>
                     {selectedTarget && (

@@ -39,6 +39,7 @@ import {
   hasReopenRequest,
   getOrderConferenceOrigin,
   situationRequiresPauseReason,
+  sortOptionsPtBr,
 } from '../types';
 import {
   findOpenRgOrders,
@@ -149,9 +150,8 @@ interface OrderModalProps {
 
 function mergeOptions(list: string[], currentValue?: string): string[] {
   const clean = (currentValue || '').trim();
-  if (!clean) return list;
-  if (list.some(item => item.toUpperCase() === clean.toUpperCase())) return list;
-  return [clean, ...list];
+  const base = clean ? [clean, ...list] : [...list];
+  return sortOptionsPtBr(base);
 }
 
 function normalizeStockLookupRg(value: string): string {
@@ -571,7 +571,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           .replace(/[\u0300-\u036f]/g, '')
           .toUpperCase() === 'EM ANALISE'
     );
-    return hasEmAnalise ? merged : ['EM ANÁLISE', ...merged];
+    return hasEmAnalise ? merged : sortOptionsPtBr(['EM ANÁLISE', ...merged]);
   }, [config.pareceres, formData.parecerTecnico]);
   const checklistOptions = useMemo(
     () => mergeOptions(config.statusChecklistList, formData.statusChecklist),
@@ -1737,13 +1737,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
                     >
                       <option value="">Não informado</option>
-                      {Array.from(
-                        new Set([
-                          ...CANONICAL_OFICINA_SITUATIONS,
-                          ...situacaoOptions,
-                          ...statusOSOptions,
-                        ].filter(Boolean))
-                      ).map((sit, idx) => (
+                      {sortOptionsPtBr([
+                        ...CANONICAL_OFICINA_SITUATIONS,
+                        ...situacaoOptions,
+                        ...statusOSOptions,
+                      ]).map((sit, idx) => (
                         <option key={idx} value={sit}>{sit}</option>
                       ))}
                     </select>
@@ -1757,9 +1755,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       onChange={e => setFormData({ ...formData, prioridade: e.target.value as OrderPriority })}
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
                     >
-                      {ORDER_PRIORITIES.map(p => (
-                        <option key={p.value} value={p.value}>{p.label}</option>
-                      ))}
+                      {[...ORDER_PRIORITIES]
+                        .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
+                        .map(p => (
+                          <option key={p.value} value={p.value}>{p.label}</option>
+                        ))}
                     </select>
                   </div>
 
@@ -1824,9 +1824,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                             className="w-full px-3 py-2 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs font-semibold"
                           >
                             <option value="">Selecione o motivo...</option>
-                            {ORDER_PAUSE_REASONS.map(r => (
-                              <option key={r.value} value={r.value}>{r.label}</option>
-                            ))}
+                            {[...ORDER_PAUSE_REASONS]
+                              .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
+                              .map(r => (
+                                <option key={r.value} value={r.value}>{r.label}</option>
+                              ))}
                           </select>
                         </div>
                         {formData.motivoParada === 'PECA' && (
@@ -2291,11 +2293,19 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                             className="w-full px-2.5 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
                           >
                             <option value="">Selecione o usuário técnico...</option>
-                            {technicianUsers.map(t => (
-                              <option key={t.id} value={String(t.id)}>
-                                {t.full_name} (@{t.username})
-                              </option>
-                            ))}
+                            {[...technicianUsers]
+                              .sort((a, b) =>
+                                (a.full_name || a.username).localeCompare(
+                                  b.full_name || b.username,
+                                  'pt-BR',
+                                  { sensitivity: 'base' }
+                                )
+                              )
+                              .map(t => (
+                                <option key={t.id} value={String(t.id)}>
+                                  {t.full_name} (@{t.username})
+                                </option>
+                              ))}
                             {formData.prioridadeTecnicoUserId &&
                               !technicianUsers.some(t => t.id === formData.prioridadeTecnicoUserId) && (
                                 <option value={String(formData.prioridadeTecnicoUserId)}>
@@ -2760,11 +2770,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           onChange={e => setTargetPasteSlot(e.target.value as AttachmentSlotKey)}
                           className="px-2 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                         >
-                          {ATTACHMENT_SLOTS.map(s => (
-                            <option key={s.key} value={s.key}>
-                              {s.suffix}
-                            </option>
-                          ))}
+                          {[...ATTACHMENT_SLOTS]
+                            .sort((a, b) => a.suffix.localeCompare(b.suffix, 'pt-BR'))
+                            .map(s => (
+                              <option key={s.key} value={s.key}>
+                                {s.suffix}
+                              </option>
+                            ))}
                         </select>
                       </div>
                     </div>

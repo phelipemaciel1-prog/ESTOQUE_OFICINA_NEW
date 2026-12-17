@@ -127,6 +127,18 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     };
   }, [isOpen, orderId, rg, altIdsKey, slot, fileName, mimeType, uploadedAt]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEsc, true);
+    return () => window.removeEventListener('keydown', handleEsc, true);
+  }, [isOpen, onClose]);
+
   if (!isOpen || !slot) return null;
 
   const isPdf =
@@ -218,7 +230,7 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[70] flex items-center justify-center p-2 sm:p-4">
+    <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[110] flex items-center justify-center p-2 sm:p-4">
       <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-5xl h-[92vh] flex flex-col overflow-hidden border border-transparent dark:border-slate-800">
         {/* Header */}
         <div

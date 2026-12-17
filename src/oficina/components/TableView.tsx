@@ -34,9 +34,20 @@ import {
   getPauseReasonLabel,
   getTechPrioritySealMeta,
   compareOrdersByPriorityAndAge,
+  isAwaitingOsReprocessoOrder,
+  isAwaitingReprocessoOrder,
+  isAwaitingHigienizacaoOrder,
+  isOpenQueueOrder,
+  sortOptionsPtBr,
 } from '../types';
 import { getStockOrderFields } from '../utils/stockOrderFields';
 import { DateInput } from './DateInput';
+import {
+  ColumnFilterPopover,
+  ColumnItemFilterMap,
+  applyColumnItemFilters,
+  getUniqueColumnFilterItems,
+} from './ColumnFilterPopover';
 import {
   Search,
   Edit2,
@@ -81,7 +92,17 @@ import type { StockMaintenanceEquipment } from '../utils/networkSync';
 interface TableViewProps {
   orders: ServiceOrder[];
   config: AppConfig;
-  tableMode?: 'open' | 'evaluated' | 'budget_closed' | 'legacy_eval' | 'awaiting_conference' | 'checked';
+  tableMode?:
+    | 'open'
+    | 'evaluated'
+    | 'budget_closed'
+    | 'awaiting_os_reprocesso'
+    | 'awaiting_reprocesso'
+    | 'awaiting_higienizacao'
+    | 'legacy_eval'
+    | 'awaiting_conference'
+    | 'checked';
+  kpiScopeAllOpen?: boolean;
   onEdit: (order: ServiceOrder) => void;
   onDelete: (id: string) => void;
   onViewSummary: (order: ServiceOrder) => void;
@@ -234,6 +255,7 @@ export const TableView: React.FC<TableViewProps> = ({
   orders,
   config,
   tableMode = 'open',
+  kpiScopeAllOpen = false,
   onEdit,
   onDelete,
   onViewSummary,
@@ -311,6 +333,7 @@ export const TableView: React.FC<TableViewProps> = ({
     'ALL' | 'ANY_SEAL' | 'PRIORIDADE' | 'URGENTE' | 'ANALISE_ANTIGOS'
   >('ALL');
   const [priorityTechFilter, setPriorityTechFilter] = useState('');
+  const [columnItemFilters, setColumnItemFilters] = useState<ColumnItemFilterMap>({});
   const [showExtraFilters, setShowExtraFilters] = useState(false);
   const [compactView, setCompactView] = useState(false);
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
@@ -398,10 +421,15 @@ export const TableView: React.FC<TableViewProps> = ({
       }));
   }, [stockMaintenanceEquipments, openOficinaRgSet]);
 
-  // COMBINED: open, evaluated, budget_closed, legacy_eval (antigas / outro técnico), awaiting_conference, or checked (Conferidos)
+  // COMBINED: awaiting_conference, checked, awaiting_os_reprocesso, awaiting_reprocesso, awaiting_higienizacao, open, evaluated, budget_closed, legacy_eval
   const activeOrders = useMemo(() => {
     if (showReopenRequests) {
       return orders.filter((o) => hasReopenRequest(o));
+    }
+    if (kpiScopeAllOpen) {
+      return orders.filter(
+        (o) => !isOrderCompleted(o) && !isOrderChecked(o) && !isLegacyEvaluationOrder(o)
+      );
     }
     if (tableMode === 'checked') {
       return orders.filter((o) => isOrderChecked(o));
@@ -409,26 +437,26 @@ export const TableView: React.FC<TableViewProps> = ({
     if (tableMode === 'awaiting_conference') {
       return orders.filter((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o));
     }
+    if (tableMode === 'awaiting_os_reprocesso' || tableMode === 'budget_closed') {
+      return orders.filter((o) => isAwaitingOsReprocessoOrder(o));
+    }
+    if (tableMode === 'awaiting_reprocesso') {
+      return orders.filter((o) => isAwaitingReprocessoOrder(o));
+    }
+    if (tableMode === 'awaiting_higienizacao') {
+      return orders.filter((o) => isAwaitingHigienizacaoOrder(o));
+    }
     if (tableMode === 'legacy_eval') {
       return orders.filter((o) => isLegacyEvaluationOrder(o));
-    }
-    if (tableMode === 'budget_closed') {
-      return orders.filter((o) => isBudgetClosedInCold(o) && !isLegacyEvaluationOrder(o) && !isOrderChecked(o));
     }
     if (tableMode === 'evaluated') {
       return orders.filter(
         (o) => !isOrderCompleted(o) && !isLegacyEvaluationOrder(o) && hasOrderBeenTouched(o)
       );
     }
-    const openOficina = orders.filter(
-      (o) =>
-        !isOrderCompleted(o) &&
-        !isOrderChecked(o) &&
-        !isBudgetClosedInCold(o) &&
-        !isLegacyEvaluationOrder(o)
-    );
+    const openOficina = orders.filter((o) => isOpenQueueOrder(o));
     return [...openOficina, ...virtualStockOrders];
-  }, [orders, virtualStockOrders, tableMode, showReopenRequests]);
+  }, [orders, virtualStockOrders, tableMode, showReopenRequests, kpiScopeAllOpen]);
   const situationColors = config.situationColors || DEFAULT_SITUATION_COLORS;
   const themeColors = config.themeColors || DEFAULT_THEME_COLORS;
   const features = useMemo(() => getEffectiveFeatures(config), [config]);
@@ -517,12 +545,12 @@ export const TableView: React.FC<TableViewProps> = ({
 
   const uniqueValues = useMemo(() => {
     const collect = (arr: string[], extractor: (o: ServiceOrder) => string) => {
-      const set = new Set<string>(arr.filter(Boolean));
+      const collected = [...arr.filter(Boolean)];
       for (const o of activeOrders) {
         const v = (extractor(o) || '').trim();
-        if (v) set.add(v);
+        if (v) collected.push(v);
       }
-      return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+      return sortOptionsPtBr(collected);
     };
 
     return {
@@ -553,6 +581,10 @@ export const TableView: React.FC<TableViewProps> = ({
     return { anySeal, prioridade, urgente, analiseAntigos };
   }, [activeOrders]);
 
+  const activeColumnItemFilterCount = Object.values(columnItemFilters).filter(
+    (arr) => Array.isArray(arr) && arr.length > 0
+  ).length;
+
   const hasActiveFilters = Boolean(
     searchQuery ||
       filterData ||
@@ -573,7 +605,8 @@ export const TableView: React.FC<TableViewProps> = ({
       statusFocusFilter !== 'ALL' ||
       metalfrioFilter !== 'ALL' ||
       prioritySealFilter !== 'ALL' ||
-      priorityTechFilter
+      priorityTechFilter ||
+      activeColumnItemFilterCount > 0
   );
 
   const clearAllFilters = () => {
@@ -597,6 +630,7 @@ export const TableView: React.FC<TableViewProps> = ({
     setMetalfrioFilter('ALL');
     setPrioritySealFilter('ALL');
     setPriorityTechFilter('');
+    setColumnItemFilters({});
     setCurrentPage(1);
   };
 
@@ -610,7 +644,7 @@ export const TableView: React.FC<TableViewProps> = ({
     setCurrentPage(1);
   };
 
-  const filteredOrders = useMemo(() => {
+  const baseFilteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return activeOrders.filter(o => {
       const matchesGlobal =
@@ -735,6 +769,42 @@ export const TableView: React.FC<TableViewProps> = ({
     slaWarn,
   ]);
 
+  const columnGetters = useMemo<Record<string, (o: ServiceOrder) => string>>(
+    () => ({
+      dataAvaliacao: (o) => o.dataAvaliacao || '',
+      dataFinalizacao: (o) => o.dataFinalizacao || '',
+      cdd: (o) => o.cdd || '',
+      osOrcamento: (o) => o.osOrcamento || '',
+      osReprocesso: (o) => o.osReprocesso || '',
+      rg: (o) => o.rg || '',
+      marca: (o) => o.marca || '',
+      modelo: (o) => o.modelo || '',
+      parecerTecnico: (o) => o.parecerTecnico || '',
+      statusChecklist: (o) => o.statusChecklist || '',
+      statusOS: (o) => o.statusOS || '',
+      situacaoAtual: (o) => getOrderUnifiedStatus(o),
+      tecnicoResponsavel: (o) => o.tecnicoResponsavel || '',
+      resumoPecas: (o) => o.resumoPecas || (o.pecasSelecionadas || []).join(', ') || '',
+      observacoes: (o) => o.observacoes || '',
+      temperaturaFinal: (o) => o.temperaturaFinal || '',
+      mtf: (o) =>
+        o.id.startsWith('stock-virtual-')
+          ? 'Estoque'
+          : o.enviadoMetalfrio
+          ? 'MTF OK'
+          : 'Pend. MTF',
+      compactDataCdd: (o) => [o.cdd, o.dataAvaliacao].filter(Boolean).join(' · '),
+      compactOs: (o) => [o.osOrcamento, o.osReprocesso].filter(Boolean).join(' / '),
+      compactRgEquip: (o) => [o.rg, o.marca, o.modelo].filter(Boolean).join(' · '),
+      compactParecerTec: (o) => [o.parecerTecnico, o.tecnicoResponsavel].filter(Boolean).join(' · '),
+    }),
+    []
+  );
+
+  const filteredOrders = useMemo(() => {
+    return applyColumnItemFilters(baseFilteredOrders, columnItemFilters, columnGetters);
+  }, [baseFilteredOrders, columnItemFilters, columnGetters]);
+
   const sortedOrders = useMemo(() => {
     return [...filteredOrders].sort((a, b) => {
       if (sortField === 'prioridade') {
@@ -815,21 +885,23 @@ export const TableView: React.FC<TableViewProps> = ({
   const renderSelectOptionsForBulk = (): string[] | null => {
     switch (bulkField) {
       case 'prioridade':
-        return ORDER_PRIORITIES.map((p) => p.value);
+        return [...ORDER_PRIORITIES]
+          .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
+          .map((p) => p.value);
       case 'cdd':
-        return config.cdds;
+        return sortOptionsPtBr(config.cdds);
       case 'parecerTecnico':
-        return config.pareceres;
+        return sortOptionsPtBr(config.pareceres);
       case 'statusChecklist':
-        return config.statusChecklistList;
+        return sortOptionsPtBr(config.statusChecklistList);
       case 'statusOS':
-        return config.statusList;
+        return sortOptionsPtBr(config.statusList);
       case 'situacaoAtual':
-        return Array.from(new Set([...CANONICAL_OFICINA_SITUATIONS, ...config.situacoes]));
+        return sortOptionsPtBr([...CANONICAL_OFICINA_SITUATIONS, ...config.situacoes]);
       case 'marca':
-        return config.marcas;
+        return sortOptionsPtBr(config.marcas);
       case 'tecnicoResponsavel':
-        return config.technicians || DEFAULT_TECHNICIANS;
+        return sortOptionsPtBr(config.technicians || DEFAULT_TECHNICIANS);
       default:
         return null;
     }
@@ -868,8 +940,9 @@ export const TableView: React.FC<TableViewProps> = ({
     }
     const isEditing = editingCell?.id === order.id && editingCell?.field === field;
     const currentVal = String(order[field] || '');
-    const mergedOptions =
-      currentVal && !options.includes(currentVal) ? [currentVal, ...options] : options;
+    const mergedOptions = sortOptionsPtBr(
+      currentVal ? [currentVal, ...options] : options
+    );
 
     if (isEditing) {
       return (
@@ -1083,9 +1156,19 @@ export const TableView: React.FC<TableViewProps> = ({
         {/* Linha única de filtros de foco do fluxo */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
           <div className="flex flex-wrap items-center gap-1.5">
-            {tableMode === 'budget_closed' && (
+            {(tableMode === 'budget_closed' || tableMode === 'awaiting_os_reprocesso') && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-100 dark:bg-sky-950/50 text-sky-900 dark:text-sky-200 border border-sky-300 dark:border-sky-800 font-bold">
-                Orç. Encerrado no Cold ({activeOrders.length})
+                Aguardando OS Reprocesso ({activeOrders.length})
+              </span>
+            )}
+            {tableMode === 'awaiting_reprocesso' && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-100 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-800 font-bold">
+                Aguardando Reprocesso ({activeOrders.length})
+              </span>
+            )}
+            {tableMode === 'awaiting_higienizacao' && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-100 dark:bg-teal-950/50 text-teal-900 dark:text-teal-200 border border-teal-300 dark:border-teal-800 font-bold">
+                Aguardando Higienização ({activeOrders.length})
               </span>
             )}
             {tableMode === 'evaluated' && (
@@ -1515,18 +1598,26 @@ export const TableView: React.FC<TableViewProps> = ({
                   }}
                   className="bg-slate-800 border border-slate-600 rounded-lg px-2.5 py-1.5 text-white font-semibold focus:outline-none"
                 >
-                  <option value="situacaoAtual">Situação / Status</option>
-                  <option value="prioridade">Prioridade da Fila</option>
-                  <option value="parecerTecnico">Parecer Técnico</option>
-                  <option value="statusChecklist">Checklist</option>
-                  <option value="statusOS">Status OS (Legado)</option>
-                  {features.technicianAndTimeline && (
-                    <option value="tecnicoResponsavel">Técnico Responsável</option>
-                  )}
-                  <option value="cdd">CDD</option>
-                  <option value="marca">Logo</option>
-                  <option value="modelo">Modelo</option>
-                  <option value="dataAvaliacao">Data Avaliação</option>
+                  {[
+                    { value: 'cdd', label: 'CDD' },
+                    { value: 'statusChecklist', label: 'Checklist' },
+                    { value: 'dataAvaliacao', label: 'Data Avaliação' },
+                    { value: 'marca', label: 'Logo' },
+                    { value: 'modelo', label: 'Modelo' },
+                    { value: 'parecerTecnico', label: 'Parecer Técnico' },
+                    { value: 'prioridade', label: 'Prioridade da Fila' },
+                    { value: 'situacaoAtual', label: 'Situação / Status' },
+                    { value: 'statusOS', label: 'Status OS (Legado)' },
+                    ...(features.technicianAndTimeline
+                      ? [{ value: 'tecnicoResponsavel', label: 'Técnico Responsável' }]
+                      : []),
+                  ]
+                    .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
+                    .map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {item.label}
+                      </option>
+                    ))}
                 </select>
 
                 {bulkOptions ? (
@@ -1680,10 +1771,10 @@ export const TableView: React.FC<TableViewProps> = ({
                 type="button"
                 onClick={() => onOpenQuickView(selectedOrders)}
                 className="px-3 py-1.5 bg-violet-700 hover:bg-violet-800 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
-                title="Abrir visualização em Modo Rápido das OS selecionadas com fotos prontas para arrastar"
+                title="Abrir visualização em Modo Kanban em página inteira das OS selecionadas com fotos prontas para arrastar"
               >
-                <Eye className="w-3.5 h-3.5" />
-                <span>Modo Rápido ({selectedOrders.length})</span>
+                <Layers className="w-3.5 h-3.5" />
+                <span>Modo Kanban ({selectedOrders.length})</span>
               </button>
             )}
 
@@ -2219,6 +2310,30 @@ export const TableView: React.FC<TableViewProps> = ({
                 (c) => c.visible && c.key !== 'dataFinalizacao'
               );
 
+        const renderColFilterTrigger = (colKey: string, label: string) => {
+          const getter = columnGetters[colKey];
+          if (!getter) return null;
+          const { values, hasEmpty } = getUniqueColumnFilterItems(
+            baseFilteredOrders,
+            getter,
+            columnItemFilters,
+            colKey,
+            columnGetters
+          );
+          return (
+            <ColumnFilterPopover
+              label={label}
+              items={values}
+              hasEmpty={hasEmpty}
+              selected={columnItemFilters[colKey] || []}
+              onChange={(next) => {
+                setColumnItemFilters((prev) => ({ ...prev, [colKey]: next }));
+                setCurrentPage(1);
+              }}
+            />
+          );
+        };
+
         const renderHeaderCol = (col: OficinaColumnConfig) => {
           const sortable = col.key !== 'resumoPecas' && col.key !== 'observacoes' && col.key !== 'temperaturaFinal';
           let extraCls = '';
@@ -2230,12 +2345,18 @@ export const TableView: React.FC<TableViewProps> = ({
           return (
             <th
               key={col.key}
-              onClick={sortable ? () => handleSort(col.key) : undefined}
-              className={`py-2.5 px-2 ${sortable ? 'cursor-pointer hover:text-slate-900 dark:hover:text-white select-none' : ''} whitespace-nowrap ${extraCls}`}
+              className={`py-2.5 px-2 select-none whitespace-nowrap ${extraCls}`}
             >
               <div className="flex items-center space-x-1">
-                <span>{col.label}</span>
-                {sortable && <SortIcon field={col.key} />}
+                <button
+                  type="button"
+                  onClick={sortable ? () => handleSort(col.key) : undefined}
+                  className={`inline-flex items-center space-x-1 ${sortable ? 'cursor-pointer hover:text-slate-900 dark:hover:text-white' : 'cursor-default'}`}
+                >
+                  <span>{col.label}</span>
+                  {sortable && <SortIcon field={col.key} />}
+                </button>
+                {renderColFilterTrigger(col.key, col.label)}
               </div>
             </th>
           );
@@ -3534,53 +3655,76 @@ export const TableView: React.FC<TableViewProps> = ({
                         className="accent-blue-600 w-4 h-4 cursor-pointer"
                       />
                     </th>
-                    <th
-                      onClick={() => handleSort('dataAvaliacao')}
-                      className="py-2.5 px-1.5 cursor-pointer hover:text-slate-900 dark:hover:text-white select-none"
-                    >
+                    <th className="py-2.5 px-1.5 select-none">
                       <div className="flex items-center space-x-1">
-                        <span>CDD / Data</span>
-                        <SortIcon field="dataAvaliacao" />
+                        <button
+                          type="button"
+                          onClick={() => handleSort('dataAvaliacao')}
+                          className="inline-flex items-center space-x-1 cursor-pointer hover:text-slate-900 dark:hover:text-white"
+                        >
+                          <span>CDD / Data</span>
+                          <SortIcon field="dataAvaliacao" />
+                        </button>
+                        {renderColFilterTrigger('compactDataCdd', 'CDD / Data')}
                       </div>
                     </th>
-                    <th
-                      onClick={() => handleSort('osOrcamento')}
-                      className="py-2.5 px-1.5 cursor-pointer hover:text-slate-900 dark:hover:text-white select-none bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300"
-                    >
+                    <th className="py-2.5 px-1.5 select-none bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300">
                       <div className="flex items-center space-x-1">
-                        <span>OS Orç. / Reproc.</span>
-                        <SortIcon field="osOrcamento" />
+                        <button
+                          type="button"
+                          onClick={() => handleSort('osOrcamento')}
+                          className="inline-flex items-center space-x-1 cursor-pointer hover:text-slate-900 dark:hover:text-white"
+                        >
+                          <span>OS Orç. / Reproc.</span>
+                          <SortIcon field="osOrcamento" />
+                        </button>
+                        {renderColFilterTrigger('compactOs', 'OS Orç. / Reproc.')}
                       </div>
                     </th>
-                    <th
-                      onClick={() => handleSort('rg')}
-                      className="py-2.5 px-1.5 cursor-pointer hover:text-slate-900 dark:hover:text-white select-none"
-                    >
+                    <th className="py-2.5 px-1.5 select-none">
                       <div className="flex items-center space-x-1">
-                        <span>RG / Equip.</span>
-                        <SortIcon field="rg" />
+                        <button
+                          type="button"
+                          onClick={() => handleSort('rg')}
+                          className="inline-flex items-center space-x-1 cursor-pointer hover:text-slate-900 dark:hover:text-white"
+                        >
+                          <span>RG / Equip.</span>
+                          <SortIcon field="rg" />
+                        </button>
+                        {renderColFilterTrigger('compactRgEquip', 'RG / Equip.')}
                       </div>
                     </th>
-                    <th
-                      onClick={() => handleSort('parecerTecnico')}
-                      className="py-2.5 px-1.5 cursor-pointer hover:text-slate-900 dark:hover:text-white select-none"
-                    >
+                    <th className="py-2.5 px-1.5 select-none">
                       <div className="flex items-center space-x-1">
-                        <span>Parecer / Téc.</span>
-                        <SortIcon field="parecerTecnico" />
+                        <button
+                          type="button"
+                          onClick={() => handleSort('parecerTecnico')}
+                          className="inline-flex items-center space-x-1 cursor-pointer hover:text-slate-900 dark:hover:text-white"
+                        >
+                          <span>Parecer / Téc.</span>
+                          <SortIcon field="parecerTecnico" />
+                        </button>
+                        {renderColFilterTrigger('compactParecerTec', 'Parecer / Téc.')}
                       </div>
                     </th>
-                    <th
-                      onClick={() => handleSort('situacaoAtual')}
-                      className="py-2.5 px-1.5 cursor-pointer hover:text-slate-900 dark:hover:text-white select-none"
-                    >
+                    <th className="py-2.5 px-1.5 select-none">
                       <div className="flex items-center space-x-1">
-                        <span>Situação</span>
-                        <SortIcon field="situacaoAtual" />
+                        <button
+                          type="button"
+                          onClick={() => handleSort('situacaoAtual')}
+                          className="inline-flex items-center space-x-1 cursor-pointer hover:text-slate-900 dark:hover:text-white"
+                        >
+                          <span>Situação</span>
+                          <SortIcon field="situacaoAtual" />
+                        </button>
+                        {renderColFilterTrigger('situacaoAtual', 'Situação')}
                       </div>
                     </th>
                     <th className="py-2.5 px-1.5 text-center bg-sky-50/70 dark:bg-sky-950/30 text-sky-900 dark:text-sky-200">
-                      MTF / Conc.
+                      <div className="inline-flex items-center space-x-1">
+                        <span>MTF / Conc.</span>
+                        {renderColFilterTrigger('mtf', 'MTF / Conc.')}
+                      </div>
                     </th>
                     <th className="py-2.5 px-1.5 text-right rounded-tr-xl">Ações</th>
                   </tr>
@@ -3686,7 +3830,10 @@ export const TableView: React.FC<TableViewProps> = ({
                     </th>
                     {tableCols.map(renderHeaderCol)}
                     <th className="py-2.5 px-2 text-center whitespace-nowrap bg-sky-50/70 dark:bg-sky-950/30 text-sky-900 dark:text-sky-200">
-                      MTF / Concluir
+                      <div className="inline-flex items-center space-x-1">
+                        <span>MTF / Concluir</span>
+                        {renderColFilterTrigger('mtf', 'MTF / Concluir')}
+                      </div>
                     </th>
                     <th className="py-2.5 px-2.5 text-right whitespace-nowrap">Ações</th>
                   </tr>

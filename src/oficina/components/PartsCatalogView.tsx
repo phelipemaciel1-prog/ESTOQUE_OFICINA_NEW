@@ -949,11 +949,13 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                 className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200"
               >
                 <option value="TODAS">Todas estantes</option>
-                {shelves.map((s) => (
-                  <option key={s} value={s}>
-                    Estante {s}
-                  </option>
-                ))}
+                {[...shelves]
+                  .sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' }))
+                  .map((s) => (
+                    <option key={s} value={s}>
+                      Estante {s}
+                    </option>
+                  ))}
               </select>
 
               <select
@@ -1282,11 +1284,13 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                 className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
               >
                 <option value="TODAS">Todas as Estantes</option>
-                {shelves.map((s) => (
-                  <option key={s} value={s}>
-                    Estante {s}
-                  </option>
-                ))}
+                {[...shelves]
+                  .sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' }))
+                  .map((s) => (
+                    <option key={s} value={s}>
+                      Estante {s}
+                    </option>
+                  ))}
               </select>
               {allowEdit && (
                 <button
@@ -1963,11 +1967,19 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                     className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
                   >
                     <option value="">Sem vínculo de OS</option>
-                    {openOrders.map((o) => (
-                      <option key={o.id} value={o.id}>
-                        OS {o.osOrcamento || o.osReprocesso || 'S/N'} · RG {o.rg || '-'} · {o.modelo || o.marca || ''}
-                      </option>
-                    ))}
+                    {[...openOrders]
+                      .sort((a, b) =>
+                        (a.osOrcamento || a.osReprocesso || a.rg || '').localeCompare(
+                          b.osOrcamento || b.osReprocesso || b.rg || '',
+                          'pt-BR',
+                          { numeric: true, sensitivity: 'base' }
+                        )
+                      )
+                      .map((o) => (
+                        <option key={o.id} value={o.id}>
+                          OS {o.osOrcamento || o.osReprocesso || 'S/N'} · RG {o.rg || '-'} · {o.modelo || o.marca || ''}
+                        </option>
+                      ))}
                   </select>
                 </div>
               )}
@@ -2145,8 +2157,11 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                   className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
                 >
                   <option value="">Outra peça (digitar abaixo)</option>
-                  {workshopParts
+                  {[...workshopParts]
                     .filter((p) => !p.to_identify)
+                    .sort((a, b) =>
+                      (a.name || '').localeCompare(b.name || '', 'pt-BR', { numeric: true, sensitivity: 'base' })
+                    )
                     .map((p) => (
                       <option key={p.id} value={String(p.id)}>
                         {p.name} ({p.address_code || 'S/E'}) — Saldo: {p.quantity}
@@ -2186,11 +2201,19 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                     className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
                   >
                     <option value="">Sem OS</option>
-                    {openOrders.map((o) => (
-                      <option key={o.id} value={o.id}>
-                        OS {o.osOrcamento || 'S/N'} · RG {o.rg || '-'}
-                      </option>
-                    ))}
+                    {[...openOrders]
+                      .sort((a, b) =>
+                        (a.osOrcamento || a.osReprocesso || a.rg || '').localeCompare(
+                          b.osOrcamento || b.osReprocesso || b.rg || '',
+                          'pt-BR',
+                          { numeric: true, sensitivity: 'base' }
+                        )
+                      )
+                      .map((o) => (
+                        <option key={o.id} value={o.id}>
+                          OS {o.osOrcamento || o.osReprocesso || 'S/N'} · RG {o.rg || '-'}
+                        </option>
+                      ))}
                   </select>
                 </div>
               </div>

@@ -95,15 +95,23 @@ export const OrderMergeReviewModal: React.FC<OrderMergeReviewModalProps> = ({
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-800"
               >
                 <option value="">Selecione a OS principal</option>
-                {candidates.map((candidate) => {
-                  const rgMismatch = orderRgsConflict(candidate, sourceOrder);
-                  return (
-                    <option key={candidate.id} value={candidate.id} disabled={rgMismatch}>
-                      RG {candidate.rg || '—'} · OS Orç: {candidate.osOrcamento || '(sem nº)'} · Situação: {candidate.situacaoAtual || candidate.statusOS || 'EM ABERTO'} · {candidate.cdd || '-'}
-                      {rgMismatch ? ' (RG diferente — bloqueado)' : ''}
-                    </option>
-                  );
-                })}
+                {[...candidates]
+                  .sort((a, b) =>
+                    (a.rg || a.osOrcamento || '').localeCompare(
+                      b.rg || b.osOrcamento || '',
+                      'pt-BR',
+                      { numeric: true, sensitivity: 'base' }
+                    )
+                  )
+                  .map((candidate) => {
+                    const rgMismatch = orderRgsConflict(candidate, sourceOrder);
+                    return (
+                      <option key={candidate.id} value={candidate.id} disabled={rgMismatch}>
+                        RG {candidate.rg || '—'} · OS Orç: {candidate.osOrcamento || '(sem nº)'} · Situação: {candidate.situacaoAtual || candidate.statusOS || 'EM ABERTO'} · {candidate.cdd || '-'}
+                        {rgMismatch ? ' (RG diferente — bloqueado)' : ''}
+                      </option>
+                    );
+                  })}
               </select>
             </label>
           )}

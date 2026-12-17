@@ -370,6 +370,9 @@ export interface ServiceOrder {
   concluidoManual?: boolean;
   concluidoEm?: string;
   concluidoPor?: string;
+  etiquetaImpressa?: boolean;
+  etiquetaImpressaEm?: string;
+  etiquetaImpressaPor?: string;
   avaliacaoAntiga?: boolean;
   avaliacaoAntigaPor?: string;
   avaliacaoAntigaEm?: string;
@@ -781,6 +784,22 @@ function normOficinaText(val?: string | null): string {
     .toUpperCase();
 }
 
+export function sortOptionsPtBr(items: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const item of items) {
+    const clean = String(item || '').trim();
+    if (!clean) continue;
+    const key = clean.toLocaleLowerCase('pt-BR');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(clean);
+  }
+  return unique.sort((a, b) =>
+    a.localeCompare(b, 'pt-BR', { numeric: true, sensitivity: 'base' })
+  );
+}
+
 export function isOrderAwaitingConference(
   order: Pick<
     ServiceOrder,
@@ -805,6 +824,66 @@ export function getOrderConferenceOrigin(
 
 export function isOrderChecked(order: ServiceOrder): boolean {
   return !isOrderCompleted(order) && Boolean(order.conferido);
+}
+
+export function isHigienizacaoOrder(
+  order: Pick<ServiceOrder, 'parecerTecnico' | 'situacaoAtual' | 'statusOS'>
+): boolean {
+  return (
+    normOficinaText(order.parecerTecnico).includes('HIGIENIZA') ||
+    normOficinaText(order.situacaoAtual).includes('HIGIENIZA') ||
+    normOficinaText(order.statusOS).includes('HIGIENIZA')
+  );
+}
+
+export function isAwaitingReprocessoOrder(order: ServiceOrder): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderChecked(order) ||
+    isOrderAwaitingConference(order) ||
+    isLegacyEvaluationOrder(order)
+  ) {
+    return false;
+  }
+  return Boolean((order.osReprocesso || '').trim());
+}
+
+export function isAwaitingOsReprocessoOrder(order: ServiceOrder): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderChecked(order) ||
+    isOrderAwaitingConference(order) ||
+    isLegacyEvaluationOrder(order)
+  ) {
+    return false;
+  }
+  return isBudgetClosedInCold(order) && !(order.osReprocesso || '').trim();
+}
+
+export function isAwaitingHigienizacaoOrder(order: ServiceOrder): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderChecked(order) ||
+    isOrderAwaitingConference(order) ||
+    isLegacyEvaluationOrder(order) ||
+    isAwaitingReprocessoOrder(order) ||
+    isAwaitingOsReprocessoOrder(order)
+  ) {
+    return false;
+  }
+  return isHigienizacaoOrder(order);
+}
+
+export function isOpenQueueOrder(order: ServiceOrder): boolean {
+  return (
+    !isOrderCompleted(order) &&
+    !isOrderChecked(order) &&
+    !isOrderAwaitingConference(order) &&
+    !isLegacyEvaluationOrder(order) &&
+    !isAwaitingReprocessoOrder(order) &&
+    !isAwaitingOsReprocessoOrder(order) &&
+    !isAwaitingHigienizacaoOrder(order)
+  );
 }
 
 export function isOrderLockedForTechnician(order: ServiceOrder): boolean {

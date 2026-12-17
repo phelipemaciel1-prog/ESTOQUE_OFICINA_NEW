@@ -1297,11 +1297,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }}
                 className="bg-white border border-slate-200 rounded-xl px-3 py-2.5 text-sm font-semibold text-slate-800 focus:outline-none focus:border-amber-500"
               >
-                {CATEGORY_LABELS.map(cat => (
-                  <option key={cat.key} value={cat.key}>
-                    {cat.title}
-                  </option>
-                ))}
+                {[...CATEGORY_LABELS]
+                  .sort((a, b) => a.title.localeCompare(b.title, 'pt-BR', { sensitivity: 'base' }))
+                  .map(cat => (
+                    <option key={cat.key} value={cat.key}>
+                      {cat.title}
+                    </option>
+                  ))}
               </select>
 
               <input

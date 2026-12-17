@@ -6,6 +6,7 @@ import {
   Eye,
   FileCheck2,
   Flame,
+  Layers,
   MessageSquare,
   PackageCheck,
   Paperclip,
@@ -43,6 +44,7 @@ interface OficinaKanbanBoardProps {
   releasingOrderId?: string | null;
   onOpenOrder: (order: ServiceOrder) => void;
   onOpenQuickConference: (order: ServiceOrder) => void;
+  onOpenQuickView?: (selectedOrders: ServiceOrder[]) => void;
   onMarkConferido?: (order: ServiceOrder) => void;
   onReturnToTech?: (order: ServiceOrder) => void;
   onDismissReopenRequest?: (order: ServiceOrder) => void;
@@ -113,6 +115,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
   releasingOrderId,
   onOpenOrder,
   onOpenQuickConference,
+  onOpenQuickView,
   onMarkConferido,
   onReturnToTech,
   onDismissReopenRequest,
@@ -121,6 +124,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
   const [search, setSearch] = useState('');
   const [ballFilter, setBallFilter] = useState<'ALL' | 'OFFICE' | 'TECH' | 'UNREAD'>('ALL');
   const [techFilter, setTechFilter] = useState('');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
   const activeOrders = useMemo(
     () =>
@@ -196,6 +200,17 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
     }
     return map;
   }, [filteredOrders]);
+
+  const selectedOrders = useMemo(() => {
+    const idSet = new Set(selectedIds);
+    return filteredOrders.filter((o) => idSet.has(o.id));
+  }, [filteredOrders, selectedIds]);
+
+  const toggleSelectOrder = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
 
   return (
     <div className="space-y-3">
@@ -289,10 +304,44 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
         </div>
       </div>
 
+      {/* Barra de seleção do Quadro para Modo Kanban */}
+      {selectedOrders.length > 0 && (
+        <div className="bg-indigo-950 text-white rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+          <div className="flex items-center gap-2 text-xs font-bold">
+            <Layers className="w-4 h-4 text-amber-400" />
+            <span>
+              {selectedOrders.length}{' '}
+              {selectedOrders.length === 1 ? 'OS selecionada no quadro' : 'OS selecionadas no quadro'}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenQuickView && (
+              <button
+                type="button"
+                onClick={() => onOpenQuickView(selectedOrders)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Abrir Modo Kanban ({selectedOrders.length})</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold"
+            >
+              Limpar seleção
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Colunas Kanban */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-3 items-start">
         {COLUMNS.map((col) => {
           const items = columnsMap[col.key];
+          const allColSelected =
+            items.length > 0 && items.every((o) => selectedIds.includes(o.id));
           return (
             <section
               key={col.key}
@@ -300,9 +349,28 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
             >
               <header className={`px-3 py-2.5 border-b-2 ${col.headerAccent} bg-white dark:bg-slate-900 rounded-t-xl`}>
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                    {col.title}
-                  </h3>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {items.length > 0 && (
+                      <input
+                        type="checkbox"
+                        checked={allColSelected}
+                        onChange={() => {
+                          const ids = items.map((o) => o.id);
+                          if (allColSelected) {
+                            const idSet = new Set(ids);
+                            setSelectedIds((prev) => prev.filter((id) => !idSet.has(id)));
+                          } else {
+                            setSelectedIds((prev) => Array.from(new Set([...prev, ...ids])));
+                          }
+                        }}
+                        title="Selecionar toda a coluna"
+                        className="accent-indigo-600 w-3.5 h-3.5 cursor-pointer shrink-0"
+                      />
+                    )}
+                    <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                      {col.title}
+                    </h3>
+                  </div>
                   <span className={`font-mono tabular-nums text-xs font-bold ${col.countClass}`}>
                     {items.length}
                   </span>
@@ -332,11 +400,14 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                       col.key === 'CONFERENCIA' && !isOfficeConf;
                     const reopenReq = hasReopenRequest(order);
 
+                    const isSelected = selectedIds.includes(order.id);
                     return (
                       <article
                         key={order.id}
                         className={`bg-white dark:bg-slate-900 border rounded-xl p-3 space-y-2 transition-colors ${
-                          reopenReq
+                          isSelected
+                            ? 'ring-2 ring-indigo-500 border-indigo-500'
+                            : reopenReq
                             ? 'border-amber-400 dark:border-amber-600 ring-1 ring-amber-300 dark:ring-amber-700'
                             : isOfficeConf
                             ? 'border-cyan-300 dark:border-cyan-700 border-l-4 border-l-cyan-500 hover:border-cyan-500'
@@ -346,18 +417,27 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => onOpenOrder(order)}
-                            className="text-left min-w-0 flex-1 group"
-                          >
-                            <div className="font-mono font-bold text-xs text-slate-900 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate">
-                              RG {order.rg || 'Sem RG'}
-                            </div>
-                            <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
-                              {[order.marca, order.modelo].filter(Boolean).join(' · ') || 'Equipamento'}
-                            </div>
-                          </button>
+                          <div className="flex items-start gap-2 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              checked={isSelected}
+                              onChange={() => toggleSelectOrder(order.id)}
+                              title="Selecionar para Modo Kanban"
+                              className="mt-0.5 accent-indigo-600 w-3.5 h-3.5 cursor-pointer shrink-0"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => onOpenOrder(order)}
+                              className="text-left min-w-0 flex-1 group"
+                            >
+                              <div className="font-mono font-bold text-xs text-slate-900 dark:text-white group-hover:text-blue-600 dark:group-hover:text-blue-400 truncate">
+                                RG {order.rg || 'Sem RG'}
+                              </div>
+                              <div className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
+                                {[order.marca, order.modelo].filter(Boolean).join(' · ') || 'Equipamento'}
+                              </div>
+                            </button>
+                          </div>
                           <div className="text-right shrink-0">
                             <div className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
                               {order.osOrcamento ? `OS ${order.osOrcamento}` : 'Sem OS'}

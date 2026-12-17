@@ -6,7 +6,12 @@ import {
   DEFAULT_CONFIG,
   getRowSituationStyle,
   hasOrderBeenTouched,
+  isAwaitingHigienizacaoOrder,
+  isAwaitingOsReprocessoOrder,
+  isAwaitingReprocessoOrder,
+  isOpenQueueOrder,
   isOrderCompleted,
+  sortOptionsPtBr,
 } from '../types';
 
 test('normalizes legacy order field casing and separators for the stock indicator', () => {
@@ -172,4 +177,59 @@ test('unifies legacy menus while preserving custom user-created items and stylin
   ]);
 });
 
+test('routes reprocesso, higienizacao, open queue and preserves printed label metadata', () => {
+  const awaitingOsRep = normalizeOrderRecord(
+    { rg: 'RG-100', encerradoColdOrcamento: true, osReprocesso: '' },
+    0
+  );
+  assert.equal(isAwaitingOsReprocessoOrder(awaitingOsRep), true);
+  assert.equal(isAwaitingReprocessoOrder(awaitingOsRep), false);
+  assert.equal(isOpenQueueOrder(awaitingOsRep), false);
 
+  const awaitingRep = normalizeOrderRecord(
+    { rg: 'RG-101', encerradoColdOrcamento: true, osReprocesso: '998877' },
+    1
+  );
+  assert.equal(isAwaitingOsReprocessoOrder(awaitingRep), false);
+  assert.equal(isAwaitingReprocessoOrder(awaitingRep), true);
+  assert.equal(isOpenQueueOrder(awaitingRep), false);
+
+  const repWithoutCold = normalizeOrderRecord(
+    { rg: 'RG-102', encerradoColdOrcamento: false, osReprocesso: '998878' },
+    2
+  );
+  assert.equal(isAwaitingReprocessoOrder(repWithoutCold), true);
+  assert.equal(isOpenQueueOrder(repWithoutCold), false);
+
+  const higienizacao = normalizeOrderRecord(
+    { rg: 'RG-103', parecerTecnico: 'HIGIENIZAÇÃO', situacaoAtual: 'PENDENTE' },
+    3
+  );
+  assert.equal(isAwaitingHigienizacaoOrder(higienizacao), true);
+  assert.equal(isOpenQueueOrder(higienizacao), false);
+
+  const regularOpen = normalizeOrderRecord(
+    { rg: 'RG-104', parecerTecnico: 'TROCA DE PEÇA', situacaoAtual: 'EM REPARO' },
+    4
+  );
+  assert.equal(isOpenQueueOrder(regularOpen), true);
+
+  const printedDone = normalizeOrderRecord(
+    {
+      rg: 'RG-105',
+      concluidoManual: true,
+      etiquetaImpressa: true,
+      etiquetaImpressaEm: '16/12/2026 14:00',
+      etiquetaImpressaPor: 'Operador',
+    },
+    5
+  );
+  assert.equal(printedDone.etiquetaImpressa, true);
+  assert.equal(printedDone.etiquetaImpressaEm, '16/12/2026 14:00');
+  assert.equal(printedDone.etiquetaImpressaPor, 'Operador');
+
+  assert.deepEqual(
+    sortOptionsPtBr(['Zebra', 'Água', 'Bola', 'Abacaxi']),
+    ['Abacaxi', 'Água', 'Bola', 'Zebra']
+  );
+});

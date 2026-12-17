@@ -5,6 +5,7 @@ import {
   ServiceOrder,
   AppConfig,
   DEFAULT_QR_LABEL_TYPES,
+  sortOptionsPtBr,
 } from '../types';
 import {
   printPrintableElement,
@@ -22,6 +23,7 @@ import {
   Edit3,
   AlertCircle,
   FileDown,
+  CheckCircle2,
 } from 'lucide-react';
 
 interface QrLabelModalProps {
@@ -31,6 +33,7 @@ interface QrLabelModalProps {
   config: AppConfig;
   systemTitle: string;
   customLogo?: string;
+  onMarkAsPrinted?: (orderIds: string[]) => void;
 }
 
 interface LabelDraft {
@@ -64,6 +67,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
   config,
   systemTitle,
   customLogo,
+  onMarkAsPrinted,
 }) => {
   const limitedOrders = useMemo(() => (orders || []).slice(0, 10), [orders]);
 
@@ -74,18 +78,7 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
         : DEFAULT_QR_LABEL_TYPES),
       ...(config.pareceres || []),
     ];
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const item of combined) {
-      const clean = (item || '').trim();
-      if (!clean) continue;
-      const upper = clean.toUpperCase();
-      if (!seen.has(upper)) {
-        seen.add(upper);
-        result.push(clean);
-      }
-    }
-    return result;
+    return sortOptionsPtBr(combined);
   }, [config.qrLabelTypes, config.pareceres]);
 
   const [drafts, setDrafts] = useState<LabelDraft[]>([]);
@@ -96,7 +89,12 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
   const [batchClassification, setBatchClassification] = useState<string>('');
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [iframePrintHint, setIframePrintHint] = useState<boolean>(false);
+  const [markedPrintedToast, setMarkedPrintedToast] = useState<boolean>(false);
   const printableRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setMarkedPrintedToast(false);
+  }, [isOpen, limitedOrders]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -794,17 +792,40 @@ export const QrLabelModal: React.FC<QrLabelModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="no-print px-5 py-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs shrink-0">
+        <div className="no-print px-5 py-3 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <span className="text-slate-500 dark:text-slate-400 font-semibold">
             Pimaco 4083: 50,8 × 101,6 mm (10 etiquetas/folha Carta)
           </span>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl font-bold"
-          >
-            Fechar
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onMarkAsPrinted && limitedOrders.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onMarkAsPrinted(limitedOrders.map((o) => o.id));
+                  setMarkedPrintedToast(true);
+                }}
+                className={`px-3.5 py-2 rounded-xl font-bold inline-flex items-center gap-1.5 transition ${
+                  markedPrintedToast
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-900/60'
+                }`}
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>
+                  {markedPrintedToast
+                    ? 'Marcadas como Já Impressa!'
+                    : `Marcar como Já Impressa (${limitedOrders.length})`}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl font-bold"
+            >
+              Fechar
+            </button>
+          </div>
         </div>
       </div>
     </div>

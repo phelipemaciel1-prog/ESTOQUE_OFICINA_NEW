@@ -46,6 +46,7 @@ interface QuickConferenceDrawerProps {
   mode?: 'conference' | 'selection';
   orders: ServiceOrder[];
   initialOrderId?: string | null;
+  suppressEscape?: boolean;
   canConclude: boolean;
   canReturnToTech: boolean;
   onClose: () => void;
@@ -221,6 +222,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   mode = 'conference',
   orders,
   initialOrderId,
+  suppressEscape = false,
   canConclude,
   canReturnToTech,
   onClose,
@@ -236,6 +238,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   const [returningMode, setReturningMode] = useState(false);
   const [returnReason, setReturnReason] = useState('');
   const [busy, setBusy] = useState(false);
+  const [sidebarFilter, setSidebarFilter] = useState('');
 
   const isSelectionMode = mode === 'selection';
   const isDesktopNativeDrag = isDesktopNativeDragAvailable();
@@ -244,6 +247,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
     if (!isOpen) return;
     setReturningMode(false);
     setReturnReason('');
+    setSidebarFilter('');
     if (initialOrderId) {
       const idx = orders.findIndex((o) => o.id === initialOrderId);
       if (idx >= 0) {
@@ -263,6 +267,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (suppressEscape && e.key === 'Escape') return;
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
       if (e.key === 'Escape') {
@@ -279,7 +284,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, orders.length, onClose]);
+  }, [isOpen, orders.length, onClose, suppressEscape]);
 
   const currentOrder = orders[currentIndex] || null;
   const currentCompleted = currentOrder ? isOrderCompleted(currentOrder) : false;
@@ -320,17 +325,38 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
     }
   };
 
+  const filteredSidebarItems = orders
+    .map((order, index) => ({ order, index }))
+    .filter(({ order }) => {
+      const q = sidebarFilter.trim().toLocaleLowerCase('pt-BR');
+      if (!q) return true;
+      const haystack = [
+        order.rg,
+        order.osOrcamento,
+        order.osReprocesso,
+        order.marca,
+        order.modelo,
+        order.parecerTecnico,
+        order.situacaoAtual,
+        order.tecnicoResponsavel,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLocaleLowerCase('pt-BR');
+      return haystack.includes(q);
+    });
+
   return (
     <div
-      className="no-print fixed inset-0 z-[85] bg-slate-950/55 backdrop-blur-xs flex justify-end"
+      className="no-print fixed inset-0 z-[85] bg-slate-950/70 backdrop-blur-xs p-0 sm:p-3 flex items-center justify-center"
       onClick={onClose}
     >
       <aside
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col"
+        className="w-full h-full bg-white dark:bg-slate-900 sm:rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Cabeçalho */}
-        <header className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/80 dark:bg-slate-900">
+        <header className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-slate-50/90 dark:bg-slate-900 shrink-0">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               {isSelectionMode ? (
@@ -339,7 +365,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                 <FileCheck2 className="w-5 h-5 text-purple-600 dark:text-purple-400 shrink-0" />
               )}
               <h2 className="text-base font-bold text-slate-900 dark:text-white truncate">
-                {isSelectionMode ? 'Modo Rápido — Selecionadas' : 'Conferência Rápida'}
+                {isSelectionMode ? 'Modo Kanban — Selecionadas' : 'Modo Kanban — Conferência Rápida'}
               </h2>
               <span className="font-mono tabular-nums text-xs font-semibold text-purple-700 dark:text-purple-300">
                 {orders.length > 0
@@ -351,30 +377,9 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               {isSelectionMode
-                ? 'Navegue pelas OS selecionadas (setas ← →), revise os dados e arraste as fotos direto para o LogSmart ou WhatsApp.'
+                ? 'Clique em qualquer cartão à esquerda (ou use as setas ← →), revise os dados e arraste as fotos direto para o LogSmart ou WhatsApp.'
                 : 'Revise fotos, checklist e temperatura antes de concluir ou devolver ao técnico.'}
             </p>
-            {orders.length > 1 && (
-              <div className="mt-2">
-                <select
-                  aria-label="Selecionar OS na visualização rápida"
-                  value={currentIndex}
-                  onChange={(e) => {
-                    setReturningMode(false);
-                    setCurrentIndex(Number(e.target.value));
-                  }}
-                  className="w-full max-w-md px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 font-medium focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                >
-                  {orders.map((o, idx) => (
-                    <option key={o.id} value={idx}>
-                      {idx + 1}. RG {o.rg || 'Sem RG'} — {o.osOrcamento ? `OS ${o.osOrcamento}` : 'Sem OS'}
-                      {o.marca ? ` · ${o.marca}` : ''}
-                      {(o.anexos || []).length > 0 ? ` (${(o.anexos || []).length} foto${(o.anexos || []).length === 1 ? '' : 's'})` : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {orders.length > 1 && (
@@ -409,7 +414,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
               type="button"
               onClick={onClose}
               className="min-h-[36px] min-w-[36px] inline-flex items-center justify-center rounded-lg hover:bg-slate-200/70 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-300"
-              aria-label="Fechar conferência rápida"
+              aria-label="Fechar Modo Kanban"
             >
               <X className="w-5 h-5" />
             </button>
@@ -428,8 +433,98 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
             </p>
           </div>
         ) : (
-          <>
-            <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+            {/* Coluna esquerda de cartões Kanban */}
+            <div className="w-full lg:w-80 xl:w-96 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex flex-col shrink-0 max-h-52 lg:max-h-none">
+              <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 shrink-0">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  Cartões ({orders.length})
+                </span>
+                {orders.length > 3 && (
+                  <input
+                    type="text"
+                    value={sidebarFilter}
+                    onChange={(e) => setSidebarFilter(e.target.value)}
+                    placeholder="Filtrar RG / OS..."
+                    className="w-40 px-2 py-1 text-[11px] rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                )}
+              </div>
+              <div className="flex-1 overflow-y-auto p-2.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2 content-start">
+                {filteredSidebarItems.map(({ order, index }) => {
+                  const active = index === currentIndex;
+                  const cardReady = getOrderReadinessChecklist(order);
+                  const cardCompleted = isOrderCompleted(order);
+                  const cardChecked = isOrderChecked(order);
+                  const cardAwaiting = isOrderAwaitingConference(order);
+                  const photosCount = (order.anexos || []).length;
+                  return (
+                    <button
+                      key={order.id}
+                      type="button"
+                      onClick={() => {
+                        setReturningMode(false);
+                        setCurrentIndex(index);
+                      }}
+                      className={`w-full text-left p-3 rounded-xl border transition-all ${
+                        active
+                          ? 'bg-white dark:bg-slate-900 border-indigo-600 ring-2 ring-indigo-500/30 shadow-sm'
+                          : 'bg-white/80 dark:bg-slate-900/70 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {index + 1}. RG {order.rg || 'Sem RG'}
+                        </span>
+                        <span className="font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
+                          {photosCount} {photosCount === 1 ? 'foto' : 'fotos'}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[11px] font-mono text-slate-600 dark:text-slate-300 truncate">
+                        {order.osOrcamento ? `OS ${order.osOrcamento}` : 'Sem OS'}
+                        {order.osReprocesso ? ` · Rep ${order.osReprocesso}` : ''}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {[order.marca, order.modelo].filter(Boolean).join(' · ') || 'Sem equipamento'}
+                      </div>
+                      <div className="mt-2 flex items-center justify-between gap-1.5">
+                        <span className="text-[10px] font-semibold truncate text-slate-600 dark:text-slate-300">
+                          {order.parecerTecnico || order.situacaoAtual || 'Sem parecer'}
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
+                            cardCompleted
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : cardChecked
+                              ? 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300'
+                              : cardAwaiting
+                              ? 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-300'
+                              : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {cardCompleted
+                            ? 'Concluída'
+                            : cardChecked
+                            ? 'Conferido'
+                            : cardAwaiting
+                            ? 'Ag. Conf.'
+                            : `${cardReady.score}/${cardReady.total}`}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+                {filteredSidebarItems.length === 0 && (
+                  <div className="p-4 text-center text-xs text-slate-400">
+                    Nenhum cartão encontrado.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Painel principal da OS selecionada */}
+            <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+              <div className="flex-1 overflow-y-auto p-5 space-y-5">
               {/* Resumo do Equipamento */}
               <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
                 <div className="min-w-0 space-y-1">
@@ -903,7 +998,8 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                 </div>
               )}
             </footer>
-          </>
+            </div>
+          </div>
         )}
       </aside>
     </div>
