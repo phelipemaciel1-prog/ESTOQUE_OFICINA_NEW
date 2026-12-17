@@ -757,3 +757,152 @@ export async function fetchPendingPartRequestsCount(): Promise<number> {
   }
 }
 
+export async function authorizeOrderOnServer(
+  orderId: string,
+  payload: { authorized: boolean; tecnicoResponsavel?: string; prioridadeDiaData?: string }
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/authorize`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao atualizar autorização da OS.',
+    };
+  }
+}
+
+export async function requestOpenOrderOnServer(
+  orderId: string,
+  motivo = ''
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/request-open`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ motivo }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao solicitar abertura da OS.',
+    };
+  }
+}
+
+export async function respondOpenRequestOnServer(
+  orderId: string,
+  payload: { approve: boolean; motivo?: string; assignRequester?: boolean }
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/respond-open-request`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao responder solicitação de abertura.',
+    };
+  }
+}
+
+export async function returnOrderToAdmOnServer(
+  orderId: string,
+  motivo: string
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/return-to-adm`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ motivo }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao devolver OS ao ADM.',
+    };
+  }
+}
+
+export async function resolveReturnToAdmOnServer(
+  orderId: string,
+  resposta = ''
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/resolve-return`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ resposta }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao encerrar devolução.',
+    };
+  }
+}
+
+export async function approvePartSwapOnServer(
+  orderId: string,
+  note = ''
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  try {
+    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+      `/api/oficina/orders/${encodeURIComponent(orderId)}/approve-part-swap`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ note }),
+      }
+    );
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao aprovar Troca de Peça.',
+    };
+  }
+}
+
+export async function batchUpdateOperationalStageOnServer(
+  orderIds: string[],
+  stage: 'AVALIACAO' | 'REPARO' | 'HIGIENIZACAO' | 'TESTE' | 'EMBALAGEM'
+): Promise<{
+  ok: boolean;
+  orders?: ServiceOrder[];
+  skipped?: Array<{ id: string; reason: string }>;
+  updatedAt?: number;
+  error?: string;
+}> {
+  try {
+    return await apiFetch<{
+      ok: boolean;
+      orders: ServiceOrder[];
+      skipped: Array<{ id: string; reason: string }>;
+      updatedAt: number;
+    }>('/api/oficina/orders/batch-stage', {
+      method: 'POST',
+      body: JSON.stringify({ orderIds, stage }),
+    });
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao atualizar etapas em lote.',
+    };
+  }
+}
+
+

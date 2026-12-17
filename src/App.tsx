@@ -1337,15 +1337,7 @@ export default function App() {
               className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400"
             >
               <Wrench className="w-5 h-5" />
-              <span>Minhas OS</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => void toggleQuickDarkMode()}
-              className="flex-1 flex flex-col items-center justify-center gap-0.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300"
-            >
-              {theme.mode === 'dark' ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
-              <span>{theme.mode === 'dark' ? 'Claro' : 'Escuro'}</span>
+              <span>Oficina</span>
             </button>
             <button
               type="button"

@@ -226,6 +226,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<UserRole, PermissionKey[]> = {
     'edit_os',
     'manage_attachments',
     'view_parts',
+    'view_mural',
   ],
   CONSULTA: [
     'view_stock',

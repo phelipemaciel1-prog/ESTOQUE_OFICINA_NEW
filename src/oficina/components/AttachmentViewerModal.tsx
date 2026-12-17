@@ -28,7 +28,17 @@ import {
   Move,
   GripVertical,
   FolderOpen,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
+
+export interface AttachmentGalleryItem {
+  slot: AttachmentSlotKey;
+  fileName: string;
+  mimeType: string;
+  uploadedAt?: string;
+  label?: string;
+}
 
 interface AttachmentViewerModalProps {
   isOpen: boolean;
@@ -40,6 +50,8 @@ interface AttachmentViewerModalProps {
   fileName: string;
   mimeType: string;
   uploadedAt?: string;
+  gallery?: AttachmentGalleryItem[];
+  onSelectGalleryItem?: (item: AttachmentGalleryItem) => void;
 }
 
 export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
@@ -52,6 +64,8 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
   fileName,
   mimeType,
   uploadedAt,
+  gallery = [],
+  onSelectGalleryItem,
 }) => {
   const [objectUrl, setObjectUrl] = useState<string>('');
   const [loadedBlob, setLoadedBlob] = useState<Blob | null>(null);
@@ -127,17 +141,42 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
     };
   }, [isOpen, orderId, rg, altIdsKey, slot, fileName, mimeType, uploadedAt]);
 
+  const activeIndex = gallery.length > 0 && slot
+    ? gallery.findIndex((item) => item.slot === slot)
+    : -1;
+  const hasGalleryNav = gallery.length > 1 && activeIndex >= 0 && Boolean(onSelectGalleryItem);
+
+  const handlePrev = () => {
+    if (!hasGalleryNav || !onSelectGalleryItem) return;
+    const prevIdx = (activeIndex - 1 + gallery.length) % gallery.length;
+    onSelectGalleryItem(gallery[prevIdx]);
+  };
+
+  const handleNext = () => {
+    if (!hasGalleryNav || !onSelectGalleryItem) return;
+    const nextIdx = (activeIndex + 1) % gallery.length;
+    onSelectGalleryItem(gallery[nextIdx]);
+  };
+
   useEffect(() => {
     if (!isOpen) return;
-    const handleEsc = (e: KeyboardEvent) => {
+    const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
+      } else if (e.key === 'ArrowLeft' && hasGalleryNav && onSelectGalleryItem) {
+        e.preventDefault();
+        const prevIdx = (activeIndex - 1 + gallery.length) % gallery.length;
+        onSelectGalleryItem(gallery[prevIdx]);
+      } else if (e.key === 'ArrowRight' && hasGalleryNav && onSelectGalleryItem) {
+        e.preventDefault();
+        const nextIdx = (activeIndex + 1) % gallery.length;
+        onSelectGalleryItem(gallery[nextIdx]);
       }
     };
-    window.addEventListener('keydown', handleEsc, true);
-    return () => window.removeEventListener('keydown', handleEsc, true);
-  }, [isOpen, onClose]);
+    window.addEventListener('keydown', handleKey, true);
+    return () => window.removeEventListener('keydown', handleKey, true);
+  }, [isOpen, onClose, hasGalleryNav, activeIndex, gallery, onSelectGalleryItem]);
 
   if (!isOpen || !slot) return null;
 
@@ -240,9 +279,17 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
           <div className="flex items-center space-x-2.5 min-w-0">
             <FileText className="w-5 h-5 text-amber-400 shrink-0" />
             <div className="min-w-0">
-              <h3 className="text-sm sm:text-base font-bold truncate">{resolvedName}</h3>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm sm:text-base font-bold truncate">{resolvedName}</h3>
+                {hasGalleryNav && (
+                  <span className="text-[11px] font-mono tabular-nums px-2 py-0.5 rounded bg-white/15 text-white shrink-0">
+                    {activeIndex + 1} / {gallery.length}
+                  </span>
+                )}
+              </div>
               <p className="text-[11px] text-amber-200 uppercase font-semibold">
                 Visualizador Interno ({isPdf ? 'Documento PDF' : isImage ? 'Imagem' : 'Arquivo'})
+                {hasGalleryNav && gallery[activeIndex]?.label ? ` · ${gallery[activeIndex].label}` : ''}
               </p>
             </div>
           </div>
@@ -378,7 +425,29 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
         )}
 
         {/* Viewer Body */}
-        <div className="flex-1 bg-slate-900/95 overflow-auto flex items-center justify-center p-4">
+        <div className="relative flex-1 bg-slate-900/95 overflow-auto flex items-center justify-center p-4">
+          {hasGalleryNav && (
+            <>
+              <button
+                type="button"
+                onClick={handlePrev}
+                className="fixed sm:absolute left-3 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-slate-900/85 hover:bg-slate-800 border border-white/20 text-white flex items-center justify-center shadow-lg transition"
+                title="Imagem anterior (Seta Esquerda)"
+                aria-label="Imagem anterior"
+              >
+                <ChevronLeft className="w-6 h-6" />
+              </button>
+              <button
+                type="button"
+                onClick={handleNext}
+                className="fixed sm:absolute right-3 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-slate-900/85 hover:bg-slate-800 border border-white/20 text-white flex items-center justify-center shadow-lg transition"
+                title="Próxima imagem (Seta Direita)"
+                aria-label="Próxima imagem"
+              >
+                <ChevronRight className="w-6 h-6" />
+              </button>
+            </>
+          )}
           {loading ? (
             <div className="text-white text-sm font-semibold">Carregando arquivo...</div>
           ) : error ? (
@@ -451,6 +520,29 @@ export const AttachmentViewerModal: React.FC<AttachmentViewerModalProps> = ({
             </div>
           ) : null}
         </div>
+
+        {hasGalleryNav && onSelectGalleryItem && (
+          <div className="bg-slate-950 border-t border-slate-800 px-3 py-2 flex items-center gap-1.5 overflow-x-auto shrink-0">
+            {gallery.map((item, idx) => {
+              const active = idx === activeIndex;
+              return (
+                <button
+                  key={`${item.slot}-${idx}`}
+                  type="button"
+                  onClick={() => onSelectGalleryItem(item)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition border ${
+                    active
+                      ? 'bg-blue-600 text-white border-blue-500'
+                      : 'bg-slate-900 text-slate-300 border-slate-700 hover:bg-slate-800'
+                  }`}
+                >
+                  <span className="font-mono mr-1.5 opacity-75">{idx + 1}.</span>
+                  {item.label || item.fileName}
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

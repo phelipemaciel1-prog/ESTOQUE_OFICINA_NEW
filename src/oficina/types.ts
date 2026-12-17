@@ -294,6 +294,22 @@ export const CANONICAL_OFICINA_SITUATIONS = [
   'CONCLUÍDA',
 ] as const;
 
+export type OperationalStage = 'AVALIACAO' | 'REPARO' | 'HIGIENIZACAO' | 'TESTE' | 'EMBALAGEM';
+
+export const OPERATIONAL_STAGES: Array<{
+  value: OperationalStage;
+  label: string;
+  shortLabel: string;
+}> = [
+  { value: 'AVALIACAO', label: 'Avaliação', shortLabel: 'Avaliação' },
+  { value: 'REPARO', label: 'Reparo', shortLabel: 'Reparo' },
+  { value: 'HIGIENIZACAO', label: 'Higienização', shortLabel: 'Higienização' },
+  { value: 'TESTE', label: 'Teste', shortLabel: 'Teste' },
+  { value: 'EMBALAGEM', label: 'Embalagem', shortLabel: 'Embalagem' },
+];
+
+export type TrocaPecaAprovacaoStatus = '' | 'AGUARDANDO_ADM' | 'APROVADO';
+
 export interface ServiceOrder {
   id: string;
   version?: number;
@@ -398,6 +414,110 @@ export interface ServiceOrder {
   bloqueadoMotivo?: string;
   bloqueadoPor?: string;
   bloqueadoEm?: string;
+  prioridadeDiaData?: string;
+  etapaOperacional?: OperationalStage | '';
+  autorizadoTecnico?: boolean;
+  autorizadoPor?: string;
+  autorizadoEm?: string;
+  solicitacaoAbertura?: boolean;
+  solicitacaoAberturaPor?: string;
+  solicitacaoAberturaEm?: string;
+  solicitacaoAberturaMotivo?: string;
+  solicitacaoAberturaRecusadaEm?: string;
+  solicitacaoAberturaRecusadaPor?: string;
+  solicitacaoAberturaRecusadaMotivo?: string;
+  trocaPecaAprovacaoStatus?: TrocaPecaAprovacaoStatus;
+  trocaPecaAprovacaoSolicitadaEm?: string;
+  trocaPecaAprovacaoSolicitadaPor?: string;
+  trocaPecaAprovadoPor?: string;
+  trocaPecaAprovadoEm?: string;
+  devolvidoAoAdm?: boolean;
+  devolvidoAoAdmMotivo?: string;
+  devolvidoAoAdmPor?: string;
+  devolvidoAoAdmEm?: string;
+  devolvidoAoAdmResolvidoEm?: string;
+  devolvidoAoAdmResolvidoPor?: string;
+}
+
+function normalizeTextSimple(val?: string | null): string {
+  return String(val || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toUpperCase();
+}
+
+export function isParecerTrocaDePeca(parecer?: string | null): boolean {
+  const norm = normalizeTextSimple(parecer);
+  return norm === 'TROCA DE PECA' || norm.includes('TROCA DE PECA');
+}
+
+export function isOrderWaitingTrocaPecaApproval(order?: Partial<ServiceOrder> | null): boolean {
+  if (!order) return false;
+  if (order.trocaPecaAprovacaoStatus === 'AGUARDANDO_ADM') return true;
+  if (order.trocaPecaAprovacaoStatus === 'APROVADO') return false;
+  return false;
+}
+
+export function isOrderAuthorizedForTechnician(order?: Partial<ServiceOrder> | null): boolean {
+  if (!order) return false;
+  if (order.autorizadoTecnico === true) return true;
+  if (order.autorizadoTecnico === false) return false;
+  // Existing/legacy OSs without explicit flag: authorized automatically ONLY if already assigned to a technician
+  return Boolean(
+    String(order.tecnicoResponsavel || '').trim() ||
+      String(order.bancadaIniciadaPor || '').trim() ||
+      (order.prioridadeTecnicoUserId !== null && order.prioridadeTecnicoUserId !== undefined) ||
+      String(order.prioridadeTecnicoUsername || '').trim() ||
+      String(order.prioridadeTecnicoNome || '').trim()
+  );
+}
+
+export function normalizeOperationalStage(raw?: string | null): OperationalStage | '' {
+  const norm = normalizeTextSimple(raw);
+  if (norm === 'AVALIACAO') return 'AVALIACAO';
+  if (norm === 'REPARO' || norm === 'BANCADA') return 'REPARO';
+  if (norm === 'HIGIENIZACAO') return 'HIGIENIZACAO';
+  if (norm === 'TESTE' || norm === 'EM TESTE') return 'TESTE';
+  if (norm === 'EMBALAGEM' || norm === 'EM EMBALAGEM') return 'EMBALAGEM';
+  return '';
+}
+
+export function resolveOrderOperationalStage(order?: Partial<ServiceOrder> | null): OperationalStage | '' {
+  if (!order) return '';
+  const explicit = normalizeOperationalStage(order.etapaOperacional);
+  if (explicit) return explicit;
+  const situacao = normalizeTextSimple(order.situacaoAtual || order.statusOS);
+  const parecer = normalizeTextSimple(order.parecerTecnico);
+  if (situacao.includes('EMBALAGEM')) return 'EMBALAGEM';
+  if (situacao.includes('TESTE')) return 'TESTE';
+  if (situacao.includes('HIGIENIZ') || parecer.includes('HIGIENIZ')) return 'HIGIENIZACAO';
+  if (situacao.includes('CONSERTO') || situacao.includes('REPARO') || situacao.includes('REPROCESSO')) {
+    return 'REPARO';
+  }
+  if (situacao.includes('AVALIAC') || situacao.includes('ANALISE') || !parecer) return 'AVALIACAO';
+  return 'REPARO';
+}
+
+export function getOperationalStageLabel(stage?: OperationalStage | '' | null): string {
+  const found = OPERATIONAL_STAGES.find((s) => s.value === stage);
+  return found ? found.label : 'Não definida';
+}
+
+export function getTodayIsoLocal(): string {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function isPriorityOfToday(order?: Partial<ServiceOrder> | null, todayIso?: string): boolean {
+  if (!order) return false;
+  const ref = (todayIso || getTodayIsoLocal()).slice(0, 10);
+  const explicitDate = String(order.prioridadeDiaData || '').trim().slice(0, 10);
+  if (explicitDate) return explicitDate === ref;
+  return false;
 }
 
 export const DOOR_TYPES = ['CARENADO', 'VIDRO', 'CEGA', 'SLIM VIDRO', 'VISOR'] as const;

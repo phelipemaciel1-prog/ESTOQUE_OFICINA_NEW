@@ -42,6 +42,7 @@ import {
   TECH_PRIORITY_SEALS,
   canRoleEvaluateOrder,
   getNowTimestampPtBr,
+  ATTACHMENT_SLOTS,
   getOrderConferenceOrigin,
   getOrderOpenDays,
   getTechPrioritySealMeta,
@@ -57,13 +58,16 @@ import {
   isHigienizacaoOrder,
   isLegacyEvaluationOrder,
   isOpenQueueOrder,
+  isOrderAuthorizedForTechnician,
   isOrderAwaitingConference,
   isOrderAwaitingParts,
   isOrderBlocked,
   isOrderChecked,
   isOrderCompleted,
   isOrderOverdueEffective,
+  isOrderWaitingTrocaPecaApproval,
   isPlaceholderParecer,
+  resolveOrderOperationalStage,
   situationRequiresPauseReason,
   sortOptionsPtBr,
   type OrderAttachmentMeta,
@@ -82,6 +86,8 @@ import {
   saveAutoBackupSnapshot,
 } from './utils/attachmentsDb';
 import {
+  approvePartSwapOnServer,
+  authorizeOrderOnServer,
   concludeOficinaOrder,
   deleteSingleOficinaOrder,
   dismissOrderReopen,
@@ -93,6 +99,8 @@ import {
   type OrderVersionConflict,
   pushServerSyncState,
   releaseOrderPartOnServer,
+  resolveReturnToAdmOnServer,
+  respondOpenRequestOnServer,
   returnOrderToTech,
   saveSingleOficinaOrder,
   type ServerAttachmentListItem,
@@ -835,6 +843,127 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
   const reopenRequestsCount = reopenRequestsOrders.length;
+
+  const returnedToAdmOrders = useMemo(
+    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && Boolean(o.devolvidoAoAdm)),
+    [hydratedOrders]
+  );
+
+  const openRequestOrders = useMemo(
+    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && Boolean(o.solicitacaoAbertura)),
+    [hydratedOrders]
+  );
+
+  const trocaPecaPendingOrders = useMemo(
+    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && isOrderWaitingTrocaPecaApproval(o)),
+    [hydratedOrders]
+  );
+
+  const productivityMetrics = useMemo(() => {
+    let higienizacao = 0;
+    let teste = 0;
+    let embalagem = 0;
+    let parados = 0;
+    let concluidos = 0;
+    const byTechMap = new Map<string, { total: number; higienizacao: number; teste: number; embalagem: number }>();
+
+    for (const o of hydratedOrders) {
+      if (isOrderCompleted(o)) {
+        concluidos += 1;
+        continue;
+      }
+      const sitNorm = String(o.situacaoAtual || o.statusOS || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+      const isStopped =
+        isOrderBlocked(o) ||
+        isOrderAwaitingParts(o) ||
+        sitNorm.includes('PARAD') ||
+        isOrderWaitingTrocaPecaApproval(o);
+      if (isStopped) parados += 1;
+
+      const stage = resolveOrderOperationalStage(o);
+      if (stage === 'HIGIENIZACAO') higienizacao += 1;
+      else if (stage === 'TESTE') teste += 1;
+      else if (stage === 'EMBALAGEM') embalagem += 1;
+
+      const techName = String(o.tecnicoResponsavel || o.bancadaIniciadaPor || '').trim();
+      if (techName) {
+        const entry = byTechMap.get(techName) || { total: 0, higienizacao: 0, teste: 0, embalagem: 0 };
+        entry.total += 1;
+        if (stage === 'HIGIENIZACAO') entry.higienizacao += 1;
+        else if (stage === 'TESTE') entry.teste += 1;
+        else if (stage === 'EMBALAGEM') entry.embalagem += 1;
+        byTechMap.set(techName, entry);
+      }
+    }
+
+    const byTech = Array.from(byTechMap.entries())
+      .map(([name, counts]) => ({ name, ...counts }))
+      .sort((a, b) => b.total - a.total);
+
+    return { higienizacao, teste, embalagem, parados, concluidos, byTech };
+  }, [hydratedOrders]);
+
+  const handleAuthorizeOrder = async (order: ServiceOrder, authorized: boolean) => {
+    if (!canEditOs) return;
+    const res = await authorizeOrderOnServer(order.id, {
+      authorized,
+      tecnicoResponsavel: order.tecnicoResponsavel || '',
+    });
+    if (!res.ok || !res.order) {
+      setToastMsg(res.error || 'Falha ao atualizar autorização da OS.');
+      return;
+    }
+    applySingleServerOrder(res.order, res.updatedAt);
+    setToastMsg(
+      authorized
+        ? `OS ${order.osOrcamento || order.rg} autorizada para execução técnica!`
+        : `Autorização técnica revogada na OS ${order.osOrcamento || order.rg}.`
+    );
+  };
+
+  const handleRespondOpenRequest = async (order: ServiceOrder, approve: boolean) => {
+    if (!canEditOs) return;
+    const res = await respondOpenRequestOnServer(order.id, {
+      approve,
+      assignRequester: approve,
+      motivo: approve ? 'Liberada pelo administrativo' : 'Solicitação recusada pelo administrativo',
+    });
+    if (!res.ok || !res.order) {
+      setToastMsg(res.error || 'Falha ao responder solicitação de abertura.');
+      return;
+    }
+    applySingleServerOrder(res.order, res.updatedAt);
+    setToastMsg(
+      approve
+        ? `Abertura da OS ${order.osOrcamento || order.rg} aprovada e liberada para o técnico!`
+        : `Solicitação de abertura da OS ${order.osOrcamento || order.rg} recusada.`
+    );
+  };
+
+  const handleApprovePartSwap = async (order: ServiceOrder) => {
+    if (!canEditOs) return;
+    const res = await approvePartSwapOnServer(order.id, 'Troca de peça aprovada pelo ADM');
+    if (!res.ok || !res.order) {
+      setToastMsg(res.error || 'Falha ao aprovar Troca de Peça.');
+      return;
+    }
+    applySingleServerOrder(res.order, res.updatedAt);
+    setToastMsg(`Troca de Peça aprovada na OS ${order.osOrcamento || order.rg}! Técnico liberado para continuar.`);
+  };
+
+  const handleResolveReturnToAdm = async (order: ServiceOrder) => {
+    if (!canEditOs) return;
+    const res = await resolveReturnToAdmOnServer(order.id, 'Analisado pelo administrativo');
+    if (!res.ok || !res.order) {
+      setToastMsg(res.error || 'Falha ao marcar devolução como tratada.');
+      return;
+    }
+    applySingleServerOrder(res.order, res.updatedAt);
+    setToastMsg(`Devolução da OS ${order.osOrcamento || order.rg} marcada como tratada.`);
+  };
 
   const evaluatedWithoutOsCount = useMemo(
     () =>
@@ -3064,9 +3193,16 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-          {/* Esquerda: Alternador Tabela | Quadro + Botão Conferência Rápida */}
+          {/* Esquerda: Alternador Tabela | Kanban + Botão Conferência Rápida */}
           <div className="flex flex-wrap items-center gap-2">
-            {(subTab === 'open' || subTab === 'evaluated') && (
+            {(subTab === 'awaiting_conference' ||
+              subTab === 'checked' ||
+              subTab === 'awaiting_os_reprocesso' ||
+              subTab === 'awaiting_reprocesso' ||
+              subTab === 'awaiting_higienizacao' ||
+              subTab === 'blocked' ||
+              subTab === 'open' ||
+              subTab === 'evaluated') && (
               <div
                 role="tablist"
                 aria-label="Modo de visualização da Oficina"
@@ -3098,7 +3234,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   }`}
                 >
                   <LayoutGrid className="w-3.5 h-3.5" />
-                  <span>Quadro</span>
+                  <span>Kanban</span>
                 </button>
               </div>
             )}
@@ -3308,6 +3444,240 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {/* Alertas Administrativos: Devolvidas ao ADM, Solicitações de Abertura e Aprovação Troca de Peça */}
+        {(returnedToAdmOrders.length > 0 || openRequestOrders.length > 0 || trocaPecaPendingOrders.length > 0) && (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-xs">
+            {returnedToAdmOrders.length > 0 && (
+              <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/30 space-y-2">
+                <div className="font-bold text-rose-900 dark:text-rose-200 flex items-center justify-between gap-2">
+                  <span>Devolvidas ao ADM ({returnedToAdmOrders.length})</span>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {returnedToAdmOrders.map((ord) => (
+                    <div
+                      key={ord.id}
+                      className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-rose-200 dark:border-rose-800 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                          RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
+                        </span>
+                        <span className="text-[10px] text-rose-700 dark:text-rose-300 shrink-0">
+                          {ord.devolvidoAoAdmPor || 'Técnico'}
+                        </span>
+                      </div>
+                      {ord.devolvidoAoAdmMotivo && (
+                        <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
+                          {ord.devolvidoAoAdmMotivo}
+                        </p>
+                      )}
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingOrder(ord);
+                            setIsOrderModalOpen(true);
+                          }}
+                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-[11px]"
+                        >
+                          Abrir OS
+                        </button>
+                        {canEditOs && (
+                          <button
+                            type="button"
+                            onClick={() => void handleResolveReturnToAdm(ord)}
+                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px]"
+                          >
+                            Marcar como Tratada
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {openRequestOrders.length > 0 && (
+              <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/30 space-y-2">
+                <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
+                  <span>Solicitações de Abertura ({openRequestOrders.length})</span>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {openRequestOrders.map((ord) => (
+                    <div
+                      key={ord.id}
+                      className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-indigo-200 dark:border-indigo-800 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                          RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
+                        </span>
+                        <span className="text-[10px] text-indigo-700 dark:text-indigo-300 shrink-0">
+                          {ord.solicitacaoAberturaPor || 'Técnico'}
+                        </span>
+                      </div>
+                      {ord.solicitacaoAberturaMotivo && (
+                        <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
+                          {ord.solicitacaoAberturaMotivo}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {canEditOs && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => void handleRespondOpenRequest(ord, true)}
+                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px]"
+                            >
+                              Aprovar e Liberar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleRespondOpenRequest(ord, false)}
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
+                            >
+                              Recusar
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingOrder(ord);
+                            setIsOrderModalOpen(true);
+                          }}
+                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
+                        >
+                          Abrir OS
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {trocaPecaPendingOrders.length > 0 && (
+              <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2">
+                <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+                  <span>Troca de Peça — Ag. Aprovação ADM ({trocaPecaPendingOrders.length})</span>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {trocaPecaPendingOrders.map((ord) => (
+                    <div
+                      key={ord.id}
+                      className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-amber-200 dark:border-amber-800 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                          RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
+                        </span>
+                        <span className="text-[10px] text-amber-700 dark:text-amber-300 shrink-0">
+                          {ord.trocaPecaAprovacaoSolicitadaPor || ord.tecnicoResponsavel || 'Técnico'}
+                        </span>
+                      </div>
+                      {ord.resumoPecas && (
+                        <p className="text-[11px] text-slate-700 dark:text-slate-300 line-clamp-2">
+                          Peças: {ord.resumoPecas}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        {canEditOs && (
+                          <button
+                            type="button"
+                            onClick={() => void handleApprovePartSwap(ord)}
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px]"
+                          >
+                            Aprovar Troca de Peça
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingOrder(ord);
+                            setIsOrderModalOpen(true);
+                          }}
+                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
+                        >
+                          Abrir OS
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Indicadores de Produtividade & Etapas da Oficina (dados reais) */}
+        {(subTab === 'awaiting_conference' ||
+          subTab === 'checked' ||
+          subTab === 'awaiting_os_reprocesso' ||
+          subTab === 'awaiting_reprocesso' ||
+          subTab === 'awaiting_higienizacao' ||
+          subTab === 'blocked' ||
+          subTab === 'open' ||
+          subTab === 'evaluated') && (
+          <div className="space-y-2">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Em Higienização</div>
+                <div className="mt-0.5 text-xl font-bold font-mono tabular-nums text-cyan-700 dark:text-cyan-400">
+                  {productivityMetrics.higienizacao}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Em Teste</div>
+                <div className="mt-0.5 text-xl font-bold font-mono tabular-nums text-indigo-700 dark:text-indigo-400">
+                  {productivityMetrics.teste}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Em Embalagem</div>
+                <div className="mt-0.5 text-xl font-bold font-mono tabular-nums text-blue-700 dark:text-blue-400">
+                  {productivityMetrics.embalagem}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Parados / Bloq.</div>
+                <div className="mt-0.5 text-xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
+                  {productivityMetrics.parados}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 col-span-2 sm:col-span-1">
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Concluídos</div>
+                <div className="mt-0.5 text-xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {productivityMetrics.concluidos}
+                </div>
+              </div>
+            </div>
+
+            {productivityMetrics.byTech.length > 0 && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">Por técnico (ativos):</span>
+                {productivityMetrics.byTech.slice(0, 6).map((t) => (
+                  <span key={t.name} className="tabular-nums">
+                    <strong>{t.name}</strong>: {t.total}
+                    {(t.higienizacao > 0 || t.teste > 0 || t.embalagem > 0) && (
+                      <span className="text-slate-400 dark:text-slate-500 ml-1">
+                        ({[
+                          t.higienizacao > 0 ? `${t.higienizacao} hig.` : '',
+                          t.teste > 0 ? `${t.teste} teste` : '',
+                          t.embalagem > 0 ? `${t.embalagem} emb.` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(', ')})
+                      </span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -3716,8 +4086,64 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         </div>
       ) : (
         <>
-          {/* Conteúdo principal da sub-aba ativa */}
-          {subTab === 'awaiting_conference' && (
+          {/* Conteúdo principal: Modo Kanban unificado em todas as abas operacionais OU Tabela da aba */}
+          {viewLayout === 'kanban' &&
+            (subTab === 'awaiting_conference' ||
+              subTab === 'checked' ||
+              subTab === 'awaiting_os_reprocesso' ||
+              subTab === 'awaiting_reprocesso' ||
+              subTab === 'awaiting_higienizacao' ||
+              subTab === 'blocked' ||
+              subTab === 'open' ||
+              subTab === 'evaluated') && (
+              <OficinaKanbanBoard
+                orders={subTab === 'evaluated' ? hydratedOrders.filter((o) => hasOrderBeenTouched(o)) : hydratedOrders}
+                slaLimitDays={slaLimitDays}
+                canEdit={canEditOs}
+                canConclude={canConcludeOs}
+                canReturnToTech={canReturnOsToTech}
+                technicianOptions={Array.from(
+                  new Set([
+                    ...(config.technicians || []),
+                    ...technicianUsers.map((u) => u.full_name).filter(Boolean),
+                  ])
+                )}
+                releasingOrderId={releasingOrderId}
+                onOpenOrder={(order) => {
+                  setEditingOrder(order);
+                  setIsOrderModalOpen(true);
+                }}
+                onOpenQuickConference={(order) => {
+                  setQuickConferenceSource('conference');
+                  setQuickConferenceOrderId(order.id);
+                  setQuickConferenceOpen(true);
+                }}
+                onOpenQuickView={handleOpenQuickViewForSelected}
+                onMarkConferido={handleMarkAsConferido}
+                onUnmarkConferido={handleUnmarkConferido}
+                onConclude={handleConcludeOrder}
+                onBlockOrders={handleOpenBlockModal}
+                onUnblockOrders={handleUnblockOrders}
+                onReturnToTech={(order) => {
+                  setReturnTechTarget(order);
+                  setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
+                }}
+                onDismissReopenRequest={handleDismissReopenRequest}
+                onReleasePart={(order) => void handleReleaseOrderPart(order)}
+                onInlineUpdate={(orderId, patch) => {
+                  for (const [k, v] of Object.entries(patch)) {
+                    handleInlineUpdate(orderId, k as keyof ServiceOrder, String(v ?? ''));
+                  }
+                }}
+                onAuthorizeOrder={(order, auth) => void handleAuthorizeOrder(order, auth)}
+                onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+                onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+                onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
+                onOpenPriorityDispatch={handleOpenPriorityDispatch}
+              />
+            )}
+
+          {subTab === 'awaiting_conference' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
               config={config}
@@ -3772,34 +4198,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-            />
-          )}
-
-          {subTab === 'open' && viewLayout === 'kanban' && (
-            <OficinaKanbanBoard
-              orders={openTableOrders}
-              slaLimitDays={slaLimitDays}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              releasingOrderId={releasingOrderId}
-              onOpenOrder={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onOpenQuickConference={(order) => {
-                setQuickConferenceSource('conference');
-                setQuickConferenceOrderId(order.id);
-                setQuickConferenceOpen(true);
-              }}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              onMarkConferido={handleMarkAsConferido}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onReleasePart={(order) => void handleReleaseOrderPart(order)}
             />
           )}
 
@@ -3872,34 +4270,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             />
           )}
 
-          {subTab === 'evaluated' && viewLayout === 'kanban' && (
-            <OficinaKanbanBoard
-              orders={hydratedOrders.filter((o) => hasOrderBeenTouched(o))}
-              slaLimitDays={slaLimitDays}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              releasingOrderId={releasingOrderId}
-              onOpenOrder={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onOpenQuickConference={(order) => {
-                setQuickConferenceSource('conference');
-                setQuickConferenceOrderId(order.id);
-                setQuickConferenceOpen(true);
-              }}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              onMarkConferido={handleMarkAsConferido}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onReleasePart={(order) => void handleReleaseOrderPart(order)}
-            />
-          )}
-
           {subTab === 'evaluated' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
@@ -3958,7 +4328,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             />
           )}
 
-          {subTab === 'awaiting_os_reprocesso' && (
+          {subTab === 'awaiting_os_reprocesso' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
               config={config}
@@ -4016,7 +4386,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             />
           )}
 
-          {subTab === 'awaiting_reprocesso' && (
+          {subTab === 'awaiting_reprocesso' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
               config={config}
@@ -4074,7 +4444,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             />
           )}
 
-          {subTab === 'awaiting_higienizacao' && (
+          {subTab === 'awaiting_higienizacao' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
               config={config}
@@ -4132,7 +4502,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             />
           )}
 
-          {subTab === 'checked' && (
+          {subTab === 'checked' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
               config={config}
@@ -4245,7 +4615,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             />
           )}
 
-          {subTab === 'blocked' && (
+          {subTab === 'blocked' && viewLayout === 'table' && (
             <TableView
               orders={hydratedOrders}
               config={config}
@@ -4463,8 +4833,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         mode={quickConferenceSource}
         orders={quickDrawerOrders}
         initialOrderId={quickConferenceOrderId}
+        canEdit={canEditOs}
         canConclude={canConcludeOs}
         canReturnToTech={canReturnOsToTech}
+        technicianOptions={Array.from(
+          new Set([
+            ...(config.technicians || []),
+            ...technicianUsers.map((u) => u.full_name).filter(Boolean),
+          ])
+        )}
         onClose={() => setQuickConferenceOpen(false)}
         onConcludeOrder={(order) => {
           handleConcludeOrder(order);
@@ -4473,6 +4850,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         onMarkConferido={canEditOs ? handleMarkAsConferido : undefined}
         onReturnOrderToTech={handleQuickReturnOrder}
         onDismissReopenRequest={handleDismissReopenRequest}
+        onInlineUpdate={(orderId, patch) => {
+          for (const [k, v] of Object.entries(patch)) {
+            handleInlineUpdate(orderId, k as keyof ServiceOrder, String(v ?? ''));
+          }
+        }}
+        onAuthorizeOrder={(order, auth) => void handleAuthorizeOrder(order, auth)}
         onOpenFullOrder={(order) => {
           setQuickConferenceOpen(false);
           setEditingOrder(order);
@@ -4681,6 +5064,34 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         fileName={viewerState.meta?.fileName || ''}
         mimeType={viewerState.meta?.mimeType || ''}
         uploadedAt={viewerState.meta?.uploadedAt}
+        gallery={(() => {
+          const ord = orders.find((o) => o.id === viewerState.orderId);
+          if (!ord || !Array.isArray(ord.anexos)) return [];
+          return ord.anexos.map((a) => ({
+            slot: a.slot,
+            fileName: a.fileName,
+            mimeType: a.mimeType,
+            uploadedAt: a.uploadedAt,
+            label: ATTACHMENT_SLOTS.find((s) => s.key === a.slot)?.label || a.fileName,
+          }));
+        })()}
+        onSelectGalleryItem={(item) => {
+          setViewerState((prev) => {
+            const ord = orders.find((o) => o.id === prev.orderId);
+            const matchedMeta = ord?.anexos?.find((a) => a.slot === item.slot);
+            return {
+              ...prev,
+              meta: matchedMeta || {
+                slot: item.slot,
+                fileName: item.fileName,
+                originalName: item.fileName,
+                mimeType: item.mimeType,
+                size: 0,
+                uploadedAt: item.uploadedAt || '',
+              },
+            };
+          });
+        }}
       />
 
       <PrintOrdersModal

@@ -6,19 +6,26 @@ import {
   AlertTriangle,
   Bell,
   BellRing,
+  Calendar,
   Camera,
   Check,
   CheckCircle2,
+  CheckSquare,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCheck,
   Clock,
+  CornerUpLeft,
   Download,
   Eye,
   FileText,
   Filter,
   Flame,
   Image as ImageIcon,
+  Layers,
   Lock,
   LogOut,
+  Megaphone,
   MessageSquare,
   Minus,
   Package,
@@ -33,8 +40,12 @@ import {
   RotateCw,
   ScanBarcode,
   Search,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Square,
   StopCircle,
   Thermometer,
   Trash2,
@@ -68,7 +79,9 @@ import {
   AttachmentSlotKey,
   CHECKLIST_PARTS,
   DOOR_TYPES,
+  OPERATIONAL_STAGES,
   ORDER_PAUSE_REASONS,
+  OperationalStage,
   OrderAttachmentMeta,
   OrderPauseReason,
   ServiceOrder,
@@ -77,6 +90,7 @@ import {
   compareOrdersByPriorityAndAge,
   formatPartsSummaryWithQuantities,
   getNowTimestampPtBr,
+  getOperationalStageLabel,
   getOrderEvaluatorName,
   getOrderOverdueDays,
   getOrderReadinessChecklist,
@@ -88,15 +102,20 @@ import {
   hasReopenRequest,
   isChecklistDone,
   isLegacyEvaluationOrder,
+  isOrderAuthorizedForTechnician,
   isOrderAwaitingConference,
   isOrderBlocked,
   isOrderChecked,
   isOrderCompleted,
   isOrderLockedForTechnician,
   isOrderPaused,
+  isOrderWaitingTrocaPecaApproval,
   isParecerEmpty,
+  isParecerTrocaDePeca,
+  isPriorityOfToday,
   isTechPriorityAssignedToUser,
   isTechPriorityOrder,
+  resolveOrderOperationalStage,
   DEFAULT_TECHNICIAN_PERMISSIONS,
 } from '../types';
 import {
@@ -113,9 +132,12 @@ import {
   ServerAttachmentListItem,
   StockAttachmentListItem,
   StockMaintenanceEquipment,
+  batchUpdateOperationalStageOnServer,
   fetchServerAttachmentListBundle,
   notifyTechnicianPresence,
+  requestOpenOrderOnServer,
   requestOrderReopen,
+  returnOrderToAdmOnServer,
   startOrderBenchOnServer,
   syncTechnicianFullUpdate,
   techFinishOrder,
@@ -124,6 +146,7 @@ import {
 } from '../utils/networkSync';
 import { getStockOrderFields } from '../utils/stockOrderFields';
 import { resolveMergedOficinaAttachments } from '../utils/attachmentHydration';
+import { AttachmentThumb } from './AttachmentThumb';
 import { OrderNotesBox } from './OrderNotesBox';
 
 interface MobileTechnicianViewProps {
@@ -216,9 +239,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     (user.role === 'ADMINISTRADOR' || user.permissions.includes('conclude_os'));
   const allStockMaint = stockMaintenance.length > 0 ? stockMaintenance : stockMaintenanceEquipments;
   const [search, setSearch] = useState('');
-  const [filterMode, setFilterMode] = useState<
-    | 'FAZER_AGORA'
+  type TechFilterMode =
+    | 'PRIORIDADES_DIA'
+    | 'URGENTES'
+    | 'FILA_SERVICOS'
     | 'EM_ANDAMENTO'
+    | 'AGUARDANDO_PECA'
+    | 'DEVOLVIDAS_ADM'
+    | 'FAZER_AGORA'
     | 'PARADAS_ENVIADAS'
     | 'BLOQUEADAS'
     | 'CONCLUIDAS'
@@ -231,36 +259,54 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     | 'AVALIADO'
     | 'CHECKLIST_FEITO'
     | 'COM_OS'
-    | 'SEM_OS'
-  >('EM_ANDAMENTO');
+    | 'SEM_OS';
+
+  const [filterMode, setFilterMode] = useState<TechFilterMode>('FILA_SERVICOS');
+  const [stageFilter, setStageFilter] = useState<OperationalStage | 'ALL'>('ALL');
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
+  const [batchStageTarget, setBatchStageTarget] = useState<OperationalStage>('HIGIENIZACAO');
+  const [batchBusy, setBatchBusy] = useState(false);
+
+  // Mural de recados gerais inline para o técnico
+  const [muralNotices, setMuralNotices] = useState<
+    Array<{ id: number; title: string; content: string; priority?: string; author_name?: string; created_at?: string }>
+  >([]);
+  const [muralExpanded, setMuralExpanded] = useState(false);
+
+  // Modais de Solicitar Abertura (OS não autorizada) e Devolver ao ADM
+  const [openReqModalOpen, setOpenReqModalOpen] = useState(false);
+  const [openReqReason, setOpenReqReason] = useState('');
+  const [openReqBusy, setOpenReqBusy] = useState(false);
+
+  const [returnAdmModalOpen, setReturnAdmModalOpen] = useState(false);
+  const [returnAdmReason, setReturnAdmReason] = useState('');
+  const [returnAdmBusy, setReturnAdmBusy] = useState(false);
+
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
   const [startingBenchId, setStartingBenchId] = useState<string | null>(null);
   const didInitTechFilterRef = useRef(false);
   const userChangedFilterRef = useRef(false);
-  const selectFilterMode = useCallback(
-    (
-      mode:
-        | 'FAZER_AGORA'
-        | 'EM_ANDAMENTO'
-        | 'PARADAS_ENVIADAS'
-        | 'BLOQUEADAS'
-        | 'CONCLUIDAS'
-        | 'PRIORIDADES'
-        | 'MINHAS_OS'
-        | 'TODOS'
-        | 'AGUARDANDO_CONF'
-        | 'PARADAS'
-        | 'PENDENTES'
-        | 'AVALIADO'
-        | 'CHECKLIST_FEITO'
-        | 'COM_OS'
-        | 'SEM_OS'
-    ) => {
-      userChangedFilterRef.current = true;
-      setFilterMode(mode);
-    },
-    []
-  );
+  const selectFilterMode = useCallback((mode: TechFilterMode) => {
+    userChangedFilterRef.current = true;
+    setFilterMode(mode);
+  }, []);
+
+  const loadMuralNotices = useCallback(async () => {
+    try {
+      const res = await apiFetch<{
+        items?: Array<{ id: number; title: string; content: string; priority?: string; author_name?: string; created_at?: string; is_active?: number }>;
+      }>('/api/mural');
+      const items = Array.isArray(res?.items) ? res.items : [];
+      setMuralNotices(items.filter((n) => n.is_active !== 0).slice(0, 8));
+    } catch {
+      // ignore if user has no access or network offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadMuralNotices();
+  }, [loadMuralNotices]);
   const [partSearch, setPartSearch] = useState('');
   const [showPartsSection, setShowPartsSection] = useState(true);
   const [selectedItem, setSelectedItem] = useState<{
@@ -367,12 +413,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   }, []);
   const [uploadingSlot, setUploadingSlot] = useState<AttachmentSlotKey | null>(null);
 
-  // Photo viewer state (supports images and PDFs safely without StrictMode early revocation)
+  // Photo viewer state (supports images, PDFs, and next/prev gallery navigation)
   const [previewPhoto, setPreviewPhoto] = useState<{
     url: string;
     fileName: string;
     label: string;
     mimeType: string;
+    key?: string;
   } | null>(null);
   const [previewZoom, setPreviewZoom] = useState(1);
   const [previewRotation, setPreviewRotation] = useState(0);
@@ -381,7 +428,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const previewUrlRef = useRef<string | null>(null);
 
   const openPreviewBlob = useCallback(
-    (blob: Blob, fileName: string, label: string, mimeTypeHint = '') => {
+    (blob: Blob, fileName: string, label: string, mimeTypeHint = '', key = '') => {
       if (previewUrlRef.current) {
         URL.revokeObjectURL(previewUrlRef.current);
         previewUrlRef.current = null;
@@ -394,7 +441,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setPreviewZoom(1);
       setPreviewRotation(0);
       setPreviewImgError(false);
-      setPreviewPhoto({ url: nextUrl, fileName, label, mimeType: resolvedMime });
+      setPreviewPhoto({ url: nextUrl, fileName, label, mimeType: resolvedMime, key });
     },
     []
   );
@@ -755,22 +802,56 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     [user]
   );
 
+  const isDailyPriorityItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return false;
+    if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+    return isPriorityOfToday(item.order);
+  }, []);
+
+  const isUrgentItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return false;
+    if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+    return item.order.prioridade === 'URGENTE' || isTechPriorityOrder(item.order);
+  }, []);
+
+  const isServiceQueueItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return false;
+    if (isOrderBlocked(item.order) || isOrderCompleted(item.order) || isOrderAwaitingConference(item.order) || isOrderChecked(item.order)) return false;
+    if (isOrderPaused(item.order)) return false;
+    if (isOrderWaitingTrocaPecaApproval(item.order)) return false;
+    return isOrderAuthorizedForTechnician(item.order);
+  }, []);
+
+  const isWaitingPartItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return false;
+    if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+    const sit = String(item.order.situacaoAtual || '').toUpperCase();
+    return item.order.motivoParada === 'PECA' || sit.includes('PEÇA') || sit.includes('PECA') || isOrderWaitingTrocaPecaApproval(item.order);
+  }, []);
+
+  const isReturnedToAdmItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return false;
+    return Boolean(item.order.devolvidoAoAdm);
+  }, []);
+
   const isDoNowItem = useCallback(
     (item: UnifiedTechItem) => {
       if (!item.order) return false;
       if (isOrderBlocked(item.order)) return false;
       const locked = isOrderLockedForTechnician(item.order);
-      if (isPriorityForCurrentView(item)) return true;
+      if (isDailyPriorityItem(item) || isPriorityForCurrentView(item)) return true;
       if (!locked && Boolean(item.order.devolvidoAoTecnicoMotivo)) return true;
       if (!locked && !isOrderPaused(item.order) && Boolean(item.order.pecaLiberadaNome)) return true;
       return false;
     },
-    [isPriorityForCurrentView]
+    [isDailyPriorityItem, isPriorityForCurrentView]
   );
 
   const isInProgressItem = useCallback((item: UnifiedTechItem) => {
-    if (!item.order) return true;
-    return !isOrderPaused(item.order) && !isOrderLockedForTechnician(item.order);
+    if (!item.order) return false;
+    if (isOrderBlocked(item.order) || isOrderPaused(item.order) || isOrderLockedForTechnician(item.order)) return false;
+    if (!isOrderAuthorizedForTechnician(item.order)) return false;
+    return Boolean(item.order.bancadaIniciadaEm || item.order.etapaOperacional || item.touched);
   }, []);
 
   const isPausedOrSentItem = useCallback((item: UnifiedTechItem) => {
@@ -778,6 +859,12 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     if (isOrderBlocked(item.order)) return false;
     return isOrderPaused(item.order) || isOrderAwaitingConference(item.order) || isOrderChecked(item.order);
   }, []);
+
+  const dailyPriorityCount = useMemo(() => baseItems.filter(isDailyPriorityItem).length, [baseItems, isDailyPriorityItem]);
+  const urgentCount = useMemo(() => baseItems.filter(isUrgentItem).length, [baseItems, isUrgentItem]);
+  const serviceQueueCount = useMemo(() => baseItems.filter(isServiceQueueItem).length, [baseItems, isServiceQueueItem]);
+  const waitingPartCount = useMemo(() => baseItems.filter(isWaitingPartItem).length, [baseItems, isWaitingPartItem]);
+  const returnedToAdmCount = useMemo(() => baseItems.filter(isReturnedToAdmItem).length, [baseItems, isReturnedToAdmItem]);
 
   const blockedCount = useMemo(
     () => baseItems.filter((i) => i.order && isOrderBlocked(i.order)).length,
@@ -825,18 +912,15 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const pendingTouchCount = useMemo(() => baseItems.filter((i) => !i.touched).length, [baseItems]);
 
   useEffect(() => {
-    if (isRestrictedTech && doNowCount > 0 && !userChangedFilterRef.current) {
-      didInitTechFilterRef.current = true;
-      setFilterMode('FAZER_AGORA');
-      return;
-    }
     if (!didInitTechFilterRef.current && baseItems.length > 0) {
       didInitTechFilterRef.current = true;
       if (!userChangedFilterRef.current) {
-        setFilterMode(inProgressCount > 0 ? 'EM_ANDAMENTO' : 'TODOS');
+        if (dailyPriorityCount > 0) setFilterMode('PRIORIDADES_DIA');
+        else if (serviceQueueCount > 0) setFilterMode('FILA_SERVICOS');
+        else setFilterMode('TODOS');
       }
     }
-  }, [baseItems.length, isRestrictedTech, doNowCount, inProgressCount]);
+  }, [baseItems.length, dailyPriorityCount, serviceQueueCount]);
 
   // Real-time visual + audio alert whenever a new Priority OS is assigned to this technician
   useEffect(() => {
@@ -957,6 +1041,15 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
 
     const filtered = baseItems.filter((item) => {
+      // Se o usuário estiver pesquisando um RG/OS específico, permita localizar em todos os registros se não estiver em Concluídas
+      if (q && filterMode !== 'BLOQUEADAS') {
+        return matchesSearchTerm(item, q);
+      }
+      if (filterMode === 'PRIORIDADES_DIA' && !isDailyPriorityItem(item)) return false;
+      if (filterMode === 'URGENTES' && !isUrgentItem(item)) return false;
+      if (filterMode === 'FILA_SERVICOS' && !isServiceQueueItem(item)) return false;
+      if (filterMode === 'AGUARDANDO_PECA' && !isWaitingPartItem(item)) return false;
+      if (filterMode === 'DEVOLVIDAS_ADM' && !isReturnedToAdmItem(item)) return false;
       if (filterMode === 'FAZER_AGORA' && !isDoNowItem(item)) return false;
       if (filterMode === 'EM_ANDAMENTO' && !isInProgressItem(item)) return false;
       if (filterMode === 'PARADAS_ENVIADAS' && !isPausedOrSentItem(item)) return false;
@@ -970,11 +1063,18 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (filterMode === 'AVALIADO' && !item.touched) return false;
       if (filterMode === 'PENDENTES' && item.touched) return false;
       if (filterMode === 'CHECKLIST_FEITO' && !item.checklistDone) return false;
+      if (stageFilter !== 'ALL') {
+        if (!item.order || resolveOrderOperationalStage(item.order) !== stageFilter) return false;
+      }
       return matchesSearchTerm(item, q);
     });
 
-    // Devolvidas, Peça Liberada e Prioridades atribuídas primeiro; depois urgentes/atrasadas e mais antigas
+    // Prioridades do dia, Devolvidas, Peça Liberada e Urgentes primeiro; depois idade
     return [...filtered].sort((a, b) => {
+      const aDay = a.order && isPriorityOfToday(a.order) ? 0 : 1;
+      const bDay = b.order && isPriorityOfToday(b.order) ? 0 : 1;
+      if (aDay !== bDay) return aDay - bDay;
+
       const aReturned = a.order?.devolvidoAoTecnicoMotivo && !isOrderLockedForTechnician(a.order) ? 0 : 1;
       const bReturned = b.order?.devolvidoAoTecnicoMotivo && !isOrderLockedForTechnician(b.order) ? 0 : 1;
       if (aReturned !== bReturned) return aReturned - bReturned;
@@ -983,8 +1083,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       const bPartReleased = b.order?.pecaLiberadaNome && !isOrderPaused(b.order) && !isOrderLockedForTechnician(b.order) ? 0 : 1;
       if (aPartReleased !== bPartReleased) return aPartReleased - bPartReleased;
 
-      const aTechPrio = a.order && isTechPriorityOrder(a.order) ? 0 : 1;
-      const bTechPrio = b.order && isTechPriorityOrder(b.order) ? 0 : 1;
+      const aTechPrio = a.order && (a.order.prioridade === 'URGENTE' || isTechPriorityOrder(a.order)) ? 0 : 1;
+      const bTechPrio = b.order && (b.order.prioridade === 'URGENTE' || isTechPriorityOrder(b.order)) ? 0 : 1;
       if (aTechPrio !== bTechPrio) return aTechPrio - bTechPrio;
 
       if (a.order && b.order) {
@@ -999,7 +1099,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     completedItems,
     search,
     filterMode,
+    stageFilter,
     matchesSearchTerm,
+    isDailyPriorityItem,
+    isUrgentItem,
+    isServiceQueueItem,
+    isWaitingPartItem,
+    isReturnedToAdmItem,
     isDoNowItem,
     isInProgressItem,
     isPausedOrSentItem,
@@ -1318,17 +1424,33 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   };
 
   const isBlockedByOffice = Boolean(formData && isOrderBlocked(formData));
+  const isWaitingTrocaPeca = Boolean(formData && isOrderWaitingTrocaPecaApproval(formData));
+  const isUnauthorizedForTech = Boolean(
+    isRestrictedTech &&
+      formData &&
+      !selectedItem?.stockEq &&
+      !isBlockedByOffice &&
+      !isOrderCompleted(formData) &&
+      !isOrderAwaitingConference(formData) &&
+      !isOrderChecked(formData) &&
+      !isWaitingTrocaPeca &&
+      !isOrderAuthorizedForTechnician(formData)
+  );
 
   const isLockedForCurrentUser = Boolean(
     isRestrictedTech &&
       formData &&
-      isOrderLockedForTechnician(formData)
+      (isOrderLockedForTechnician(formData) || isWaitingTrocaPeca || isUnauthorizedForTech)
   );
 
   const ensureOrderEditable = (): boolean => {
-    if (isRestrictedTech && formData && isOrderLockedForTechnician(formData)) {
+    if (isRestrictedTech && formData && isLockedForCurrentUser) {
       const msg = isOrderBlocked(formData)
         ? `OS bloqueada pela Oficina (${formData.bloqueadoMotivo || 'Sem motivo'}). Nenhuma alteração permitida.`
+        : isWaitingTrocaPeca
+        ? 'OS com parecer TROCA DE PEÇA está aguardando aprovação do ADM.'
+        : isUnauthorizedForTech
+        ? 'OS disponível somente para consulta. Use "Solicitar abertura" para pedir autorização ao ADM.'
         : 'OS bloqueada após conclusão/conferência. Use "Solicitar Reabertura" para pedir devolução ao escritório.';
       setToastMsg(msg);
       playScannerTone('not_found');
@@ -1444,7 +1566,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         rec.blob,
         meta.fileName || rec.fileName || `${slot}.jpg`,
         label,
-        meta.mimeType || rec.mimeType
+        meta.mimeType || rec.mimeType,
+        `slot:${slot}`
       );
     } catch {
       setToastMsg('Não foi possível abrir a imagem.');
@@ -1464,7 +1587,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         setTimeout(() => setToastMsg(''), 3000);
         return;
       }
-      openPreviewBlob(res.blob, res.fileName, `Estoque · ${att.category || 'Anexo'}`, res.mimeType);
+      openPreviewBlob(
+        res.blob,
+        res.fileName,
+        `Estoque · ${att.category || 'Anexo'}`,
+        res.mimeType,
+        `stock:${att.id}`
+      );
     } catch {
       setToastMsg('Não foi possível abrir o anexo do estoque.');
       setTimeout(() => setToastMsg(''), 3000);
@@ -1472,6 +1601,59 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setLoadingPreviewSlot(null);
     }
   };
+
+  // Lista completa de anexos da OS aberta para navegação Próxima / Anterior no visualizador
+  const currentOrderGallery = useMemo(() => {
+    if (!formData) return [] as Array<{ key: string; kind: 'slot' | 'stock'; label: string; slot?: AttachmentSlotKey; meta?: OrderAttachmentMeta; stockAtt?: StockAttachmentListItem }>;
+    const list: Array<{ key: string; kind: 'slot' | 'stock'; label: string; slot?: AttachmentSlotKey; meta?: OrderAttachmentMeta; stockAtt?: StockAttachmentListItem }> = [];
+    for (const slotDef of ATTACHMENT_SLOTS) {
+      const meta = (formData.anexos || []).find((a) => a.slot === slotDef.key);
+      if (meta) {
+        list.push({ key: `slot:${slotDef.key}`, kind: 'slot', label: slotDef.label, slot: slotDef.key, meta });
+      }
+    }
+    const stockAtts = resolveStockAttachments(formData.rg);
+    for (const st of stockAtts) {
+      list.push({ key: `stock:${st.id}`, kind: 'stock', label: `Estoque · ${st.category || 'Anexo'}`, stockAtt: st });
+    }
+    return list;
+  }, [formData, resolveStockAttachments]);
+
+  const previewGalleryIndex = useMemo(() => {
+    if (!previewPhoto?.key) return -1;
+    return currentOrderGallery.findIndex((g) => g.key === previewPhoto.key);
+  }, [currentOrderGallery, previewPhoto]);
+
+  const navigatePreviewGallery = useCallback(
+    (delta: -1 | 1) => {
+      if (currentOrderGallery.length <= 1 || previewGalleryIndex < 0) return;
+      const nextIdx = (previewGalleryIndex + delta + currentOrderGallery.length) % currentOrderGallery.length;
+      const target = currentOrderGallery[nextIdx];
+      if (!target) return;
+      if (target.kind === 'slot' && target.slot && target.meta) {
+        void handlePreviewSlotPhoto(target.slot, target.label, target.meta);
+      } else if (target.kind === 'stock' && target.stockAtt) {
+        void handlePreviewStockAttachment(target.stockAtt);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [currentOrderGallery, previewGalleryIndex]
+  );
+
+  useEffect(() => {
+    if (!previewPhoto || currentOrderGallery.length <= 1) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        navigatePreviewGallery(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        navigatePreviewGallery(1);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [previewPhoto, currentOrderGallery.length, navigatePreviewGallery]);
 
   const handleRemoveSlotPhoto = async (slot: AttachmentSlotKey) => {
     if (!formData || uploadingSlot) return;
@@ -1732,7 +1914,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       });
       playScannerTone('valid');
       setToastMsg(
-        wasReturned
+        isOrderWaitingTrocaPecaApproval(finalSaved)
+          ? 'Parecer TROCA DE PEÇA salvo! OS encaminhada para Aguardando aprovação ADM.'
+          : wasReturned
           ? 'Tratativa salva e sincronizada! A OS não consta mais como devolvida.'
           : 'Parecer, peças e fotos salvos e sincronizados!'
       );
@@ -1740,7 +1924,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         setToastMsg('');
         setSelectedItem(null);
         setFormData(null);
-      }, 900);
+      }, 1100);
     } catch {
       setToastMsg('Erro ao salvar atualização.');
     } finally {
@@ -2042,6 +2226,91 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const handleSubmitOpenRequest = async () => {
+    if (!formData) return;
+    setOpenReqBusy(true);
+    try {
+      const res = await requestOpenOrderOnServer(formData.id, openReqReason.trim());
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Não foi possível enviar solicitação de abertura.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+      setFormData(res.order);
+      onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
+      setOpenReqModalOpen(false);
+      setOpenReqReason('');
+      playScannerTone('valid');
+      setToastMsg('Solicitação de abertura enviada ao administrativo!');
+      setTimeout(() => setToastMsg(''), 3500);
+    } finally {
+      setOpenReqBusy(false);
+    }
+  };
+
+  const handleSubmitReturnToAdm = async () => {
+    if (!formData) return;
+    const clean = returnAdmReason.trim();
+    if (!clean) {
+      setToastMsg('Informe o motivo, dúvida ou problema para devolver ao ADM.');
+      setTimeout(() => setToastMsg(''), 3000);
+      return;
+    }
+    setReturnAdmBusy(true);
+    try {
+      const res = await returnOrderToAdmOnServer(formData.id, clean);
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Não foi possível devolver a OS ao administrativo.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+      setFormData(res.order);
+      onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
+      setReturnAdmModalOpen(false);
+      setReturnAdmReason('');
+      playScannerTone('valid');
+      setToastMsg('OS devolvida ao ADM com sinalização e motivo registrado!');
+      setTimeout(() => setToastMsg(''), 3500);
+    } finally {
+      setReturnAdmBusy(false);
+    }
+  };
+
+  const toggleBatchSelection = useCallback((orderId: string) => {
+    setSelectedBatchIds((prev) =>
+      prev.includes(orderId) ? prev.filter((id) => id !== orderId) : [...prev, orderId]
+    );
+  }, []);
+
+  const handleApplyBatchStage = async () => {
+    if (selectedBatchIds.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const res = await batchUpdateOperationalStageOnServer(selectedBatchIds, batchStageTarget);
+      if (!res.ok) {
+        setToastMsg(res.error || 'Não foi possível atualizar as etapas em lote.');
+        setTimeout(() => setToastMsg(''), 3500);
+        return;
+      }
+      for (const updated of res.orders || []) {
+        onSaveOrder(updated, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
+      }
+      const updatedCount = (res.orders || []).length;
+      const skippedCount = (res.skipped || []).length;
+      setSelectedBatchIds([]);
+      setBatchMode(false);
+      playScannerTone('valid');
+      setToastMsg(
+        skippedCount > 0
+          ? `${updatedCount} OS atualizada(s) para ${getOperationalStageLabel(batchStageTarget)}. ${skippedCount} ignorada(s) por bloqueio/autorização.`
+          : `${updatedCount} OS avançada(s) para ${getOperationalStageLabel(batchStageTarget)}!`
+      );
+      setTimeout(() => setToastMsg(''), 4000);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-20">
       {/* Mobile Top Bar */}
@@ -2116,6 +2385,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               type="button"
               onClick={() => {
                 void refreshAttachmentLists();
+                void loadMuralNotices();
                 onRefresh();
               }}
               className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100"
@@ -2196,226 +2466,6 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </div>
         )}
 
-        {/* 3 Filas Principais + Botão Filtros Avançados */}
-        <div className="mt-2 flex items-center gap-1.5 text-xs font-bold">
-          <div className="grid grid-cols-3 gap-1.5 flex-1">
-            <button
-              type="button"
-              onClick={() => selectFilterMode('FAZER_AGORA')}
-              className={`min-h-[40px] inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl transition-colors tabular-nums ${
-                filterMode === 'FAZER_AGORA'
-                  ? 'bg-rose-600 text-white shadow-sm'
-                  : doNowCount > 0
-                  ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              <Flame className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Fazer Agora</span>
-              <span className="font-mono text-[11px]">({doNowCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('EM_ANDAMENTO')}
-              className={`min-h-[40px] inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl transition-colors tabular-nums ${
-                filterMode === 'EM_ANDAMENTO'
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
-              }`}
-            >
-              <Wrench className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Em Andamento</span>
-              <span className="font-mono text-[11px]">({inProgressCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('PARADAS_ENVIADAS')}
-              className={`min-h-[40px] inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-xl transition-colors tabular-nums ${
-                filterMode === 'PARADAS_ENVIADAS'
-                  ? 'bg-purple-600 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
-              }`}
-            >
-              <PauseCircle className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">Paradas/Env.</span>
-              <span className="font-mono text-[11px]">({pausedOrSentCount})</span>
-            </button>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowAdvancedFilters((v) => !v)}
-            title="Mostrar ou ocultar filtros detalhados"
-            className={`min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border transition-colors shrink-0 ${
-              showAdvancedFilters ||
-              !['FAZER_AGORA', 'EM_ANDAMENTO', 'PARADAS_ENVIADAS'].includes(filterMode)
-                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900 dark:border-slate-100'
-                : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-            }`}
-          >
-            <SlidersHorizontal className="w-4 h-4" />
-          </button>
-        </div>
-
-        {blockedCount > 0 && (
-          <div className="mt-1.5 flex items-center">
-            <button
-              type="button"
-              onClick={() => selectFilterMode(filterMode === 'BLOQUEADAS' ? 'EM_ANDAMENTO' : 'BLOQUEADAS')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition-colors ${
-                filterMode === 'BLOQUEADAS'
-                  ? 'bg-rose-700 text-white border-rose-800 shadow-xs'
-                  : 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-700'
-              }`}
-            >
-              <Lock className="w-3 h-3 shrink-0" />
-              <span>Bloqueadas pela Oficina ({blockedCount})</span>
-            </button>
-          </div>
-        )}
-
-        {/* Filtros detalhados recolhíveis */}
-        {showAdvancedFilters && (
-          <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => selectFilterMode('BLOQUEADAS')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'BLOQUEADAS'
-                  ? 'bg-rose-700 text-white shadow-sm'
-                  : blockedCount > 0
-                  ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span>Bloqueadas ({blockedCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('PRIORIDADES')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'PRIORIDADES'
-                  ? 'bg-rose-600 text-white shadow-sm'
-                  : priorityCount > 0
-                  ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              <Flame className="w-3.5 h-3.5" />
-              <span>Prioridades ({priorityCount})</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('MINHAS_OS')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'MINHAS_OS'
-                  ? 'bg-blue-700 text-white shadow-sm'
-                  : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800'
-              }`}
-            >
-              Minhas OS ({myOsCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('TODOS')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'TODOS'
-                  ? 'bg-slate-800 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Todas ({baseItems.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('AGUARDANDO_CONF')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'AGUARDANDO_CONF'
-                  ? 'bg-purple-600 text-white shadow-sm'
-                  : 'bg-purple-50 dark:bg-purple-950/40 text-purple-800 dark:text-purple-200'
-              }`}
-            >
-              Ag. Conferência ({awaitingConfCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('CONCLUIDAS')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'CONCLUIDAS'
-                  ? 'bg-emerald-700 text-white shadow-sm'
-                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800'
-              }`}
-            >
-              Concluídas ({completedCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('PARADAS')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'PARADAS'
-                  ? 'bg-orange-600 text-white shadow-sm'
-                  : 'bg-orange-50 dark:bg-orange-950/40 text-orange-800 dark:text-orange-200'
-              }`}
-            >
-              Paradas ({pausedCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('PENDENTES')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'PENDENTES'
-                  ? 'bg-amber-600 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Sem Avaliar ({pendingTouchCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('AVALIADO')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'AVALIADO'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Avaliados ({touchedCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('CHECKLIST_FEITO')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'CHECKLIST_FEITO'
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Checklist Feito ({checklistDoneCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('COM_OS')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'COM_OS'
-                  ? 'bg-blue-600 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Com OS ({withOsCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('SEM_OS')}
-              className={`px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
-                filterMode === 'SEM_OS'
-                  ? 'bg-amber-600 text-white shadow-sm'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              Sem OS Manual ({stockOnlyCount})
-            </button>
-          </div>
-        )}
       </header>
 
       {/* Floating feedback toast (rendered above OS sheet & confirmation modals) */}
@@ -2458,7 +2508,239 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       })()}
 
       {/* List of Equipments */}
-      <main className="p-3.5 space-y-2.5 max-w-xl mx-auto">
+      <main className="p-3.5 space-y-3 max-w-xl mx-auto">
+        {/* Mural de Recados Gerais da Oficina (inline no painel do técnico) */}
+        {muralNotices.length > 0 && (
+          <section className="rounded-2xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setMuralExpanded((v) => !v)}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 bg-indigo-50/70 dark:bg-indigo-950/40 text-left"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Megaphone className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold text-indigo-950 dark:text-indigo-100 truncate">
+                    Mural da Oficina ({muralNotices.length})
+                  </div>
+                  {!muralExpanded && (
+                    <div className="text-[11px] text-indigo-800/80 dark:text-indigo-200/80 truncate">
+                      {muralNotices[0].title}: {muralNotices[0].content}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <span className="text-[11px] font-bold text-indigo-700 dark:text-indigo-300 shrink-0">
+                {muralExpanded ? 'Recolher' : 'Ler avisos'}
+              </span>
+            </button>
+            {muralExpanded && (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto">
+                {muralNotices.map((notice) => {
+                  const isUrgentNotice = String(notice.priority || '').toUpperCase() === 'URGENTE';
+                  return (
+                    <div
+                      key={notice.id}
+                      className={`p-3 space-y-1 text-xs ${
+                        isUrgentNotice ? 'bg-rose-50/60 dark:bg-rose-950/25' : ''
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className={`font-extrabold ${isUrgentNotice ? 'text-rose-700 dark:text-rose-300' : 'text-slate-900 dark:text-slate-100'}`}>
+                          {isUrgentNotice && '● '}
+                          {notice.title}
+                        </span>
+                        {notice.author_name && (
+                          <span className="text-[10px] text-slate-500 shrink-0">{notice.author_name}</span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
+                        {notice.content}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Painel Inicial Operacional (Atalhos visíveis sem menus ocultos) */}
+        <section aria-label="Painel operacional do técnico" className="space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            {/* Prioridades do Dia (separadas das prioridades gerais, com data em destaque) */}
+            <button
+              type="button"
+              onClick={() => selectFilterMode('PRIORIDADES_DIA')}
+              className={`min-h-[60px] p-2.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+                filterMode === 'PRIORIDADES_DIA'
+                  ? 'bg-amber-600 text-white border-amber-700 shadow-md'
+                  : dailyPriorityCount > 0
+                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 border-amber-300 dark:border-amber-700'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 w-full">
+                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide">
+                  <Calendar className="w-3.5 h-3.5 shrink-0" />
+                  Prioridades do Dia
+                </span>
+                <span className="font-mono text-base font-black tabular-nums">{dailyPriorityCount}</span>
+              </div>
+              <div className={`text-[10px] font-semibold tabular-nums ${filterMode === 'PRIORIDADES_DIA' ? 'text-amber-100' : 'text-amber-700 dark:text-amber-300'}`}>
+                Hoje · {getTodayFormatted()}
+              </div>
+            </button>
+
+            {/* Urgentes (destaque vermelho forte) */}
+            <button
+              type="button"
+              onClick={() => selectFilterMode('URGENTES')}
+              className={`min-h-[60px] p-2.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+                filterMode === 'URGENTES'
+                  ? 'bg-rose-600 text-white border-rose-700 shadow-md'
+                  : urgentCount > 0
+                  ? 'bg-rose-600/10 dark:bg-rose-950/50 text-rose-900 dark:text-rose-100 border-rose-400 dark:border-rose-700'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-1 w-full">
+                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide">
+                  <Flame className="w-3.5 h-3.5 shrink-0" />
+                  Urgentes
+                </span>
+                <span className="font-mono text-base font-black tabular-nums">{urgentCount}</span>
+              </div>
+              <div className={`text-[10px] font-semibold ${filterMode === 'URGENTES' ? 'text-rose-100' : 'text-rose-700 dark:text-rose-300'}`}>
+                Atenção imediata / ADM
+              </div>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-5 gap-1.5">
+            {[
+              { id: 'FILA_SERVICOS' as TechFilterMode, label: 'Fila', count: serviceQueueCount, activeCls: 'bg-blue-600 text-white border-blue-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
+              { id: 'EM_ANDAMENTO' as TechFilterMode, label: 'Andam.', count: inProgressCount, activeCls: 'bg-indigo-600 text-white border-indigo-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
+              { id: 'PARADAS' as TechFilterMode, label: 'Paradas', count: pausedCount, activeCls: 'bg-orange-600 text-white border-orange-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
+              { id: 'AGUARDANDO_PECA' as TechFilterMode, label: 'Ag. Peça', count: waitingPartCount, activeCls: 'bg-amber-600 text-white border-amber-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
+              { id: 'DEVOLVIDAS_ADM' as TechFilterMode, label: 'Dev. ADM', count: returnedToAdmCount, activeCls: 'bg-violet-600 text-white border-violet-700', idleCls: returnedToAdmCount > 0 ? 'bg-violet-50 dark:bg-violet-950/40 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-700' : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
+            ].map((tile) => (
+              <button
+                key={tile.id}
+                type="button"
+                onClick={() => selectFilterMode(tile.id)}
+                className={`min-h-[48px] px-1.5 py-1.5 rounded-xl border text-center transition flex flex-col items-center justify-center ${
+                  filterMode === tile.id ? `${tile.activeCls} shadow-sm` : tile.idleCls
+                }`}
+              >
+                <span className="font-mono text-sm font-black tabular-nums leading-tight">{tile.count}</span>
+                <span className="text-[10px] font-bold truncate max-w-full">{tile.label}</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Categorias diretas sempre visíveis (Bloqueados, Prioridades, Minhas OSs, Todos, Ag. Conferência, Concluídos, Parados) */}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs font-bold">
+            {[
+              { id: 'PRIORIDADES' as TechFilterMode, label: 'Prioridades', count: priorityCount, active: 'bg-rose-600 text-white border-rose-700', idle: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700' },
+              { id: 'MINHAS_OS' as TechFilterMode, label: 'Minhas OSs', count: myOsCount, active: 'bg-blue-700 text-white border-blue-800', idle: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700' },
+              { id: 'TODOS' as TechFilterMode, label: 'Todos RGs', count: baseItems.length, active: 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900', idle: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700' },
+              { id: 'AGUARDANDO_CONF' as TechFilterMode, label: 'Ag. Conferência', count: awaitingConfCount, active: 'bg-purple-600 text-white border-purple-700', idle: 'bg-white dark:bg-slate-900 text-purple-800 dark:text-purple-200 border-purple-200 dark:border-purple-800' },
+              { id: 'BLOQUEADAS' as TechFilterMode, label: 'Bloqueados', count: blockedCount, active: 'bg-rose-700 text-white border-rose-800', idle: blockedCount > 0 ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-700' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700' },
+              { id: 'CONCLUIDAS' as TechFilterMode, label: 'Concluídos', count: completedCount, active: 'bg-emerald-700 text-white border-emerald-800', idle: 'bg-white dark:bg-slate-900 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800' },
+            ].map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => selectFilterMode(cat.id)}
+                className={`min-h-[38px] px-3 py-1.5 rounded-xl border whitespace-nowrap transition tabular-nums inline-flex items-center gap-1.5 ${
+                  filterMode === cat.id ? `${cat.active} shadow-xs` : cat.idle
+                }`}
+              >
+                <span>{cat.label}</span>
+                <span className="font-mono text-[11px] opacity-85">({cat.count})</span>
+              </button>
+            ))}
+          </div>
+
+          {/* Filtro por Etapa Operacional + Modo Lote (Avaliação, Reparo, Higienização, Teste, Embalagem) */}
+          <div className="p-2.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                <Layers className="w-3.5 h-3.5 text-blue-600" />
+                <span>Etapas da Fila</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setBatchMode((prev) => {
+                    if (prev) setSelectedBatchIds([]);
+                    return !prev;
+                  });
+                }}
+                className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1.5 border transition ${
+                  batchMode
+                    ? 'bg-blue-600 text-white border-blue-700 shadow-xs'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                <span>{batchMode ? `Lote ativo (${selectedBatchIds.length})` : 'Avançar em Lote'}</span>
+              </button>
+            </div>
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5 text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => setStageFilter('ALL')}
+                className={`px-2.5 py-1 rounded-lg border whitespace-nowrap transition ${
+                  stageFilter === 'ALL'
+                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                }`}
+              >
+                Todas
+              </button>
+              {OPERATIONAL_STAGES.map((st) => (
+                <button
+                  key={st.value}
+                  type="button"
+                  onClick={() => setStageFilter(st.value)}
+                  className={`px-2.5 py-1 rounded-lg border whitespace-nowrap transition ${
+                    stageFilter === st.value
+                      ? 'bg-blue-600 text-white border-blue-700'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {st.label}
+                </button>
+              ))}
+            </div>
+
+            {batchMode && (
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2">
+                <select
+                  value={batchStageTarget}
+                  onChange={(e) => setBatchStageTarget(e.target.value as OperationalStage)}
+                  className="flex-1 min-w-[140px] min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                >
+                  {OPERATIONAL_STAGES.map((st) => (
+                    <option key={st.value} value={st.value}>
+                      Mover para: {st.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={selectedBatchIds.length === 0 || batchBusy}
+                  onClick={() => void handleApplyBatchStage()}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs"
+                >
+                  {batchBusy ? 'Aplicando...' : `Aplicar (${selectedBatchIds.length})`}
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
         {/* Aviso verde: Peça separada / liberada pelo escritório */}
         {releasedPartsItems.length > 0 && (
           <div className="p-3 rounded-2xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-100 space-y-2">
@@ -2517,9 +2799,25 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             const awaitingConf = Boolean(item.order && !blockedByOffice && isOrderAwaitingConference(item.order));
             const checked = Boolean(item.order && !blockedByOffice && isOrderChecked(item.order));
             const completed = Boolean(item.order && isOrderCompleted(item.order));
+            const waitingPartSwap = Boolean(item.order && isOrderWaitingTrocaPecaApproval(item.order));
+            const isAuthorized = Boolean(!item.order || isOrderAuthorizedForTechnician(item.order));
+            const isConsultOnly = Boolean(
+              isRestrictedTech &&
+                item.order &&
+                !blockedByOffice &&
+                !completed &&
+                !awaitingConf &&
+                !checked &&
+                !waitingPartSwap &&
+                !isAuthorized
+            );
+            const isDayPrio = Boolean(item.order && isPriorityOfToday(item.order));
+            const isUrgentCard = Boolean(item.order && item.order.prioridade === 'URGENTE');
+            const stageCode = item.order ? resolveOrderOperationalStage(item.order) : 'AVALIACAO';
+            const stageLabel = getOperationalStageLabel(stageCode);
             const reopenReq = Boolean(item.order && !blockedByOffice && hasReopenRequest(item.order));
             const cardLocked = Boolean(
-              (isRestrictedTech && item.order && isOrderLockedForTechnician(item.order)) ||
+              (isRestrictedTech && item.order && (isOrderLockedForTechnician(item.order) || waitingPartSwap || isConsultOnly)) ||
                 blockedByOffice
             );
             const paused = Boolean(item.order && !blockedByOffice && isOrderPaused(item.order));
@@ -2527,13 +2825,28 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             const sealMeta = techPriority && item.order ? getTechPrioritySealMeta(item.order) : null;
             const returnedMotivo =
               item.order && !isOrderLockedForTechnician(item.order) ? item.order.devolvidoAoTecnicoMotivo : '';
+            const canBatchSelect = Boolean(batchMode && item.order && !cardLocked && !completed && !awaitingConf && !checked);
+            const isBatchSelected = Boolean(item.order && selectedBatchIds.includes(item.order.id));
             return (
             <div
               key={item.key}
-              onClick={() => handleOpenItem(item)}
+              onClick={() => {
+                if (batchMode && item.order) {
+                  if (canBatchSelect) toggleBatchSelection(item.order.id);
+                  else setToastMsg('Esta OS não pode ser alterada em lote (bloqueada ou não autorizada).');
+                  return;
+                }
+                handleOpenItem(item);
+              }}
               className={`p-3.5 bg-white dark:bg-slate-900 rounded-2xl border active:scale-[0.99] transition shadow-sm space-y-2 cursor-pointer hover:border-blue-400 ${
-                blockedByOffice
+                isBatchSelected
+                  ? 'border-blue-600 ring-2 ring-blue-400/60 bg-blue-50/40 dark:bg-blue-950/20'
+                  : blockedByOffice
                   ? 'border-rose-500 dark:border-rose-700 ring-1 ring-rose-300 dark:ring-rose-800 bg-rose-50/40 dark:bg-rose-950/20'
+                  : isUrgentCard
+                  ? 'border-rose-600 dark:border-rose-600 ring-2 ring-rose-500/30 bg-rose-50/35 dark:bg-rose-950/20'
+                  : isDayPrio
+                  ? 'border-amber-500 dark:border-amber-600 ring-1 ring-amber-300/60'
                   : reopenReq
                   ? 'border-amber-400 dark:border-amber-600 ring-1 ring-amber-300 dark:ring-amber-700'
                   : returnedMotivo
@@ -2544,11 +2857,44 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/30 dark:bg-emerald-950/15'
                   : techPriority && sealMeta
                   ? sealMeta.cardBorderClass
-                  : dueOverdue > 0 || item.order?.prioridade === 'URGENTE'
+                  : dueOverdue > 0
                   ? 'border-rose-300 dark:border-rose-800'
                   : 'border-slate-200 dark:border-slate-800'
               }`}
             >
+              {/* Banner vermelho forte para OS URGENTE com orientação do ADM */}
+              {isUrgentCard && !blockedByOffice && (
+                <div className="p-2.5 rounded-xl bg-rose-600 text-white text-xs space-y-1 shadow-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 font-black uppercase tracking-wide text-[11px]">
+                      <Flame className="w-3.5 h-3.5 shrink-0" />
+                      URGENTE
+                    </span>
+                    {item.order?.prioridadeDiaData && (
+                      <span className="px-1.5 py-0.5 rounded bg-white/20 font-mono text-[10px] font-bold">
+                        Dia: {item.order.prioridadeDiaData.split('-').reverse().join('/')}
+                      </span>
+                    )}
+                  </div>
+                  {item.order?.prioridadeTecnicoObs && (
+                    <div className="text-xs font-semibold bg-black/20 rounded-lg px-2 py-1.5 whitespace-pre-wrap">
+                      {item.order.prioridadeTecnicoObs}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Faixa Prioridade do Dia (quando não é urgente) */}
+              {isDayPrio && !isUrgentCard && !blockedByOffice && item.order?.prioridadeDiaData && (
+                <div className="px-2.5 py-1.5 rounded-xl bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-100 text-[11px] font-extrabold flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1">
+                    <Calendar className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" />
+                    PRIORIDADE DO DIA
+                  </span>
+                  <span className="font-mono">{item.order.prioridadeDiaData.split('-').reverse().join('/')}</span>
+                </div>
+              )}
+
               {blockedByOffice && item.order && (
                 <div className="p-2.5 rounded-xl bg-rose-100 dark:bg-rose-950/60 border border-rose-400 dark:border-rose-700 text-xs text-rose-950 dark:text-rose-100 flex items-start gap-2">
                   <Lock className="w-4 h-4 text-rose-700 dark:text-rose-300 shrink-0 mt-0.5" />
@@ -2569,7 +2915,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
 
-              {techPriority && item.order && sealMeta && (
+              {techPriority && !isUrgentCard && item.order && sealMeta && (
                 <div className={`p-2.5 rounded-xl border text-xs space-y-1 ${sealMeta.bannerClass}`}>
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                     <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-black uppercase tracking-wide text-[10px] ${sealMeta.badgeClass}`}>
@@ -2613,48 +2959,82 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               )}
 
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {item.order?.prioridade && item.order.prioridade !== 'NORMAL' && (
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-black uppercase ${
-                          item.order.prioridade === 'URGENTE'
-                            ? 'bg-rose-600 text-white'
-                            : item.order.prioridade === 'ALTA'
-                            ? 'bg-amber-500 text-white'
-                            : 'bg-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {item.order.prioridade}
+                <div className="min-w-0 flex items-start gap-2">
+                  {batchMode && (
+                    <div className="pt-0.5 shrink-0">
+                      {isBatchSelected ? (
+                        <CheckSquare className="w-5 h-5 text-blue-600" />
+                      ) : (
+                        <Square className={`w-5 h-5 ${canBatchSelect ? 'text-slate-400' : 'text-slate-200 dark:text-slate-700'}`} />
+                      )}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {item.order?.prioridade && item.order.prioridade !== 'NORMAL' && !isUrgentCard && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-black uppercase ${
+                            item.order.prioridade === 'ALTA'
+                              ? 'bg-amber-500 text-white'
+                              : 'bg-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {item.order.prioridade}
+                        </span>
+                      )}
+                      <span className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
+                        {item.rg || 'SEM RG'}
                       </span>
-                    )}
-                    <span className="font-mono font-bold text-sm text-slate-900 dark:text-slate-100">
-                      {item.rg || 'SEM RG'}
-                    </span>
-                    {item.osNumber ? (
-                      <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 font-mono text-[11px] font-bold">
-                        OS: {item.osNumber}
+                      {item.osNumber ? (
+                        <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 font-mono text-[11px] font-bold">
+                          OS: {item.osNumber}
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200 text-[10px] font-extrabold uppercase tracking-wide">
+                          Sem OS
+                        </span>
+                      )}
+                      {/* Etapa operacional atual */}
+                      <span className="px-2 py-0.5 rounded-md bg-slate-900 dark:bg-slate-700 text-white text-[10px] font-bold">
+                        {stageLabel}
                       </span>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-200 text-[10px] font-extrabold uppercase tracking-wide">
-                        Sem OS
-                      </span>
-                    )}
-                    {dueOverdue > 0 && (
-                      <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-extrabold">
-                        <Clock className="w-3 h-3" />
-                        Atrasada {dueOverdue}d
-                      </span>
-                    )}
-                    {item.etiqueta && (
-                      <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono text-[10px]">
-                        Etiq: {item.etiqueta}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-xs text-slate-600 dark:text-slate-300 font-medium mt-0.5">
-                    {item.marca || 'Marca n/d'} · {item.modelo || 'Modelo n/d'}
-                    {item.cdd && <span className="text-slate-400 dark:text-slate-500"> ({item.cdd})</span>}
+                      {isConsultOnly && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-900 dark:text-amber-200 text-[10px] font-extrabold border border-amber-300 dark:border-amber-700">
+                          <ShieldAlert className="w-3 h-3" />
+                          {item.order?.solicitacaoAbertura ? 'Abertura solicitada' : 'Somente consulta'}
+                        </span>
+                      )}
+                      {waitingPartSwap && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-600 text-white text-[10px] font-extrabold">
+                          <Clock className="w-3 h-3" />
+                          Ag. Aprovação ADM
+                        </span>
+                      )}
+                      {item.order?.devolvidoAoAdm && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-600 text-white text-[10px] font-extrabold">
+                          <CornerUpLeft className="w-3 h-3" />
+                          Devolvida ao ADM
+                        </span>
+                      )}
+                      {dueOverdue > 0 && (
+                        <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-md bg-rose-600 text-white text-[10px] font-extrabold">
+                          <Clock className="w-3 h-3" />
+                          Atrasada {dueOverdue}d
+                        </span>
+                      )}
+                      {item.etiqueta && (
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono text-[10px]">
+                          Etiq: {item.etiqueta}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300 font-medium mt-0.5">
+                      {item.marca || 'Marca n/d'} · {item.modelo || 'Modelo n/d'}
+                      {item.cdd && <span className="text-slate-400 dark:text-slate-500"> ({item.cdd})</span>}
+                      {item.order?.tecnicoResponsavel && (
+                        <span className="text-slate-500 dark:text-slate-400"> · Resp: {item.order.tecnicoResponsavel}</span>
+                      )}
+                    </div>
                   </div>
                 </div>
 
@@ -2973,8 +3353,126 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
 
+              {/* Banner: OS URGENTE com orientação do ADM */}
+              {formData.prioridade === 'URGENTE' && !isBlockedByOffice && (
+                <div className="p-3 rounded-xl bg-rose-600 text-white space-y-1.5 shadow-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-black uppercase tracking-wide text-xs">
+                      <Flame className="w-4 h-4 shrink-0" />
+                      ORDEM URGENTE
+                    </span>
+                    {formData.prioridadeDiaData && (
+                      <span className="px-2 py-0.5 rounded bg-white/20 font-mono text-[11px] font-bold">
+                        Prioridade do dia: {formData.prioridadeDiaData.split('-').reverse().join('/')}
+                      </span>
+                    )}
+                  </div>
+                  {formData.prioridadeTecnicoObs && (
+                    <div className="text-xs font-semibold bg-black/20 rounded-lg p-2.5 whitespace-pre-wrap">
+                      {formData.prioridadeTecnicoObs}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Banner: Prioridade do dia (se não for urgente) */}
+              {formData.prioridadeDiaData && formData.prioridade !== 'URGENTE' && (
+                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-100 flex items-center justify-between gap-2 text-xs font-extrabold">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Calendar className="w-4 h-4 text-amber-600" />
+                    Prioridade do Dia
+                  </span>
+                  <span className="font-mono">{formData.prioridadeDiaData.split('-').reverse().join('/')}</span>
+                </div>
+              )}
+
+              {/* Banner: OS devolvida ao ADM */}
+              {formData.devolvidoAoAdm && (
+                <div className="p-3 rounded-xl bg-violet-50 dark:bg-violet-950/50 border border-violet-300 dark:border-violet-700 text-violet-950 dark:text-violet-100 space-y-1">
+                  <div className="font-extrabold flex items-center gap-1.5 text-xs">
+                    <CornerUpLeft className="w-4 h-4 text-violet-600 shrink-0" />
+                    <span>Devolvida ao ADM — aguardando análise</span>
+                  </div>
+                  {formData.devolvidoAoAdmMotivo && (
+                    <div className="text-xs font-medium">{formData.devolvidoAoAdmMotivo}</div>
+                  )}
+                  {(formData.devolvidoAoAdmPor || formData.devolvidoAoAdmEm) && (
+                    <div className="text-[11px] opacity-80">
+                      Por {formData.devolvidoAoAdmPor || user.full_name}
+                      {formData.devolvidoAoAdmEm ? ` em ${formData.devolvidoAoAdmEm}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Banner: TROCA DE PEÇA — Aguardando aprovação ADM */}
+              {isWaitingTrocaPeca && (
+                <div className="p-3.5 rounded-xl bg-amber-100 dark:bg-amber-950/60 border-2 border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100 space-y-1.5">
+                  <div className="font-black flex items-center gap-1.5 text-xs uppercase tracking-wide">
+                    <Clock className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
+                    <span>Aguardando aprovação ADM — Troca de Peça</span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed">
+                    O parecer <strong>TROCA DE PEÇA</strong> exige liberação do administrativo antes de prosseguir ou finalizar o serviço. Você ainda pode consultar os dados e enviar recados ou devolver ao ADM.
+                  </p>
+                  {(formData.trocaPecaAprovacaoSolicitadaPor || formData.trocaPecaAprovacaoSolicitadaEm) && (
+                    <div className="text-[10px] opacity-80">
+                      Registrado por {formData.trocaPecaAprovacaoSolicitadaPor || user.full_name}
+                      {formData.trocaPecaAprovacaoSolicitadaEm ? ` em ${formData.trocaPecaAprovacaoSolicitadaEm}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Banner: Troca de Peça Aprovada pelo ADM */}
+              {formData.trocaPecaAprovacaoStatus === 'APROVADO' && (
+                <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 flex items-center gap-2 text-xs">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <div className="min-w-0">
+                    <span className="font-extrabold">Troca de Peça aprovada pelo ADM</span>
+                    {(formData.trocaPecaAprovadoPor || formData.trocaPecaAprovadoEm) && (
+                      <span className="text-[11px] opacity-85 ml-1">
+                        ({formData.trocaPecaAprovadoPor || 'ADM'}{formData.trocaPecaAprovadoEm ? ` · ${formData.trocaPecaAprovadoEm}` : ''})
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Banner: OS disponível somente para consulta (não autorizada pelo ADM) */}
+              {isUnauthorizedForTech && (
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border-2 border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-black flex items-center gap-1.5 text-xs uppercase tracking-wide">
+                      <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>OS somente para consulta (não autorizada)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenReqReason(formData.solicitacaoAberturaMotivo || '');
+                        setOpenReqModalOpen(true);
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1.5 shadow-xs"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{formData.solicitacaoAbertura ? 'Reenviar Solicitação' : 'Solicitar abertura'}</span>
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                    Você pode consultar todas as informações, fotos e histórico deste RG. Para iniciar ou editar o serviço, solicite abertura ao administrativo.
+                  </p>
+                  {formData.solicitacaoAbertura && (
+                    <div className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/60 border border-amber-300 dark:border-amber-800 text-[11px] font-semibold">
+                      Solicitação enviada ao ADM{formData.solicitacaoAberturaEm ? ` em ${formData.solicitacaoAberturaEm}` : ''}
+                      {formData.solicitacaoAberturaMotivo ? `: "${formData.solicitacaoAberturaMotivo}"` : '.'}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Banner: OS bloqueada após Terminei / Conferido / Concluída */}
-              {isLockedForCurrentUser && !isBlockedByOffice && (
+              {isLockedForCurrentUser && !isBlockedByOffice && !isWaitingTrocaPeca && !isUnauthorizedForTech && (
                 <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-extrabold flex items-center gap-1.5 text-xs">
@@ -3004,6 +3502,39 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   </p>
                 </div>
               )}
+
+              {/* Seletor rápido de Etapa Operacional (Avaliação, Reparo, Higienização, Teste, Embalagem) */}
+              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-extrabold uppercase tracking-wide text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-blue-600" />
+                    Etapa Operacional
+                  </span>
+                  <span className="text-[11px] font-bold text-blue-700 dark:text-blue-300">
+                    {getOperationalStageLabel(resolveOrderOperationalStage(formData))}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
+                  {OPERATIONAL_STAGES.map((st) => {
+                    const active = resolveOrderOperationalStage(formData) === st.value;
+                    return (
+                      <button
+                        key={st.value}
+                        type="button"
+                        disabled={isLockedForCurrentUser}
+                        onClick={() => setFormData({ ...formData, etapaOperacional: st.value })}
+                        className={`min-h-[36px] px-2 py-1 rounded-lg text-[11px] font-bold border transition disabled:opacity-50 ${
+                          active
+                            ? 'bg-blue-600 text-white border-blue-700 shadow-xs'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
               {/* Banner: Solicitação de reabertura pendente */}
               {hasReopenRequest(formData) && (
@@ -3320,6 +3851,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     </div>
                   </div>
                 )}
+                {!isLockedForCurrentUser && isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO' && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-[11px] font-bold text-amber-900 dark:text-amber-200 flex items-start gap-1.5">
+                    <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Ao salvar com parecer <strong>TROCA DE PEÇA</strong>, esta OS será encaminhada automaticamente para <strong>Aguardando aprovação ADM</strong>.
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Tipo de Porta & Fabricante (Preenche automático no PDF do Checklist) */}
@@ -3433,23 +3972,35 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               </div>
 
-              {/* Peças da Oficina (Checklist Ambev / Estoque) com Quantidade */}
+              {/* Peças da Oficina (Checklist Ambev / Estoque) com Quantidade + Botão Pedir Peça */}
               <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/40 dark:bg-amber-950/20 space-y-2.5">
-                <button
-                  type="button"
-                  onClick={() => setShowPartsSection((v) => !v)}
-                  className="w-full flex items-center justify-between gap-2 text-left"
-                >
-                  <div className="flex items-center gap-1.5 font-bold uppercase text-amber-900 dark:text-amber-200">
-                    <Package className="w-4 h-4 text-amber-600" />
-                    <span>
-                      Peças da Oficina ({(formData.pecasSelecionadas || []).length} marcada(s))
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowPartsSection((v) => !v)}
+                    className="flex-1 flex items-center justify-between gap-2 text-left min-w-0"
+                  >
+                    <div className="flex items-center gap-1.5 font-bold uppercase text-amber-900 dark:text-amber-200 truncate">
+                      <Package className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span className="truncate">
+                        Peças ({(formData.pecasSelecionadas || []).length})
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 shrink-0">
+                      {showPartsSection ? 'Recolher' : 'Expandir'}
                     </span>
-                  </div>
-                  <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
-                    {showPartsSection ? 'Recolher' : 'Expandir'}
-                  </span>
-                </button>
+                  </button>
+                  {!isLockedForCurrentUser && (
+                    <button
+                      type="button"
+                      onClick={() => setPartsDrawerOpen(true)}
+                      className="min-h-[34px] px-3 py-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1.5 shadow-xs shrink-0"
+                    >
+                      <Package className="w-3.5 h-3.5" />
+                      <span>Pedir Peça</span>
+                    </button>
+                  )}
+                </div>
 
                 {(formData.pecasSelecionadas || []).length > 0 && (
                   <div className="flex flex-wrap gap-1.5">
@@ -3716,38 +4267,58 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                               void handlePreviewSlotPhoto(slotDef.key, slotDef.label, existing);
                             }
                           }}
-                          className={existing ? 'cursor-pointer' : undefined}
+                          className={existing ? 'cursor-pointer space-y-1.5' : 'space-y-1'}
                         >
                           <div className="font-bold text-[11px] uppercase text-slate-600 dark:text-slate-300">
                             {slotDef.label}
                           </div>
                           {existing ? (
-                            <div className="space-y-0.5 mt-0.5">
-                              <div
-                                className={`text-[11px] font-mono font-semibold truncate underline decoration-dotted ${
-                                  existing.pendingSync
-                                    ? 'text-amber-700 dark:text-amber-300'
-                                    : 'text-emerald-700 dark:text-emerald-300'
-                                }`}
-                                title={existing.fileName}
-                              >
-                                {existing.fileName}
+                            <>
+                              <div className="w-full h-24 rounded-lg overflow-hidden bg-slate-200 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                                <AttachmentThumb
+                                  orderId={slotOwner || formData.id}
+                                  rg={formData.rg}
+                                  alternateOrderIds={Array.from(
+                                    new Set([
+                                      formData.id,
+                                      ...((formData.integratedSources || []).map((s) => s.id).filter(Boolean)),
+                                    ])
+                                  )}
+                                  meta={existing}
+                                  onClick={() => {
+                                    if (!isLoadingPreview) {
+                                      void handlePreviewSlotPhoto(slotDef.key, slotDef.label, existing);
+                                    }
+                                  }}
+                                  className="w-full h-full"
+                                />
                               </div>
-                              {existing.pendingSync ? (
-                                <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
-                                  Pendente neste aparelho (não enviada)
+                              <div className="space-y-0.5">
+                                <div
+                                  className={`text-[10px] font-mono font-semibold truncate ${
+                                    existing.pendingSync
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : 'text-emerald-700 dark:text-emerald-300'
+                                  }`}
+                                  title={existing.fileName}
+                                >
+                                  {existing.fileName}
                                 </div>
-                              ) : isInheritedFromOtherOs ? (
-                                <div className="text-[10px] font-medium text-sky-700 dark:text-sky-300">
-                                  Histórico de outra OS deste RG
-                                </div>
-                              ) : null}
-                              <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                                {existing.size > 0 ? `${(existing.size / 1024).toFixed(0)} KB · ` : ''}Toque para ver
+                                {existing.pendingSync ? (
+                                  <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                                    Pendente neste aparelho
+                                  </div>
+                                ) : isInheritedFromOtherOs ? (
+                                  <div className="text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                    Histórico de outra OS
+                                  </div>
+                                ) : null}
                               </div>
-                            </div>
+                            </>
                           ) : (
-                            <div className="text-[10px] text-slate-400 mt-0.5">Sem foto</div>
+                            <div className="h-16 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center text-[10px] text-slate-400">
+                              Sem foto
+                            </div>
                           )}
                         </div>
 
@@ -3953,6 +4524,40 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <Lock className="w-4 h-4 shrink-0" />
                     <span>OS bloqueada pela Oficina — Nenhuma alteração permitida</span>
                   </div>
+                ) : isUnauthorizedForTech ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenReqReason(formData.solicitacaoAberturaMotivo || '');
+                      setOpenReqModalOpen(true);
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-md active:scale-95 transition"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span>
+                      {formData.solicitacaoAbertura
+                        ? 'Abertura já solicitada · Atualizar pedido ao ADM'
+                        : 'Solicitar abertura ao ADM'}
+                    </span>
+                  </button>
+                ) : isWaitingTrocaPeca ? (
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-h-[44px] px-3 py-2 rounded-xl bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-100 font-extrabold text-xs flex items-center justify-center gap-1.5 text-center">
+                      <Clock className="w-4 h-4 shrink-0" />
+                      <span>Aguardando aprovação ADM</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReturnAdmReason(formData.devolvidoAoAdmMotivo || '');
+                        setReturnAdmModalOpen(true);
+                      }}
+                      className="min-h-[44px] px-3.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white font-bold text-xs inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      <CornerUpLeft className="w-4 h-4" />
+                      <span>Devolver ao ADM</span>
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"
@@ -3989,6 +4594,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         disabled={saving || finishBusy}
                         onClick={() => {
                           if (!validateParecerBeforeSave()) return;
+                          if (isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO') {
+                            setToastMsg('Parecer TROCA DE PEÇA exige aprovação do ADM antes de concluir. Salve o rascunho para enviar à aprovação.');
+                            setTimeout(() => setToastMsg(''), 4000);
+                            return;
+                          }
                           setFinishObs('');
                           setFinishError('');
                           setFinishModalOpen(true);
@@ -4017,14 +4627,19 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPartsDrawerOpen(true)}
-                      className="min-h-[44px] px-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 font-bold text-xs flex items-center justify-center gap-1.5"
-                    >
-                      <Package className="w-4 h-4" />
-                      <span>Pedir Peça</span>
-                    </button>
+                    {!selectedItem.stockEq && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReturnAdmReason(formData.devolvidoAoAdmMotivo || '');
+                          setReturnAdmModalOpen(true);
+                        }}
+                        className="min-h-[44px] px-3 rounded-xl border border-violet-300 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/40 text-violet-900 dark:text-violet-200 font-bold text-xs flex items-center justify-center gap-1.5"
+                      >
+                        <CornerUpLeft className="w-4 h-4" />
+                        <span>Devolver ao ADM</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={saving}
@@ -4036,9 +4651,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       <span>
                         {saving
                           ? 'Salvando...'
+                          : isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO'
+                          ? 'Enviar p/ Aprovação ADM'
                           : formData.devolvidoAoTecnicoMotivo
                           ? 'Salvar Tratativa'
-                          : 'Salvar Rascunho'}
+                          : 'Salvar'}
                       </span>
                     </button>
 
@@ -4142,6 +4759,147 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 className="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-md disabled:opacity-50"
               >
                 {finishBusy ? 'Enviando...' : 'Sim, Terminei'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Solicitar Abertura de OS ao ADM */}
+      {openReqModalOpen && formData && (
+        <div
+          className="fixed inset-0 z-[107] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setOpenReqModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-blue-300 dark:border-blue-700"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Send className="w-5 h-5 text-blue-600" />
+                  <span>Solicitar Abertura ao ADM</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  RG <strong className="font-mono">{formData.rg}</strong> · {formData.marca} {formData.modelo}
+                </p>
+              </div>
+              <button type="button" onClick={() => setOpenReqModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-900 dark:text-blue-200">
+              O administrativo será notificado e poderá autorizar você a executar esta OS com 1 clique.
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Observação / motivo (opcional)
+              </label>
+              <textarea
+                rows={3}
+                value={openReqReason}
+                onChange={(e) => setOpenReqReason(e.target.value)}
+                placeholder="Ex.: Equipamento já está na bancada para iniciar higienização..."
+                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setOpenReqModalOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-xs text-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={openReqBusy}
+                onClick={() => void handleSubmitOpenRequest()}
+                className="flex-1 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs shadow-md disabled:opacity-50"
+              >
+                {openReqBusy ? 'Enviando...' : 'Enviar Solicitação'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Devolver OS ao ADM */}
+      {returnAdmModalOpen && formData && (
+        <div
+          className="fixed inset-0 z-[107] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setReturnAdmModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-violet-300 dark:border-violet-700"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                  <CornerUpLeft className="w-5 h-5 text-violet-600" />
+                  <span>Devolver OS ao ADM</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  RG <strong className="font-mono">{formData.rg}</strong> · {formData.marca} {formData.modelo}
+                </p>
+              </div>
+              <button type="button" onClick={() => setReturnAdmModalOpen(false)} className="p-1 text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-3 rounded-xl bg-violet-50 dark:bg-violet-950/40 border border-violet-200 dark:border-violet-800 text-xs text-violet-900 dark:text-violet-200">
+              Informe o motivo da devolução, dúvida ou problema encontrado. O painel administrativo receberá um alerta imediato.
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                'Dúvida sobre orçamento / peças',
+                'Equipamento diverge do cadastro',
+                'Aguardando definição do ADM',
+                'Necessita nova OS / reprocesso',
+              ].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setReturnAdmReason(preset)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                    returnAdmReason === preset
+                      ? 'bg-violet-600 text-white border-violet-700'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                Motivo / dúvida para o administrativo <span className="text-rose-600">*</span>
+              </label>
+              <textarea
+                rows={3}
+                value={returnAdmReason}
+                onChange={(e) => setReturnAdmReason(e.target.value)}
+                placeholder="Descreva o problema ou dúvida para análise administrativa..."
+                className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => setReturnAdmModalOpen(false)}
+                className="flex-1 min-h-[44px] rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-xs text-slate-700 dark:text-slate-200"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={returnAdmBusy || !returnAdmReason.trim()}
+                onClick={() => void handleSubmitReturnToAdm()}
+                className="flex-1 min-h-[44px] rounded-xl bg-violet-600 hover:bg-violet-700 text-white font-extrabold text-xs shadow-md disabled:opacity-50"
+              >
+                {returnAdmBusy ? 'Devolvendo...' : 'Devolver ao ADM'}
               </button>
             </div>
           </div>
@@ -4503,7 +5261,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             >
               <div className="px-4 py-3 flex items-center justify-between gap-2 border-b border-slate-800 text-white">
                 <div className="min-w-0">
-                  <div className="font-bold text-xs uppercase text-blue-400">{previewPhoto.label}</div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-xs uppercase text-blue-400">{previewPhoto.label}</span>
+                    {currentOrderGallery.length > 1 && previewGalleryIndex >= 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono text-[10px] font-bold tabular-nums">
+                        {previewGalleryIndex + 1} / {currentOrderGallery.length}
+                      </span>
+                    )}
+                  </div>
                   <div className="text-[11px] font-mono text-slate-300 truncate">{previewPhoto.fileName}</div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -4552,7 +5317,27 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   </button>
                 </div>
               </div>
-              <div className="p-2 bg-black flex-1 flex items-center justify-center min-h-[45vh] max-h-[75vh] overflow-auto">
+              <div className="relative p-2 bg-black flex-1 flex items-center justify-center min-h-[45vh] max-h-[75vh] overflow-auto">
+                {currentOrderGallery.length > 1 && previewGalleryIndex >= 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => navigatePreviewGallery(-1)}
+                      aria-label="Foto anterior"
+                      className="absolute left-2 top-1/2 -translate-y-1/2 z-10 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-600 flex items-center justify-center shadow-lg"
+                    >
+                      <ChevronLeft className="w-5 h-5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigatePreviewGallery(1)}
+                      aria-label="Próxima foto"
+                      className="absolute right-2 top-1/2 -translate-y-1/2 z-10 w-10 h-10 rounded-full bg-slate-900/80 hover:bg-slate-800 text-white border border-slate-600 flex items-center justify-center shadow-lg"
+                    >
+                      <ChevronRight className="w-5 h-5" />
+                    </button>
+                  </>
+                )}
                 {isPdf ? (
                   <iframe
                     src={previewPhoto.url}
@@ -4587,6 +5372,30 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   </div>
                 )}
               </div>
+              {currentOrderGallery.length > 1 && (
+                <div className="px-3 py-2 bg-slate-950 border-t border-slate-800 flex items-center gap-1.5 overflow-x-auto">
+                  {currentOrderGallery.map((g, idx) => (
+                    <button
+                      key={g.key}
+                      type="button"
+                      onClick={() => {
+                        if (g.kind === 'slot' && g.slot && g.meta) {
+                          void handlePreviewSlotPhoto(g.slot, g.label, g.meta);
+                        } else if (g.kind === 'stock' && g.stockAtt) {
+                          void handlePreviewStockAttachment(g.stockAtt);
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap border transition ${
+                        idx === previewGalleryIndex
+                          ? 'bg-blue-600 text-white border-blue-500'
+                          : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'
+                      }`}
+                    >
+                      {idx + 1}. {g.label}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         );

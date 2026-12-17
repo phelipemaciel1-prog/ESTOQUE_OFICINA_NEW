@@ -42,6 +42,12 @@ import {
   tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import { OrderNotesBox } from './OrderNotesBox';
+import {
+  OPERATIONAL_STAGES,
+  type OperationalStage,
+  isOrderAuthorizedForTechnician,
+  resolveOrderOperationalStage,
+} from '../types';
 
 interface QuickConferenceDrawerProps {
   isOpen: boolean;
@@ -49,8 +55,10 @@ interface QuickConferenceDrawerProps {
   orders: ServiceOrder[];
   initialOrderId?: string | null;
   suppressEscape?: boolean;
+  canEdit?: boolean;
   canConclude: boolean;
   canReturnToTech: boolean;
+  technicianOptions?: string[];
   onClose: () => void;
   onConcludeOrder: (order: ServiceOrder) => void;
   onMarkConferido?: (order: ServiceOrder) => void;
@@ -59,6 +67,8 @@ interface QuickConferenceDrawerProps {
   onOpenFullOrder: (order: ServiceOrder) => void;
   onOpenAttachment: (orderId: string, meta: OrderAttachmentMeta) => void;
   onOrderUpdated: (updatedOrder: ServiceOrder, updatedAt?: number) => void;
+  onInlineUpdate?: (orderId: string, patch: Partial<ServiceOrder>) => void;
+  onAuthorizeOrder?: (order: ServiceOrder, authorized: boolean) => void;
 }
 
 const CONFERENCE_SLOTS: Array<{ key: AttachmentSlotKey; label: string }> = [
@@ -225,8 +235,10 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   orders,
   initialOrderId,
   suppressEscape = false,
+  canEdit = false,
   canConclude,
   canReturnToTech,
+  technicianOptions = [],
   onClose,
   onConcludeOrder,
   onMarkConferido,
@@ -235,6 +247,8 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   onOpenFullOrder,
   onOpenAttachment,
   onOrderUpdated,
+  onInlineUpdate,
+  onAuthorizeOrder,
 }) => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [returningMode, setReturningMode] = useState(false);
@@ -730,6 +744,108 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Edição Rápida Direto no Painel */}
+              {canEdit && onInlineUpdate && (
+                <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/50 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800 dark:text-slate-100">
+                      Edição Rápida (salva automaticamente)
+                    </span>
+                    {onAuthorizeOrder && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onAuthorizeOrder(currentOrder, !isOrderAuthorizedForTechnician(currentOrder))
+                        }
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                          isOrderAuthorizedForTechnician(currentOrder)
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        {isOrderAuthorizedForTechnician(currentOrder)
+                          ? 'Técnico Autorizado'
+                          : 'Autorizar para Técnico'}
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">OS Orçamento</label>
+                      <input
+                        type="text"
+                        defaultValue={currentOrder.osOrcamento || ''}
+                        key={`os-orc-${currentOrder.id}-${currentOrder.osOrcamento || ''}`}
+                        onBlur={(e) => {
+                          const v = e.target.value.trim();
+                          if (v !== (currentOrder.osOrcamento || '').trim()) {
+                            onInlineUpdate(currentOrder.id, { osOrcamento: v });
+                          }
+                        }}
+                        placeholder="Nº OS Orç."
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">OS Reprocesso</label>
+                      <input
+                        type="text"
+                        defaultValue={currentOrder.osReprocesso || ''}
+                        key={`os-rep-${currentOrder.id}-${currentOrder.osReprocesso || ''}`}
+                        onBlur={(e) => {
+                          const v = e.target.value.trim();
+                          if (v !== (currentOrder.osReprocesso || '').trim()) {
+                            onInlineUpdate(currentOrder.id, { osReprocesso: v });
+                          }
+                        }}
+                        placeholder="Nº OS Reproc."
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Etapa Operacional</label>
+                      <select
+                        value={resolveOrderOperationalStage(currentOrder)}
+                        onChange={(e) =>
+                          onInlineUpdate(currentOrder.id, {
+                            etapaOperacional: e.target.value as OperationalStage,
+                          })
+                        }
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                      >
+                        {OPERATIONAL_STAGES.map((st) => (
+                          <option key={st.value} value={st.value}>
+                            {st.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Técnico</label>
+                      <select
+                        value={currentOrder.tecnicoResponsavel || ''}
+                        onChange={(e) =>
+                          onInlineUpdate(currentOrder.id, {
+                            tecnicoResponsavel: e.target.value,
+                            ...(e.target.value && currentOrder.autorizadoTecnico === undefined
+                              ? { autorizadoTecnico: true }
+                              : {}),
+                          })
+                        }
+                        className="w-full px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                      >
+                        <option value="">Sem técnico</option>
+                        {technicianOptions.map((t) => (
+                          <option key={t} value={t}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Grade de Fotos lado a lado */}
               <div className="space-y-2">

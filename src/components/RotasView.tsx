@@ -18,6 +18,7 @@ import {
   FileSpreadsheet,
   Filter,
   GripVertical,
+  LayoutGrid,
   LayoutList,
   Loader2,
   MapPin,
@@ -51,6 +52,7 @@ import type {
   LogisticsRoute,
 } from '../types';
 import { RotaDiaPanel } from './RotaDiaPanel';
+import { RotaKanbanBoard } from './RotaKanbanBoard';
 
 interface RotasViewProps {
   user: AuthUser;
@@ -320,6 +322,21 @@ const EMPTY_PDV: LogisticsPdv = {
 export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
   const [subTab, setSubTab] = useState<SubTab>('dia');
   const [tableMode, setTableMode] = useState<TableMode>('planilha');
+  const [rotasViewLayout, setRotasViewLayout] = useState<'default' | 'kanban'>(() => {
+    try {
+      return localStorage.getItem('tec_rotas_view_layout_v1') === 'kanban' ? 'kanban' : 'default';
+    } catch {
+      return 'default';
+    }
+  });
+  const handleSelectRotasViewLayout = (layout: 'default' | 'kanban') => {
+    setRotasViewLayout(layout);
+    try {
+      localStorage.setItem('tec_rotas_view_layout_v1', layout);
+    } catch {
+      // ignore
+    }
+  };
   const [rowColorMode, setRowColorMode] = useState<RowColorMode>('status');
   const [routes, setRoutes] = useState<LogisticsRoute[]>([]);
   const [pdvs, setPdvs] = useState<LogisticsPdv[]>([]);
@@ -1938,6 +1955,42 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             <Camera className="w-3.5 h-3.5" />
             Print Ambev (10 col.)
           </button>
+          {(subTab === 'dia' || subTab === 'rotas') && (
+            <div
+              role="tablist"
+              aria-label="Modo de visualização das Rotas"
+              className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-100 dark:bg-slate-800 shrink-0"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rotasViewLayout === 'default'}
+                onClick={() => handleSelectRotasViewLayout('default')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                  rotasViewLayout === 'default'
+                    ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Table2 className="w-3.5 h-3.5" />
+                Visualização Atual
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rotasViewLayout === 'kanban'}
+                onClick={() => handleSelectRotasViewLayout('kanban')}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                  rotasViewLayout === 'kanban'
+                    ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+                Modo Kanban
+              </button>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => void loadData()}
@@ -2253,9 +2306,12 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                 <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 p-0.5 bg-slate-100/80 dark:bg-slate-800/80">
                   <button
                     type="button"
-                    onClick={() => setTableMode('planilha')}
+                    onClick={() => {
+                      handleSelectRotasViewLayout('default');
+                      setTableMode('planilha');
+                    }}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                      tableMode === 'planilha'
+                      rotasViewLayout === 'default' && tableMode === 'planilha'
                         ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
@@ -2265,15 +2321,30 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setTableMode('resumo')}
+                    onClick={() => {
+                      handleSelectRotasViewLayout('default');
+                      setTableMode('resumo');
+                    }}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                      tableMode === 'resumo'
+                      rotasViewLayout === 'default' && tableMode === 'resumo'
                         ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                     }`}
                   >
                     <LayoutList className="w-3.5 h-3.5" />
                     Modo Visualização
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectRotasViewLayout('kanban')}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                      rotasViewLayout === 'kanban'
+                        ? 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-400 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    Modo Kanban
                   </button>
                 </div>
 
@@ -2466,7 +2537,19 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
             </div>
           )}
 
-          {/* Data Table — Spreadsheet Mode or Summary Mode */}
+          {/* Modo Kanban de Programação de Rotas OU Tabela/Resumo */}
+          {rotasViewLayout === 'kanban' ? (
+            <RotaKanbanBoard
+              routes={filteredRoutes}
+              canWrite={canWrite}
+              routeStatusOptions={ROUTE_STATUS_OPTIONS}
+              scopeLabel="Programação de Rota"
+              onQuickStatusChange={handleQuickStatusChange}
+              onToggleNok={(item) => void handleToggleNok(item, Number(item.is_nok || 0) !== 1)}
+              onUpdateObsPlus={handleUpdateObsPlus}
+              onOpenEditModal={openEditRouteModal}
+            />
+          ) : (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
             <div className="overflow-x-auto">
               {tableMode === 'planilha' ? (
@@ -3597,13 +3680,64 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
               </div>
             )}
           </div>
+          )}
         </div>
       )}
 
       {/* ================================================================ */}
       {/* TAB 1.5: PAINEL DEDICADO — ROTA DO DIA & OBSERVAÇÕES GERAIS      */}
       {/* ================================================================ */}
-      {subTab === 'dia' && (
+      {subTab === 'dia' && rotasViewLayout === 'kanban' && (
+        <div className="space-y-3">
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-200">Data da Rota do Dia:</span>
+              <input
+                type="date"
+                value={diaDate}
+                onChange={(e) => setDiaDate(e.target.value)}
+                className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+              />
+              <button
+                type="button"
+                onClick={() => setDiaDate(todayIso())}
+                className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+              >
+                Hoje
+              </button>
+              <button
+                type="button"
+                onClick={() => setDiaDate(addDaysIso(todayIso(), 1))}
+                className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 font-medium"
+              >
+                Amanhã
+              </button>
+            </div>
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => openNewRouteModalForDate(diaDate)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Novo Chamado no Dia
+              </button>
+            )}
+          </div>
+          <RotaKanbanBoard
+            routes={routes.filter((r) => String(r.previsao || '').slice(0, 10) === diaDate)}
+            canWrite={canWrite}
+            routeStatusOptions={ROUTE_STATUS_OPTIONS}
+            scopeLabel={`Rota do Dia (${diaDate.split('-').reverse().join('/')})`}
+            onQuickStatusChange={handleQuickStatusChange}
+            onToggleNok={(item) => void handleToggleNok(item, Number(item.is_nok || 0) !== 1)}
+            onUpdateObsPlus={handleUpdateObsPlus}
+            onOpenEditModal={openEditRouteModal}
+          />
+        </div>
+      )}
+
+      {subTab === 'dia' && rotasViewLayout === 'default' && (
         <RotaDiaPanel
           routes={routes}
           canWrite={canWrite}

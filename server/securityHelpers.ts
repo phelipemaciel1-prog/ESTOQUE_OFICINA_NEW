@@ -587,22 +587,45 @@ export function isOrderConcludedState(order: Record<string, unknown>): boolean {
   );
 }
 
+function normalizeWorkshopText(val: unknown): string {
+  return String(val || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toUpperCase();
+}
+
+export function isParecerTrocaDePecaState(parecer: unknown): boolean {
+  const norm = normalizeWorkshopText(parecer);
+  return norm === 'TROCA DE PECA' || norm.includes('TROCA DE PECA');
+}
+
+export function isOrderWaitingTrocaPecaApprovalState(order: Record<string, unknown>): boolean {
+  const status = normalizeWorkshopText(order.trocaPecaAprovacaoStatus);
+  return status === 'AGUARDANDO_ADM';
+}
+
+export function isOrderAuthorizedForTechnicianState(order: Record<string, unknown>): boolean {
+  if (order.autorizadoTecnico === true) return true;
+  if (order.autorizadoTecnico === false) return false;
+  return Boolean(
+    String(order.tecnicoResponsavel || '').trim() ||
+      String(order.bancadaIniciadaPor || '').trim() ||
+      (order.prioridadeTecnicoUserId !== null && order.prioridadeTecnicoUserId !== undefined) ||
+      String(order.prioridadeTecnicoUsername || '').trim() ||
+      String(order.prioridadeTecnicoNome || '').trim()
+  );
+}
+
 export function isOrderLockedForTechnicianState(order: Record<string, unknown>): boolean {
   if (isOrderConcludedState(order)) return true;
   if (Boolean(order.bloqueado)) return true;
   if (Boolean(order.conferido)) return true;
-  const statusOs = String(order.statusOS || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toUpperCase();
-  const situacaoAtual = String(order.situacaoAtual || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toUpperCase();
-  const situacaoLegacy = String(order.situacao || '')
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toUpperCase();
+  if (isOrderWaitingTrocaPecaApprovalState(order)) return true;
+  if (!isOrderAuthorizedForTechnicianState(order)) return true;
+  const statusOs = normalizeWorkshopText(order.statusOS);
+  const situacaoAtual = normalizeWorkshopText(order.situacaoAtual);
+  const situacaoLegacy = normalizeWorkshopText(order.situacao);
   return (
     statusOs.includes('CONFERENCIA') ||
     situacaoAtual.includes('CONFERENCIA') ||
@@ -618,7 +641,64 @@ export function getTechnicianLockReasonMessage(order: Record<string, unknown>): 
       ? `OS bloqueada pela Oficina (${reason}). Alterações pelo técnico estão desabilitadas.`
       : 'OS bloqueada pela Oficina. Alterações pelo técnico estão desabilitadas.';
   }
-  return 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.';
+  if (isOrderWaitingTrocaPecaApprovalState(order)) {
+    return 'OS bloqueada aguardando aprovação do ADM para o parecer "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.';
+  }
+  const statusOs = normalizeWorkshopText(order.statusOS);
+  const situacaoAtual = normalizeWorkshopText(order.situacaoAtual);
+  const situacaoLegacy = normalizeWorkshopText(order.situacao);
+  const isConcludedOrConference =
+    isOrderConcludedState(order) ||
+    Boolean(order.conferido) ||
+    statusOs.includes('CONFERENCIA') ||
+    situacaoAtual.includes('CONFERENCIA') ||
+    situacaoLegacy.includes('CONFERENCIA') ||
+    Boolean(String(order.aguardandoConferenciaEm || '').trim());
+  if (isConcludedOrConference) {
+    return 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.';
+  }
+  if (!isOrderAuthorizedForTechnicianState(order)) {
+    return 'OS disponível apenas para consulta. Ela ainda não foi autorizada pelo administrativo — clique em "Solicitar abertura" para pedir liberação.';
+  }
+  return 'OS bloqueada para edição pelo técnico.';
+}
+
+export function sanitizeTechnicianOrderMutation(
+  prevOrder: Record<string, unknown> | null,
+  nextOrder: Record<string, unknown>,
+  actorName: string,
+  stamp: string
+): Record<string, unknown> {
+  const prev = prevOrder || {};
+  const result: Record<string, unknown> = {
+    ...nextOrder,
+    // Technicians can never self-authorize or override admin approval/block fields
+    autorizadoTecnico: prev.autorizadoTecnico,
+    autorizadoPor: prev.autorizadoPor,
+    autorizadoEm: prev.autorizadoEm,
+    bloqueado: prev.bloqueado,
+    bloqueadoMotivo: prev.bloqueadoMotivo,
+    bloqueadoPor: prev.bloqueadoPor,
+    bloqueadoEm: prev.bloqueadoEm,
+    trocaPecaAprovadoPor: prev.trocaPecaAprovadoPor,
+    trocaPecaAprovadoEm: prev.trocaPecaAprovadoEm,
+  };
+
+  const prevApproval = normalizeWorkshopText(prev.trocaPecaAprovacaoStatus);
+  const nextIsTroca = isParecerTrocaDePecaState(result.parecerTecnico);
+  if (nextIsTroca) {
+    if (prevApproval === 'APROVADO') {
+      result.trocaPecaAprovacaoStatus = 'APROVADO';
+    } else {
+      result.trocaPecaAprovacaoStatus = 'AGUARDANDO_ADM';
+      result.trocaPecaAprovacaoSolicitadaEm = String(prev.trocaPecaAprovacaoSolicitadaEm || stamp);
+      result.trocaPecaAprovacaoSolicitadaPor = String(prev.trocaPecaAprovacaoSolicitadaPor || actorName);
+    }
+  } else if (prevApproval === 'APROVADO' || prevApproval === 'AGUARDANDO_ADM') {
+    result.trocaPecaAprovacaoStatus = prev.trocaPecaAprovacaoStatus;
+  }
+
+  return result;
 }
 
 export interface BackendOrderDuplicateConflict {

@@ -11,7 +11,9 @@ import {
   CANONICAL_OFICINA_SITUATIONS,
   ORDER_PRIORITIES,
   ORDER_PAUSE_REASONS,
+  OPERATIONAL_STAGES,
   TECH_PRIORITY_SEALS,
+  type OperationalStage,
   type OrderPriority,
   type OrderPauseReason,
   type TechnicianUserOption,
@@ -22,6 +24,7 @@ import {
   canRoleEvaluateOrder,
   formatPartsSummaryWithQuantities,
   getTodayFormatted,
+  getTodayIsoLocal,
   getNowTimestampPtBr,
   getEffectiveFeatures,
   getTechPrioritySealMeta,
@@ -30,6 +33,8 @@ import {
   getOrderOverdueDays,
   hasOrderBeenTouched,
   isChecklistDone,
+  isOrderAuthorizedForTechnician,
+  isOrderWaitingTrocaPecaApproval,
   isPlaceholderParecer,
   isParecerEmpty,
   parseBrDateToDate,
@@ -39,6 +44,7 @@ import {
   isOrderChecked,
   hasReopenRequest,
   getOrderConferenceOrigin,
+  resolveOrderOperationalStage,
   situationRequiresPauseReason,
   sortOptionsPtBr,
 } from '../types';
@@ -62,8 +68,12 @@ import {
 } from '../utils/attachmentsDb';
 import { isServerAttachmentNewer } from '../utils/attachmentHydration';
 import {
+  approvePartSwapOnServer,
+  authorizeOrderOnServer,
   dismissOrderReopen,
   getServerAttachmentRawUrl,
+  resolveReturnToAdmOnServer,
+  respondOpenRequestOnServer,
   returnOrderToTech,
 } from '../utils/networkSync';
 import {
@@ -2448,6 +2458,43 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
                         <div>
                           <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
+                            Data da Prioridade do Dia (separa prioridades de hoje das gerais)
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="date"
+                              disabled={!canEdit}
+                              value={formData.prioridadeDiaData || ''}
+                              onChange={e =>
+                                setFormData({ ...formData, prioridadeDiaData: e.target.value })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-slate-100"
+                            />
+                            <button
+                              type="button"
+                              disabled={!canEdit}
+                              onClick={() =>
+                                setFormData({ ...formData, prioridadeDiaData: getTodayIsoLocal() })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold disabled:opacity-50"
+                            >
+                              Hoje
+                            </button>
+                            {formData.prioridadeDiaData && (
+                              <button
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() => setFormData({ ...formData, prioridadeDiaData: '' })}
+                                className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                              >
+                                Limpar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
                             Observação / Recado para o Técnico
                           </label>
                           <textarea
@@ -2464,6 +2511,189 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {/* Controle de Autorização Técnica, Etapa Operacional e Aprovações ADM */}
+                  {userRole !== 'TECNICO' && (
+                    <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/60 space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                              Autorização para o Técnico
+                            </span>
+                            <span
+                              className={`text-[10px] font-bold uppercase ${
+                                isOrderAuthorizedForTechnician(formData)
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {isOrderAuthorizedForTechnician(formData) ? 'Autorizada' : 'Somente Consulta'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Independente de prioridade. Autoriza o técnico a iniciar e editar o serviço nesta OS.
+                          </p>
+                          {formData.autorizadoPor && isOrderAuthorizedForTechnician(formData) && (
+                            <p className="text-[10px] text-emerald-700 dark:text-emerald-400 font-medium">
+                              Autorizada por {formData.autorizadoPor}
+                              {formData.autorizadoEm ? ` em ${formData.autorizadoEm}` : ''}
+                            </p>
+                          )}
+                          <div className="flex items-center gap-2 pt-0.5">
+                            <button
+                              type="button"
+                              disabled={!canEdit}
+                              onClick={async () => {
+                                const nextAuth = !isOrderAuthorizedForTechnician(formData);
+                                if (initialOrder && !initialOrder.id.startsWith('stock-virtual-')) {
+                                  const res = await authorizeOrderOnServer(formData.id, {
+                                    authorized: nextAuth,
+                                    tecnicoResponsavel: formData.tecnicoResponsavel || '',
+                                  });
+                                  if (res.ok && res.order) {
+                                    setFormData((prev) => ({ ...prev, ...res.order }));
+                                    onOrderUpdated?.(res.order, res.updatedAt);
+                                    return;
+                                  }
+                                }
+                                setFormData((prev) => ({
+                                  ...prev,
+                                  autorizadoTecnico: nextAuth,
+                                  autorizadoPor: nextAuth ? currentUserName || 'ADM' : '',
+                                  autorizadoEm: nextAuth ? getNowTimestampPtBr() : '',
+                                }));
+                              }}
+                              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition disabled:opacity-50 ${
+                                isOrderAuthorizedForTechnician(formData)
+                                  ? 'border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
+                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                              }`}
+                            >
+                              {isOrderAuthorizedForTechnician(formData)
+                                ? 'Revogar Autorização'
+                                : 'Autorizar Execução Técnica'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/60 space-y-1.5">
+                          <label className="block text-xs font-bold text-slate-800 dark:text-slate-100">
+                            Etapa Operacional Atual
+                          </label>
+                          <select
+                            disabled={!canEdit}
+                            value={resolveOrderOperationalStage(formData)}
+                            onChange={(e) =>
+                              setFormData({
+                                ...formData,
+                                etapaOperacional: e.target.value as OperationalStage,
+                              })
+                            }
+                            className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-slate-100"
+                          >
+                            {OPERATIONAL_STAGES.map((st) => (
+                              <option key={st.value} value={st.value}>
+                                {st.label}
+                              </option>
+                            ))}
+                          </select>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Alimenta os indicadores de Higienização, Teste e Embalagem da oficina.
+                          </p>
+                        </div>
+                      </div>
+
+                      {isOrderWaitingTrocaPecaApproval(formData) && (
+                        <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="text-amber-950 dark:text-amber-100">
+                            <strong>Aguardando aprovação ADM — Troca de Peça:</strong> O técnico registrou parecer TROCA DE PEÇA e a OS está travada aguardando liberação administrativa.
+                          </div>
+                          {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await approvePartSwapOnServer(formData.id);
+                                if (res.ok && res.order) {
+                                  setFormData((prev) => ({ ...prev, ...res.order }));
+                                  onOrderUpdated?.(res.order, res.updatedAt);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
+                            >
+                              Aprovar Troca de Peça
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {formData.devolvidoAoAdm && (
+                        <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="text-rose-950 dark:text-rose-100">
+                            <strong>Devolvida ao ADM por {formData.devolvidoAoAdmPor || 'Técnico'}:</strong>{' '}
+                            {formData.devolvidoAoAdmMotivo || 'Sem motivo detalhado'}
+                          </div>
+                          {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await resolveReturnToAdmOnServer(formData.id);
+                                if (res.ok && res.order) {
+                                  setFormData((prev) => ({ ...prev, ...res.order }));
+                                  onOrderUpdated?.(res.order, res.updatedAt);
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold shrink-0"
+                            >
+                              Marcar como Tratada
+                            </button>
+                          )}
+                        </div>
+                      )}
+
+                      {formData.solicitacaoAbertura && (
+                        <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="text-indigo-950 dark:text-indigo-100">
+                            <strong>Solicitação de abertura por {formData.solicitacaoAberturaPor || 'Técnico'}:</strong>{' '}
+                            {formData.solicitacaoAberturaMotivo || 'Técnico pediu autorização para iniciar'}
+                          </div>
+                          {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const res = await respondOpenRequestOnServer(formData.id, {
+                                    approve: true,
+                                    assignRequester: true,
+                                  });
+                                  if (res.ok && res.order) {
+                                    setFormData((prev) => ({ ...prev, ...res.order }));
+                                    onOrderUpdated?.(res.order, res.updatedAt);
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                              >
+                                Aprovar e Liberar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const res = await respondOpenRequestOnServer(formData.id, { approve: false });
+                                  if (res.ok && res.order) {
+                                    setFormData((prev) => ({ ...prev, ...res.order }));
+                                    onOrderUpdated?.(res.order, res.updatedAt);
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold"
+                              >
+                                Recusar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Recados diretos da OS (Escritório <-> Técnico) para ordens já salvas */}

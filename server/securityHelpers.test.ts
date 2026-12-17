@@ -10,9 +10,13 @@ import {
   getSafeServingMeta,
   getTechnicianLockReasonMessage,
   inspectAndValidateUpload,
+  isOrderAuthorizedForTechnicianState,
   isOrderConcludedState,
   isOrderLockedForTechnicianState,
+  isOrderWaitingTrocaPecaApprovalState,
+  isParecerTrocaDePecaState,
   OFICINA_UPLOAD_FORMATS,
+  sanitizeTechnicianOrderMutation,
   sanitizeUpdateFilename,
   SEGREGATED_UPLOAD_FORMATS,
   STOCK_UPLOAD_FORMATS,
@@ -144,7 +148,7 @@ describe('inspectAndValidateUpload & getSafeServingMeta', () => {
 });
 
 describe('authorizeAndPrepareOficinaState', () => {
-  const baseOrder = { id: 'os-1', rg: 'RG100', statusOS: 'ABERTA', situacao: 'EM ANÁLISE' };
+  const baseOrder = { id: 'os-1', rg: 'RG100', statusOS: 'ABERTA', situacao: 'EM ANÁLISE', tecnicoResponsavel: 'Técnico 1' };
   const baseConfig = { slaDays: 5, partsStock: { COMPRESSOR: { qty: 2 } } };
 
   it('impede criação/conclusão/exclusão de OS e alteração de catálogo/regras sem permissão', () => {
@@ -284,8 +288,8 @@ describe('authorizeAndPrepareOficinaState', () => {
         authorizeAndPrepareOficinaState({
           role: 'TECNICO',
           permissions: ['view_oficina', 'edit_os'],
-          prevOrders: [{ id: 'os-1', rg: 'RG-1', situacaoAtual: 'EM ANÁLISE' }],
-          nextOrders: [{ id: 'os-1', rg: 'RG-1', situacaoAtual: 'CONCLUÍDO' }],
+          prevOrders: [{ id: 'os-1', rg: 'RG-1', situacaoAtual: 'EM ANÁLISE', autorizadoTecnico: true }],
+          nextOrders: [{ id: 'os-1', rg: 'RG-1', situacaoAtual: 'CONCLUÍDO', autorizadoTecnico: true }],
           prevParts: [],
           nextParts: [],
           prevConfig: baseConfig,
@@ -323,17 +327,20 @@ describe('authorizeAndPrepareOficinaState', () => {
     assert.equal(dupOrc?.code, 'DUPLICATE_OS_ORCAMENTO');
   });
 
-  it('bloqueia alteração por TÉCNICO quando OS está aguardando conferência, conferida ou concluída', () => {
-    assert.equal(isOrderLockedForTechnicianState({ id: '1', situacaoAtual: 'AGUARDANDO CONFERÊNCIA' }), true);
-    assert.equal(isOrderLockedForTechnicianState({ id: '2', conferido: true, situacaoAtual: 'CONFERIDO' }), true);
-    assert.equal(isOrderLockedForTechnicianState({ id: '3', concluidoManual: true, situacaoAtual: 'CONCLUÍDA' }), true);
-    assert.equal(isOrderLockedForTechnicianState({ id: '4', situacaoAtual: 'EM CONSERTO' }), false);
+  it('bloqueia alteração por TÉCNICO quando OS está aguardando conferência, conferida, concluída ou sem autorização', () => {
+    assert.equal(isOrderLockedForTechnicianState({ id: '1', situacaoAtual: 'AGUARDANDO CONFERÊNCIA', autorizadoTecnico: true }), true);
+    assert.equal(isOrderLockedForTechnicianState({ id: '2', conferido: true, situacaoAtual: 'CONFERIDO', autorizadoTecnico: true }), true);
+    assert.equal(isOrderLockedForTechnicianState({ id: '3', concluidoManual: true, situacaoAtual: 'CONCLUÍDA', autorizadoTecnico: true }), true);
+    assert.equal(isOrderLockedForTechnicianState({ id: '4', situacaoAtual: 'EM CONSERTO', autorizadoTecnico: true }), false);
+    assert.equal(isOrderLockedForTechnicianState({ id: '4b', situacaoAtual: 'EM CONSERTO', tecnicoResponsavel: 'Carlos' }), false);
+    assert.equal(isOrderLockedForTechnicianState({ id: '4c', situacaoAtual: 'EM CONSERTO' }), true);
     assert.equal(
       isOrderLockedForTechnicianState({
         id: '5',
         concluidoManual: false,
         dataFinalizacao: '15/12/2026',
         situacaoAtual: 'EM CONSERTO',
+        autorizadoTecnico: true,
       }),
       false
     );
@@ -394,6 +401,62 @@ describe('authorizeAndPrepareOficinaState', () => {
       nextConfig: baseConfig,
     });
     assert.equal(unblockedRes.effectiveOrders[0].bloqueado, false);
+  });
+
+  it('aplica regra de autorização explícita/legada e bloqueio de TROCA DE PEÇA aguardando aprovação ADM', () => {
+    // Regra de autorização: explícita ou legada já atribuída; nunca libera OS sem atribuição
+    assert.equal(isOrderAuthorizedForTechnicianState({ id: 'a1', autorizadoTecnico: true }), true);
+    assert.equal(isOrderAuthorizedForTechnicianState({ id: 'a2', autorizadoTecnico: false, tecnicoResponsavel: 'João' }), false);
+    assert.equal(isOrderAuthorizedForTechnicianState({ id: 'a3', tecnicoResponsavel: 'João' }), true);
+    assert.equal(isOrderAuthorizedForTechnicianState({ id: 'a4' }), false);
+
+    // Mensagem de bloqueio para OS não autorizada instrui Solicitar abertura
+    assert.match(getTechnicianLockReasonMessage({ id: 'a4', situacaoAtual: 'PENDENTE' }), /Solicitar abertura/i);
+
+    // Regra de parecer TROCA DE PEÇA (exclusiva, sem Metalfrio — apenas AGUARDANDO_ADM)
+    assert.equal(isParecerTrocaDePecaState('TROCA DE PEÇA'), true);
+    assert.equal(isParecerTrocaDePecaState('Troca de Peca'), true);
+    assert.equal(isParecerTrocaDePecaState('HIGIENIZAÇÃO'), false);
+
+    const prevAuthorized = {
+      id: 'tp-1',
+      rg: 'RG-TP1',
+      situacaoAtual: 'EM CONSERTO',
+      autorizadoTecnico: true,
+      parecerTecnico: 'EM ANÁLISE',
+    };
+
+    // Técnico tenta salvar TROCA DE PEÇA e tentar se auto-aprovar -> servidor força AGUARDANDO_ADM e impede auto-aprovação
+    const sanitized = sanitizeTechnicianOrderMutation(
+      prevAuthorized,
+      {
+        ...prevAuthorized,
+        parecerTecnico: 'TROCA DE PEÇA',
+        trocaPecaAprovacaoStatus: 'APROVADO',
+        autorizadoTecnico: false,
+      },
+      'Técnico João',
+      '17/12/2026 10:00'
+    );
+    assert.equal(sanitized.trocaPecaAprovacaoStatus, 'AGUARDANDO_ADM');
+    assert.equal(sanitized.autorizadoTecnico, true); // técnico não pode alterar flag de autorização
+    assert.equal(isOrderWaitingTrocaPecaApprovalState(sanitized), true);
+    assert.equal(isOrderLockedForTechnicianState(sanitized), true);
+    assert.match(getTechnicianLockReasonMessage(sanitized), /aguardando aprovação do ADM/i);
+
+    // Quando ADM aprova, técnico pode prosseguir normalmente
+    const approvedByAdm = { ...sanitized, trocaPecaAprovacaoStatus: 'APROVADO', trocaPecaAprovadoPor: 'Admin' };
+    assert.equal(isOrderWaitingTrocaPecaApprovalState(approvedByAdm), false);
+    assert.equal(isOrderLockedForTechnicianState(approvedByAdm), false);
+
+    // Outros pareceres não ativam bloqueio de aprovação
+    const sanitizedOther = sanitizeTechnicianOrderMutation(
+      prevAuthorized,
+      { ...prevAuthorized, parecerTecnico: 'HIGIENIZAÇÃO' },
+      'Técnico João',
+      '17/12/2026 10:05'
+    );
+    assert.equal(isOrderWaitingTrocaPecaApprovalState(sanitizedOther), false);
   });
 });
 
