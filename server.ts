@@ -38,6 +38,7 @@ import {
   filterAllowedSettingsForUser,
   findBackendOrderDuplicateConflict,
   getSafeServingMeta,
+  getTechnicianLockReasonMessage,
   inspectAndValidateUpload,
   isOrderConcludedState,
   isOrderLockedForTechnicianState,
@@ -8320,7 +8321,7 @@ app.put(
     const prevParsed = existing ? (() => { try { return JSON.parse(existing.data_json) as Record<string, unknown>; } catch { return {}; } })() : {};
     if (existing && String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(prevParsed)) {
       res.status(403).json({
-        error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+        error: getTechnicianLockReasonMessage(prevParsed),
       });
       return;
     }
@@ -8652,7 +8653,7 @@ app.post(
       }
       if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(current)) {
         res.status(403).json({
-          error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+          error: getTechnicianLockReasonMessage(current),
         });
         return;
       }
@@ -9096,6 +9097,10 @@ app.post(
       return;
     }
     const current = JSON.parse(existing.data_json) as Record<string, unknown>;
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && Boolean(current.bloqueado)) {
+      res.status(403).json({ error: getTechnicianLockReasonMessage(current) });
+      return;
+    }
     const stamp = getNowBrSp();
     const nowIso = new Date().toISOString();
     const nextVersion = Number(existing.version) + 1;
@@ -9261,6 +9266,10 @@ app.post(
     const nowIso = new Date().toISOString();
     const nextVersion = Number(existing.version) + 1;
     const isTech = String(req.user!.role || '').toUpperCase() === 'TECNICO';
+    if (isTech && Boolean(current.bloqueado)) {
+      res.status(403).json({ error: getTechnicianLockReasonMessage(current) });
+      return;
+    }
     const side: 'TECH' | 'OFFICE' = isTech ? 'TECH' : 'OFFICE';
     const prevNotes = Array.isArray(current.recados) ? current.recados : [];
     const prevHist = Array.isArray(current.historico) ? current.historico : [];
@@ -9376,7 +9385,7 @@ app.post(
     const current = JSON.parse(existing.data_json) as Record<string, unknown>;
     if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(current)) {
       res.status(403).json({
-        error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+        error: getTechnicianLockReasonMessage(current),
       });
       return;
     }
@@ -9802,6 +9811,23 @@ app.post(
     const rg = String(b.rg || '').trim().toUpperCase();
     const notes = String(b.notes || '').trim();
     const stamp = getNowBrSp();
+
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && osId) {
+      const orderRow = db.prepare('SELECT data_json FROM workshop_orders WHERE id = ?').get(osId) as
+        | { data_json: string }
+        | undefined;
+      if (orderRow?.data_json) {
+        try {
+          const ordObj = JSON.parse(orderRow.data_json) as Record<string, unknown>;
+          if (Boolean(ordObj.bloqueado)) {
+            res.status(403).json({ error: getTechnicianLockReasonMessage(ordObj) });
+            return;
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
 
     const info = db
       .prepare(`
@@ -10802,6 +10828,23 @@ app.post(
     const db = getDb();
     const now = new Date().toISOString();
 
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && cleanOrderId) {
+      const orderRow = db.prepare('SELECT data_json FROM workshop_orders WHERE id = ?').get(cleanOrderId) as
+        | { data_json: string }
+        | undefined;
+      if (orderRow?.data_json) {
+        try {
+          const ordObj = JSON.parse(orderRow.data_json) as Record<string, unknown>;
+          if (Boolean(ordObj.bloqueado)) {
+            res.status(403).json({ error: getTechnicianLockReasonMessage(ordObj) });
+            return;
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    }
+
     if (cleanRg) {
       const eq = db.prepare('SELECT id, rg, tag_comment FROM equipments WHERE rg = ? AND is_active = 1').get(cleanRg) as
         | { id: number; rg: string; tag_comment: string }
@@ -10962,7 +11005,7 @@ app.post(
     if (idx >= 0) {
       if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(orders[idx])) {
         res.status(403).json({
-          error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+          error: getTechnicianLockReasonMessage(orders[idx]),
         });
         return;
       }
@@ -11636,9 +11679,7 @@ function saveOficinaAttachmentToDisk(
       try {
         const orderObj = JSON.parse(orderRow.data_json) as Record<string, unknown>;
         if (isOrderLockedForTechnicianState(orderObj)) {
-          throw new Error(
-            'FORBIDDEN:OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".'
-          );
+          throw new Error(`FORBIDDEN:${getTechnicianLockReasonMessage(orderObj)}`);
         }
       } catch (err) {
         if (err instanceof Error && err.message.startsWith('FORBIDDEN:')) {
@@ -11801,9 +11842,10 @@ app.delete(
         | undefined;
       if (orderRow?.data_json) {
         try {
-          if (isOrderLockedForTechnicianState(JSON.parse(orderRow.data_json) as Record<string, unknown>)) {
+          const parsedOrder = JSON.parse(orderRow.data_json) as Record<string, unknown>;
+          if (isOrderLockedForTechnicianState(parsedOrder)) {
             res.status(403).json({
-              error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+              error: getTechnicianLockReasonMessage(parsedOrder),
             });
             return;
           }
@@ -11843,9 +11885,10 @@ app.delete(
         : undefined;
       if (orderRow?.data_json) {
         try {
-          if (isOrderLockedForTechnicianState(JSON.parse(orderRow.data_json) as Record<string, unknown>)) {
+          const parsedOrder = JSON.parse(orderRow.data_json) as Record<string, unknown>;
+          if (isOrderLockedForTechnicianState(parsedOrder)) {
             res.status(403).json({
-              error: 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+              error: getTechnicianLockReasonMessage(parsedOrder),
             });
             return;
           }

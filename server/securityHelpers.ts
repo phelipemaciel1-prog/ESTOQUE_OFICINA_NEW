@@ -589,6 +589,7 @@ export function isOrderConcludedState(order: Record<string, unknown>): boolean {
 
 export function isOrderLockedForTechnicianState(order: Record<string, unknown>): boolean {
   if (isOrderConcludedState(order)) return true;
+  if (Boolean(order.bloqueado)) return true;
   if (Boolean(order.conferido)) return true;
   const statusOs = String(order.statusOS || '')
     .normalize('NFD')
@@ -608,6 +609,16 @@ export function isOrderLockedForTechnicianState(order: Record<string, unknown>):
     situacaoLegacy.includes('CONFERENCIA') ||
     Boolean(String(order.aguardandoConferenciaEm || '').trim())
   );
+}
+
+export function getTechnicianLockReasonMessage(order: Record<string, unknown>): string {
+  if (Boolean(order.bloqueado)) {
+    const reason = String(order.bloqueadoMotivo || '').trim();
+    return reason
+      ? `OS bloqueada pela Oficina (${reason}). Alterações pelo técnico estão desabilitadas.`
+      : 'OS bloqueada pela Oficina. Alterações pelo técnico estão desabilitadas.';
+  }
+  return 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.';
 }
 
 export interface BackendOrderDuplicateConflict {
@@ -726,9 +737,7 @@ export function authorizeAndPrepareOficinaState(params: {
     }
     if (normalizeOrderForCompare(prevO) !== normalizeOrderForCompare(nextO)) {
       if (params.role === 'TECNICO' && isOrderLockedForTechnicianState(prevO)) {
-        throw new Error(
-          'FORBIDDEN:OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.'
-        );
+        throw new Error(`FORBIDDEN:${getTechnicianLockReasonMessage(prevO)}`);
       }
       const wasConcl = isOrderConcludedState(prevO);
       const isConcl = isOrderConcludedState(nextO);

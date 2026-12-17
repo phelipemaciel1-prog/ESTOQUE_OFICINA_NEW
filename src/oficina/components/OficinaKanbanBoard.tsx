@@ -30,6 +30,7 @@ import {
   hasReopenRequest,
   isBudgetClosedInCold,
   isLegacyEvaluationOrder,
+  isOrderBlocked,
   isOrderChecked,
   isOrderCompleted,
   isTechPriorityOrder,
@@ -131,6 +132,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
       orders.filter(
         (o) =>
           !isOrderCompleted(o) &&
+          !isOrderBlocked(o) &&
           !isOrderChecked(o) &&
           !isLegacyEvaluationOrder(o) &&
           !isBudgetClosedInCold(o)

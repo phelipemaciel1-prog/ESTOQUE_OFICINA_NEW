@@ -394,6 +394,10 @@ export interface ServiceOrder {
   pecaLiberadaEm?: string;
   pecaLiberadaPor?: string;
   pecaLiberadaNome?: string;
+  bloqueado?: boolean;
+  bloqueadoMotivo?: string;
+  bloqueadoPor?: string;
+  bloqueadoEm?: string;
 }
 
 export const DOOR_TYPES = ['CARENADO', 'VIDRO', 'CEGA', 'SLIM VIDRO', 'VISOR'] as const;
@@ -433,6 +437,7 @@ export interface SituationColorsConfig {
   antiga?: SituationColorPair;
   concluido: SituationColorPair;
   sucata: SituationColorPair;
+  bloqueado?: SituationColorPair;
 }
 
 export interface AppConfig {
@@ -544,6 +549,7 @@ export const DEFAULT_SITUATION_COLORS: SituationColorsConfig = {
   antiga: { bg: '#f5efe2', border: '#b45309', text: '#78350f' },
   concluido: { bg: '#d1fae5', border: '#10b981', text: '#065f46' },
   sucata: { bg: '#ffe4e6', border: '#f43f5e', text: '#9f1239' },
+  bloqueado: { bg: '#fff1f2', border: '#e11d48', text: '#881337' },
 };
 
 export function isLegacyOrderCompleted(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS'>): boolean {
@@ -571,12 +577,19 @@ export function isOrderCompleted(order: ServiceOrder): boolean {
   return isLegacyOrderCompleted(order);
 }
 
+export function isOrderBlocked(
+  order: Pick<ServiceOrder, 'bloqueado' | 'concluidoManual' | 'situacaoAtual' | 'statusOS'>
+): boolean {
+  if (!order.bloqueado) return false;
+  return !isOrderCompleted(order as ServiceOrder);
+}
+
 export function isBudgetClosedInCold(order: ServiceOrder): boolean {
   return Boolean(order.encerradoColdOrcamento) && !isOrderCompleted(order);
 }
 
 export function isLegacyEvaluationOrder(order: ServiceOrder): boolean {
-  return Boolean(order.avaliacaoAntiga) && !isOrderCompleted(order);
+  return Boolean(order.avaliacaoAntiga) && !isOrderCompleted(order) && !isOrderBlocked(order);
 }
 
 export function isTechPriorityOrder(order: ServiceOrder): boolean {
@@ -803,10 +816,10 @@ export function sortOptionsPtBr(items: readonly string[]): string[] {
 export function isOrderAwaitingConference(
   order: Pick<
     ServiceOrder,
-    'situacaoAtual' | 'statusOS' | 'concluidoManual' | 'aguardandoConferenciaEm' | 'conferido'
+    'situacaoAtual' | 'statusOS' | 'concluidoManual' | 'aguardandoConferenciaEm' | 'conferido' | 'bloqueado'
   >
 ): boolean {
-  if (order.concluidoManual || order.conferido) return false;
+  if (order.concluidoManual || order.conferido || isOrderBlocked(order)) return false;
   const sit = normOficinaText(order.situacaoAtual);
   const st = normOficinaText(order.statusOS);
   return (
@@ -823,7 +836,7 @@ export function getOrderConferenceOrigin(
 }
 
 export function isOrderChecked(order: ServiceOrder): boolean {
-  return !isOrderCompleted(order) && Boolean(order.conferido);
+  return !isOrderCompleted(order) && !isOrderBlocked(order) && Boolean(order.conferido);
 }
 
 export function isHigienizacaoOrder(
@@ -839,6 +852,7 @@ export function isHigienizacaoOrder(
 export function isAwaitingOsReprocessoOrder(order: ServiceOrder): boolean {
   if (
     isOrderCompleted(order) ||
+    isOrderBlocked(order) ||
     isOrderChecked(order) ||
     isOrderAwaitingConference(order) ||
     isLegacyEvaluationOrder(order)
@@ -851,6 +865,7 @@ export function isAwaitingOsReprocessoOrder(order: ServiceOrder): boolean {
 export function isAwaitingHigienizacaoOrder(order: ServiceOrder): boolean {
   if (
     isOrderCompleted(order) ||
+    isOrderBlocked(order) ||
     isOrderChecked(order) ||
     isOrderAwaitingConference(order) ||
     isLegacyEvaluationOrder(order)
@@ -863,6 +878,7 @@ export function isAwaitingHigienizacaoOrder(order: ServiceOrder): boolean {
 export function isAwaitingReprocessoOrder(order: ServiceOrder): boolean {
   if (
     isOrderCompleted(order) ||
+    isOrderBlocked(order) ||
     isOrderChecked(order) ||
     isOrderAwaitingConference(order) ||
     isLegacyEvaluationOrder(order)
@@ -875,6 +891,7 @@ export function isAwaitingReprocessoOrder(order: ServiceOrder): boolean {
 export function isOpenQueueOrder(order: ServiceOrder): boolean {
   return (
     !isOrderCompleted(order) &&
+    !isOrderBlocked(order) &&
     !isOrderChecked(order) &&
     !isOrderAwaitingConference(order) &&
     !isLegacyEvaluationOrder(order) &&
@@ -885,7 +902,12 @@ export function isOpenQueueOrder(order: ServiceOrder): boolean {
 }
 
 export function isOrderLockedForTechnician(order: ServiceOrder): boolean {
-  return isOrderCompleted(order) || isOrderChecked(order) || isOrderAwaitingConference(order);
+  return (
+    isOrderCompleted(order) ||
+    isOrderBlocked(order) ||
+    isOrderChecked(order) ||
+    isOrderAwaitingConference(order)
+  );
 }
 
 export function hasReopenRequest(order: Pick<ServiceOrder, 'solicitacaoReabertura'>): boolean {
@@ -1109,7 +1131,10 @@ export function getRowSituationStyle(
   let key: keyof SituationColorsConfig = 'aberto';
   let label = 'Pendente / Em Aberto';
 
-  if (
+  if (isOrderBlocked(order)) {
+    key = 'bloqueado';
+    label = 'Bloqueada';
+  } else if (
     normSit.includes('CANCEL') ||
     normSt.includes('CANCEL') ||
     normSit.includes('SUCATA') ||

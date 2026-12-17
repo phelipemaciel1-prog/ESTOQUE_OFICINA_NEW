@@ -9,8 +9,11 @@ import {
   isAwaitingHigienizacaoOrder,
   isAwaitingOsReprocessoOrder,
   isAwaitingReprocessoOrder,
+  isLegacyEvaluationOrder,
   isOpenQueueOrder,
+  isOrderBlocked,
   isOrderCompleted,
+  isOrderLockedForTechnician,
   sortOptionsPtBr,
 } from '../types';
 
@@ -257,3 +260,51 @@ test('routes reprocesso, higienizacao, open queue and preserves printed label me
     ['Abacaxi', 'Água', 'Bola', 'Zebra']
   );
 });
+
+test('bloqueia OS com motivo, isola das filas ativas, trava técnico e restaura fila ao desbloquear', () => {
+  const blocked = normalizeOrderRecord(
+    {
+      rg: 'RG-200',
+      situacaoAtual: 'EM CONSERTO',
+      parecerTecnico: 'TROCA DE PEÇA',
+      osReprocesso: '998899',
+      encerradoColdOrcamento: true,
+      bloqueado: true,
+      bloqueadoMotivo: 'Aguardando definição do cliente',
+      bloqueadoPor: 'Supervisor Oficina',
+      bloqueadoEm: '16/12/2026 16:00',
+    },
+    0
+  );
+
+  assert.equal(blocked.bloqueado, true);
+  assert.equal(blocked.bloqueadoMotivo, 'Aguardando definição do cliente');
+  assert.equal(blocked.bloqueadoPor, 'Supervisor Oficina');
+  assert.equal(blocked.bloqueadoEm, '16/12/2026 16:00');
+  assert.equal(isOrderBlocked(blocked), true);
+  assert.equal(isOrderLockedForTechnician(blocked), true);
+  assert.equal(getRowSituationStyle(blocked).key, 'bloqueado');
+  assert.equal(isOpenQueueOrder(blocked), false);
+  assert.equal(isAwaitingOsReprocessoOrder(blocked), false);
+  assert.equal(isAwaitingReprocessoOrder(blocked), false);
+  assert.equal(isAwaitingHigienizacaoOrder(blocked), false);
+  assert.equal(isLegacyEvaluationOrder(blocked), false);
+
+  const unblocked = {
+    ...blocked,
+    bloqueado: false,
+    bloqueadoMotivo: '',
+    bloqueadoPor: '',
+    bloqueadoEm: '',
+  };
+  assert.equal(isOrderBlocked(unblocked), false);
+  assert.equal(isOrderLockedForTechnician(unblocked), false);
+  assert.equal(isAwaitingReprocessoOrder(unblocked), true);
+
+  const completedWithFlag = {
+    ...blocked,
+    concluidoManual: true,
+  };
+  assert.equal(isOrderBlocked(completedWithFlag), false);
+});
+

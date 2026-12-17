@@ -11,6 +11,7 @@ import {
   GripVertical,
   Image as ImageIcon,
   Layers,
+  Lock,
   RotateCcw,
   Thermometer,
   X,
@@ -24,6 +25,7 @@ import {
   getOrderReadinessChecklist,
   hasReopenRequest,
   isOrderAwaitingConference,
+  isOrderBlocked,
   isOrderChecked,
   isOrderCompleted,
 } from '../types';
@@ -640,6 +642,22 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                         Dispensar
                       </button>
                     )}
+                  </div>
+                </div>
+              )}
+
+              {isOrderBlocked(currentOrder) && (
+                <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-950 dark:text-rose-100 flex items-start gap-2">
+                  <Lock className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-extrabold">
+                      OS BLOQUEADA NA OFICINA
+                      {currentOrder.bloqueadoPor ? ` · ${currentOrder.bloqueadoPor}` : ''}
+                      {currentOrder.bloqueadoEm ? ` (${currentOrder.bloqueadoEm})` : ''}
+                    </div>
+                    <p className="text-[11px] text-rose-900 dark:text-rose-200 break-words">
+                      <strong>Motivo:</strong> {currentOrder.bloqueadoMotivo || 'Não informado'}
+                    </p>
                   </div>
                 </div>
               )}

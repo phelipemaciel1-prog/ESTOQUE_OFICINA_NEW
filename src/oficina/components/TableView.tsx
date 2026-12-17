@@ -38,6 +38,7 @@ import {
   isAwaitingReprocessoOrder,
   isAwaitingHigienizacaoOrder,
   isOpenQueueOrder,
+  isOrderBlocked,
   sortOptionsPtBr,
 } from '../types';
 import { getStockOrderFields } from '../utils/stockOrderFields';
@@ -86,6 +87,8 @@ import {
   RotateCcw,
   Flame,
   FileCheck2,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import type { StockMaintenanceEquipment } from '../utils/networkSync';
 
@@ -101,7 +104,8 @@ interface TableViewProps {
     | 'awaiting_higienizacao'
     | 'legacy_eval'
     | 'awaiting_conference'
-    | 'checked';
+    | 'checked'
+    | 'blocked';
   kpiScopeAllOpen?: boolean;
   onEdit: (order: ServiceOrder) => void;
   onDelete: (id: string) => void;
@@ -115,6 +119,8 @@ interface TableViewProps {
   onUnmarkConferido?: (order: ServiceOrder) => void;
   onSendToOfficeConference?: (order: ServiceOrder) => void;
   onBulkSendToOfficeConference?: (ids: string[]) => void;
+  onBlockOrders?: (orders: ServiceOrder[]) => void;
+  onUnblockOrders?: (orders: ServiceOrder[]) => void;
   onToggleConcludeManual?: (order: ServiceOrder) => void;
   onToggleMetalfrioFlag?: (order: ServiceOrder) => void;
   onToggleColdFlag?: (
@@ -268,6 +274,8 @@ export const TableView: React.FC<TableViewProps> = ({
   onUnmarkConferido,
   onSendToOfficeConference,
   onBulkSendToOfficeConference,
+  onBlockOrders,
+  onUnblockOrders,
   onToggleConcludeManual,
   onToggleMetalfrioFlag,
   onToggleColdFlag,
@@ -421,21 +429,28 @@ export const TableView: React.FC<TableViewProps> = ({
       }));
   }, [stockMaintenanceEquipments, openOficinaRgSet]);
 
-  // COMBINED: awaiting_conference, checked, awaiting_os_reprocesso, awaiting_reprocesso, awaiting_higienizacao, open, evaluated, budget_closed, legacy_eval
+  // COMBINED: awaiting_conference, checked, awaiting_os_reprocesso, awaiting_reprocesso, awaiting_higienizacao, blocked, open, evaluated, budget_closed, legacy_eval
   const activeOrders = useMemo(() => {
     if (showReopenRequests) {
       return orders.filter((o) => hasReopenRequest(o));
     }
+    if (tableMode === 'blocked') {
+      return orders.filter((o) => isOrderBlocked(o));
+    }
     if (kpiScopeAllOpen) {
       return orders.filter(
-        (o) => !isOrderCompleted(o) && !isOrderChecked(o) && !isLegacyEvaluationOrder(o)
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isOrderBlocked(o) &&
+          !isOrderChecked(o) &&
+          !isLegacyEvaluationOrder(o)
       );
     }
     if (tableMode === 'checked') {
       return orders.filter((o) => isOrderChecked(o));
     }
     if (tableMode === 'awaiting_conference') {
-      return orders.filter((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o));
+      return orders.filter((o) => !isOrderCompleted(o) && !isOrderBlocked(o) && isOrderAwaitingConference(o));
     }
     if (tableMode === 'awaiting_os_reprocesso' || tableMode === 'budget_closed') {
       return orders.filter((o) => isAwaitingOsReprocessoOrder(o));
@@ -451,7 +466,11 @@ export const TableView: React.FC<TableViewProps> = ({
     }
     if (tableMode === 'evaluated') {
       return orders.filter(
-        (o) => !isOrderCompleted(o) && !isLegacyEvaluationOrder(o) && hasOrderBeenTouched(o)
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isOrderBlocked(o) &&
+          !isLegacyEvaluationOrder(o) &&
+          hasOrderBeenTouched(o)
       );
     }
     const openOficina = orders.filter((o) => isOpenQueueOrder(o));
@@ -661,6 +680,7 @@ export const TableView: React.FC<TableViewProps> = ({
         (o.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
         (o.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
         (isTechPriorityOrder(o) ? getTechPrioritySealMeta(o).label.toLowerCase().includes(q) : false) ||
+        (o.bloqueadoMotivo || '').toLowerCase().includes(q) ||
         (o.resumoPecas || '').toLowerCase().includes(q) ||
         (o.observacoes || '').toLowerCase().includes(q);
 
@@ -1177,6 +1197,12 @@ export const TableView: React.FC<TableViewProps> = ({
                 Avaliadas ({activeOrders.length})
               </span>
             )}
+            {tableMode === 'blocked' && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/50 text-rose-900 dark:text-rose-200 border border-rose-300 dark:border-rose-800 font-bold">
+                <Lock className="w-3.5 h-3.5" />
+                Bloqueadas ({activeOrders.length})
+              </span>
+            )}
 
             {tableMode !== 'evaluated' && (
               <button
@@ -1519,6 +1545,7 @@ export const TableView: React.FC<TableViewProps> = ({
                   { key: 'conferencia', label: 'Ag. Conferência (Técnico)' },
                   { key: 'conferenciaEscritorio', label: 'Ag. Conferência (Escritório/PC)' },
                   { key: 'conferido', label: 'Conferido' },
+                  { key: 'bloqueado', label: 'Bloqueada' },
                   { key: 'concluido', label: 'Encerrado (Ag. Concluir)' },
                   { key: 'sucata', label: 'Cancelado / Sucata' },
                 ] as { key: keyof SituationColorsConfig; label: string }[]
@@ -1726,7 +1753,7 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
-            {canEdit && onBulkMarkConferido && tableMode !== 'checked' && (
+            {canEdit && onBulkMarkConferido && tableMode !== 'checked' && tableMode !== 'blocked' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1741,7 +1768,7 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
-            {canEdit && onBulkSendToOfficeConference && tableMode !== 'awaiting_conference' && (
+            {canEdit && onBulkSendToOfficeConference && tableMode !== 'awaiting_conference' && tableMode !== 'blocked' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1753,6 +1780,39 @@ export const TableView: React.FC<TableViewProps> = ({
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>Enviar p/ Conferência</span>
+              </button>
+            )}
+
+            {canEdit && onBlockOrders && tableMode !== 'blocked' && (
+              <button
+                type="button"
+                onClick={() => {
+                  const realSelected = selectedOrders.filter((o) => !o.id.startsWith('stock-virtual-'));
+                  if (realSelected.length > 0) onBlockOrders(realSelected);
+                }}
+                className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm whitespace-nowrap"
+                title="Bloquear as OS selecionadas com motivo (move para a aba Bloqueado e trava alterações do técnico)"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Bloquear</span>
+              </button>
+            )}
+
+            {canEdit && onUnblockOrders && (tableMode === 'blocked' || selectedOrders.some((o) => isOrderBlocked(o))) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const blockedSel = selectedOrders.filter((o) => isOrderBlocked(o));
+                  if (blockedSel.length > 0) {
+                    onUnblockOrders(blockedSel);
+                    setSelectedIds([]);
+                  }
+                }}
+                className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm whitespace-nowrap"
+                title="Desbloquear as OS selecionadas e devolvê-las para a fila anterior"
+              >
+                <Unlock className="w-3.5 h-3.5" />
+                <span>Desbloquear</span>
               </button>
             )}
 
@@ -1893,7 +1953,9 @@ export const TableView: React.FC<TableViewProps> = ({
       <div className="md:hidden space-y-3" style={{ zoom: tableZoom / 100 } as React.CSSProperties}>
         {currentOrders.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-8 text-center text-slate-400 font-medium border border-slate-100 dark:border-slate-800">
-            Nenhuma ordem de serviço em aberto encontrada.
+            {tableMode === 'blocked'
+              ? 'Nenhuma ordem de serviço bloqueada no momento.'
+              : 'Nenhuma ordem de serviço em aberto encontrada.'}
           </div>
         ) : (
           currentOrders.map(order => {
@@ -2037,6 +2099,36 @@ export const TableView: React.FC<TableViewProps> = ({
                     </div>
                   );
                 })()}
+
+                {isOrderBlocked(order) && (
+                  <div className="px-2.5 py-2 rounded-lg bg-rose-100 border border-rose-300 text-[11px] text-rose-950 space-y-1">
+                    <div className="flex items-center justify-between gap-2 font-extrabold">
+                      <span className="inline-flex items-center gap-1">
+                        <Lock className="w-3.5 h-3.5 text-rose-700 shrink-0" />
+                        <span>OS BLOQUEADA</span>
+                      </span>
+                      {canEdit && onUnblockOrders && (
+                        <button
+                          type="button"
+                          onClick={() => onUnblockOrders([order])}
+                          className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[10px] font-bold inline-flex items-center gap-1"
+                        >
+                          <Unlock className="w-3 h-3" />
+                          <span>Desbloquear</span>
+                        </button>
+                      )}
+                    </div>
+                    <div>
+                      <strong>Motivo:</strong> {order.bloqueadoMotivo || 'Não informado'}
+                    </div>
+                    {(order.bloqueadoPor || order.bloqueadoEm) && (
+                      <div className="text-[10px] opacity-80">
+                        Por {order.bloqueadoPor || 'Oficina'}
+                        {order.bloqueadoEm ? ` · ${order.bloqueadoEm}` : ''}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {isOrderChecked(order) && (
                   <div className="px-2.5 py-1.5 rounded-lg bg-violet-100 border border-violet-300 text-[11px] text-violet-900 font-semibold">
@@ -2209,6 +2301,7 @@ export const TableView: React.FC<TableViewProps> = ({
                     {canEdit &&
                       onSendToOfficeConference &&
                       !isOrderAwaitingConference(order) &&
+                      !isOrderBlocked(order) &&
                       !order.id.startsWith('stock-virtual-') && (
                         <button
                           type="button"
@@ -2220,6 +2313,33 @@ export const TableView: React.FC<TableViewProps> = ({
                           <span>p/ Conferência</span>
                         </button>
                       )}
+                    {canEdit && !order.id.startsWith('stock-virtual-') && (
+                      isOrderBlocked(order) ? (
+                        onUnblockOrders && (
+                          <button
+                            type="button"
+                            onClick={() => onUnblockOrders([order])}
+                            className="px-2.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold flex items-center space-x-1"
+                            title="Desbloquear esta OS"
+                          >
+                            <Unlock className="w-3.5 h-3.5" />
+                            <span>Desbloquear</span>
+                          </button>
+                        )
+                      ) : (
+                        onBlockOrders && (
+                          <button
+                            type="button"
+                            onClick={() => onBlockOrders([order])}
+                            className="px-2.5 py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded-lg text-xs font-bold flex items-center space-x-1"
+                            title="Bloquear esta OS com motivo"
+                          >
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>Bloquear</span>
+                          </button>
+                        )
+                      )
+                    )}
                     {canEdit && onUnmarkConferido && isOrderChecked(order) && (
                       <button
                         type="button"
@@ -2941,8 +3061,38 @@ export const TableView: React.FC<TableViewProps> = ({
                         )}
                       </div>
                     )}
+                    {isOrderBlocked(order) && (
+                      <div className="flex flex-col gap-0.5 pt-0.5 max-w-[260px]">
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-rose-700 text-white">
+                            <Lock className="w-2.5 h-2.5" />
+                            BLOQUEADA
+                          </span>
+                          {canEdit && onUnblockOrders && (
+                            <button
+                              type="button"
+                              onClick={() => onUnblockOrders([order])}
+                              className="px-1.5 py-0.5 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[10px] font-extrabold inline-flex items-center gap-0.5"
+                              title="Desbloquear esta OS"
+                            >
+                              <Unlock className="w-2.5 h-2.5" />
+                              <span>Desbloquear</span>
+                            </button>
+                          )}
+                        </div>
+                        {order.bloqueadoMotivo && (
+                          <span
+                            title={order.bloqueadoMotivo}
+                            className="text-[10px] font-semibold text-rose-900 bg-rose-100 border border-rose-300 px-1.5 py-0.5 rounded whitespace-normal break-words"
+                          >
+                            Motivo: {order.bloqueadoMotivo}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     {!isOrderAwaitingConference(order) &&
                       !isOrderChecked(order) &&
+                      !isOrderBlocked(order) &&
                       !order.id.startsWith('stock-virtual-') &&
                       canEdit &&
                       onSendToOfficeConference && (
@@ -3448,8 +3598,38 @@ export const TableView: React.FC<TableViewProps> = ({
                       )}
                     </div>
                   )}
+                  {isOrderBlocked(order) && (
+                    <div className="flex flex-col gap-0.5 pt-0.5">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-rose-700 text-white">
+                          <Lock className="w-2.5 h-2.5" />
+                          BLOQUEADA
+                        </span>
+                        {canEdit && onUnblockOrders && (
+                          <button
+                            type="button"
+                            onClick={() => onUnblockOrders([order])}
+                            className="px-1.5 py-0.5 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[10px] font-extrabold inline-flex items-center gap-0.5"
+                            title="Desbloquear esta OS"
+                          >
+                            <Unlock className="w-2.5 h-2.5" />
+                            <span>Desbloquear</span>
+                          </button>
+                        )}
+                      </div>
+                      {order.bloqueadoMotivo && (
+                        <span
+                          title={order.bloqueadoMotivo}
+                          className="text-[10px] font-semibold text-rose-900 bg-rose-100 border border-rose-300 px-1.5 py-0.5 rounded whitespace-normal break-words leading-snug"
+                        >
+                          Motivo: {order.bloqueadoMotivo}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   {!isOrderAwaitingConference(order) &&
                     !isOrderChecked(order) &&
+                    !isOrderBlocked(order) &&
                     !isVirtual &&
                     canEdit &&
                     onSendToOfficeConference && (
@@ -3612,6 +3792,38 @@ export const TableView: React.FC<TableViewProps> = ({
                           <History className="w-3.5 h-3.5 text-indigo-600" />
                           <span>Prontuário do RG</span>
                         </button>
+                      )}
+
+                      {canEdit && !isVirtual && (
+                        isOrderBlocked(order) ? (
+                          onUnblockOrders && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenActionMenuId(null);
+                                onUnblockOrders([order]);
+                              }}
+                              className="w-full px-3 py-1.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center gap-2 text-emerald-700 dark:text-emerald-400"
+                            >
+                              <Unlock className="w-3.5 h-3.5" />
+                              <span>Desbloquear OS</span>
+                            </button>
+                          )
+                        ) : (
+                          onBlockOrders && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenActionMenuId(null);
+                                onBlockOrders([order]);
+                              }}
+                              className="w-full px-3 py-1.5 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center gap-2 text-rose-700 dark:text-rose-400"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              <span>Bloquear OS</span>
+                            </button>
+                          )
+                        )
                       )}
 
                       {canDelete && !isVirtual && (
@@ -3857,7 +4069,9 @@ export const TableView: React.FC<TableViewProps> = ({
                     colSpan={compactView ? 8 : tableCols.length + 3}
                     className="text-center py-12 text-slate-400 font-medium text-sm"
                   >
-                    {tableMode === 'budget_closed'
+                    {tableMode === 'blocked'
+                      ? 'Nenhuma ordem de serviço bloqueada no momento.'
+                      : tableMode === 'budget_closed'
                       ? 'Nenhuma OS com orçamento encerrado no Cold neste filtro.'
                       : 'Nenhuma ordem de serviço em aberto encontrada com os filtros atuais.'}
                   </td>
@@ -4035,6 +4249,38 @@ export const TableView: React.FC<TableViewProps> = ({
                                   <History className="w-3.5 h-3.5 text-indigo-600" />
                                   <span>Prontuário do RG</span>
                                 </button>
+                              )}
+
+                              {canEdit && !order.id.startsWith('stock-virtual-') && (
+                                isOrderBlocked(order) ? (
+                                  onUnblockOrders && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenActionMenuId(null);
+                                        onUnblockOrders([order]);
+                                      }}
+                                      className="w-full px-3 py-1.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center gap-2 text-emerald-700 dark:text-emerald-400"
+                                    >
+                                      <Unlock className="w-3.5 h-3.5" />
+                                      <span>Desbloquear OS</span>
+                                    </button>
+                                  )
+                                ) : (
+                                  onBlockOrders && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpenActionMenuId(null);
+                                        onBlockOrders([order]);
+                                      }}
+                                      className="w-full px-3 py-1.5 hover:bg-rose-50 dark:hover:bg-rose-950/30 flex items-center gap-2 text-rose-700 dark:text-rose-400"
+                                    >
+                                      <Lock className="w-3.5 h-3.5" />
+                                      <span>Bloquear OS</span>
+                                    </button>
+                                  )
+                                )
                               )}
 
                               {canDelete && !order.id.startsWith('stock-virtual-') && (

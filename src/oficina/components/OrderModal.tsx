@@ -34,6 +34,7 @@ import {
   isParecerEmpty,
   parseBrDateToDate,
   isOrderCompleted,
+  isOrderBlocked,
   isOrderAwaitingConference,
   isOrderChecked,
   hasReopenRequest,
@@ -110,6 +111,8 @@ import {
   Wrench,
   Flame,
   FileCheck2,
+  Lock,
+  Unlock,
   RotateCcw,
   Send,
 } from 'lucide-react';
@@ -353,7 +356,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   onOpenRgHistory,
   onOpenQrLabel,
   onOpenChecklistPdf,
-  canEdit = true,
+  canEdit: rawCanEdit = true,
   canConclude = true,
   canReturnToTech = false,
   userRole,
@@ -409,6 +412,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     prioridadeTecnicoUsername: '',
     prioridadeTecnicoNome: '',
     prioridadeTecnicoObs: '',
+    bloqueado: false,
+    bloqueadoMotivo: '',
+    bloqueadoPor: '',
+    bloqueadoEm: '',
     checklistPdfData: {
       fabricante: config.checklistPdfConfig?.fabricanteDefault || '',
       tipoPorta: config.checklistPdfConfig?.tipoPortaDefault || '',
@@ -416,6 +423,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   });
 
   const [formData, setFormData] = useState<ServiceOrder>(createEmptyOrder);
+  const canEdit =
+    rawCanEdit &&
+    !(String(userRole || '').trim().toUpperCase() === 'TECNICO' && Boolean(formData.bloqueado));
   const [modalTab, setModalTab] = useState<'dados' | 'avaliacao' | 'anexos' | 'historico'>('dados');
   const [partSearch, setPartSearch] = useState('');
   const [reopenBannerBusy, setReopenBannerBusy] = useState(false);
@@ -551,6 +561,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         avaliado: hasOrderBeenTouched(initialOrder),
         enviadoMetalfrio: Boolean(initialOrder.enviadoMetalfrio),
         concluidoManual: isOrderCompleted(initialOrder),
+        bloqueado: Boolean(initialOrder.bloqueado),
+        bloqueadoMotivo: initialOrder.bloqueadoMotivo || '',
+        bloqueadoPor: initialOrder.bloqueadoPor || '',
+        bloqueadoEm: initialOrder.bloqueadoEm || '',
         checklistPdfData: { ...(initialOrder.checklistPdfData || {}) },
       });
     } else {
@@ -914,6 +928,18 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       };
     }
 
+    if (base.bloqueado) {
+      base.bloqueado = true;
+      base.bloqueadoMotivo = (base.bloqueadoMotivo || '').trim();
+      base.bloqueadoPor = base.bloqueadoPor || currentUserName || 'Usuário';
+      base.bloqueadoEm = base.bloqueadoEm || nowStamp;
+    } else {
+      base.bloqueado = false;
+      base.bloqueadoMotivo = '';
+      base.bloqueadoPor = '';
+      base.bloqueadoEm = '';
+    }
+
     if (evaluatorAllowed) {
       if (base.avaliado) {
         const who = (base.avaliadoPor || base.tecnicoResponsavel || currentUserName || '').trim();
@@ -979,6 +1005,14 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         if ((initialOrder.tecnicoResponsavel || '') !== (base.tecnicoResponsavel || '')) {
           changes.push(`Técnico: ${base.tecnicoResponsavel || '-'}`);
         }
+        const blockChanged = Boolean(initialOrder.bloqueado) !== Boolean(base.bloqueado);
+        if (blockChanged) {
+          changes.push(
+            base.bloqueado
+              ? `Bloqueada: ${base.bloqueadoMotivo || 'Sem motivo'}`
+              : 'Desbloqueada para fluxo normal'
+          );
+        }
         const actionLabel =
           mode === 'conclude'
             ? 'OS Concluída'
@@ -986,6 +1020,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             ? 'OS Conferida'
             : mode === 'office_conference'
             ? 'Enviada p/ Conferência (PC)'
+            : blockChanged
+            ? base.bloqueado
+              ? 'OS Bloqueada'
+              : 'OS Desbloqueada'
             : 'OS Atualizada';
         base.historico = [
           {
@@ -1017,6 +1055,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     if (!formData.rg.trim()) {
       setModalTab('dados');
       setErrorMsg('Informe o RG do equipamento na aba "1. Dados & Status" antes de salvar.');
+      return;
+    }
+    if (formData.bloqueado && !(formData.bloqueadoMotivo || '').trim()) {
+      setModalTab('dados');
+      setErrorMsg('Informe o motivo do bloqueio antes de salvar uma OS bloqueada.');
       return;
     }
     if (mode === 'save') {
@@ -1454,6 +1497,25 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               </div>
             )}
 
+            {Boolean(formData.bloqueado) && !willMoveToCompleted && (
+              <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700 text-xs text-rose-950 dark:text-rose-100 flex items-start gap-2.5">
+                <Lock className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-extrabold">
+                    OS BLOQUEADA NA OFICINA
+                    {formData.bloqueadoPor ? ` · Por ${formData.bloqueadoPor}` : ''}
+                    {formData.bloqueadoEm ? ` (${formData.bloqueadoEm})` : ''}
+                  </div>
+                  <div className="text-[11px] text-rose-900 dark:text-rose-200 break-words">
+                    <strong>Motivo:</strong> {(formData.bloqueadoMotivo || '').trim() || 'Informe o motivo abaixo'}
+                  </div>
+                  <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                    Fica na aba <strong>Bloqueado</strong> e aparece como somente leitura no Painel do Técnico (sem permitir alterações).
+                  </div>
+                </div>
+              </div>
+            )}
+
             {hasReopenRequest(formData) && (
               <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-start gap-2.5 min-w-0 flex-1">
@@ -1870,6 +1932,75 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           />
                         </div>
                       </div>
+                    </div>
+                  )}
+
+                  {userRole !== 'TECNICO' && !willMoveToCompleted && (
+                    <div
+                      className={`sm:col-span-2 lg:col-span-3 p-3.5 rounded-xl border space-y-2.5 ${
+                        formData.bloqueado
+                          ? 'bg-rose-50/90 dark:bg-rose-950/35 border-rose-300 dark:border-rose-700'
+                          : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-800 dark:text-slate-100">
+                          <input
+                            type="checkbox"
+                            disabled={!canEdit}
+                            checked={Boolean(formData.bloqueado)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setFormData((prev) => ({
+                                ...prev,
+                                bloqueado: checked,
+                                bloqueadoPor: checked ? prev.bloqueadoPor || currentUserName || 'Usuário' : '',
+                                bloqueadoEm: checked ? prev.bloqueadoEm || getNowTimestampPtBr() : '',
+                              }));
+                              if (errorMsg) setErrorMsg('');
+                            }}
+                            className="accent-rose-600 w-4 h-4 cursor-pointer"
+                          />
+                          <Lock className={`w-3.5 h-3.5 ${formData.bloqueado ? 'text-rose-600' : 'text-slate-500'}`} />
+                          <span>Bloquear OS na Oficina (move para aba Bloqueado e trava edição do técnico)</span>
+                        </label>
+                        {formData.bloqueado && canEdit && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                bloqueado: false,
+                                bloqueadoMotivo: '',
+                                bloqueadoPor: '',
+                                bloqueadoEm: '',
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 text-[11px] font-bold hover:bg-rose-100"
+                          >
+                            <Unlock className="w-3 h-3" />
+                            Desbloquear
+                          </button>
+                        )}
+                      </div>
+                      {formData.bloqueado && (
+                        <div>
+                          <label className="block text-[11px] font-bold text-rose-900 dark:text-rose-200 mb-1">
+                            Motivo do bloqueio * (exibido para o técnico e na aba Bloqueado)
+                          </label>
+                          <textarea
+                            rows={2}
+                            disabled={!canEdit}
+                            value={formData.bloqueadoMotivo || ''}
+                            onChange={(e) => {
+                              setFormData((prev) => ({ ...prev, bloqueadoMotivo: e.target.value }));
+                              if (errorMsg) setErrorMsg('');
+                            }}
+                            placeholder="Descreva o motivo do bloqueio (ex: Aguardando validação comercial / Divergência de RG / Garantia retida...)"
+                            className="w-full px-3 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
 

@@ -8,6 +8,7 @@ import {
   filterAllowedSettingsForUser,
   findBackendOrderDuplicateConflict,
   getSafeServingMeta,
+  getTechnicianLockReasonMessage,
   inspectAndValidateUpload,
   isOrderConcludedState,
   isOrderLockedForTechnicianState,
@@ -351,6 +352,48 @@ describe('authorizeAndPrepareOficinaState', () => {
         }),
       /bloqueada para edição pelo técnico/i
     );
+  });
+
+  it('bloqueia alterações por TÉCNICO em OS bloqueada pela Oficina com motivo e permite desbloqueio por OPERADOR', () => {
+    const blockedOrder = {
+      id: 'blk-1',
+      rg: 'RG-BLK',
+      situacaoAtual: 'EM CONSERTO',
+      bloqueado: true,
+      bloqueadoMotivo: 'Aguardando diretoria',
+    };
+    assert.equal(isOrderLockedForTechnicianState(blockedOrder), true);
+
+    const lockMessage = getTechnicianLockReasonMessage(blockedOrder);
+    assert.match(lockMessage, /bloqueada pela Oficina/i);
+    assert.match(lockMessage, /Aguardando diretoria/);
+
+    assert.throws(
+      () =>
+        authorizeAndPrepareOficinaState({
+          role: 'TECNICO',
+          permissions: ['view_oficina', 'edit_os'],
+          prevOrders: [blockedOrder],
+          nextOrders: [{ ...blockedOrder, situacaoAtual: 'TESTES' }],
+          prevParts: [],
+          nextParts: [],
+          prevConfig: baseConfig,
+          nextConfig: baseConfig,
+        }),
+      /Aguardando diretoria/
+    );
+
+    const unblockedRes = authorizeAndPrepareOficinaState({
+      role: 'OPERADOR',
+      permissions: ['view_oficina', 'edit_os'],
+      prevOrders: [blockedOrder],
+      nextOrders: [{ ...blockedOrder, bloqueado: false, bloqueadoMotivo: '' }],
+      prevParts: [],
+      nextParts: [],
+      prevConfig: baseConfig,
+      nextConfig: baseConfig,
+    });
+    assert.equal(unblockedRes.effectiveOrders[0].bloqueado, false);
   });
 });
 

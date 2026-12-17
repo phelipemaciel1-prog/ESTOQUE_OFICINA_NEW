@@ -89,6 +89,7 @@ import {
   isChecklistDone,
   isLegacyEvaluationOrder,
   isOrderAwaitingConference,
+  isOrderBlocked,
   isOrderChecked,
   isOrderCompleted,
   isOrderLockedForTechnician,
@@ -219,6 +220,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     | 'FAZER_AGORA'
     | 'EM_ANDAMENTO'
     | 'PARADAS_ENVIADAS'
+    | 'BLOQUEADAS'
     | 'CONCLUIDAS'
     | 'PRIORIDADES'
     | 'MINHAS_OS'
@@ -241,6 +243,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         | 'FAZER_AGORA'
         | 'EM_ANDAMENTO'
         | 'PARADAS_ENVIADAS'
+        | 'BLOQUEADAS'
         | 'CONCLUIDAS'
         | 'PRIORIDADES'
         | 'MINHAS_OS'
@@ -530,13 +533,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     ]).map((name) => ({ name, color: '#10B981' }));
   }, [catalogs, config.situacoes]);
 
-  // Unified items in maintenance (ocultando avaliações antigas, salvo se em conferência ou marcada como Prioridade para o técnico)
+  // Unified items in maintenance (ocultando avaliações antigas, salvo se bloqueada, em conferência ou marcada como Prioridade para o técnico)
   const openOrders = useMemo(
     () =>
       orders.filter(
         (o) =>
           !isOrderCompleted(o) &&
-          (!isLegacyEvaluationOrder(o) || isOrderAwaitingConference(o) || isTechPriorityOrder(o))
+          (isOrderBlocked(o) ||
+            !isLegacyEvaluationOrder(o) ||
+            isOrderAwaitingConference(o) ||
+            isTechPriorityOrder(o))
       ),
     [orders]
   );
@@ -752,6 +758,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const isDoNowItem = useCallback(
     (item: UnifiedTechItem) => {
       if (!item.order) return false;
+      if (isOrderBlocked(item.order)) return false;
       const locked = isOrderLockedForTechnician(item.order);
       if (isPriorityForCurrentView(item)) return true;
       if (!locked && Boolean(item.order.devolvidoAoTecnicoMotivo)) return true;
@@ -768,9 +775,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const isPausedOrSentItem = useCallback((item: UnifiedTechItem) => {
     if (!item.order) return false;
+    if (isOrderBlocked(item.order)) return false;
     return isOrderPaused(item.order) || isOrderAwaitingConference(item.order) || isOrderChecked(item.order);
   }, []);
 
+  const blockedCount = useMemo(
+    () => baseItems.filter((i) => i.order && isOrderBlocked(i.order)).length,
+    [baseItems]
+  );
   const doNowCount = useMemo(() => baseItems.filter(isDoNowItem).length, [baseItems, isDoNowItem]);
   const inProgressCount = useMemo(
     () => baseItems.filter(isInProgressItem).length,
@@ -916,6 +928,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       item.observacoes.toLowerCase().includes(q) ||
       (item.order?.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
       (item.order?.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
+      (item.order?.bloqueadoMotivo || '').toLowerCase().includes(q) ||
       (item.order && isTechPriorityOrder(item.order)
         ? getTechPrioritySealMeta(item.order).label.toLowerCase().includes(q)
         : false) ||
@@ -947,6 +960,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (filterMode === 'FAZER_AGORA' && !isDoNowItem(item)) return false;
       if (filterMode === 'EM_ANDAMENTO' && !isInProgressItem(item)) return false;
       if (filterMode === 'PARADAS_ENVIADAS' && !isPausedOrSentItem(item)) return false;
+      if (filterMode === 'BLOQUEADAS' && !(item.order && isOrderBlocked(item.order))) return false;
       if (filterMode === 'PRIORIDADES' && !isPriorityForCurrentView(item)) return false;
       if (filterMode === 'MINHAS_OS' && !isAssignedToCurrentTech(item)) return false;
       if (filterMode === 'AGUARDANDO_CONF' && !(item.order && isOrderAwaitingConference(item.order))) return false;
@@ -997,7 +1011,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     async (e: React.MouseEvent, order: ServiceOrder) => {
       e.stopPropagation();
       if (isRestrictedTech && isOrderLockedForTechnician(order)) {
-        setToastMsg('OS bloqueada após conclusão/conferência. Solicite reabertura se precisar ajustar.');
+        setToastMsg(
+          isOrderBlocked(order)
+            ? `OS bloqueada pela Oficina: ${order.bloqueadoMotivo || 'Sem motivo informado'}`
+            : 'OS bloqueada após conclusão/conferência. Solicite reabertura se precisar ajustar.'
+        );
         setTimeout(() => setToastMsg(''), 3500);
         return;
       }
@@ -1299,6 +1317,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const isBlockedByOffice = Boolean(formData && isOrderBlocked(formData));
+
   const isLockedForCurrentUser = Boolean(
     isRestrictedTech &&
       formData &&
@@ -1307,7 +1327,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const ensureOrderEditable = (): boolean => {
     if (isRestrictedTech && formData && isOrderLockedForTechnician(formData)) {
-      const msg = 'OS bloqueada após conclusão/conferência. Use "Solicitar Reabertura" para pedir devolução ao escritório.';
+      const msg = isOrderBlocked(formData)
+        ? `OS bloqueada pela Oficina (${formData.bloqueadoMotivo || 'Sem motivo'}). Nenhuma alteração permitida.`
+        : 'OS bloqueada após conclusão/conferência. Use "Solicitar Reabertura" para pedir devolução ao escritório.';
       setToastMsg(msg);
       playScannerTone('not_found');
       setTimeout(() => setToastMsg(''), 3500);
@@ -1926,6 +1948,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const handleSubmitReopenRequest = async () => {
     if (!formData) return;
+    if (isRestrictedTech && isOrderBlocked(formData)) {
+      setToastMsg(
+        `OS bloqueada pela Oficina (${formData.bloqueadoMotivo || 'Sem motivo'}). Nenhuma alteração permitida.`
+      );
+      setTimeout(() => setToastMsg(''), 3500);
+      return;
+    }
     const cleanReason = reopenReason.trim();
     if (!cleanReason) {
       setToastMsg('Informe o motivo para solicitar a reabertura.');
@@ -2227,9 +2256,40 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </button>
         </div>
 
-        {/* Filtros detalhados recolhíveis (todos os 10 filtros preservados) */}
+        {blockedCount > 0 && (
+          <div className="mt-1.5 flex items-center">
+            <button
+              type="button"
+              onClick={() => selectFilterMode(filterMode === 'BLOQUEADAS' ? 'EM_ANDAMENTO' : 'BLOQUEADAS')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition-colors ${
+                filterMode === 'BLOQUEADAS'
+                  ? 'bg-rose-700 text-white border-rose-800 shadow-xs'
+                  : 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-700'
+              }`}
+            >
+              <Lock className="w-3 h-3 shrink-0" />
+              <span>Bloqueadas pela Oficina ({blockedCount})</span>
+            </button>
+          </div>
+        )}
+
+        {/* Filtros detalhados recolhíveis */}
         {showAdvancedFilters && (
           <div className="mt-2 flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => selectFilterMode('BLOQUEADAS')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl whitespace-nowrap transition-colors ${
+                filterMode === 'BLOQUEADAS'
+                  ? 'bg-rose-700 text-white shadow-sm'
+                  : blockedCount > 0
+                  ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>Bloqueadas ({blockedCount})</span>
+            </button>
             <button
               type="button"
               onClick={() => selectFilterMode('PRIORIDADES')}
@@ -2453,12 +2513,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         ) : (
           unifiedList.map((item) => {
             const dueOverdue = item.order ? getOrderOverdueDays(item.order) : 0;
-            const awaitingConf = Boolean(item.order && isOrderAwaitingConference(item.order));
-            const checked = Boolean(item.order && isOrderChecked(item.order));
+            const blockedByOffice = Boolean(item.order && isOrderBlocked(item.order));
+            const awaitingConf = Boolean(item.order && !blockedByOffice && isOrderAwaitingConference(item.order));
+            const checked = Boolean(item.order && !blockedByOffice && isOrderChecked(item.order));
             const completed = Boolean(item.order && isOrderCompleted(item.order));
-            const reopenReq = Boolean(item.order && hasReopenRequest(item.order));
-            const cardLocked = Boolean(isRestrictedTech && item.order && isOrderLockedForTechnician(item.order));
-            const paused = Boolean(item.order && isOrderPaused(item.order));
+            const reopenReq = Boolean(item.order && !blockedByOffice && hasReopenRequest(item.order));
+            const cardLocked = Boolean(
+              (isRestrictedTech && item.order && isOrderLockedForTechnician(item.order)) ||
+                blockedByOffice
+            );
+            const paused = Boolean(item.order && !blockedByOffice && isOrderPaused(item.order));
             const techPriority = Boolean(item.order && isTechPriorityOrder(item.order));
             const sealMeta = techPriority && item.order ? getTechPrioritySealMeta(item.order) : null;
             const returnedMotivo =
@@ -2468,7 +2532,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               key={item.key}
               onClick={() => handleOpenItem(item)}
               className={`p-3.5 bg-white dark:bg-slate-900 rounded-2xl border active:scale-[0.99] transition shadow-sm space-y-2 cursor-pointer hover:border-blue-400 ${
-                reopenReq
+                blockedByOffice
+                  ? 'border-rose-500 dark:border-rose-700 ring-1 ring-rose-300 dark:ring-rose-800 bg-rose-50/40 dark:bg-rose-950/20'
+                  : reopenReq
                   ? 'border-amber-400 dark:border-amber-600 ring-1 ring-amber-300 dark:ring-amber-700'
                   : returnedMotivo
                   ? 'border-rose-400 dark:border-rose-700 ring-1 ring-rose-300 dark:ring-rose-800'
@@ -2483,6 +2549,26 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   : 'border-slate-200 dark:border-slate-800'
               }`}
             >
+              {blockedByOffice && item.order && (
+                <div className="p-2.5 rounded-xl bg-rose-100 dark:bg-rose-950/60 border border-rose-400 dark:border-rose-700 text-xs text-rose-950 dark:text-rose-100 flex items-start gap-2">
+                  <Lock className="w-4 h-4 text-rose-700 dark:text-rose-300 shrink-0 mt-0.5" />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-black uppercase tracking-wide text-[11px] text-rose-900 dark:text-rose-200">
+                      OS BLOQUEADA PELA OFICINA · SOMENTE LEITURA
+                    </div>
+                    <div className="text-xs font-semibold break-words">
+                      <strong>Motivo:</strong> {item.order.bloqueadoMotivo || 'Não informado'}
+                    </div>
+                    {(item.order.bloqueadoPor || item.order.bloqueadoEm) && (
+                      <div className="text-[10px] opacity-80">
+                        Bloqueada por {item.order.bloqueadoPor || 'Oficina'}
+                        {item.order.bloqueadoEm ? ` · ${item.order.bloqueadoEm}` : ''}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {techPriority && item.order && sealMeta && (
                 <div className={`p-2.5 rounded-xl border text-xs space-y-1 ${sealMeta.bannerClass}`}>
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -2863,8 +2949,32 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
 
+              {/* Banner: OS bloqueada pela Oficina */}
+              {isBlockedByOffice && (
+                <div className="p-3.5 rounded-xl bg-rose-100 dark:bg-rose-950/60 border-2 border-rose-400 dark:border-rose-700 text-rose-950 dark:text-rose-100 space-y-1.5">
+                  <div className="font-black flex items-center gap-1.5 text-xs uppercase tracking-wide text-rose-900 dark:text-rose-200">
+                    <Lock className="w-4 h-4 text-rose-700 dark:text-rose-300 shrink-0" />
+                    <span>OS BLOQUEADA PELA OFICINA — SOMENTE LEITURA</span>
+                  </div>
+                  <div className="text-xs font-semibold break-words bg-white/75 dark:bg-slate-900/60 border border-rose-200 dark:border-rose-800 rounded-lg p-2.5">
+                    <strong>Motivo do bloqueio:</strong> {formData.bloqueadoMotivo || 'Não informado'}
+                  </div>
+                  {(formData.bloqueadoPor || formData.bloqueadoEm) && (
+                    <div className="text-[11px] opacity-85">
+                      Bloqueada por {formData.bloqueadoPor || 'Oficina'}
+                      {formData.bloqueadoEm ? ` em ${formData.bloqueadoEm}` : ''}
+                    </div>
+                  )}
+                  <p className="text-[11px] text-rose-900/90 dark:text-rose-200/90">
+                    {isRestrictedTech
+                      ? 'Esta OS está bloqueada pela gestão da Oficina. Não é possível realizar alterações até que ela seja desbloqueada.'
+                      : 'Bloqueio ativo para técnicos. Você pode editar ou desbloquear esta OS pelo cadastro da Oficina.'}
+                  </p>
+                </div>
+              )}
+
               {/* Banner: OS bloqueada após Terminei / Conferido / Concluída */}
-              {isLockedForCurrentUser && (
+              {isLockedForCurrentUser && !isBlockedByOffice && (
                 <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-extrabold flex items-center gap-1.5 text-xs">
@@ -3035,6 +3145,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 <OrderNotesBox
                   order={formData}
                   viewerSide="TECH"
+                  canSend={!(isRestrictedTech && isBlockedByOffice)}
                   compact
                   onOrderUpdated={(updated, updatedAt) => {
                     setFormData((prev) =>
@@ -3837,21 +3948,28 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
               {isLockedForCurrentUser ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setReopenReason(formData.solicitacaoReaberturaMotivo || '');
-                    setReopenModalOpen(true);
-                  }}
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-md active:scale-95 transition"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>
-                    {hasReopenRequest(formData)
-                      ? 'Reabertura já solicitada · Enviar novo motivo'
-                      : 'Solicitar Reabertura ao Escritório'}
-                  </span>
-                </button>
+                isBlockedByOffice ? (
+                  <div className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-rose-100 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-200 font-extrabold text-xs flex items-center justify-center gap-2 text-center">
+                    <Lock className="w-4 h-4 shrink-0" />
+                    <span>OS bloqueada pela Oficina — Nenhuma alteração permitida</span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReopenReason(formData.solicitacaoReaberturaMotivo || '');
+                      setReopenModalOpen(true);
+                    }}
+                    className="w-full min-h-[48px] px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-sm flex items-center justify-center gap-2 shadow-md active:scale-95 transition"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>
+                      {hasReopenRequest(formData)
+                        ? 'Reabertura já solicitada · Enviar novo motivo'
+                        : 'Solicitar Reabertura ao Escritório'}
+                    </span>
+                  </button>
+                )
               ) : (
                 <>
                   <div className="grid grid-cols-2 gap-2">

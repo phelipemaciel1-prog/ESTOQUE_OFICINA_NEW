@@ -16,6 +16,7 @@ import {
   GitMerge,
   LayoutGrid,
   List,
+  Lock,
   MessageSquare,
   MoreHorizontal,
   Package,
@@ -28,6 +29,7 @@ import {
   Settings,
   Smartphone,
   Tag,
+  Unlock,
   Wrench,
   X,
 } from 'lucide-react';
@@ -57,6 +59,7 @@ import {
   isOpenQueueOrder,
   isOrderAwaitingConference,
   isOrderAwaitingParts,
+  isOrderBlocked,
   isOrderChecked,
   isOrderCompleted,
   isOrderOverdueEffective,
@@ -175,6 +178,7 @@ type OficinaSubTab =
   | 'completed'
   | 'labels'
   | 'legacy_eval'
+  | 'blocked'
   | 'catalog'
   | 'dashboard';
 
@@ -364,6 +368,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [returnTechTarget, setReturnTechTarget] = useState<ServiceOrder | null>(null);
   const [returnTechReason, setReturnTechReason] = useState('');
   const [returnTechBusy, setReturnTechBusy] = useState(false);
+  const [blockModalState, setBlockModalState] = useState<{
+    orders: ServiceOrder[];
+    reason: string;
+  } | null>(null);
 
   const isAdmin = user.role === 'ADMINISTRADOR';
   const canCreateOs = isAdmin || user.permissions.includes('create_os');
@@ -385,7 +393,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const matchedOrders = orders.filter((o) => normalizeRgKey(o.rg) === clean);
     setOnlyWithoutOs(false);
     setKpiQuickFilter(null);
-    if (matchedOrders.some((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o))) {
+    if (matchedOrders.some((o) => isOrderBlocked(o))) {
+      setSubTab('blocked');
+    } else if (matchedOrders.some((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o))) {
       setSubTab('awaiting_conference');
     } else if (matchedOrders.some((o) => isOrderChecked(o))) {
       setSubTab('checked');
@@ -685,10 +695,19 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
   const awaitingHigienizacaoCount = awaitingHigienizacaoOrders.length;
+  const blockedOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderBlocked(o)),
+    [hydratedOrders]
+  );
+  const blockedOrdersCount = blockedOrders.length;
   const evaluatedOrdersCount = useMemo(
     () =>
       hydratedOrders.filter(
-        (o) => !isOrderCompleted(o) && !isLegacyEvaluationOrder(o) && hasOrderBeenTouched(o)
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isOrderBlocked(o) &&
+          !isLegacyEvaluationOrder(o) &&
+          hasOrderBeenTouched(o)
       ).length,
     [hydratedOrders]
   );
@@ -697,6 +716,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       hydratedOrders.filter(
         (o) =>
           !isOrderCompleted(o) &&
+          !isOrderBlocked(o) &&
           !isLegacyEvaluationOrder(o) &&
           hasOrderBeenTouched(o) &&
           !o.enviadoMetalfrio
@@ -717,7 +737,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const activeOpenKpiOrders = useMemo(
     () =>
       hydratedOrders.filter(
-        (o) => !isOrderCompleted(o) && !isOrderChecked(o) && !isLegacyEvaluationOrder(o)
+        (o) =>
+          !isOrderCompleted(o) &&
+          !isOrderBlocked(o) &&
+          !isOrderChecked(o) &&
+          !isLegacyEvaluationOrder(o)
       ),
     [hydratedOrders]
   );
@@ -765,7 +789,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   // Conta TODAS as OS não concluídas marcadas como "Terminei" / Aguardando Conferência (inclusive em reprocesso / orçamento encerrado)
   const awaitingConferenceOrders = useMemo(
-    () => hydratedOrders.filter((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o)),
+    () =>
+      hydratedOrders.filter(
+        (o) => !isOrderCompleted(o) && !isOrderBlocked(o) && isOrderAwaitingConference(o)
+      ),
     [hydratedOrders]
   );
   const awaitingConferenceCount = awaitingConferenceOrders.length;
@@ -814,6 +841,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       hydratedOrders.filter(
         (o) =>
           !isOrderCompleted(o) &&
+          !isOrderBlocked(o) &&
           !isBudgetClosedInCold(o) &&
           !isLegacyEvaluationOrder(o) &&
           hasOrderBeenTouched(o) &&
@@ -1836,6 +1864,83 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     handleBulkSendToOfficeConference([order.id]);
   };
 
+  const handleOpenBlockModal = (targetOrders: ServiceOrder[]) => {
+    if (!canEditOs) return;
+    const valid = targetOrders.filter((o) => !o.id.startsWith('stock-virtual-') && !isOrderCompleted(o));
+    if (valid.length === 0) {
+      setToastMsg('Selecione ao menos uma OS cadastrada em aberto para bloquear.');
+      return;
+    }
+    setBlockModalState({
+      orders: valid,
+      reason: valid.length === 1 ? valid[0].bloqueadoMotivo || '' : '',
+    });
+  };
+
+  const handleConfirmBlockOrders = () => {
+    if (!canEditOs || !blockModalState) return;
+    const reason = blockModalState.reason.trim();
+    if (!reason) return;
+    const idSet = new Set(blockModalState.orders.map((o) => o.id));
+    const stamp = getNowTimestampPtBr();
+    const nextList = orders.map((o) => {
+      if (!idSet.has(o.id)) return o;
+      return {
+        ...o,
+        bloqueado: true,
+        bloqueadoMotivo: reason,
+        bloqueadoPor: user.full_name,
+        bloqueadoEm: stamp,
+        historico: [
+          ...(o.historico || []),
+          {
+            at: stamp,
+            action: `OS Bloqueada por ${user.full_name}`,
+            detail: `Motivo: ${reason}`,
+          },
+        ],
+      };
+    });
+    setBlockModalState(null);
+    pushOrdersImmediately(
+      nextList,
+      idSet.size === 1
+        ? 'OS bloqueada e movida para a aba Bloqueado!'
+        : `${idSet.size} OS bloqueadas e movidas para a aba Bloqueado!`
+    );
+  };
+
+  const handleUnblockOrders = (targetOrders: ServiceOrder[]) => {
+    if (!canEditOs) return;
+    const idSet = new Set(targetOrders.filter((o) => !o.id.startsWith('stock-virtual-')).map((o) => o.id));
+    if (idSet.size === 0) return;
+    const stamp = getNowTimestampPtBr();
+    const nextList = orders.map((o) => {
+      if (!idSet.has(o.id)) return o;
+      return {
+        ...o,
+        bloqueado: false,
+        bloqueadoMotivo: '',
+        bloqueadoPor: '',
+        bloqueadoEm: '',
+        historico: [
+          ...(o.historico || []),
+          {
+            at: stamp,
+            action: `OS Desbloqueada por ${user.full_name}`,
+            detail: 'Liberada novamente para a fila da Oficina e do técnico',
+          },
+        ],
+      };
+    });
+    pushOrdersImmediately(
+      nextList,
+      idSet.size === 1
+        ? 'OS desbloqueada e devolvida para a fila!'
+        : `${idSet.size} OS desbloqueadas e devolvidas para a fila!`
+    );
+  };
+
   const handleDeleteOrder = (id: string) => {
     if (!canDeleteOs) return;
     setConfirmDialog({
@@ -2651,6 +2756,26 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <Archive className="w-3.5 h-3.5" />
               <span>Antigas / Outro Téc.</span>
               <span className="font-mono tabular-nums text-[11px] opacity-85">({legacyEvalCount})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSubTab('blocked');
+                setKpiQuickFilter(null);
+              }}
+              title="OS bloqueadas pela Oficina com motivo visível ao técnico (somente leitura para o técnico)"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'blocked'
+                  ? 'bg-rose-700 text-white shadow-sm'
+                  : blockedOrdersCount > 0
+                  ? 'border border-rose-300 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/40'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>Bloqueado</span>
+              <span className="font-mono tabular-nums text-[11px] opacity-85">({blockedOrdersCount})</span>
             </button>
 
             <span className="hidden sm:inline-block h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
@@ -3623,6 +3748,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3718,6 +3845,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3802,6 +3931,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3858,6 +3989,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3914,6 +4047,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -3970,6 +4105,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -4024,6 +4161,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -4079,6 +4218,61 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onBulkMarkConferido={handleBulkMarkAsConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
+              onToggleConcludeManual={handleToggleConcludeManual}
+              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
+              onToggleColdFlag={handleToggleColdFlag}
+              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
+              onInlineUpdate={handleInlineUpdate}
+              onBulkUpdate={handleBulkUpdate}
+              onOpenPriorityDispatch={handleOpenPriorityDispatch}
+              onBulkConclude={handleBulkConclude}
+              onBulkDelete={handleBulkDelete}
+              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+              onOpenQuickView={handleOpenQuickViewForSelected}
+              tableZoom={tableZoom}
+              onChangeZoom={(z) => {
+                setTableZoom(z);
+                setConfig((prev) => ({ ...prev, tableZoom: z }));
+              }}
+              onOpenRgHistory={(rg, currentOrderId) =>
+                setRgHistoryState({ isOpen: true, rg, currentOrderId })
+              }
+              onOpenPartsTab={() => setSubTab('catalog')}
+              onOpenQrLabel={(order) => setQrLabelOrders([order])}
+              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+            />
+          )}
+
+          {subTab === 'blocked' && (
+            <TableView
+              orders={hydratedOrders}
+              config={config}
+              tableMode="blocked"
+              focusedRg={focusedRg}
+              stockMaintenanceEquipments={[]}
+              canEdit={canEditOs}
+              canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
+              canDelete={canDeleteOs}
+              onEdit={(order) => {
+                setEditingOrder(order);
+                setIsOrderModalOpen(true);
+              }}
+              onDelete={handleDeleteOrder}
+              onViewSummary={(order) => {
+                setSummaryOrder(order);
+                setIsSummaryOpen(true);
+              }}
+              onConclude={handleConcludeOrder}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
+              }}
+              onDismissReopenRequest={handleDismissReopenRequest}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
               onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
               onToggleColdFlag={handleToggleColdFlag}
@@ -4768,6 +4962,84 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-bold shadow disabled:opacity-40"
                 >
                   {returnTechBusy ? 'Devolvendo...' : 'Devolver ao Técnico'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {blockModalState && (
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="bg-rose-700 text-white px-5 py-4 flex items-center justify-between">
+              <div className="flex items-center space-x-2.5">
+                <Lock className="w-5 h-5 text-white" />
+                <div>
+                  <h3 className="text-base font-bold leading-tight">Bloquear OS na Oficina</h3>
+                  <p className="text-[11px] text-rose-100">
+                    Move para a aba Bloqueado e impede alterações pelo técnico
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBlockModalState(null)}
+                className="text-white/80 hover:text-white p-1 rounded-lg hover:bg-white/10"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-1.5">
+                <div className="font-bold text-slate-700 dark:text-slate-200">
+                  {blockModalState.orders.length === 1
+                    ? '1 OS selecionada:'
+                    : `${blockModalState.orders.length} OS selecionadas:`}
+                </div>
+                <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                  {blockModalState.orders.map((ord) => (
+                    <span
+                      key={ord.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-[11px] text-slate-700 dark:text-slate-200"
+                    >
+                      RG {ord.rg || '-'}
+                      {ord.osOrcamento ? ` · OS ${ord.osOrcamento}` : ''}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  Motivo do bloqueio (obrigatório · visível para o técnico)
+                </label>
+                <textarea
+                  rows={3}
+                  autoFocus
+                  value={blockModalState.reason}
+                  onChange={(e) =>
+                    setBlockModalState((prev) => (prev ? { ...prev, reason: e.target.value } : prev))
+                  }
+                  placeholder="Ex.: Aguardando autorização da diretoria / equipamento reservado / divergência de cadastro..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBlockModalState(null)}
+                  className="px-4 py-2 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!blockModalState.reason.trim()}
+                  onClick={handleConfirmBlockOrders}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 bg-rose-700 hover:bg-rose-800 text-white rounded-xl text-sm font-bold shadow disabled:opacity-40"
+                >
+                  <Lock className="w-4 h-4" />
+                  <span>Confirmar Bloqueio</span>
                 </button>
               </div>
             </div>
