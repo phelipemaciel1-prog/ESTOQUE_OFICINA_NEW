@@ -2214,13 +2214,21 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
     if (isOrc && nextVal && !isOrderCompleted(updated)) {
       if ((updated.osReprocesso || '').trim()) {
-        setToastMsg(`RG ${order.rg} movido para a aba "Ag. Reprocesso".`);
+        if (isHigienizacaoOrder(updated)) {
+          setToastMsg(`RG ${order.rg} direcionado para "Ag. Higienização" (OS de Reprocesso informada).`);
+        } else {
+          setToastMsg(`RG ${order.rg} movido para a aba "Ag. Reprocesso".`);
+        }
       } else {
         setToastMsg(`RG ${order.rg} movido para a aba "Ag. OS Reprocesso".`);
       }
     } else if (isOrc && !nextVal) {
-      if (isHigienizacaoOrder(updated)) {
-        setToastMsg(`RG ${order.rg} retornou para a aba "Ag. Higienização".`);
+      if ((updated.osReprocesso || '').trim()) {
+        if (isHigienizacaoOrder(updated)) {
+          setToastMsg(`RG ${order.rg} permanece em "Ag. Higienização" (possui OS de Reprocesso).`);
+        } else {
+          setToastMsg(`RG ${order.rg} permanece em "Ag. Reprocesso" (possui OS de Reprocesso).`);
+        }
       } else {
         setToastMsg(`RG ${order.rg} retornou para "Em Aberto".`);
       }
@@ -2536,7 +2544,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setKpiQuickFilter(null);
               }}
               style={subTab === 'awaiting_higienizacao' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              title="Equipamentos com parecer/situação de Higienização aguardando higienização"
+              title="Apenas equipamentos de Higienização que já possuem OS de Reprocesso informada"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
                 subTab === 'awaiting_higienizacao'
                   ? 'text-white shadow-sm'

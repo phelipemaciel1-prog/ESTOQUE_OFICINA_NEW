@@ -184,29 +184,53 @@ test('routes reprocesso, higienizacao, open queue and preserves printed label me
   );
   assert.equal(isAwaitingOsReprocessoOrder(awaitingOsRep), true);
   assert.equal(isAwaitingReprocessoOrder(awaitingOsRep), false);
+  assert.equal(isAwaitingHigienizacaoOrder(awaitingOsRep), false);
   assert.equal(isOpenQueueOrder(awaitingOsRep), false);
 
   const awaitingRep = normalizeOrderRecord(
-    { rg: 'RG-101', encerradoColdOrcamento: true, osReprocesso: '998877' },
+    { rg: 'RG-101', encerradoColdOrcamento: true, osReprocesso: '998877', parecerTecnico: 'TROCA DE PEÇA' },
     1
   );
   assert.equal(isAwaitingOsReprocessoOrder(awaitingRep), false);
   assert.equal(isAwaitingReprocessoOrder(awaitingRep), true);
+  assert.equal(isAwaitingHigienizacaoOrder(awaitingRep), false);
   assert.equal(isOpenQueueOrder(awaitingRep), false);
 
   const repWithoutCold = normalizeOrderRecord(
-    { rg: 'RG-102', encerradoColdOrcamento: false, osReprocesso: '998878' },
+    { rg: 'RG-102', encerradoColdOrcamento: false, osReprocesso: '998878', parecerTecnico: 'TROCA DE PEÇA' },
     2
   );
   assert.equal(isAwaitingReprocessoOrder(repWithoutCold), true);
+  assert.equal(isAwaitingHigienizacaoOrder(repWithoutCold), false);
   assert.equal(isOpenQueueOrder(repWithoutCold), false);
 
-  const higienizacao = normalizeOrderRecord(
-    { rg: 'RG-103', parecerTecnico: 'HIGIENIZAÇÃO', situacaoAtual: 'PENDENTE' },
+  // Higienização SEM OS de reprocesso e SEM orçamento encerrado fica em Em Aberto
+  const higienizacaoSemOs = normalizeOrderRecord(
+    { rg: 'RG-103', parecerTecnico: 'HIGIENIZAÇÃO', situacaoAtual: 'PENDENTE', osReprocesso: '' },
     3
   );
-  assert.equal(isAwaitingHigienizacaoOrder(higienizacao), true);
-  assert.equal(isOpenQueueOrder(higienizacao), false);
+  assert.equal(isAwaitingHigienizacaoOrder(higienizacaoSemOs), false);
+  assert.equal(isAwaitingOsReprocessoOrder(higienizacaoSemOs), false);
+  assert.equal(isOpenQueueOrder(higienizacaoSemOs), true);
+
+  // Higienização SEM OS de reprocesso e COM orçamento encerrado vai para Ag. OS Reprocesso
+  const higienizacaoOrcEncerradoSemOs = normalizeOrderRecord(
+    { rg: 'RG-103B', parecerTecnico: 'HIGIENIZAÇÃO', encerradoColdOrcamento: true, osReprocesso: '' },
+    3
+  );
+  assert.equal(isAwaitingOsReprocessoOrder(higienizacaoOrcEncerradoSemOs), true);
+  assert.equal(isAwaitingHigienizacaoOrder(higienizacaoOrcEncerradoSemOs), false);
+  assert.equal(isOpenQueueOrder(higienizacaoOrcEncerradoSemOs), false);
+
+  // Apenas Higienização QUE JÁ TEM OS de Reprocesso vai para Ag. Higienização (e não Ag. Reprocesso)
+  const higienizacaoComOs = normalizeOrderRecord(
+    { rg: 'RG-103C', parecerTecnico: 'HIGIENIZAÇÃO', encerradoColdOrcamento: true, osReprocesso: '999001' },
+    3
+  );
+  assert.equal(isAwaitingHigienizacaoOrder(higienizacaoComOs), true);
+  assert.equal(isAwaitingReprocessoOrder(higienizacaoComOs), false);
+  assert.equal(isAwaitingOsReprocessoOrder(higienizacaoComOs), false);
+  assert.equal(isOpenQueueOrder(higienizacaoComOs), false);
 
   const regularOpen = normalizeOrderRecord(
     { rg: 'RG-104', parecerTecnico: 'TROCA DE PEÇA', situacaoAtual: 'EM REPARO' },

@@ -836,18 +836,6 @@ export function isHigienizacaoOrder(
   );
 }
 
-export function isAwaitingReprocessoOrder(order: ServiceOrder): boolean {
-  if (
-    isOrderCompleted(order) ||
-    isOrderChecked(order) ||
-    isOrderAwaitingConference(order) ||
-    isLegacyEvaluationOrder(order)
-  ) {
-    return false;
-  }
-  return Boolean((order.osReprocesso || '').trim());
-}
-
 export function isAwaitingOsReprocessoOrder(order: ServiceOrder): boolean {
   if (
     isOrderCompleted(order) ||
@@ -865,13 +853,23 @@ export function isAwaitingHigienizacaoOrder(order: ServiceOrder): boolean {
     isOrderCompleted(order) ||
     isOrderChecked(order) ||
     isOrderAwaitingConference(order) ||
-    isLegacyEvaluationOrder(order) ||
-    isAwaitingReprocessoOrder(order) ||
-    isAwaitingOsReprocessoOrder(order)
+    isLegacyEvaluationOrder(order)
   ) {
     return false;
   }
-  return isHigienizacaoOrder(order);
+  return Boolean((order.osReprocesso || '').trim()) && isHigienizacaoOrder(order);
+}
+
+export function isAwaitingReprocessoOrder(order: ServiceOrder): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderChecked(order) ||
+    isOrderAwaitingConference(order) ||
+    isLegacyEvaluationOrder(order)
+  ) {
+    return false;
+  }
+  return Boolean((order.osReprocesso || '').trim()) && !isHigienizacaoOrder(order);
 }
 
 export function isOpenQueueOrder(order: ServiceOrder): boolean {
