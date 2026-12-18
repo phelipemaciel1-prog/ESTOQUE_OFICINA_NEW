@@ -46,6 +46,7 @@ import {
   OPERATIONAL_STAGES,
   type OperationalStage,
   isOrderAuthorizedForTechnician,
+  isOrderWaitingTrocaPecaApproval,
   resolveOrderOperationalStage,
 } from '../types';
 
@@ -69,6 +70,9 @@ interface QuickConferenceDrawerProps {
   onOrderUpdated: (updatedOrder: ServiceOrder, updatedAt?: number) => void;
   onInlineUpdate?: (orderId: string, patch: Partial<ServiceOrder>) => void;
   onAuthorizeOrder?: (order: ServiceOrder, authorized: boolean) => void;
+  onApprovePartSwap?: (order: ServiceOrder) => void;
+  onRespondOpenRequest?: (order: ServiceOrder, approve: boolean) => void;
+  onResolveReturnToAdm?: (order: ServiceOrder) => void;
 }
 
 const CONFERENCE_SLOTS: Array<{ key: AttachmentSlotKey; label: string }> = [
@@ -249,6 +253,9 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   onOrderUpdated,
   onInlineUpdate,
   onAuthorizeOrder,
+  onApprovePartSwap,
+  onRespondOpenRequest,
+  onResolveReturnToAdm,
 }) => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [returningMode, setReturningMode] = useState(false);
@@ -643,7 +650,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold disabled:opacity-50"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Devolver ao Técnico</span>
+                        <span>Devolver p/ Ajuste</span>
                       </button>
                     )}
                     {onDismissReopenRequest && (
@@ -657,6 +664,96 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                       </button>
                     )}
                   </div>
+                </div>
+              )}
+
+              {currentOrder.devolvidoAoAdm && (
+                <div className="p-3.5 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-950 dark:text-rose-100 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-extrabold">
+                      Devolvida ao ADM pelo técnico
+                      {currentOrder.devolvidoAoAdmPor ? ` · ${currentOrder.devolvidoAoAdmPor}` : ''}
+                      {currentOrder.devolvidoAoAdmEm ? ` (${currentOrder.devolvidoAoAdmEm})` : ''}
+                    </div>
+                    {currentOrder.devolvidoAoAdmMotivo && (
+                      <p className="text-[11px] text-rose-900 dark:text-rose-200 break-words">
+                        <strong>Dúvida / Motivo:</strong> {currentOrder.devolvidoAoAdmMotivo}
+                      </p>
+                    )}
+                  </div>
+                  {canEdit && onResolveReturnToAdm && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onResolveReturnToAdm(currentOrder)}
+                      className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold shrink-0 disabled:opacity-50"
+                    >
+                      Responder e Liberar
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {currentOrder.solicitacaoAbertura && (
+                <div className="p-3.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 text-xs text-indigo-950 dark:text-indigo-100 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-extrabold">
+                      Técnico pediu liberação da OS
+                      {currentOrder.solicitacaoAberturaPor ? ` · ${currentOrder.solicitacaoAberturaPor}` : ''}
+                      {currentOrder.solicitacaoAberturaEm ? ` (${currentOrder.solicitacaoAberturaEm})` : ''}
+                    </div>
+                    {currentOrder.solicitacaoAberturaMotivo && (
+                      <p className="text-[11px] text-indigo-900 dark:text-indigo-200 break-words">
+                        <strong>Motivo:</strong> {currentOrder.solicitacaoAberturaMotivo}
+                      </p>
+                    )}
+                  </div>
+                  {canEdit && onRespondOpenRequest && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onRespondOpenRequest(currentOrder, true)}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold disabled:opacity-50"
+                      >
+                        Liberar OS
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => onRespondOpenRequest(currentOrder, false)}
+                        className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-bold disabled:opacity-50"
+                      >
+                        Recusar Pedido
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {isOrderWaitingTrocaPecaApproval(currentOrder) && (
+                <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-extrabold">
+                      Troca de Peça — Aguardando aprovação ADM
+                      {currentOrder.trocaPecaAprovacaoSolicitadaPor
+                        ? ` · ${currentOrder.trocaPecaAprovacaoSolicitadaPor}`
+                        : ''}
+                    </div>
+                    <p className="text-[11px] text-amber-900 dark:text-amber-200">
+                      A OS está travada para o técnico até aprovação administrativa da troca de peça.
+                    </p>
+                  </div>
+                  {canEdit && onApprovePartSwap && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onApprovePartSwap(currentOrder)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shrink-0 disabled:opacity-50"
+                    >
+                      Aprovar Troca de Peça
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -765,8 +862,8 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                         }`}
                       >
                         {isOrderAuthorizedForTechnician(currentOrder)
-                          ? 'Técnico Autorizado'
-                          : 'Autorizar para Técnico'}
+                          ? 'Liberada p/ Técnico'
+                          : 'Liberar p/ Técnico'}
                       </button>
                     )}
                   </div>
@@ -1055,7 +1152,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                     className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-700 dark:text-rose-200 text-xs font-bold transition-colors disabled:opacity-50"
                   >
                     <RotateCcw className="w-4 h-4" />
-                    <span>Devolver ao Técnico</span>
+                    <span>Devolver p/ Ajuste (Técnico)</span>
                   </button>
                 )}
                 {!currentCompleted && !currentChecked && onMarkConferido && (
@@ -1071,7 +1168,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                     title="Marcar como Conferido e mover para a aba Conferidos (você decide depois se conclui)"
                   >
                     <FileCheck2 className="w-4 h-4" />
-                    <span>Conferido</span>
+                    <span>Marcar Conferido</span>
                   </button>
                 )}
                 {!currentCompleted && canConclude && (
@@ -1086,7 +1183,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                     className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>Aprovar e Concluir OS</span>
+                    <span>Concluir OS</span>
                   </button>
                 )}
                 {currentChecked && !currentCompleted && (

@@ -377,6 +377,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   onOrderUpdated,
   onOpenExistingOrder,
 }) => {
+  const [admReturnReply, setAdmReturnReply] = useState('');
+  const [openRefuseReason, setOpenRefuseReason] = useState('');
+  const [workflowActionBusy, setWorkflowActionBusy] = useState(false);
   const evaluatorAllowed = canRoleEvaluateOrder(userRole);
 
   const createEmptyOrder = (): ServiceOrder => ({
@@ -2571,8 +2574,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                               }`}
                             >
                               {isOrderAuthorizedForTechnician(formData)
-                                ? 'Revogar Autorização'
-                                : 'Autorizar Execução Técnica'}
+                                ? 'Voltar p/ Somente Consulta'
+                                : 'Liberar Execução Técnica'}
                             </button>
                           </div>
                         </div>
@@ -2628,66 +2631,114 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       )}
 
                       {formData.devolvidoAoAdm && (
-                        <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 space-y-2 text-xs">
                           <div className="text-rose-950 dark:text-rose-100">
                             <strong>Devolvida ao ADM por {formData.devolvidoAoAdmPor || 'Técnico'}:</strong>{' '}
                             {formData.devolvidoAoAdmMotivo || 'Sem motivo detalhado'}
                           </div>
                           {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const res = await resolveReturnToAdmOnServer(formData.id);
-                                if (res.ok && res.order) {
-                                  setFormData((prev) => ({ ...prev, ...res.order }));
-                                  onOrderUpdated?.(res.order, res.updatedAt);
-                                }
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold shrink-0"
-                            >
-                              Marcar como Tratada
-                            </button>
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <input
+                                type="text"
+                                value={admReturnReply}
+                                onChange={(e) => setAdmReturnReply(e.target.value)}
+                                placeholder="Escreva a resposta ou orientação para o técnico..."
+                                className="flex-1 px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                              />
+                              <button
+                                type="button"
+                                disabled={workflowActionBusy}
+                                onClick={async () => {
+                                  setWorkflowActionBusy(true);
+                                  try {
+                                    const res = await resolveReturnToAdmOnServer(
+                                      formData.id,
+                                      admReturnReply.trim() || 'Pendência analisada e liberada pelo administrativo.'
+                                    );
+                                    if (res.ok && res.order) {
+                                      setAdmReturnReply('');
+                                      setFormData((prev) => ({ ...prev, ...res.order }));
+                                      onOrderUpdated?.(res.order, res.updatedAt);
+                                    }
+                                  } finally {
+                                    setWorkflowActionBusy(false);
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold shrink-0 disabled:opacity-50"
+                              >
+                                Responder e Liberar
+                              </button>
+                            </div>
                           )}
                         </div>
                       )}
 
                       {formData.solicitacaoAbertura && (
-                        <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 space-y-2 text-xs">
                           <div className="text-indigo-950 dark:text-indigo-100">
-                            <strong>Solicitação de abertura por {formData.solicitacaoAberturaPor || 'Técnico'}:</strong>{' '}
-                            {formData.solicitacaoAberturaMotivo || 'Técnico pediu autorização para iniciar'}
+                            <strong>Pedido de liberação por {formData.solicitacaoAberturaPor || 'Técnico'}:</strong>{' '}
+                            {formData.solicitacaoAberturaMotivo || 'Técnico pediu liberação para iniciar'}
                           </div>
                           {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const res = await respondOpenRequestOnServer(formData.id, {
-                                    approve: true,
-                                    assignRequester: true,
-                                  });
-                                  if (res.ok && res.order) {
-                                    setFormData((prev) => ({ ...prev, ...res.order }));
-                                    onOrderUpdated?.(res.order, res.updatedAt);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
-                              >
-                                Aprovar e Liberar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const res = await respondOpenRequestOnServer(formData.id, { approve: false });
-                                  if (res.ok && res.order) {
-                                    setFormData((prev) => ({ ...prev, ...res.order }));
-                                    onOrderUpdated?.(res.order, res.updatedAt);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold"
-                              >
-                                Recusar
-                              </button>
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <input
+                                type="text"
+                                value={openRefuseReason}
+                                onChange={(e) => setOpenRefuseReason(e.target.value)}
+                                placeholder="Observação ou motivo caso recuse a liberação..."
+                                className="flex-1 px-2.5 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                              />
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={workflowActionBusy}
+                                  onClick={async () => {
+                                    setWorkflowActionBusy(true);
+                                    try {
+                                      const res = await respondOpenRequestOnServer(formData.id, {
+                                        approve: true,
+                                        assignRequester: true,
+                                        motivo: openRefuseReason.trim() || 'Liberada pelo administrativo',
+                                      });
+                                      if (res.ok && res.order) {
+                                        setOpenRefuseReason('');
+                                        setFormData((prev) => ({ ...prev, ...res.order }));
+                                        onOrderUpdated?.(res.order, res.updatedAt);
+                                      }
+                                    } finally {
+                                      setWorkflowActionBusy(false);
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50"
+                                >
+                                  Liberar OS
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={workflowActionBusy}
+                                  onClick={async () => {
+                                    setWorkflowActionBusy(true);
+                                    try {
+                                      const res = await respondOpenRequestOnServer(formData.id, {
+                                        approve: false,
+                                        motivo:
+                                          openRefuseReason.trim() ||
+                                          'Aguarde orientação administrativa antes de iniciar esta OS.',
+                                      });
+                                      if (res.ok && res.order) {
+                                        setOpenRefuseReason('');
+                                        setFormData((prev) => ({ ...prev, ...res.order }));
+                                        onOrderUpdated?.(res.order, res.updatedAt);
+                                      }
+                                    } finally {
+                                      setWorkflowActionBusy(false);
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold disabled:opacity-50"
+                                >
+                                  Recusar Pedido
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>

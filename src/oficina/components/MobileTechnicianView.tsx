@@ -163,6 +163,7 @@ interface MobileTechnicianViewProps {
     opts?: { alreadySavedOnServer?: boolean; updatedAt?: number }
   ) => void;
   onRefresh: () => void;
+  syncTrigger?: number;
   onExitToFullView?: () => void;
   onLogout?: () => void;
   browserNotifActive?: boolean;
@@ -227,6 +228,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   catalogs,
   onSaveOrder,
   onRefresh,
+  syncTrigger = 0,
   onExitToFullView,
   onLogout,
   browserNotifActive,
@@ -294,11 +296,37 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const loadMuralNotices = useCallback(async () => {
     try {
+      type RawMuralPost = {
+        id: number;
+        title?: string;
+        content?: string;
+        priority?: string;
+        author_name?: string;
+        created_at?: string;
+        is_active?: number;
+        is_done?: number;
+      };
       const res = await apiFetch<{
-        items?: Array<{ id: number; title: string; content: string; priority?: string; author_name?: string; created_at?: string; is_active?: number }>;
+        posts?: RawMuralPost[];
+        items?: RawMuralPost[];
       }>('/api/mural');
-      const items = Array.isArray(res?.items) ? res.items : [];
-      setMuralNotices(items.filter((n) => n.is_active !== 0).slice(0, 8));
+      const rawList = Array.isArray(res?.posts)
+        ? res.posts
+        : Array.isArray(res?.items)
+          ? res.items
+          : [];
+      const active = rawList
+        .filter((n) => Number(n.is_done || 0) !== 1 && n.is_active !== 0)
+        .slice(0, 8)
+        .map((n) => ({
+          id: n.id,
+          title: String(n.title || '').trim() || 'Aviso do Mural',
+          content: String(n.content || '').trim(),
+          priority: n.priority,
+          author_name: n.author_name,
+          created_at: n.created_at,
+        }));
+      setMuralNotices(active);
     } catch {
       // ignore if user has no access or network offline
     }
@@ -306,7 +334,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   useEffect(() => {
     void loadMuralNotices();
-  }, [loadMuralNotices]);
+  }, [loadMuralNotices, syncTrigger]);
   const [partSearch, setPartSearch] = useState('');
   const [showPartsSection, setShowPartsSection] = useState(true);
   const [selectedItem, setSelectedItem] = useState<{
@@ -767,6 +795,70 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
   }, [previewPhoto, reopenModalOpen, finishModalOpen, pauseModalOpen, partsDrawerOpen, qrModalItem, isScannerOpen, selectedItem]);
+
+  // Sincronização em tempo real: quando o ADM libera, recusa, aprova Troca de Peça,
+  // responde uma devolução ou bloqueia/desbloqueia uma OS que já está aberta na tela do técnico,
+  // atualiza automaticamente os campos de fluxo/recados sem perder edições locais do técnico.
+  useEffect(() => {
+    const openId = selectedItem?.order?.id;
+    if (!openId) return;
+    const latest = orders.find((o) => o.id === openId);
+    if (!latest) return;
+    setFormData((prev) => {
+      if (!prev || prev.id !== openId) return prev;
+      const latestVer = Number(latest.version || 0);
+      const prevVer = Number(prev.version || 0);
+      if (latestVer <= prevVer && (latest.recados?.length || 0) <= (prev.recados?.length || 0)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        version: latest.version ?? prev.version,
+        autorizadoTecnico: latest.autorizadoTecnico,
+        autorizadoPor: latest.autorizadoPor,
+        autorizadoEm: latest.autorizadoEm,
+        solicitacaoAbertura: latest.solicitacaoAbertura,
+        solicitacaoAberturaPor: latest.solicitacaoAberturaPor,
+        solicitacaoAberturaEm: latest.solicitacaoAberturaEm,
+        solicitacaoAberturaMotivo: latest.solicitacaoAberturaMotivo,
+        solicitacaoAberturaRecusadaEm: latest.solicitacaoAberturaRecusadaEm,
+        solicitacaoAberturaRecusadaPor: latest.solicitacaoAberturaRecusadaPor,
+        solicitacaoAberturaRecusadaMotivo: latest.solicitacaoAberturaRecusadaMotivo,
+        trocaPecaAprovacaoStatus: latest.trocaPecaAprovacaoStatus,
+        trocaPecaAprovacaoSolicitadaEm: latest.trocaPecaAprovacaoSolicitadaEm,
+        trocaPecaAprovacaoSolicitadaPor: latest.trocaPecaAprovacaoSolicitadaPor,
+        trocaPecaAprovadoPor: latest.trocaPecaAprovadoPor,
+        trocaPecaAprovadoEm: latest.trocaPecaAprovadoEm,
+        devolvidoAoAdm: latest.devolvidoAoAdm,
+        devolvidoAoAdmMotivo: latest.devolvidoAoAdmMotivo,
+        devolvidoAoAdmPor: latest.devolvidoAoAdmPor,
+        devolvidoAoAdmEm: latest.devolvidoAoAdmEm,
+        devolvidoAoAdmResolvidoEm: latest.devolvidoAoAdmResolvidoEm,
+        devolvidoAoAdmResolvidoPor: latest.devolvidoAoAdmResolvidoPor,
+        devolvidoAoAdmResposta: latest.devolvidoAoAdmResposta,
+        bloqueado: latest.bloqueado,
+        bloqueadoMotivo: latest.bloqueadoMotivo,
+        bloqueadoPor: latest.bloqueadoPor,
+        bloqueadoEm: latest.bloqueadoEm,
+        devolvidoAoTecnicoEm: latest.devolvidoAoTecnicoEm,
+        devolvidoAoTecnicoPor: latest.devolvidoAoTecnicoPor,
+        devolvidoAoTecnicoMotivo: latest.devolvidoAoTecnicoMotivo,
+        aguardandoConferenciaEm: latest.aguardandoConferenciaEm,
+        aguardandoConferenciaPor: latest.aguardandoConferenciaPor,
+        aguardandoConferenciaOrigem: latest.aguardandoConferenciaOrigem,
+        conferido: latest.conferido,
+        conferidoEm: latest.conferidoEm,
+        conferidoPor: latest.conferidoPor,
+        prioridade: latest.prioridade,
+        prioridadeTecnicoSelo: latest.prioridadeTecnicoSelo,
+        prioridadeTecnicoObs: latest.prioridadeTecnicoObs,
+        prioridadeDiaData: latest.prioridadeDiaData,
+        recados: latest.recados,
+        recadosLidosEscritorioEm: latest.recadosLidosEscritorioEm,
+        recadosLidosTecnicoEm: latest.recadosLidosTecnicoEm,
+      };
+    });
+  }, [orders, selectedItem?.order?.id]);
 
   const isPriorityForCurrentView = useCallback(
     (item: UnifiedTechItem) => {
@@ -1450,8 +1542,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         : isWaitingTrocaPeca
         ? 'OS com parecer TROCA DE PEÇA está aguardando aprovação do ADM.'
         : isUnauthorizedForTech
-        ? 'OS disponível somente para consulta. Use "Solicitar abertura" para pedir autorização ao ADM.'
-        : 'OS bloqueada após conclusão/conferência. Use "Solicitar Reabertura" para pedir devolução ao escritório.';
+        ? 'OS disponível somente para consulta. Use "Pedir Liberação ao ADM" para iniciar o serviço.'
+        : 'OS bloqueada após conclusão/conferência. Use "Pedir Reabertura da OS" para solicitar devolução ao ADM.';
       setToastMsg(msg);
       playScannerTone('not_found');
       setTimeout(() => setToastMsg(''), 3500);
@@ -2033,7 +2125,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const handleUndoTechFinish = async () => {
     if (!formData) return;
     if (isRestrictedTech) {
-      setToastMsg('Após marcar Terminei, o técnico não pode desfazer sozinho. Use "Solicitar Reabertura".');
+      setToastMsg('Após enviar para conferência, o técnico não pode desfazer sozinho. Use "Pedir Reabertura da OS".');
       setTimeout(() => setToastMsg(''), 3500);
       return;
     }
@@ -2114,6 +2206,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
       const saved = syncRes.order ? { ...pausedOrder, ...syncRes.order } : pausedOrder;
       setFormData(saved);
+      if (selectedItem?.stockEq) {
+        setSelectedItem({ order: saved });
+      }
       onSaveOrder(saved, { alreadySavedOnServer: true, updatedAt: syncRes.updatedAt });
       setPauseModalOpen(false);
       setPauseReason('');
@@ -2226,17 +2321,47 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
+  const ensureServerOrderId = async (): Promise<ServiceOrder | null> => {
+    if (!formData) return null;
+    const alreadyExists = !selectedItem?.stockEq || orders.some((o) => o.id === formData.id);
+    if (alreadyExists) return formData;
+    const seedOrder: ServiceOrder = {
+      ...formData,
+      parecerTecnico: (formData.parecerTecnico || '').trim() || 'EM ANÁLISE',
+      stockOrigin: true,
+    };
+    const syncRes = await syncTechnicianFullUpdate({
+      orderId: seedOrder.id,
+      rg: seedOrder.rg,
+      patch: seedOrder,
+      summary: `OS aberta a partir do Estoque (RG ${seedOrder.rg}) por ${user.full_name}`,
+    });
+    if (!syncRes.ok) {
+      setToastMsg(syncRes.error || 'Não foi possível registrar a OS no servidor antes desta ação.');
+      setTimeout(() => setToastMsg(''), 3500);
+      return null;
+    }
+    const persisted = syncRes.order ? { ...seedOrder, ...syncRes.order } : seedOrder;
+    setFormData(persisted);
+    setSelectedItem({ order: persisted });
+    onSaveOrder(persisted, { alreadySavedOnServer: true, updatedAt: syncRes.updatedAt });
+    return persisted;
+  };
+
   const handleSubmitOpenRequest = async () => {
     if (!formData) return;
     setOpenReqBusy(true);
     try {
-      const res = await requestOpenOrderOnServer(formData.id, openReqReason.trim());
+      const persisted = await ensureServerOrderId();
+      if (!persisted) return;
+      const res = await requestOpenOrderOnServer(persisted.id, openReqReason.trim());
       if (!res.ok || !res.order) {
         setToastMsg(res.error || 'Não foi possível enviar solicitação de abertura.');
         setTimeout(() => setToastMsg(''), 3500);
         return;
       }
       setFormData(res.order);
+      setSelectedItem({ order: res.order });
       onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
       setOpenReqModalOpen(false);
       setOpenReqReason('');
@@ -2258,13 +2383,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
     setReturnAdmBusy(true);
     try {
-      const res = await returnOrderToAdmOnServer(formData.id, clean);
+      const persisted = await ensureServerOrderId();
+      if (!persisted) return;
+      const res = await returnOrderToAdmOnServer(persisted.id, clean);
       if (!res.ok || !res.order) {
         setToastMsg(res.error || 'Não foi possível devolver a OS ao administrativo.');
         setTimeout(() => setToastMsg(''), 3500);
         return;
       }
       setFormData(res.order);
+      setSelectedItem({ order: res.order });
       onSaveOrder(res.order, { alreadySavedOnServer: true, updatedAt: res.updatedAt });
       setReturnAdmModalOpen(false);
       setReturnAdmReason('');
@@ -3405,6 +3533,23 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
 
+              {/* Banner: Retorno do ADM sobre devolução anterior */}
+              {!formData.devolvidoAoAdm && formData.devolvidoAoAdmResposta && (
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-700 text-emerald-950 dark:text-emerald-100 space-y-1">
+                  <div className="font-extrabold flex items-center gap-1.5 text-xs">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Retorno do ADM sobre sua devolução</span>
+                  </div>
+                  <div className="text-xs font-medium break-words">{formData.devolvidoAoAdmResposta}</div>
+                  {(formData.devolvidoAoAdmResolvidoPor || formData.devolvidoAoAdmResolvidoEm) && (
+                    <div className="text-[11px] opacity-80">
+                      Respondido por {formData.devolvidoAoAdmResolvidoPor || 'ADM'}
+                      {formData.devolvidoAoAdmResolvidoEm ? ` em ${formData.devolvidoAoAdmResolvidoEm}` : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Banner: TROCA DE PEÇA — Aguardando aprovação ADM */}
               {isWaitingTrocaPeca && (
                 <div className="p-3.5 rounded-xl bg-amber-100 dark:bg-amber-950/60 border-2 border-amber-400 dark:border-amber-700 text-amber-950 dark:text-amber-100 space-y-1.5">
@@ -3445,7 +3590,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-black flex items-center gap-1.5 text-xs uppercase tracking-wide">
                       <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0" />
-                      <span>OS somente para consulta (não autorizada)</span>
+                      <span>OS somente para consulta (aguardando liberação)</span>
                     </div>
                     <button
                       type="button"
@@ -3456,16 +3601,33 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       className="min-h-[36px] px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1.5 shadow-xs"
                     >
                       <Send className="w-3.5 h-3.5" />
-                      <span>{formData.solicitacaoAbertura ? 'Reenviar Solicitação' : 'Solicitar abertura'}</span>
+                      <span>{formData.solicitacaoAbertura ? 'Atualizar Pedido' : 'Pedir Liberação ao ADM'}</span>
                     </button>
                   </div>
                   <p className="text-[11px] text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
-                    Você pode consultar todas as informações, fotos e histórico deste RG. Para iniciar ou editar o serviço, solicite abertura ao administrativo.
+                    Você pode consultar todas as informações, fotos e histórico deste RG. Para iniciar ou editar o serviço, peça liberação ao administrativo.
                   </p>
                   {formData.solicitacaoAbertura && (
                     <div className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/60 border border-amber-300 dark:border-amber-800 text-[11px] font-semibold">
-                      Solicitação enviada ao ADM{formData.solicitacaoAberturaEm ? ` em ${formData.solicitacaoAberturaEm}` : ''}
+                      Pedido de liberação enviado ao ADM{formData.solicitacaoAberturaEm ? ` em ${formData.solicitacaoAberturaEm}` : ''}
                       {formData.solicitacaoAberturaMotivo ? `: "${formData.solicitacaoAberturaMotivo}"` : '.'}
+                    </div>
+                  )}
+                  {!formData.solicitacaoAbertura && formData.solicitacaoAberturaRecusadaMotivo && (
+                    <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 text-rose-950 dark:text-rose-100 text-[11px] space-y-0.5">
+                      <div className="font-extrabold flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                        <span>
+                          Pedido de liberação recusado pelo ADM
+                          {formData.solicitacaoAberturaRecusadaPor ? ` (${formData.solicitacaoAberturaRecusadaPor})` : ''}
+                        </span>
+                      </div>
+                      <div className="font-medium break-words">
+                        Motivo: {formData.solicitacaoAberturaRecusadaMotivo}
+                      </div>
+                      {formData.solicitacaoAberturaRecusadaEm && (
+                        <div className="text-[10px] opacity-80">Em {formData.solicitacaoAberturaRecusadaEm}</div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3494,11 +3656,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] inline-flex items-center gap-1 shadow-xs"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
-                      <span>{hasReopenRequest(formData) ? 'Atualizar Reabertura' : 'Solicitar Reabertura'}</span>
+                      <span>{hasReopenRequest(formData) ? 'Atualizar Reabertura' : 'Pedir Reabertura da OS'}</span>
                     </button>
                   </div>
                   <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                    Para alterar parecer, peças ou fotos novamente, solicite a reabertura ao escritório. Só libera edição quando o escritório devolver a OS para você.
+                    Para alterar parecer, peças ou fotos novamente, peça reabertura ao ADM. Só libera edição quando o administrativo devolver a OS para ajuste.
                   </p>
                 </div>
               )}
@@ -3997,7 +4159,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       className="min-h-[34px] px-3 py-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-[11px] inline-flex items-center gap-1.5 shadow-xs shrink-0"
                     >
                       <Package className="w-3.5 h-3.5" />
-                      <span>Pedir Peça</span>
+                      <span>Pedir Peça (Almox.)</span>
                     </button>
                   )}
                 </div>
@@ -4536,8 +4698,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <Send className="w-4 h-4" />
                     <span>
                       {formData.solicitacaoAbertura
-                        ? 'Abertura já solicitada · Atualizar pedido ao ADM'
-                        : 'Solicitar abertura ao ADM'}
+                        ? 'Liberação já pedida · Atualizar pedido ao ADM'
+                        : 'Pedir Liberação ao ADM'}
                     </span>
                   </button>
                 ) : isWaitingTrocaPeca ? (
@@ -4555,7 +4717,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       className="min-h-[44px] px-3.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white font-bold text-xs inline-flex items-center gap-1.5 shrink-0"
                     >
                       <CornerUpLeft className="w-4 h-4" />
-                      <span>Devolver ao ADM</span>
+                      <span>Devolver ao ADM (Dúvida)</span>
                     </button>
                   </div>
                 ) : (
@@ -4570,8 +4732,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <RotateCcw className="w-4 h-4" />
                     <span>
                       {hasReopenRequest(formData)
-                        ? 'Reabertura já solicitada · Enviar novo motivo'
-                        : 'Solicitar Reabertura ao Escritório'}
+                        ? 'Reabertura já pedida · Atualizar motivo'
+                        : 'Pedir Reabertura da OS ao ADM'}
                     </span>
                   </button>
                 )
@@ -4586,7 +4748,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         className="min-h-[48px] px-3 rounded-xl bg-purple-100 dark:bg-purple-950/60 border-2 border-purple-400 text-purple-900 dark:text-purple-100 font-extrabold text-sm flex items-center justify-center gap-1.5 active:scale-95 transition disabled:opacity-50"
                       >
                         <Undo2 className="w-4 h-4" />
-                        <span>Desfazer Terminei</span>
+                        <span>Desfazer Envio</span>
                       </button>
                     ) : (
                       <button
@@ -4595,7 +4757,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         onClick={() => {
                           if (!validateParecerBeforeSave()) return;
                           if (isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO') {
-                            setToastMsg('Parecer TROCA DE PEÇA exige aprovação do ADM antes de concluir. Salve o rascunho para enviar à aprovação.');
+                            setToastMsg('Parecer TROCA DE PEÇA exige aprovação do ADM antes de finalizar. Clique em "Enviar p/ Aprovação ADM" abaixo.');
                             setTimeout(() => setToastMsg(''), 4000);
                             return;
                           }
@@ -4603,10 +4765,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                           setFinishError('');
                           setFinishModalOpen(true);
                         }}
-                        className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
+                        className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
                       >
-                        <CheckCircle2 className="w-5 h-5" />
-                        <span>Terminei</span>
+                        <CheckCircle2 className="w-5 h-5 shrink-0" />
+                        <span>Finalizar p/ Conferência</span>
                       </button>
                     )}
 
@@ -4619,10 +4781,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         setPausePartName(formData.motivoParadaPecaNome || '');
                         setPauseModalOpen(true);
                       }}
-                      className="min-h-[48px] px-3 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-extrabold text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
+                      className="min-h-[48px] px-3 rounded-xl bg-orange-500 hover:bg-orange-600 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
                     >
-                      <PauseCircle className="w-5 h-5" />
-                      <span>Parado</span>
+                      <PauseCircle className="w-5 h-5 shrink-0" />
+                      <span>Pausar / Falta Peça</span>
                     </button>
                   </div>
 
@@ -4635,8 +4797,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                           setReturnAdmModalOpen(true);
                         }}
                         className="min-h-[44px] px-3 rounded-xl border border-violet-300 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/40 text-violet-900 dark:text-violet-200 font-bold text-xs flex items-center justify-center gap-1.5"
+                        title="Enviar dúvida ou problema desta OS para análise do administrativo"
                       >
-                        <CornerUpLeft className="w-4 h-4" />
+                        <CornerUpLeft className="w-4 h-4 shrink-0" />
                         <span>Devolver ao ADM</span>
                       </button>
                     )}
@@ -4655,7 +4818,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                           ? 'Enviar p/ Aprovação ADM'
                           : formData.devolvidoAoTecnicoMotivo
                           ? 'Salvar Tratativa'
-                          : 'Salvar'}
+                          : 'Salvar Andamento'}
                       </span>
                     </button>
 
@@ -4668,7 +4831,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         title="Concluir Ordem de Serviço (Admin/Supervisor)"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>Concluir</span>
+                        <span>Concluir OS</span>
                       </button>
                     )}
                   </div>
@@ -4779,7 +4942,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
                   <Send className="w-5 h-5 text-blue-600" />
-                  <span>Solicitar Abertura ao ADM</span>
+                  <span>Pedir Liberação da OS ao ADM</span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   RG <strong className="font-mono">{formData.rg}</strong> · {formData.marca} {formData.modelo}
@@ -4790,7 +4953,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               </button>
             </div>
             <div className="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-xs text-blue-900 dark:text-blue-200">
-              O administrativo será notificado e poderá autorizar você a executar esta OS com 1 clique.
+              O administrativo será notificado e poderá liberar esta OS para você iniciar o serviço (ou informar o motivo caso ainda não possa iniciar).
             </div>
             <div>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -4818,7 +4981,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 onClick={() => void handleSubmitOpenRequest()}
                 className="flex-1 min-h-[44px] rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs shadow-md disabled:opacity-50"
               >
-                {openReqBusy ? 'Enviando...' : 'Enviar Solicitação'}
+                {openReqBusy ? 'Enviando...' : 'Enviar Pedido de Liberação'}
               </button>
             </div>
           </div>
@@ -4920,7 +5083,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               <div>
                 <h3 className="text-base font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
                   <RotateCcw className="w-5 h-5 text-amber-600" />
-                  <span>Solicitar Reabertura ao Escritório</span>
+                  <span>Pedir Reabertura da OS ao ADM</span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
                   RG <strong className="font-mono">{formData.rg}</strong> · {formData.marca} {formData.modelo}

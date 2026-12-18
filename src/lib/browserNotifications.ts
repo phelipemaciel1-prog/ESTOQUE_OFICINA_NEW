@@ -481,6 +481,128 @@ export function resolveBrowserNotificationForSync(
     };
   }
 
+  if (domain === 'oficina' && action === 'returned_to_adm') {
+    if (isTechUser || !prefs.events.tech_update) return null;
+    const motivo = cleanText(details.motivo);
+    return {
+      eventKey: 'tech_update',
+      title: 'OS devolvida ao ADM pelo técnico',
+      body:
+        summary ||
+        `${actor} devolveu ${osCode ? `a OS ${osCode}` : 'uma OS'}${rg ? ` (RG ${rg})` : ''} ao ADM${motivo ? `: ${motivo}` : ''}.`,
+      tag: `ret-adm-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'open_requested') {
+    if (isTechUser || !prefs.events.tech_reopen_request) return null;
+    const motivo = cleanText(details.motivo);
+    return {
+      eventKey: 'tech_reopen_request',
+      title: 'Solicitação de abertura de OS',
+      body:
+        summary ||
+        `${actor} solicitou autorização para iniciar ${osCode ? `a OS ${osCode}` : 'a OS'}${rg ? ` (RG ${rg})` : ''}${motivo ? `: ${motivo}` : ''}.`,
+      tag: `open-req-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'troca_peca_pending') {
+    if (isTechUser || !prefs.events.tech_update) return null;
+    return {
+      eventKey: 'tech_update',
+      title: 'TROCA DE PEÇA aguardando aprovação ADM',
+      body:
+        summary ||
+        `${actor} marcou TROCA DE PEÇA em ${osCode ? `OS ${osCode}` : 'uma OS'}${rg ? ` (RG ${rg})` : ''}.`,
+      tag: `troca-pend-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'order_authorized') {
+    if (!isTechUser || !prefs.events.admin_priority_sent) return null;
+    if (!matchesTargetTechnician(details, user)) return null;
+    return {
+      eventKey: 'admin_priority_sent',
+      title: 'OS liberada para execução',
+      body:
+        summary ||
+        `${actor} liberou ${osCode ? `a OS ${osCode}` : 'uma OS'}${rg ? ` (RG ${rg})` : ''} para você executar.`,
+      tag: `auth-os-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'open_approved') {
+    if (!isTechUser || !prefs.events.admin_priority_sent) return null;
+    if (!matchesTargetTechnician(details, user)) return null;
+    return {
+      eventKey: 'admin_priority_sent',
+      title: 'Liberação de OS aprovada pelo ADM',
+      body:
+        summary ||
+        `${actor} aprovou seu pedido e liberou ${osCode ? `a OS ${osCode}` : 'a OS'}${rg ? ` (RG ${rg})` : ''} para execução.`,
+      tag: `open-ok-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'open_refused') {
+    if (!isTechUser || !prefs.events.admin_return_to_tech) return null;
+    if (!matchesTargetTechnician(details, user)) return null;
+    const motivo = cleanText(details.motivo);
+    return {
+      eventKey: 'admin_return_to_tech',
+      title: 'Pedido de liberação recusado pelo ADM',
+      body:
+        summary ||
+        `${actor} recusou a liberação ${osCode ? `da OS ${osCode}` : 'da OS'}${rg ? ` (RG ${rg})` : ''}${motivo ? `: ${motivo}` : ''}.`,
+      tag: `open-no-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'return_resolved') {
+    if (!isTechUser || !prefs.events.admin_return_to_tech) return null;
+    if (!matchesTargetTechnician(details, user)) return null;
+    const resposta = cleanText(details.resposta);
+    return {
+      eventKey: 'admin_return_to_tech',
+      title: 'Retorno do ADM na sua devolução',
+      body:
+        summary ||
+        `${actor} respondeu sua devolução ${osCode ? `na OS ${osCode}` : ''}${rg ? ` (RG ${rg})` : ''}${resposta ? `: ${resposta}` : ''}.`,
+      tag: `ret-res-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
+  if (domain === 'oficina' && action === 'troca_peca_approved') {
+    if (!isTechUser || !prefs.events.admin_priority_sent) return null;
+    if (!matchesTargetTechnician(details, user)) return null;
+    const note = cleanText(details.note);
+    return {
+      eventKey: 'admin_priority_sent',
+      title: 'Troca de Peça aprovada pelo ADM',
+      body:
+        summary ||
+        `${actor} aprovou a Troca de Peça em ${osCode ? `OS ${osCode}` : 'uma OS'}${rg ? ` (RG ${rg})` : ''}${note ? `: ${note}` : ''}.`,
+      tag: `troca-ok-${orderId || rg || Date.now()}`,
+      rg,
+      requireInteraction: true,
+    };
+  }
+
   if (domain === 'oficina' && action === 'create_order') {
     if (!prefs.events.admin_new_order) return null;
     return {

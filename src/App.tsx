@@ -463,29 +463,101 @@ export default function App() {
       }
     }
 
+    const isNewAdminOficinaAlert =
+      msg?.domain === 'oficina' &&
+      (msg.action === 'returned_to_adm' ||
+        msg.action === 'open_requested' ||
+        msg.action === 'troca_peca_pending');
+
     if (
-      msg?.domain === 'technician_activity' &&
-      msg.action !== 'read' &&
-      msg.action !== 'delete' &&
-      msg.action !== 'clear' &&
       user &&
-      user.role !== 'TECNICO'
+      user.role !== 'TECNICO' &&
+      ((msg?.domain === 'technician_activity' &&
+        msg.action !== 'read' &&
+        msg.action !== 'delete' &&
+        msg.action !== 'clear' &&
+        msg.action !== 'returned_to_adm' &&
+        msg.action !== 'open_requested') ||
+        isNewAdminOficinaAlert)
     ) {
-      if (!playedTone) {
-        playTechnicianNotificationTone();
-      }
       const details = (msg.details || {}) as Record<string, unknown>;
-      setTechToast({
-        title:
-          msg.action === 'presence' || msg.action === 'entry'
-            ? 'Técnico entrou na Oficina'
-            : msg.action === 'reopen_requested'
-            ? 'Solicitação de Reabertura de OS'
-            : 'Atualização do Técnico',
-        summary: msg.summary || 'Atividade registrada na área do técnico.',
-        rg: typeof details.rg === 'string' && details.rg.trim() ? details.rg.trim() : undefined,
-      });
-      loadAlerts();
+      const actorId = details.actorId !== undefined && details.actorId !== null ? Number(details.actorId) : null;
+      if (actorId === null || actorId !== user.id) {
+        if (!playedTone) {
+          playTechnicianNotificationTone();
+        }
+        setTechToast({
+          title:
+            msg.action === 'returned_to_adm'
+              ? 'OS Devolvida ao ADM pelo Técnico'
+              : msg.action === 'open_requested'
+              ? 'Técnico Pediu Liberação de OS'
+              : msg.action === 'troca_peca_pending'
+              ? 'TROCA DE PEÇA Aguardando Aprovação ADM'
+              : msg.action === 'presence' || msg.action === 'entry'
+              ? 'Técnico entrou na Oficina'
+              : msg.action === 'reopen_requested'
+              ? 'Pedido de Reabertura de OS'
+              : 'Atualização do Técnico',
+          summary: msg.summary || 'Atividade registrada na área do técnico.',
+          rg: typeof details.rg === 'string' && details.rg.trim() ? details.rg.trim() : undefined,
+        });
+        loadAlerts();
+      }
+    }
+
+    const isAdminReturnToTechAlert =
+      msg?.domain === 'oficina' &&
+      (msg.action === 'order_authorized' ||
+        msg.action === 'open_approved' ||
+        msg.action === 'open_refused' ||
+        msg.action === 'return_resolved' ||
+        msg.action === 'troca_peca_approved' ||
+        msg.action === 'return_to_tech' ||
+        msg.action === 'priority_assigned');
+
+    if (user && user.role === 'TECNICO' && isAdminReturnToTechAlert) {
+      const details = (msg.details || {}) as Record<string, unknown>;
+      const actorId = details.actorId !== undefined && details.actorId !== null ? Number(details.actorId) : null;
+      const normalizeName = (v: unknown) =>
+        String(v ?? '')
+          .trim()
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+      const targetName = normalizeName(details.targetName || details.tecnicoResponsavel);
+      const userFull = normalizeName(user.full_name);
+      const userLogin = normalizeName(user.username);
+      const isTargetedToMe =
+        !targetName ||
+        targetName === userFull ||
+        targetName === userLogin ||
+        userFull.includes(targetName) ||
+        targetName.includes(userFull);
+
+      if ((actorId === null || actorId !== user.id) && isTargetedToMe) {
+        if (!playedTone) {
+          playTechnicianNotificationTone();
+        }
+        setTechToast({
+          title:
+            msg.action === 'open_approved'
+              ? 'Liberação de OS Aprovada pelo ADM'
+              : msg.action === 'open_refused'
+              ? 'Pedido de Liberação Recusado pelo ADM'
+              : msg.action === 'return_resolved'
+              ? 'Retorno do ADM na sua Devolução'
+              : msg.action === 'troca_peca_approved'
+              ? 'Troca de Peça Aprovada pelo ADM'
+              : msg.action === 'order_authorized'
+              ? 'OS Liberada para Execução'
+              : msg.action === 'return_to_tech'
+              ? 'OS Devolvida p/ Ajuste pelo ADM'
+              : 'Nova Prioridade Enviada pelo ADM',
+          summary: msg.summary || 'O administrativo atualizou uma OS para você.',
+          rg: typeof details.rg === 'string' && details.rg.trim() ? details.rg.trim() : undefined,
+        });
+      }
     }
   });
 

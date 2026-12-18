@@ -437,6 +437,7 @@ export interface ServiceOrder {
   devolvidoAoAdmEm?: string;
   devolvidoAoAdmResolvidoEm?: string;
   devolvidoAoAdmResolvidoPor?: string;
+  devolvidoAoAdmResposta?: string;
 }
 
 function normalizeTextSimple(val?: string | null): string {

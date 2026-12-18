@@ -1451,12 +1451,27 @@ export const RotasView: React.FC<RotasViewProps> = ({ user, syncTrigger }) => {
     }
   };
 
-  const handleQuickStatusChange = async (item: LogisticsRoute, nextStatus: string) => {
+  const handleQuickStatusChange = async (
+    item: LogisticsRoute,
+    nextStatus: string,
+    opts?: { clearNok?: boolean }
+  ) => {
     try {
-      setRoutes((prev) => prev.map((r) => (r.id === item.id ? { ...r, status: nextStatus } : r)));
+      const clearNok = Boolean(opts?.clearNok);
+      setRoutes((prev) =>
+        prev.map((r) =>
+          r.id === item.id
+            ? { ...r, status: nextStatus, ...(clearNok ? { is_nok: 0 } : {}) }
+            : r
+        )
+      );
       await apiFetch(`/api/routes/${item.id}`, {
         method: 'PUT',
-        body: JSON.stringify({ status: nextStatus, savePdv: false }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(clearNok ? { is_nok: 0 } : {}),
+          savePdv: false,
+        }),
       });
     } catch (err) {
       showBanner('error', err instanceof Error ? err.message : 'Erro ao atualizar status.');

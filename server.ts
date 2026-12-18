@@ -8318,11 +8318,7 @@ app.put(
     const forceOverwrite = Boolean(body.forceOverwrite);
 
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?')
-      .get(oid) as
-      | { id: string; version: number; data_json: string; updated_by: string; updated_at: string }
-      | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
 
     const isAdmin = req.user!.role === 'ADMINISTRADOR';
     const perms = req.user!.permissions;
@@ -8728,9 +8724,7 @@ app.post(
     const body = (req.body || {}) as { obs?: string; order?: Record<string, unknown> };
     const obs = String(body.obs || '').trim();
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
 
     let current: Record<string, unknown> | null = null;
     if (existing) {
@@ -8913,9 +8907,7 @@ app.post(
     }
     const oid = String(req.params.id || '').trim();
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
     if (!existing) {
       res.status(404).json({ error: 'OS não encontrada.' });
       return;
@@ -8992,9 +8984,7 @@ app.post(
   (req: AuthenticatedRequest, res) => {
     const oid = String(req.params.id || '').trim();
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
     if (!existing) {
       res.status(404).json({ error: 'OS não encontrada.' });
       return;
@@ -9088,9 +9078,7 @@ app.post(
       return;
     }
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
     if (!existing) {
       res.status(404).json({ error: 'OS não encontrada.' });
       return;
@@ -9188,9 +9176,7 @@ app.post(
       return;
     }
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
     if (!existing) {
       res.status(404).json({ error: 'OS não encontrada.' });
       return;
@@ -9290,9 +9276,7 @@ app.post(
     const oid = String(req.params.id || '').trim();
     const motivo = String(((req.body || {}) as { motivo?: string }).motivo || '').trim().slice(0, 300);
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
     if (!existing) {
       res.status(404).json({ error: 'OS não encontrada.' });
       return;
@@ -9569,8 +9553,16 @@ app.post(
       });
       tx();
       broadcastSync('oficina', authorized ? 'order_authorized' : 'order_unauthorized', oid, req.user!.full_name, {
-        summary: `${authorized ? 'OS liberada' : 'Liberação removida'} por ${req.user!.full_name}: RG ${String(updatedOrder.rg || '-')}`,
-        details: { orderId: oid, rg: String(updatedOrder.rg || ''), authorized },
+        summary: `${authorized ? 'OS liberada para execução' : 'Liberação removida'} por ${req.user!.full_name}: ${updatedOrder.osOrcamento ? `OS ${String(updatedOrder.osOrcamento)} · ` : ''}RG ${String(updatedOrder.rg || '-')}`,
+        details: {
+          orderId: oid,
+          rg: String(updatedOrder.rg || ''),
+          osOrcamento: String(updatedOrder.osOrcamento || ''),
+          authorized,
+          targetName: String(updatedOrder.tecnicoResponsavel || '').trim(),
+          actorId: req.user!.id,
+          actorUsername: req.user!.username,
+        },
       });
       res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
     } catch (err) {
@@ -9610,7 +9602,7 @@ app.post(
         solicitacaoAbertura: true,
         solicitacaoAberturaPor: req.user!.full_name,
         solicitacaoAberturaEm: stamp,
-        solicitacaoAberturaMotivo: motivo || 'Solicitação de abertura pelo técnico',
+        solicitacaoAberturaMotivo: motivo || 'Solicitação de liberação pelo técnico',
         solicitacaoAberturaRecusadaEm: '',
         solicitacaoAberturaRecusadaPor: '',
         solicitacaoAberturaRecusadaMotivo: '',
@@ -9618,23 +9610,40 @@ app.post(
           ...prevHist,
           {
             at: stamp,
-            action: `Solicitação de abertura enviada por ${req.user!.full_name}`,
-            detail: motivo || 'Técnico solicitou liberação da OS para atendimento',
+            action: `Pedido de liberação enviado por ${req.user!.full_name}`,
+            detail: motivo || 'Técnico pediu liberação da OS para iniciar atendimento',
           },
         ],
       };
+      const rgLabel = String(updatedOrder.rg || '').trim();
+      const osLabel = String(updatedOrder.osOrcamento || '').trim();
+      const openSummary = `${req.user!.full_name} pediu liberação ${osLabel ? `da OS ${osLabel}` : 'da OS'}${rgLabel ? ` (RG ${rgLabel})` : ''}${motivo ? `: ${motivo.slice(0, 120)}` : ''}`;
       let nextUpdatedAt = Date.now();
+      let techLogId: number | bigint = 0;
       const tx = db.transaction(() => {
         db.prepare(`
           UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
         `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
         nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+        const logRes = db.prepare(`
+          INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at)
+          VALUES (?, ?, 'SOLICITACAO_LIBERACAO', ?, ?, ?, ?, 0, ?)
+        `).run(
+          req.user!.id,
+          req.user!.full_name,
+          oid,
+          rgLabel,
+          openSummary,
+          JSON.stringify({ orderId: oid, osOrcamento: osLabel, rg: rgLabel, motivo }),
+          nowIso
+        );
+        techLogId = logRes.lastInsertRowid;
         recordAuditLog(db, {
           module: 'OFICINA',
           action: 'OS_SOLICITACAO_ABERTURA',
-          entityRg: String(updatedOrder.rg || ''),
+          entityRg: rgLabel,
           entityId: oid,
-          summary: `${req.user!.full_name} solicitou abertura da OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)}`,
+          summary: openSummary,
           details: { motivo },
           userId: req.user!.id,
           userName: req.user!.full_name,
@@ -9642,13 +9651,24 @@ app.post(
       });
       tx();
       broadcastSync('oficina', 'open_requested', oid, req.user!.full_name, {
-        summary: `${req.user!.full_name} solicitou abertura da OS ${String(updatedOrder.osOrcamento || '-')} (RG ${String(updatedOrder.rg || '-')})`,
-        details: { orderId: oid, rg: String(updatedOrder.rg || ''), motivo },
+        summary: openSummary,
+        details: {
+          orderId: oid,
+          rg: rgLabel,
+          osOrcamento: osLabel,
+          motivo,
+          actorId: req.user!.id,
+          actorUsername: req.user!.username,
+        },
+      });
+      broadcastSync('technician_activity', 'open_requested', Number(techLogId) || oid, req.user!.full_name, {
+        summary: openSummary,
+        details: { orderId: oid, rg: rgLabel, osOrcamento: osLabel, actorId: req.user!.id, actorUsername: req.user!.username },
       });
       res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
     } catch (err) {
       writeSystemLog('ERROR', `Erro ao solicitar abertura da OS ${String(req.params.id || '')}: ${String(err)}`);
-      res.status(500).json({ error: 'Falha ao enviar solicitação de abertura.' });
+      res.status(500).json({ error: 'Falha ao enviar solicitação de liberação.' });
     }
   }
 );
@@ -9660,7 +9680,7 @@ app.post(
   (req: AuthenticatedRequest, res) => {
     try {
       if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
-        res.status(403).json({ error: 'Apenas o administrativo pode aprovar ou recusar solicitações de abertura.' });
+        res.status(403).json({ error: 'Apenas o administrativo pode aprovar ou recusar pedidos de liberação.' });
         return;
       }
       const oid = String(req.params.id || '').trim();
@@ -9678,7 +9698,18 @@ app.post(
       const nowIso = new Date().toISOString();
       const nextVersion = Math.max(1, Number(existing.version || 1)) + 1;
       const prevHist = Array.isArray(current.historico) ? current.historico : [];
+      const prevNotes = Array.isArray(current.recados) ? current.recados : [];
       const requester = String(current.solicitacaoAberturaPor || '').trim();
+      const finalReason = motivo || (approve ? 'OS liberada pelo administrativo' : 'Pedido recusado pelo administrativo');
+      const officeNote = {
+        id: `note-open-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        at: stamp,
+        createdAtIso: nowIso,
+        authorName: req.user!.full_name,
+        authorRole: req.user!.role,
+        side: 'OFFICE' as const,
+        text: approve ? `[LIBERAÇÃO APROVADA] ${finalReason}` : `[LIBERAÇÃO RECUSADA] ${finalReason}`,
+      };
       const updatedOrder: Record<string, unknown> = {
         ...current,
         id: oid,
@@ -9687,6 +9718,8 @@ app.post(
         solicitacaoAberturaPor: '',
         solicitacaoAberturaEm: '',
         solicitacaoAberturaMotivo: '',
+        recados: [...prevNotes, officeNote],
+        recadosLidosEscritorioEm: nowIso,
         ...(approve
           ? {
               autorizadoTecnico: true,
@@ -9702,21 +9735,24 @@ app.post(
           : {
               solicitacaoAberturaRecusadaEm: stamp,
               solicitacaoAberturaRecusadaPor: req.user!.full_name,
-              solicitacaoAberturaRecusadaMotivo: motivo || 'Solicitação recusada pelo administrativo',
+              solicitacaoAberturaRecusadaMotivo: finalReason,
             }),
         historico: [
           ...prevHist,
           {
             at: stamp,
             action: approve
-              ? `Solicitação de abertura aprovada por ${req.user!.full_name}`
-              : `Solicitação de abertura recusada por ${req.user!.full_name}`,
+              ? `Pedido de liberação aprovado por ${req.user!.full_name}`
+              : `Pedido de liberação recusado por ${req.user!.full_name}`,
             detail: approve
-              ? `OS liberada para execução técnica${requester ? ` (solicitante: ${requester})` : ''}`
-              : motivo || 'Solicitação recusada',
+              ? `OS liberada para execução técnica${requester ? ` (solicitante: ${requester})` : ''}${motivo ? ` — ${motivo}` : ''}`
+              : finalReason,
           },
         ],
       };
+      const rgLabel = String(updatedOrder.rg || '').trim();
+      const osLabel = String(updatedOrder.osOrcamento || '').trim();
+      const targetName = requester || String(updatedOrder.tecnicoResponsavel || '').trim();
       let nextUpdatedAt = Date.now();
       const tx = db.transaction(() => {
         db.prepare(`
@@ -9726,23 +9762,34 @@ app.post(
         recordAuditLog(db, {
           module: 'OFICINA',
           action: approve ? 'OS_ABERTURA_APROVADA' : 'OS_ABERTURA_RECUSADA',
-          entityRg: String(updatedOrder.rg || ''),
+          entityRg: rgLabel,
           entityId: oid,
-          summary: `Solicitação de abertura ${approve ? 'aprovada' : 'recusada'} na OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)} por ${req.user!.full_name}`,
-          details: { motivo, requester },
+          summary: `Pedido de liberação ${approve ? 'aprovado' : 'recusado'} na OS ${osLabel || rgLabel || oid} por ${req.user!.full_name}`,
+          details: { motivo: finalReason, requester },
           userId: req.user!.id,
           userName: req.user!.full_name,
         });
       });
       tx();
       broadcastSync('oficina', approve ? 'open_approved' : 'open_refused', oid, req.user!.full_name, {
-        summary: `Abertura ${approve ? 'aprovada' : 'recusada'} por ${req.user!.full_name} (RG ${String(updatedOrder.rg || '-')})`,
-        details: { orderId: oid, rg: String(updatedOrder.rg || ''), approve },
+        summary: approve
+          ? `${req.user!.full_name} aprovou e liberou ${osLabel ? `a OS ${osLabel}` : 'a OS'}${rgLabel ? ` (RG ${rgLabel})` : ''} para execução`
+          : `${req.user!.full_name} recusou a liberação ${osLabel ? `da OS ${osLabel}` : 'da OS'}${rgLabel ? ` (RG ${rgLabel})` : ''}: ${finalReason}`,
+        details: {
+          orderId: oid,
+          rg: rgLabel,
+          osOrcamento: osLabel,
+          approve,
+          motivo: finalReason,
+          targetName,
+          actorId: req.user!.id,
+          actorUsername: req.user!.username,
+        },
       });
       res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
     } catch (err) {
       writeSystemLog('ERROR', `Erro ao responder solicitação de abertura da OS ${String(req.params.id || '')}: ${String(err)}`);
-      res.status(500).json({ error: 'Falha ao responder solicitação de abertura.' });
+      res.status(500).json({ error: 'Falha ao responder pedido de liberação.' });
     }
   }
 );
@@ -9790,6 +9837,7 @@ app.post(
         devolvidoAoAdmEm: stamp,
         devolvidoAoAdmResolvidoEm: '',
         devolvidoAoAdmResolvidoPor: '',
+        devolvidoAoAdmResposta: '',
         recados: [...prevNotes, returnNote],
         recadosLidosTecnicoEm: nowIso,
         historico: [
@@ -9801,18 +9849,35 @@ app.post(
           },
         ],
       };
+      const rgLabel = String(updatedOrder.rg || '').trim();
+      const osLabel = String(updatedOrder.osOrcamento || '').trim();
+      const returnSummary = `${req.user!.full_name} devolveu ${osLabel ? `a OS ${osLabel}` : 'a OS'}${rgLabel ? ` (RG ${rgLabel})` : ''} ao ADM: ${motivo.slice(0, 120)}`;
       let nextUpdatedAt = Date.now();
+      let techLogId: number | bigint = 0;
       const tx = db.transaction(() => {
         db.prepare(`
           UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
         `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
         nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
+        const logRes = db.prepare(`
+          INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at)
+          VALUES (?, ?, 'DEVOLVIDA_ADM', ?, ?, ?, ?, 0, ?)
+        `).run(
+          req.user!.id,
+          req.user!.full_name,
+          oid,
+          rgLabel,
+          returnSummary,
+          JSON.stringify({ orderId: oid, osOrcamento: osLabel, rg: rgLabel, motivo }),
+          nowIso
+        );
+        techLogId = logRes.lastInsertRowid;
         recordAuditLog(db, {
           module: 'OFICINA',
           action: 'OS_DEVOLVIDA_ADM',
-          entityRg: String(updatedOrder.rg || ''),
+          entityRg: rgLabel,
           entityId: oid,
-          summary: `${req.user!.full_name} devolveu a OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)} ao ADM: ${motivo.slice(0, 120)}`,
+          summary: returnSummary,
           details: { motivo },
           userId: req.user!.id,
           userName: req.user!.full_name,
@@ -9820,8 +9885,19 @@ app.post(
       });
       tx();
       broadcastSync('oficina', 'returned_to_adm', oid, req.user!.full_name, {
-        summary: `OS ${String(updatedOrder.osOrcamento || '-')} (RG ${String(updatedOrder.rg || '-')}) devolvida ao ADM por ${req.user!.full_name}: ${motivo.slice(0, 100)}`,
-        details: { orderId: oid, rg: String(updatedOrder.rg || ''), motivo },
+        summary: returnSummary,
+        details: {
+          orderId: oid,
+          rg: rgLabel,
+          osOrcamento: osLabel,
+          motivo,
+          actorId: req.user!.id,
+          actorUsername: req.user!.username,
+        },
+      });
+      broadcastSync('technician_activity', 'returned_to_adm', Number(techLogId) || oid, req.user!.full_name, {
+        summary: returnSummary,
+        details: { orderId: oid, rg: rgLabel, osOrcamento: osLabel, actorId: req.user!.id, actorUsername: req.user!.username },
       });
       res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
     } catch (err) {
@@ -9838,7 +9914,7 @@ app.post(
   (req: AuthenticatedRequest, res) => {
     try {
       if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
-        res.status(403).json({ error: 'Apenas o administrativo pode encerrar a devolução.' });
+        res.status(403).json({ error: 'Apenas o administrativo pode responder e encerrar a devolução.' });
         return;
       }
       const oid = String(req.params.id || '').trim();
@@ -9855,20 +9931,20 @@ app.post(
       const nextVersion = Math.max(1, Number(existing.version || 1)) + 1;
       const prevHist = Array.isArray(current.historico) ? current.historico : [];
       const prevNotes = Array.isArray(current.recados) ? current.recados : [];
-      const nextNotes = resposta
-        ? [
-            ...prevNotes,
-            {
-              id: `note-adm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              at: stamp,
-              createdAtIso: nowIso,
-              authorName: req.user!.full_name,
-              authorRole: req.user!.role,
-              side: 'OFFICE' as const,
-              text: `[RETORNO ADM] ${resposta}`,
-            },
-          ]
-        : prevNotes;
+      const prevDevolvidoPor = String(current.devolvidoAoAdmPor || '').trim();
+      const finalResposta = resposta || 'Pendência analisada e liberada pelo administrativo.';
+      const nextNotes = [
+        ...prevNotes,
+        {
+          id: `note-adm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          at: stamp,
+          createdAtIso: nowIso,
+          authorName: req.user!.full_name,
+          authorRole: req.user!.role,
+          side: 'OFFICE' as const,
+          text: `[RETORNO ADM] ${finalResposta}`,
+        },
+      ];
       const updatedOrder: Record<string, unknown> = {
         ...current,
         id: oid,
@@ -9876,17 +9952,21 @@ app.post(
         devolvidoAoAdm: false,
         devolvidoAoAdmResolvidoEm: stamp,
         devolvidoAoAdmResolvidoPor: req.user!.full_name,
+        devolvidoAoAdmResposta: finalResposta,
         recados: nextNotes,
         recadosLidosEscritorioEm: nowIso,
         historico: [
           ...prevHist,
           {
             at: stamp,
-            action: `Devolução tratada pelo ADM (${req.user!.full_name})`,
-            detail: resposta || 'Pendência analisada pelo administrativo',
+            action: `Devolução respondida pelo ADM (${req.user!.full_name})`,
+            detail: finalResposta,
           },
         ],
       };
+      const rgLabel = String(updatedOrder.rg || '').trim();
+      const osLabel = String(updatedOrder.osOrcamento || '').trim();
+      const targetName = prevDevolvidoPor || String(updatedOrder.tecnicoResponsavel || '').trim();
       let nextUpdatedAt = Date.now();
       const tx = db.transaction(() => {
         db.prepare(`
@@ -9896,20 +9976,31 @@ app.post(
         recordAuditLog(db, {
           module: 'OFICINA',
           action: 'OS_DEVOLUCAO_RESOLVIDA',
-          entityRg: String(updatedOrder.rg || ''),
+          entityRg: rgLabel,
           entityId: oid,
-          summary: `Devolução da OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)} tratada por ${req.user!.full_name}`,
-          details: { resposta },
+          summary: `Devolução da OS ${osLabel || rgLabel || oid} respondida por ${req.user!.full_name}`,
+          details: { resposta: finalResposta },
           userId: req.user!.id,
           userName: req.user!.full_name,
         });
       });
       tx();
-      broadcastSync('oficina', 'return_resolved', oid, req.user!.full_name);
+      broadcastSync('oficina', 'return_resolved', oid, req.user!.full_name, {
+        summary: `${req.user!.full_name} respondeu sua devolução ${osLabel ? `na OS ${osLabel}` : ''}${rgLabel ? ` (RG ${rgLabel})` : ''}: ${finalResposta.slice(0, 120)}`,
+        details: {
+          orderId: oid,
+          rg: rgLabel,
+          osOrcamento: osLabel,
+          resposta: finalResposta,
+          targetName,
+          actorId: req.user!.id,
+          actorUsername: req.user!.username,
+        },
+      });
       res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
     } catch (err) {
       writeSystemLog('ERROR', `Erro ao tratar devolução da OS ${String(req.params.id || '')}: ${String(err)}`);
-      res.status(500).json({ error: 'Falha ao marcar devolução como tratada.' });
+      res.status(500).json({ error: 'Falha ao responder e encerrar devolução.' });
     }
   }
 );
@@ -9937,6 +10028,20 @@ app.post(
       const nowIso = new Date().toISOString();
       const nextVersion = Math.max(1, Number(existing.version || 1)) + 1;
       const prevHist = Array.isArray(current.historico) ? current.historico : [];
+      const prevNotes = Array.isArray(current.recados) ? current.recados : [];
+      const finalNote = note || 'Troca de peça aprovada pelo ADM — serviço liberado para continuidade.';
+      const nextNotes = [
+        ...prevNotes,
+        {
+          id: `note-troca-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          at: stamp,
+          createdAtIso: nowIso,
+          authorName: req.user!.full_name,
+          authorRole: req.user!.role,
+          side: 'OFFICE' as const,
+          text: `[TROCA DE PEÇA APROVADA] ${finalNote}`,
+        },
+      ];
       const updatedOrder: Record<string, unknown> = {
         ...current,
         id: oid,
@@ -9947,15 +10052,22 @@ app.post(
         autorizadoTecnico: true,
         autorizadoPor: String(current.autorizadoPor || req.user!.full_name),
         autorizadoEm: String(current.autorizadoEm || stamp),
+        recados: nextNotes,
+        recadosLidosEscritorioEm: nowIso,
         historico: [
           ...prevHist,
           {
             at: stamp,
             action: `Troca de Peça aprovada pelo ADM (${req.user!.full_name})`,
-            detail: note || 'Continuidade do serviço liberada para o técnico',
+            detail: finalNote,
           },
         ],
       };
+      const rgLabel = String(updatedOrder.rg || '').trim();
+      const osLabel = String(updatedOrder.osOrcamento || '').trim();
+      const targetName =
+        String(current.trocaPecaAprovacaoSolicitadaPor || '').trim() ||
+        String(updatedOrder.tecnicoResponsavel || '').trim();
       let nextUpdatedAt = Date.now();
       const tx = db.transaction(() => {
         db.prepare(`
@@ -9965,18 +10077,26 @@ app.post(
         recordAuditLog(db, {
           module: 'OFICINA',
           action: 'OS_TROCA_PECA_APROVADA',
-          entityRg: String(updatedOrder.rg || ''),
+          entityRg: rgLabel,
           entityId: oid,
-          summary: `Troca de Peça aprovada na OS ${String(updatedOrder.osOrcamento || updatedOrder.rg || oid)} por ${req.user!.full_name}`,
-          details: { note },
+          summary: `Troca de Peça aprovada na OS ${osLabel || rgLabel || oid} por ${req.user!.full_name}`,
+          details: { note: finalNote },
           userId: req.user!.id,
           userName: req.user!.full_name,
         });
       });
       tx();
       broadcastSync('oficina', 'troca_peca_approved', oid, req.user!.full_name, {
-        summary: `Troca de Peça aprovada por ${req.user!.full_name} na OS ${String(updatedOrder.osOrcamento || '-')} (RG ${String(updatedOrder.rg || '-')})`,
-        details: { orderId: oid, rg: String(updatedOrder.rg || '') },
+        summary: `Troca de Peça aprovada por ${req.user!.full_name} ${osLabel ? `na OS ${osLabel}` : ''}${rgLabel ? ` (RG ${rgLabel})` : ''}`,
+        details: {
+          orderId: oid,
+          rg: rgLabel,
+          osOrcamento: osLabel,
+          note: finalNote,
+          targetName,
+          actorId: req.user!.id,
+          actorUsername: req.user!.username,
+        },
       });
       res.json({ ok: true, order: updatedOrder, version: nextVersion, updatedAt: nextUpdatedAt });
     } catch (err) {
@@ -10089,9 +10209,7 @@ app.post(
   (req: AuthenticatedRequest, res) => {
     const oid = String(req.params.id || '').trim();
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
     if (!existing) {
       res.status(404).json({ error: 'OS não encontrada.' });
       return;
@@ -10162,9 +10280,7 @@ app.post(
     const oid = String(req.params.id || '').trim();
     const body = (req.body || {}) as { partName?: string; resolvePartRequests?: boolean; note?: string };
     const db = getDb();
-    const existing = db
-      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
-      .get(oid) as { id: string; version: number; data_json: string } | undefined;
+    const existing = loadWorkshopOrderRow(db, oid);
     if (!existing) {
       res.status(404).json({ error: 'OS não encontrada.' });
       return;
@@ -11685,6 +11801,7 @@ app.post(
     }
 
     let updatedOrder: Record<string, unknown>;
+    const prevOrderSnapshot: Record<string, unknown> | null = idx >= 0 ? { ...orders[idx] } : null;
     const allowedTechFields = [
       'parecerTecnico',
       'pecasSelecionadas',
@@ -11699,6 +11816,14 @@ app.post(
       'checklistPdfData',
       'anexos',
       'tecnicoResponsavel',
+      'etapaOperacional',
+      'motivoParada',
+      'motivoParadaDetalhe',
+      'motivoParadaPecaNome',
+      'motivoParadaEm',
+      'motivoParadaPor',
+      'situacaoAtual',
+      'statusOS',
       'avaliado',
       'avaliadoPor',
       'avaliadoEm',
@@ -11715,6 +11840,17 @@ app.post(
       'lastTouchedAt',
       'lastTouchedSummary',
     ];
+    const validStages = new Set(['', 'AVALIACAO', 'REPARO', 'HIGIENIZACAO', 'TESTE', 'EMBALAGEM']);
+    const validPauseReasons = new Set(['', 'PECA', 'TECNICO', 'METALFRIO', 'OUTRO']);
+    const allowedTechSituations = new Set([
+      'AGUARDANDO AVALIACAO',
+      'AGUARDANDO PECA',
+      'PARADA',
+      'EM CONSERTO',
+      'EM ANALISE',
+      'PENDENTE',
+      'EM ABERTO',
+    ]);
 
     if (idx >= 0) {
       if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' && isOrderLockedForTechnicianState(orders[idx])) {
@@ -11773,9 +11909,31 @@ app.post(
       };
     }
 
+    const canEvaluate = String(req.user!.role || '').trim().toUpperCase() === 'TECNICO';
+
     for (const k of allowedTechFields) {
       if (patch[k] !== undefined) {
         if (k === 'anexos' && !Array.isArray(patch[k])) continue;
+        if (k === 'etapaOperacional') {
+          const stNorm = String(patch[k] || '').trim().toUpperCase();
+          if (!validStages.has(stNorm)) continue;
+          updatedOrder[k] = stNorm;
+          continue;
+        }
+        if (k === 'motivoParada') {
+          const pauseNorm = String(patch[k] || '').trim().toUpperCase();
+          if (!validPauseReasons.has(pauseNorm)) continue;
+          updatedOrder[k] = pauseNorm;
+          continue;
+        }
+        if ((k === 'situacaoAtual' || k === 'statusOS') && canEvaluate) {
+          const sitNorm = String(patch[k] || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .trim()
+            .toUpperCase();
+          if (!allowedTechSituations.has(sitNorm)) continue;
+        }
         updatedOrder[k] = patch[k];
       }
     }
@@ -11783,8 +11941,8 @@ app.post(
       updatedOrder.anexos = [];
     }
 
-    const canEvaluate = String(req.user!.role || '').trim().toUpperCase() === 'TECNICO';
-    if (canEvaluate && !String(updatedOrder.parecerTecnico || '').trim()) {
+    const isPauseUpdate = Boolean(String(patch.motivoParada || '').trim());
+    if (canEvaluate && !isPauseUpdate && !String(updatedOrder.parecerTecnico || '').trim()) {
       res.status(400).json({
         error: 'Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar.',
       });
@@ -11796,6 +11954,7 @@ app.post(
         String(updatedOrder.devolvidoAoTecnicoEm || '').trim() ||
         String(updatedOrder.devolvidoAoTecnicoPor || '').trim()
     );
+    const stampBr = getNowBrSp();
     if (canEvaluate && patch.avaliado !== false) {
       updatedOrder.avaliado = true;
       updatedOrder.avaliadoPor = String(patch.avaliadoPor || req.user!.full_name);
@@ -11837,6 +11996,13 @@ app.post(
       updatedOrder.auditadoResumo = String(patch.auditadoResumo || summaryText || 'Auditoria / Revisão');
     }
 
+    if (canEvaluate) {
+      updatedOrder = sanitizeTechnicianOrderMutation(prevOrderSnapshot, updatedOrder, req.user!.full_name, stampBr);
+    }
+    const becameWaitingTrocaPeca =
+      isOrderWaitingTrocaPecaApprovalState(updatedOrder) &&
+      !isOrderWaitingTrocaPecaApprovalState(prevOrderSnapshot || {});
+
     const histEntry = body.historyEntry;
     if (histEntry && typeof histEntry === 'object') {
       const prevHist = Array.isArray(updatedOrder.historico) ? updatedOrder.historico : [];
@@ -11845,9 +12011,20 @@ app.post(
       const prevHist = Array.isArray(updatedOrder.historico) ? updatedOrder.historico : [];
       updatedOrder.historico = [
         {
-          at: getNowBrSp(),
+          at: stampBr,
           action: `Tratativa de devolução salva por ${req.user!.full_name}`,
           detail: prevReturnMotivo ? `Motivo tratado: ${prevReturnMotivo}` : 'Devolução tratada pelo técnico',
+        },
+        ...prevHist,
+      ].slice(0, 80);
+    }
+    if (becameWaitingTrocaPeca) {
+      const prevHist = Array.isArray(updatedOrder.historico) ? updatedOrder.historico : [];
+      updatedOrder.historico = [
+        {
+          at: stampBr,
+          action: `Parecer "TROCA DE PEÇA" registrado por ${req.user!.full_name}`,
+          detail: 'OS bloqueada automaticamente aguardando aprovação do ADM.',
         },
         ...prevHist,
       ].slice(0, 80);
@@ -11979,6 +12156,20 @@ app.post(
         actorUsername: req.user!.username,
       },
     });
+    if (becameWaitingTrocaPeca) {
+      const osLabel = String(updatedOrder.osOrcamento || finalOrderId);
+      const trocaSummary = `OS ${osLabel}${finalRg ? ` (RG ${finalRg})` : ''} marcou TROCA DE PEÇA e aguarda aprovação do ADM`;
+      broadcastSync('oficina', 'troca_peca_pending', finalOrderId, req.user!.full_name, {
+        summary: trocaSummary,
+        details: {
+          orderId: finalOrderId,
+          rg: finalRg,
+          osOrcamento: osLabel,
+          actorId: req.user!.id,
+          actorUsername: req.user!.username,
+        },
+      });
+    }
     res.json({ ok: true, updatedAt: nextUpdatedAt, order: updatedOrder });
   }
 );

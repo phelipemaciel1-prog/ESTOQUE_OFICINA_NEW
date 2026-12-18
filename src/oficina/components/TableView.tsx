@@ -39,6 +39,7 @@ import {
   isAwaitingHigienizacaoOrder,
   isOpenQueueOrder,
   isOrderBlocked,
+  isOrderWaitingTrocaPecaApproval,
   sortOptionsPtBr,
 } from '../types';
 import { getStockOrderFields } from '../utils/stockOrderFields';
@@ -157,6 +158,9 @@ interface TableViewProps {
   canConclude?: boolean;
   canReturnToTech?: boolean;
   canDelete?: boolean;
+  onApprovePartSwap?: (order: ServiceOrder) => void;
+  onRespondOpenRequest?: (order: ServiceOrder, approve: boolean) => void;
+  onResolveReturnToAdm?: (order: ServiceOrder) => void;
 }
 
 type EditableField =
@@ -302,6 +306,9 @@ export const TableView: React.FC<TableViewProps> = ({
   canConclude = true,
   canReturnToTech = false,
   canDelete = true,
+  onApprovePartSwap,
+  onRespondOpenRequest,
+  onResolveReturnToAdm,
 }) => {
   const [searchQuery, setSearchQuery] = useState(focusedRg || '');
   const prevFocusedRgRef = React.useRef<string | null | undefined>(focusedRg);
@@ -2357,7 +2364,7 @@ export const TableView: React.FC<TableViewProps> = ({
                         className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center space-x-1"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>Concluir</span>
+                        <span>Concluir OS</span>
                       </button>
                     )}
                     {canReturnToTech && onReturnToTech && (isOrderAwaitingConference(order) || hasReopenRequest(order)) && (
@@ -2365,7 +2372,7 @@ export const TableView: React.FC<TableViewProps> = ({
                         onClick={() => onReturnToTech(order)}
                         className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold"
                       >
-                        Devolver ao técnico
+                        Devolver p/ Ajuste
                       </button>
                     )}
                     {hasReopenRequest(order) && onDismissReopenRequest && (
@@ -3046,8 +3053,9 @@ export const TableView: React.FC<TableViewProps> = ({
                             type="button"
                             onClick={() => onReturnToTech(order)}
                             className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                            title="Devolver p/ Ajuste (Técnico)"
                           >
-                            Devolver
+                            Devolver p/ Ajuste
                           </button>
                         )}
                         {onDismissReopenRequest && (
@@ -3057,6 +3065,70 @@ export const TableView: React.FC<TableViewProps> = ({
                             className="px-1.5 py-0.5 rounded border border-amber-400 bg-white text-amber-900 text-[10px] font-bold hover:bg-amber-100"
                           >
                             Dispensar
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {order.devolvidoAoAdm && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span
+                          title={order.devolvidoAoAdmMotivo || 'Técnico devolveu esta OS ao ADM'}
+                          className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-rose-100 border border-rose-400 text-rose-950"
+                        >
+                          Devolvida ao ADM{order.devolvidoAoAdmPor ? ` · ${order.devolvidoAoAdmPor}` : ''}
+                        </span>
+                        {canEdit && onResolveReturnToAdm && (
+                          <button
+                            type="button"
+                            onClick={() => onResolveReturnToAdm(order)}
+                            className="px-1.5 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white text-[10px] font-extrabold"
+                            title="Responder ao técnico e liberar devolução"
+                          >
+                            Responder
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {order.solicitacaoAbertura && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span
+                          title={order.solicitacaoAberturaMotivo || 'Técnico pediu liberação da OS'}
+                          className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-400 text-indigo-950"
+                        >
+                          Pediu liberação{order.solicitacaoAberturaPor ? ` · ${order.solicitacaoAberturaPor}` : ''}
+                        </span>
+                        {canEdit && onRespondOpenRequest && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onRespondOpenRequest(order, true)}
+                              className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                            >
+                              Liberar OS
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onRespondOpenRequest(order, false)}
+                              className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-[10px] font-bold hover:bg-slate-100"
+                            >
+                              Recusar
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
+                    {isOrderWaitingTrocaPecaApproval(order) && (
+                      <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                        <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950">
+                          Troca de Peça (Ag. ADM)
+                        </span>
+                        {canEdit && onApprovePartSwap && (
+                          <button
+                            type="button"
+                            onClick={() => onApprovePartSwap(order)}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                          >
+                            Aprovar Troca
                           </button>
                         )}
                       </div>
@@ -3583,8 +3655,9 @@ export const TableView: React.FC<TableViewProps> = ({
                           type="button"
                           onClick={() => onReturnToTech(order)}
                           className="px-1.5 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white text-[10px] font-extrabold"
+                          title="Devolver p/ Ajuste (Técnico)"
                         >
-                          Devolver
+                          Devolver p/ Ajuste
                         </button>
                       )}
                       {onDismissReopenRequest && (
@@ -3594,6 +3667,69 @@ export const TableView: React.FC<TableViewProps> = ({
                           className="px-1.5 py-0.5 rounded border border-amber-400 bg-white text-amber-900 text-[10px] font-bold hover:bg-amber-100"
                         >
                           Dispensar
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {order.devolvidoAoAdm && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span
+                        title={order.devolvidoAoAdmMotivo || 'Técnico devolveu esta OS ao ADM'}
+                        className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-rose-100 border border-rose-400 text-rose-950"
+                      >
+                        Devolvida ao ADM{order.devolvidoAoAdmPor ? ` · ${order.devolvidoAoAdmPor}` : ''}
+                      </span>
+                      {canEdit && onResolveReturnToAdm && (
+                        <button
+                          type="button"
+                          onClick={() => onResolveReturnToAdm(order)}
+                          className="px-1.5 py-0.5 rounded bg-rose-700 hover:bg-rose-800 text-white text-[10px] font-extrabold"
+                        >
+                          Responder
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {order.solicitacaoAbertura && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span
+                        title={order.solicitacaoAberturaMotivo || 'Técnico pediu liberação da OS'}
+                        className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-400 text-indigo-950"
+                      >
+                        Pediu liberação{order.solicitacaoAberturaPor ? ` · ${order.solicitacaoAberturaPor}` : ''}
+                      </span>
+                      {canEdit && onRespondOpenRequest && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onRespondOpenRequest(order, true)}
+                            className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                          >
+                            Liberar OS
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRespondOpenRequest(order, false)}
+                            className="px-1.5 py-0.5 rounded border border-slate-300 bg-white text-slate-700 text-[10px] font-bold hover:bg-slate-100"
+                          >
+                            Recusar
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                  {isOrderWaitingTrocaPecaApproval(order) && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950">
+                        Troca de Peça (Ag. ADM)
+                      </span>
+                      {canEdit && onApprovePartSwap && (
+                        <button
+                          type="button"
+                          onClick={() => onApprovePartSwap(order)}
+                          className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
+                        >
+                          Aprovar Troca
                         </button>
                       )}
                     </div>

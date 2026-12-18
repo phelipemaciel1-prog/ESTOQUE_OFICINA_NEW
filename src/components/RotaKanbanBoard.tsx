@@ -19,7 +19,11 @@ interface RotaKanbanBoardProps {
   canWrite: boolean;
   routeStatusOptions: readonly string[];
   scopeLabel?: string;
-  onQuickStatusChange: (item: LogisticsRoute, newStatus: string) => Promise<void> | void;
+  onQuickStatusChange: (
+    item: LogisticsRoute,
+    newStatus: string,
+    opts?: { clearNok?: boolean }
+  ) => Promise<void> | void;
   onToggleNok: (item: LogisticsRoute) => Promise<void> | void;
   onUpdateObsPlus: (item: LogisticsRoute, newObs: string) => Promise<void> | void;
   onOpenEditModal: (item: LogisticsRoute) => void;
@@ -217,7 +221,7 @@ export const RotaKanbanBoard: React.FC<RotaKanbanBoardProps> = ({
               onChange={(e) => setDriverFilter(e.target.value)}
               className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs text-slate-700 dark:text-slate-200"
             >
-              <option value="">Todos os motoristas</option>
+              <option value="">Todos os setores / solicitantes</option>
               {drivers.map((d) => (
                 <option key={d} value={d}>
                   {d}
@@ -260,7 +264,8 @@ export const RotaKanbanBoard: React.FC<RotaKanbanBoardProps> = ({
                 const found = routes.find((r) => r.id === id);
                 if (!found) return;
                 if (classifyRouteColumn(found) !== col.key) {
-                  void onQuickStatusChange(found, col.dropStatus);
+                  const shouldClearNok = col.key !== 'OCORRENCIAS' && Number(found.is_nok) === 1;
+                  void onQuickStatusChange(found, col.dropStatus, { clearNok: shouldClearNok });
                 }
               }}
               className={`w-[295px] sm:w-[315px] shrink-0 rounded-xl border flex flex-col max-h-[75vh] transition-colors ${

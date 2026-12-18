@@ -262,6 +262,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [quickSelectedOrderIds, setQuickSelectedOrderIds] = useState<string[]>([]);
   const [quickConferenceOrderId, setQuickConferenceOrderId] = useState<string | null>(null);
   const [releasingOrderId, setReleasingOrderId] = useState<string | null>(null);
+  const [resolveReturnTarget, setResolveReturnTarget] = useState<ServiceOrder | null>(null);
+  const [resolveReturnReply, setResolveReturnReply] = useState('');
+  const [resolveReturnBusy, setResolveReturnBusy] = useState(false);
+  const [refuseOpenTarget, setRefuseOpenTarget] = useState<ServiceOrder | null>(null);
+  const [refuseOpenReason, setRefuseOpenReason] = useState('');
+  const [refuseOpenBusy, setRefuseOpenBusy] = useState(false);
   const [pendingPartRequestsCount, setPendingPartRequestsCount] = useState<number>(0);
   const [showKpiStrip, setShowKpiStrip] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
@@ -281,6 +287,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [priorityDispatchUserId, setPriorityDispatchUserId] = useState<string>('');
   const [priorityDispatchSeal, setPriorityDispatchSeal] = useState<TechPrioritySeal>('PRIORIDADE');
   const [priorityDispatchObs, setPriorityDispatchObs] = useState<string>('');
+  const [priorityDispatchDayDate, setPriorityDispatchDayDate] = useState<string>('');
   const [stockConcludePrompt, setStockConcludePrompt] = useState<{
     rg: string;
     isScrap: boolean;
@@ -924,23 +931,46 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     );
   };
 
-  const handleRespondOpenRequest = async (order: ServiceOrder, approve: boolean) => {
+  const handleRespondOpenRequest = async (order: ServiceOrder, approve: boolean, motivoOverride?: string) => {
     if (!canEditOs) return;
+    if (!approve && motivoOverride === undefined) {
+      setRefuseOpenTarget(order);
+      setRefuseOpenReason('');
+      return;
+    }
     const res = await respondOpenRequestOnServer(order.id, {
       approve,
       assignRequester: approve,
-      motivo: approve ? 'Liberada pelo administrativo' : 'Solicitação recusada pelo administrativo',
+      motivo:
+        motivoOverride?.trim() ||
+        (approve ? 'Liberada pelo administrativo' : 'Pedido recusado pelo administrativo'),
     });
     if (!res.ok || !res.order) {
-      setToastMsg(res.error || 'Falha ao responder solicitação de abertura.');
+      setToastMsg(res.error || 'Falha ao responder pedido de liberação.');
       return;
     }
     applySingleServerOrder(res.order, res.updatedAt);
     setToastMsg(
       approve
-        ? `Abertura da OS ${order.osOrcamento || order.rg} aprovada e liberada para o técnico!`
-        : `Solicitação de abertura da OS ${order.osOrcamento || order.rg} recusada.`
+        ? `OS ${order.osOrcamento || order.rg} liberada para o técnico iniciar!`
+        : `Pedido de liberação da OS ${order.osOrcamento || order.rg} recusado com aviso ao técnico.`
     );
+  };
+
+  const handleConfirmRefuseOpenRequest = async () => {
+    if (!refuseOpenTarget) return;
+    setRefuseOpenBusy(true);
+    try {
+      await handleRespondOpenRequest(
+        refuseOpenTarget,
+        false,
+        refuseOpenReason.trim() || 'Aguarde orientação administrativa antes de iniciar esta OS.'
+      );
+      setRefuseOpenTarget(null);
+      setRefuseOpenReason('');
+    } finally {
+      setRefuseOpenBusy(false);
+    }
   };
 
   const handleApprovePartSwap = async (order: ServiceOrder) => {
@@ -954,15 +984,38 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     setToastMsg(`Troca de Peça aprovada na OS ${order.osOrcamento || order.rg}! Técnico liberado para continuar.`);
   };
 
-  const handleResolveReturnToAdm = async (order: ServiceOrder) => {
+  const handleResolveReturnToAdm = async (order: ServiceOrder, respostaOverride?: string) => {
     if (!canEditOs) return;
-    const res = await resolveReturnToAdmOnServer(order.id, 'Analisado pelo administrativo');
+    if (respostaOverride === undefined) {
+      setResolveReturnTarget(order);
+      setResolveReturnReply('');
+      return;
+    }
+    const res = await resolveReturnToAdmOnServer(
+      order.id,
+      respostaOverride.trim() || 'Pendência analisada e liberada pelo administrativo.'
+    );
     if (!res.ok || !res.order) {
-      setToastMsg(res.error || 'Falha ao marcar devolução como tratada.');
+      setToastMsg(res.error || 'Falha ao responder devolução.');
       return;
     }
     applySingleServerOrder(res.order, res.updatedAt);
-    setToastMsg(`Devolução da OS ${order.osOrcamento || order.rg} marcada como tratada.`);
+    setToastMsg(`Retorno enviado ao técnico na OS ${order.osOrcamento || order.rg}!`);
+  };
+
+  const handleConfirmResolveReturn = async () => {
+    if (!resolveReturnTarget) return;
+    setResolveReturnBusy(true);
+    try {
+      await handleResolveReturnToAdm(
+        resolveReturnTarget,
+        resolveReturnReply.trim() || 'Pendência analisada e liberada pelo administrativo.'
+      );
+      setResolveReturnTarget(null);
+      setResolveReturnReply('');
+    } finally {
+      setResolveReturnBusy(false);
+    }
   };
 
   const evaluatedWithoutOsCount = useMemo(
@@ -1657,6 +1710,219 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     return null;
   };
 
+  const handlePatchOrder = (orderId: string, patch: Partial<ServiceOrder>) => {
+    if (!canEditOs || !patch || Object.keys(patch).length === 0) return;
+    const stamp = getNowTimestampPtBr();
+
+    if (orderId.startsWith('stock-virtual-')) {
+      const virtRg = orderId.replace('stock-virtual-', '');
+      const stockEq = stockMaintenance.find((e) => e.rg === virtRg);
+      if (stockEq) {
+        const nextSit = String(patch.situacaoAtual ?? patch.statusOS ?? 'PENDENTE');
+        const newOrd: ServiceOrder = {
+          ...getStockOrderFields(stockEq),
+          id: `os-${Date.now()}`,
+          dataAvaliacao: stockEq.data_estoque || getTodayFormatted(),
+          dataFinalizacao: '',
+          osOrcamento: '',
+          parecerTecnico: 'AGUARDANDO AVALIAÇÃO',
+          statusChecklist: 'PENDENTE',
+          osReprocesso: '',
+          statusOS: nextSit,
+          pecasObservacao: '',
+          pecasSelecionadas: [],
+          resumoPecas: '',
+          situacaoAtual: nextSit,
+          anexos: [],
+          tecnicoResponsavel: '',
+          checklistTecnico: [],
+          temperaturaFinal: '',
+          concluidoManual: false,
+          enviadoMetalfrio: false,
+          historico: [{ at: stamp, action: `Criada a partir do Estoque por ${user.full_name}` }],
+          estoqueBaixado: [],
+          ...patch,
+        };
+        if (config.bloquearOsDuplicada) {
+          const dupCheck = findOrderDuplicateCandidates(orders, newOrd);
+          if (dupCheck.candidates.length > 0) {
+            setPendingOrderMerge({
+              sourceOrder: newOrd,
+              candidates: dupCheck.candidates,
+              reason: dupCheck.reason,
+            });
+            return;
+          }
+        }
+        handleSaveOrder(newOrd);
+      }
+      return;
+    }
+
+    const existingOrder = orders.find((o) => o.id === orderId);
+    if (!existingOrder) return;
+
+    const incomingSit = patch.situacaoAtual ?? patch.statusOS;
+    if (
+      incomingSit !== undefined &&
+      situationRequiresPauseReason(String(incomingSit)) &&
+      !patch.motivoParada &&
+      !existingOrder.motivoParada
+    ) {
+      setEditingOrder({
+        ...existingOrder,
+        ...patch,
+        situacaoAtual: String(incomingSit),
+        statusOS: String(incomingSit),
+        motivoParada: String(incomingSit)
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase()
+          .includes('PECA')
+          ? 'PECA'
+          : '',
+      });
+      setIsOrderModalOpen(true);
+      setToastMsg('Informe o motivo obrigatório de parada na ficha da OS.');
+      return;
+    }
+
+    if (
+      config.bloquearOsDuplicada &&
+      (patch.osOrcamento !== undefined || patch.osReprocesso !== undefined || patch.rg !== undefined)
+    ) {
+      const candidate: ServiceOrder = { ...existingOrder, ...patch };
+      const dupCheck = findOrderDuplicateCandidates(orders, candidate);
+      if (dupCheck.candidates.length > 0) {
+        setPendingOrderMerge({
+          sourceOrder: candidate,
+          candidates: dupCheck.candidates,
+          reason: dupCheck.reason,
+        });
+        return;
+      }
+    }
+
+    const oldOs = (existingOrder.osOrcamento || '').trim();
+    const nextOs = patch.osOrcamento !== undefined ? String(patch.osOrcamento || '').trim() : oldOs;
+    const osRenamed = patch.osOrcamento !== undefined && Boolean(nextOs) && nextOs !== oldOs;
+    if (osRenamed) {
+      void synchronizeRenamedOrderAttachments(orderId, oldOs, nextOs, existingOrder.rg || '');
+    }
+
+    const enteringConference =
+      incomingSit !== undefined &&
+      String(incomingSit || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .includes('CONFERENCIA') &&
+      !isOrderAwaitingConference(existingOrder);
+
+    const updatedOrder: ServiceOrder = {
+      ...existingOrder,
+      ...patch,
+      ...(patch.situacaoAtual !== undefined && patch.statusOS === undefined
+        ? { statusOS: patch.situacaoAtual }
+        : {}),
+      ...(enteringConference
+        ? {
+            aguardandoConferenciaPor: existingOrder.aguardandoConferenciaPor || user.full_name,
+            aguardandoConferenciaEm: existingOrder.aguardandoConferenciaEm || stamp,
+            aguardandoConferenciaOrigem: existingOrder.aguardandoConferenciaOrigem || 'ESCRITORIO',
+            conferido: false,
+            conferidoEm: '',
+            conferidoPor: '',
+          }
+        : {}),
+      ...(patch.conferido === true
+        ? {
+            conferidoEm: patch.conferidoEm || stamp,
+            conferidoPor: patch.conferidoPor || user.full_name,
+          }
+        : {}),
+      ...(patch.autorizadoTecnico === true && !existingOrder.autorizadoTecnico
+        ? {
+            autorizadoPor: patch.autorizadoPor || user.full_name,
+            autorizadoEm: patch.autorizadoEm || stamp,
+          }
+        : {}),
+      concluidoManual:
+        patch.concluidoManual !== undefined
+          ? patch.concluidoManual
+          : typeof existingOrder.concluidoManual === 'boolean'
+          ? existingOrder.concluidoManual
+          : isOrderCompleted(existingOrder),
+      ...(!canRoleEvaluateOrder(user.role)
+        ? {
+            auditadoPor: user.full_name,
+            auditadoEm: stamp,
+            auditadoPorPerfil: user.role,
+            auditadoResumo: `Atualização rápida (${Object.keys(patch).join(', ')})`,
+          }
+        : {}),
+    };
+
+    if (osRenamed && updatedOrder.anexos && updatedOrder.anexos.length > 0) {
+      updatedOrder.anexos = updatedOrder.anexos.map((a) => ({
+        ...a,
+        fileName: buildAttachmentFileName(updatedOrder, a.slot, a.fileName),
+      }));
+    }
+    if (isOrderCompleted(updatedOrder) && !updatedOrder.dataFinalizacao) {
+      updatedOrder.dataFinalizacao = getTodayFormatted();
+    }
+
+    const summaryDetail = Object.entries(patch)
+      .filter(([, v]) => v !== '' && v !== undefined && v !== null)
+      .slice(0, 3)
+      .map(([k, v]) => `${k}: ${String(v)}`)
+      .join(' · ');
+
+    updatedOrder.historico = [
+      ...(existingOrder.historico || []),
+      {
+        at: stamp,
+        action: `Atualizada por ${user.full_name}`,
+        detail: summaryDetail || Object.keys(patch).join(', '),
+      },
+    ];
+
+    const nextList = orders.map((o) => (o.id === orderId ? updatedOrder : o));
+    const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
+    const savedTarget = updatedOrders.find((o) => o.id === orderId) || updatedOrder;
+
+    if (pushTimerRef.current !== null && updatedConfig === config) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    isApplyingRemoteRef.current = true;
+    setOrders(updatedOrders);
+    if (updatedConfig !== config) setConfig(updatedConfig);
+
+    void saveSingleOficinaOrder(savedTarget, {
+      isNew: false,
+      expectedVersion: existingOrder.version,
+    }).then((res) => {
+      if ('conflict' in res && res.conflict) {
+        setOrderConflict({ draftOrder: savedTarget, conflict: res });
+        setToastMsg(res.error);
+        return;
+      }
+      if ('duplicateConflict' in res && res.duplicateConflict) {
+        isApplyingRemoteRef.current = true;
+        setOrders((prev) => prev.map((o) => (o.id === existingOrder.id ? existingOrder : o)));
+        setToastMsg(res.error);
+        return;
+      }
+      if ('ok' in res && res.ok) {
+        applySingleServerOrder(res.order, res.updatedAt);
+      } else if ('error' in res && res.error) {
+        setToastMsg(res.error);
+      }
+    });
+  };
+
   const handleConcludeOrder = (order: ServiceOrder) => {
     if (!canConcludeOs) return;
     const today = getTodayFormatted();
@@ -2233,6 +2499,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : 'PRIORIDADE'
     );
     setPriorityDispatchObs(valid.length === 1 ? first.prioridadeTecnicoObs || '' : '');
+    setPriorityDispatchDayDate(valid.length === 1 ? first.prioridadeDiaData || '' : '');
     setPriorityDispatchOrders(valid);
   };
 
@@ -2249,6 +2516,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         prioridadeTecnicoObs: '',
         prioridadeTecnicoPor: '',
         prioridadeTecnicoEm: '',
+        prioridadeDiaData: '',
       });
       setPriorityDispatchOrders(null);
       return;
@@ -2272,7 +2540,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       prioridadeTecnicoObs: priorityDispatchObs.trim(),
       prioridadeTecnicoPor: user.full_name,
       prioridadeTecnicoEm: stamp,
+      prioridadeDiaData: priorityDispatchDayDate.trim(),
       tecnicoResponsavel: chosenUser.full_name,
+      autorizadoTecnico: true,
+      autorizadoPor: user.full_name,
+      autorizadoEm: stamp,
     });
     setPriorityDispatchOrders(null);
   };
@@ -3491,7 +3763,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                             onClick={() => void handleResolveReturnToAdm(ord)}
                             className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px]"
                           >
-                            Marcar como Tratada
+                            Responder e Liberar
                           </button>
                         )}
                       </div>
@@ -3504,7 +3776,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             {openRequestOrders.length > 0 && (
               <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/30 space-y-2">
                 <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
-                  <span>Solicitações de Abertura ({openRequestOrders.length})</span>
+                  <span>Pedidos de Liberação de OS ({openRequestOrders.length})</span>
                 </div>
                 <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
                   {openRequestOrders.map((ord) => (
@@ -3533,14 +3805,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                               onClick={() => void handleRespondOpenRequest(ord, true)}
                               className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px]"
                             >
-                              Aprovar e Liberar
+                              Liberar OS
                             </button>
                             <button
                               type="button"
                               onClick={() => void handleRespondOpenRequest(ord, false)}
                               className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
                             >
-                              Recusar
+                              Recusar Pedido
                             </button>
                           </>
                         )}
@@ -4078,6 +4350,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             stockAttachmentList={stockAttachmentList}
             onSaveOrder={handleSaveOrder}
             onRefresh={() => void syncFromServer(true)}
+            syncTrigger={syncTrigger}
             onExitToFullView={isTechnicianRole ? undefined : () => setIsMobileTechMode(false)}
             browserNotifActive={browserNotifActive}
             browserNotifPrefs={browserNotifPrefs}
@@ -4130,11 +4403,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 }}
                 onDismissReopenRequest={handleDismissReopenRequest}
                 onReleasePart={(order) => void handleReleaseOrderPart(order)}
-                onInlineUpdate={(orderId, patch) => {
-                  for (const [k, v] of Object.entries(patch)) {
-                    handleInlineUpdate(orderId, k as keyof ServiceOrder, String(v ?? ''));
-                  }
-                }}
+                onInlineUpdate={handlePatchOrder}
                 onAuthorizeOrder={(order, auth) => void handleAuthorizeOrder(order, auth)}
                 onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
                 onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
@@ -4198,6 +4467,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4267,6 +4539,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4325,6 +4600,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4383,6 +4661,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4441,6 +4722,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4499,6 +4783,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4555,6 +4842,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4612,6 +4902,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4665,6 +4958,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenPartsTab={() => setSubTab('catalog')}
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
           )}
 
@@ -4850,12 +5146,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         onMarkConferido={canEditOs ? handleMarkAsConferido : undefined}
         onReturnOrderToTech={handleQuickReturnOrder}
         onDismissReopenRequest={handleDismissReopenRequest}
-        onInlineUpdate={(orderId, patch) => {
-          for (const [k, v] of Object.entries(patch)) {
-            handleInlineUpdate(orderId, k as keyof ServiceOrder, String(v ?? ''));
-          }
-        }}
+        onInlineUpdate={handlePatchOrder}
         onAuthorizeOrder={(order, auth) => void handleAuthorizeOrder(order, auth)}
+        onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+        onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+        onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
         onOpenFullOrder={(order) => {
           setQuickConferenceOpen(false);
           setEditingOrder(order);
@@ -5272,6 +5567,40 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                     </select>
                   )}
                 </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                    Prioridade do Dia (Data opcional)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="date"
+                      value={priorityDispatchDayDate}
+                      onChange={(e) => setPriorityDispatchDayDate(e.target.value)}
+                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const d = new Date();
+                        const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                        setPriorityDispatchDayDate(iso);
+                      }}
+                      className="px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs font-bold hover:bg-amber-100"
+                    >
+                      Hoje
+                    </button>
+                    {priorityDispatchDayDate && (
+                      <button
+                        type="button"
+                        onClick={() => setPriorityDispatchDayDate('')}
+                        className="px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
+                      >
+                        Limpar
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
 
               <div>
@@ -5451,6 +5780,132 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 >
                   <Lock className="w-4 h-4" />
                   <span>Confirmar Bloqueio</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {resolveReturnTarget && (
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="bg-rose-700 text-white px-5 py-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold">Responder Devolução do Técnico</h3>
+                <p className="text-xs text-rose-100">
+                  RG {resolveReturnTarget.rg || '—'} · {resolveReturnTarget.osOrcamento ? `OS ${resolveReturnTarget.osOrcamento}` : 'Sem OS'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResolveReturnTarget(null)}
+                className="text-rose-100 hover:text-white p-1 rounded-lg hover:bg-white/10"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              {resolveReturnTarget.devolvidoAoAdmMotivo && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-950 dark:text-rose-100 space-y-1">
+                  <div className="font-bold">
+                    Mensagem de {resolveReturnTarget.devolvidoAoAdmPor || 'Técnico'}:
+                  </div>
+                  <p className="break-words">{resolveReturnTarget.devolvidoAoAdmMotivo}</p>
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Resposta / Orientação para o Técnico
+                </label>
+                <textarea
+                  rows={3}
+                  autoFocus
+                  value={resolveReturnReply}
+                  onChange={(e) => setResolveReturnReply(e.target.value)}
+                  placeholder="Ex.: Cadastro corrigido, pode seguir com a troca da peça / Aguarde peça nova do estoque..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={resolveReturnBusy}
+                  onClick={() => setResolveReturnTarget(null)}
+                  className="px-4 py-2 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={resolveReturnBusy}
+                  onClick={() => void handleConfirmResolveReturn()}
+                  className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-bold shadow disabled:opacity-50"
+                >
+                  {resolveReturnBusy ? 'Enviando...' : 'Enviar Retorno e Liberar'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {refuseOpenTarget && (
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="bg-slate-800 text-white px-5 py-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold">Recusar Pedido de Liberação</h3>
+                <p className="text-xs text-slate-300">
+                  RG {refuseOpenTarget.rg || '—'} · {refuseOpenTarget.osOrcamento ? `OS ${refuseOpenTarget.osOrcamento}` : 'Sem OS'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRefuseOpenTarget(null)}
+                className="text-slate-300 hover:text-white p-1 rounded-lg hover:bg-white/10"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              {refuseOpenTarget.solicitacaoAberturaMotivo && (
+                <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-950 dark:text-indigo-100 space-y-1">
+                  <div className="font-bold">
+                    Pedido de {refuseOpenTarget.solicitacaoAberturaPor || 'Técnico'}:
+                  </div>
+                  <p className="break-words">{refuseOpenTarget.solicitacaoAberturaMotivo}</p>
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Motivo da Recusa (será exibido ao técnico)
+                </label>
+                <textarea
+                  rows={3}
+                  autoFocus
+                  value={refuseOpenReason}
+                  onChange={(e) => setRefuseOpenReason(e.target.value)}
+                  placeholder="Ex.: Equipamento reservado para outro cliente / Aguarde aprovação de orçamento antes de mexer..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={refuseOpenBusy}
+                  onClick={() => setRefuseOpenTarget(null)}
+                  className="px-4 py-2 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={refuseOpenBusy}
+                  onClick={() => void handleConfirmRefuseOpenRequest()}
+                  className="px-5 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-sm font-bold shadow disabled:opacity-50"
+                >
+                  {refuseOpenBusy ? 'Enviando...' : 'Confirmar Recusa'}
                 </button>
               </div>
             </div>

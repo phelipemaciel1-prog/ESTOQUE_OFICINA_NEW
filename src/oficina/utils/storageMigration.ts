@@ -235,6 +235,50 @@ export function normalizeOrderRecord(
     pecaLiberadaEm: text('pecaLiberadaEm'),
     pecaLiberadaPor: text('pecaLiberadaPor'),
     pecaLiberadaNome: text('pecaLiberadaNome'),
+    prioridadeDiaData: text('prioridadeDiaData'),
+    etapaOperacional: (() => {
+      const rawStage = text('etapaOperacional').trim().toUpperCase();
+      if (
+        rawStage === 'AVALIACAO' ||
+        rawStage === 'REPARO' ||
+        rawStage === 'HIGIENIZACAO' ||
+        rawStage === 'TESTE' ||
+        rawStage === 'EMBALAGEM'
+      ) {
+        return rawStage;
+      }
+      return '';
+    })(),
+    ...(typeof value('autorizadoTecnico') === 'boolean'
+      ? { autorizadoTecnico: value('autorizadoTecnico') as boolean }
+      : {}),
+    autorizadoPor: text('autorizadoPor'),
+    autorizadoEm: text('autorizadoEm'),
+    solicitacaoAbertura: Boolean(value('solicitacaoAbertura')),
+    solicitacaoAberturaPor: text('solicitacaoAberturaPor'),
+    solicitacaoAberturaEm: text('solicitacaoAberturaEm'),
+    solicitacaoAberturaMotivo: text('solicitacaoAberturaMotivo'),
+    solicitacaoAberturaRecusadaEm: text('solicitacaoAberturaRecusadaEm'),
+    solicitacaoAberturaRecusadaPor: text('solicitacaoAberturaRecusadaPor'),
+    solicitacaoAberturaRecusadaMotivo: text('solicitacaoAberturaRecusadaMotivo'),
+    trocaPecaAprovacaoStatus: (() => {
+      const rawTroca = text('trocaPecaAprovacaoStatus').trim().toUpperCase();
+      if (rawTroca === 'AGUARDANDO_ADM' || rawTroca === 'APROVADO') {
+        return rawTroca;
+      }
+      return '';
+    })(),
+    trocaPecaAprovacaoSolicitadaEm: text('trocaPecaAprovacaoSolicitadaEm'),
+    trocaPecaAprovacaoSolicitadaPor: text('trocaPecaAprovacaoSolicitadaPor'),
+    trocaPecaAprovadoPor: text('trocaPecaAprovadoPor'),
+    trocaPecaAprovadoEm: text('trocaPecaAprovadoEm'),
+    devolvidoAoAdm: Boolean(value('devolvidoAoAdm')),
+    devolvidoAoAdmMotivo: text('devolvidoAoAdmMotivo'),
+    devolvidoAoAdmPor: text('devolvidoAoAdmPor'),
+    devolvidoAoAdmEm: text('devolvidoAoAdmEm'),
+    devolvidoAoAdmResolvidoEm: text('devolvidoAoAdmResolvidoEm'),
+    devolvidoAoAdmResolvidoPor: text('devolvidoAoAdmResolvidoPor'),
+    devolvidoAoAdmResposta: text('devolvidoAoAdmResposta'),
   };
 }
 
