@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Calendar,
   CheckCircle2,
+  CopyPlus,
   Edit3,
   MapPin,
   Search,
@@ -27,6 +28,7 @@ interface RotaKanbanBoardProps {
   onToggleNok: (item: LogisticsRoute) => Promise<void> | void;
   onUpdateObsPlus: (item: LogisticsRoute, newObs: string) => Promise<void> | void;
   onOpenEditModal: (item: LogisticsRoute) => void;
+  onDuplicateRoute?: (item: LogisticsRoute) => void;
 }
 
 const COLUMNS: Array<{
@@ -126,6 +128,7 @@ export const RotaKanbanBoard: React.FC<RotaKanbanBoardProps> = ({
   onToggleNok,
   onUpdateObsPlus,
   onOpenEditModal,
+  onDuplicateRoute,
 }) => {
   const [localSearch, setLocalSearch] = useState('');
   const [driverFilter, setDriverFilter] = useState('');
@@ -487,6 +490,16 @@ export const RotaKanbanBoard: React.FC<RotaKanbanBoardProps> = ({
                                 title="Adicionar observação"
                               >
                                 Obs
+                              </button>
+                            )}
+                            {canWrite && onDuplicateRoute && (
+                              <button
+                                type="button"
+                                onClick={() => onDuplicateRoute(item)}
+                                className="inline-flex items-center justify-center p-1 rounded border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60"
+                                title="Duplicar linha (sem nº de chamado, com data de hoje)"
+                              >
+                                <CopyPlus className="w-3 h-3" />
                               </button>
                             )}
                             <button

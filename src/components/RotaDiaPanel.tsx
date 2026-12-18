@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  CopyPlus,
   Edit3,
   GripVertical,
   Loader2,
@@ -51,6 +52,7 @@ interface RotaDiaPanelProps {
   onToggleNok: (item: LogisticsRoute, checked: boolean) => Promise<void>;
   onUpdateObsPlus: (item: LogisticsRoute, nextObs: string) => Promise<void>;
   onOpenEditModal: (item: LogisticsRoute) => void;
+  onDuplicateRoute?: (item: LogisticsRoute) => void;
   onOpenNewModalForDate: (dateIso: string) => void;
   onOpenPrintForDate: (dateIso: string) => void;
   onDayDateChange?: (dateIso: string) => void;
@@ -233,6 +235,7 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
   onToggleNok,
   onUpdateObsPlus,
   onOpenEditModal,
+  onDuplicateRoute,
   onOpenNewModalForDate,
   onOpenPrintForDate,
   onDayDateChange,
@@ -986,7 +989,7 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
                 <th className="py-2.5 px-2.5 font-semibold border-r border-blue-900">Cidade / Bairro</th>
                 <th className="py-2.5 px-2.5 font-semibold border-r border-blue-900">Obs. da Parada</th>
                 <th className="py-2.5 px-2.5 font-semibold whitespace-nowrap border-r border-blue-900">Status</th>
-                {canWrite && <th className="py-2.5 px-2 font-semibold text-center border-r border-blue-900">Editar</th>}
+                {canWrite && <th className="py-2.5 px-2 font-semibold text-center border-r border-blue-900">Ações</th>}
                 <th className="py-2.5 px-2 font-semibold text-center bg-red-900/90 text-red-100">NOK</th>
               </tr>
             </thead>
@@ -1212,15 +1215,27 @@ export const RotaDiaPanel: React.FC<RotaDiaPanelProps> = ({
                       </td>
 
                       {canWrite && (
-                        <td className="py-2 px-2 text-center border-r border-slate-200/80 dark:border-slate-800">
-                          <button
-                            type="button"
-                            onClick={() => onOpenEditModal(item)}
-                            className="p-1.5 rounded-lg text-slate-500 hover:text-blue-700 hover:bg-white/70 dark:hover:bg-slate-800"
-                            title="Editar chamado completo"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
+                        <td className="py-2 px-2 text-center border-r border-slate-200/80 dark:border-slate-800 whitespace-nowrap">
+                          <div className="inline-flex items-center justify-center gap-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onOpenEditModal(item)}
+                              className="p-1.5 rounded-lg text-slate-500 hover:text-blue-700 hover:bg-white/70 dark:hover:bg-slate-800"
+                              title="Editar chamado completo"
+                            >
+                              <Edit3 className="w-3.5 h-3.5" />
+                            </button>
+                            {onDuplicateRoute && (
+                              <button
+                                type="button"
+                                onClick={() => onDuplicateRoute(item)}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-700 hover:bg-white/70 dark:hover:bg-slate-800"
+                                title="Duplicar linha (sem nº de chamado, com data de hoje)"
+                              >
+                                <CopyPlus className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
                         </td>
                       )}
 

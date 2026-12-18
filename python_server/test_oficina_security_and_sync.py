@@ -33,6 +33,115 @@ class OficinaSecurityAndPermissionsStaticTests(unittest.TestCase):
         self.assertNotIn("manage_settings", tecnico)
         self.assertNotIn("manage_users", tecnico)
 
+    def test_python_main_has_no_undefined_names(self):
+        import ast
+        import builtins
+
+        main_path = Path(__file__).resolve().parent / "main.py"
+        tree = ast.parse(main_path.read_text(encoding="utf-8"), filename=str(main_path))
+        mod_scope = set(dir(builtins)) | {"__file__", "__name__"}
+
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                mod_scope.add(stmt.name)
+            elif isinstance(stmt, ast.Import):
+                for a in stmt.names:
+                    mod_scope.add(a.asname or a.name.split(".")[0])
+            elif isinstance(stmt, ast.ImportFrom):
+                for a in stmt.names:
+                    mod_scope.add(a.asname or a.name)
+            else:
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                        mod_scope.add(sub.id)
+                    elif isinstance(sub, ast.Import):
+                        for a in sub.names:
+                            mod_scope.add(a.asname or a.name.split(".")[0])
+                    elif isinstance(sub, ast.ImportFrom):
+                        for a in sub.names:
+                            mod_scope.add(a.asname or a.name)
+
+        issues = []
+
+        def check_expr(n, scope, fn_name):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                visit_scope(n, scope)
+                return
+            if isinstance(n, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                comp_scope = set(scope)
+                for gen in n.generators:
+                    check_expr(gen.iter, comp_scope, fn_name)
+                    for t in ast.walk(gen.target):
+                        if isinstance(t, ast.Name):
+                            comp_scope.add(t.id)
+                    for cond in gen.ifs:
+                        check_expr(cond, comp_scope, fn_name)
+                if isinstance(n, ast.DictComp):
+                    check_expr(n.key, comp_scope, fn_name)
+                    check_expr(n.value, comp_scope, fn_name)
+                else:
+                    check_expr(n.elt, comp_scope, fn_name)
+                return
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                if n.id not in scope:
+                    issues.append(f"L{n.lineno} in {fn_name}: {n.id}")
+                return
+            for ch in ast.iter_child_nodes(n):
+                check_expr(ch, scope, fn_name)
+
+        def visit_scope(node, enclosing):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                local = set(enclosing)
+                for arg in (
+                    list(node.args.posonlyargs)
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                    + ([node.args.vararg] if node.args.vararg else [])
+                    + ([node.args.kwarg] if node.args.kwarg else [])
+                ):
+                    local.add(arg.arg)
+
+                def gather(n):
+                    if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        local.add(n.name)
+                        return
+                    if isinstance(n, ast.Lambda):
+                        return
+                    if isinstance(n, ast.Import):
+                        for a in n.names:
+                            local.add(a.asname or a.name.split(".")[0])
+                    elif isinstance(n, ast.ImportFrom):
+                        for a in n.names:
+                            local.add(a.asname or a.name)
+                    elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                        local.add(n.id)
+                    elif isinstance(n, ast.ExceptHandler) and n.name:
+                        local.add(n.name)
+                    for ch in ast.iter_child_nodes(n):
+                        gather(ch)
+
+                for s in node.body:
+                    gather(s)
+                for d in list(node.args.defaults) + [x for x in node.args.kw_defaults if x]:
+                    check_expr(d, enclosing, node.name)
+                for s in node.body:
+                    check_expr(s, local, node.name)
+            elif isinstance(node, ast.ClassDef):
+                for s in node.body:
+                    visit_scope(s, enclosing)
+            elif isinstance(node, ast.Lambda):
+                local = set(enclosing)
+                for arg in list(node.args.args) + list(node.args.kwonlyargs):
+                    local.add(arg.arg)
+                check_expr(node.body, local, "<lambda>")
+
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                visit_scope(stmt, mod_scope)
+
+        self.assertEqual(issues, [], f"Undefined names in python_server/main.py: {issues}")
+
+
 
 class OficinaSecurityAndSyncApiTests(unittest.TestCase):
     @classmethod

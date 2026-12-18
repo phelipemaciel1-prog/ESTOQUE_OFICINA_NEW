@@ -4472,7 +4472,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       )}
 
       {toastMsg && (() => {
-        const isToastError = /falha|erro|não |sem permissão|inválid|obrigatório|bloquead|atenção/i.test(toastMsg);
+        const isToastError = /falha|erro|não |sem permissão|inválid|obrigatório|bloquead|atenção|inesperad|sem conexão|tente novamente|indisponível|method not allowed/i.test(toastMsg);
         return (
           <div
             className={`no-print fixed top-4 right-4 z-[220] max-w-md px-4 py-3 rounded-xl shadow-2xl border text-xs font-semibold flex items-center justify-between gap-3 ${

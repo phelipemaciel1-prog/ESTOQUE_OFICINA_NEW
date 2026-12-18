@@ -8,6 +8,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -7566,7 +7567,10 @@ def _resolve_or_seed_workshop_order_for_admin(
         else:
             new_oid = f"os-adm-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
         now_iso = datetime.now(timezone.utc).isoformat()
-        seed_ver = max(1, int(snapshot.get("version") or 1))
+        try:
+            seed_ver = max(1, int(snapshot.get("version") or 1))
+        except (TypeError, ValueError):
+            seed_ver = 1
         seeded: Dict[str, Any] = {
             **snapshot,
             "id": new_oid,
@@ -7950,14 +7954,14 @@ async def add_oficina_order_note(
     if not text:
         raise HTTPException(status_code=400, detail="Digite uma mensagem antes de enviar o recado.")
     conn = get_connection()
-    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    existing = _load_workshop_order_row(conn, clean_oid)
     if not existing:
         conn.close()
         raise HTTPException(status_code=404, detail="OS não encontrada.")
     current = json.loads(existing["data_json"])
     stamp = now_br_sp()
     now_iso = datetime.now(timezone.utc).isoformat()
-    next_ver = int(existing["version"]) + 1
+    next_ver = max(1, int(existing.get("version") or 1)) + 1
     is_tech = str(user.get("role") or "").upper() == "TECNICO"
     side = "TECH" if is_tech else "OFFICE"
     prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
@@ -8010,7 +8014,7 @@ async def mark_oficina_order_notes_read(
 ):
     clean_oid = str(oid or "").strip()
     conn = get_connection()
-    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    existing = _load_workshop_order_row(conn, clean_oid)
     if not existing:
         conn.close()
         raise HTTPException(status_code=404, detail="OS não encontrada.")
@@ -8990,14 +8994,14 @@ async def release_oficina_order_part(
     clean_oid = str(oid or "").strip()
     body = payload or {}
     conn = get_connection()
-    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    existing = _load_workshop_order_row(conn, clean_oid)
     if not existing:
         conn.close()
         raise HTTPException(status_code=404, detail="OS não encontrada.")
     current = json.loads(existing["data_json"])
     stamp = now_br_sp()
     now_iso = datetime.now(timezone.utc).isoformat()
-    next_ver = int(existing["version"]) + 1
+    next_ver = max(1, int(existing.get("version") or 1)) + 1
     part_name = str(body.get("partName") or "").strip() or str(current.get("motivoParadaPecaNome") or "").strip() or "Peça separada"
     note_text = str(body.get("note") or "").strip() or f"Peça chegou e está separada p/ reparo: {part_name}"
     prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
@@ -9333,15 +9337,15 @@ async def update_workshop_part_request(
                 try:
                     parsed = json.loads(r["data_json"])
                     r_rg = re.sub(r"[^A-Za-z0-9]", "", str(parsed.get("rg") or "")).upper()
-                    if r_rg == clean_rg_norm and not security_helpers.is_order_concluded_state(parsed):
+                    if r_rg == clean_rg_norm and not is_order_concluded_state(parsed):
                         target_row = r
                         break
                 except Exception:
                     continue
         if target_row:
             cur = json.loads(target_row["data_json"])
-            if not security_helpers.is_order_concluded_state(cur):
-                next_ver = int(target_row["version"]) + 1
+            if not is_order_concluded_state(cur):
+                next_ver = max(1, int(target_row["version"] or 1)) + 1
                 prev_notes = cur.get("recados") if isinstance(cur.get("recados"), list) else []
                 prev_hist = cur.get("historico") if isinstance(cur.get("historico"), list) else []
                 note_obj = {
