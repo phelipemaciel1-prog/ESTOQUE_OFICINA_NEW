@@ -678,9 +678,104 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
         r_404 = self.client.post("/api/oficina/rota-inexistente-teste", headers=admin_headers, json={})
         self.assertEqual(r_404.status_code, 404, r_404.text)
 
+    def test_troca_peca_approve_refuse_and_flat_admin_routes_with_snapshot(self):
+        admin_res = self.client.post("/api/auth/login", json={"username": "admin", "password": "tec1234"})
+        self.assertEqual(admin_res.status_code, 200, admin_res.text)
+        admin_headers = {
+            "Authorization": f"Bearer {admin_res.json()['token']}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        tech_token, _ = self._create_user_and_login("tecnico_troca", "senha123", "TECNICO")
+        tech_headers = {
+            "Authorization": f"Bearer {tech_token}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+        # Admin uses flat authorize endpoint with an orderSnapshot that hasn't hit workshop_orders yet
+        snap_id = "os-snap-troca-001"
+        snap_order = {
+            "id": snap_id,
+            "rg": "2181776706372-4",
+            "osOrcamento": "12705804",
+            "parecerTecnico": "TROCA DE PEÇA",
+            "resumoPecas": "GRADES (POR UNIDADE)",
+            "situacaoAtual": "AGUARDANDO APROVAÇÃO TROCA DE PEÇA",
+            "autorizadoTecnico": True,
+            "trocaPecaAprovacaoStatus": "AGUARDANDO_ADM",
+            "concluidoManual": False,
+        }
+
+        # Technician cannot call admin flat endpoints (403)
+        self.assertEqual(
+            self.client.post(
+                "/api/oficina/approve-part-swap",
+                headers=tech_headers,
+                json={"orderId": snap_id, "approve": True, "orderSnapshot": snap_order},
+            ).status_code,
+            403,
+        )
+
+        # Admin refuses part swap via flat route with snapshot -> seeds DB & marks RECUSADO
+        r_refuse = self.client.post(
+            "/api/oficina/approve-part-swap",
+            headers=admin_headers,
+            json={
+                "orderId": snap_id,
+                "rg": "2181776706372-4",
+                "approve": False,
+                "motivo": "Grades disponíveis no estoque sem troca",
+                "orderSnapshot": snap_order,
+            },
+        )
+        self.assertEqual(r_refuse.status_code, 200, r_refuse.text)
+        refused_order = r_refuse.json()["order"]
+        self.assertEqual(refused_order["trocaPecaAprovacaoStatus"], "RECUSADO")
+        self.assertEqual(refused_order["trocaPecaRecusadoMotivo"], "Grades disponíveis no estoque sem troca")
+
+        # Technician resubmits TROCA DE PEÇA -> returns to AGUARDANDO_ADM
+        r_resubmit = self.client.post(
+            "/api/oficina/technician-update",
+            headers=tech_headers,
+            json={
+                "orderId": snap_id,
+                "rg": "2181776706372-4",
+                "patch": {"parecerTecnico": "TROCA DE PEÇA", "resumoPecas": "GRADES + SUPORTE"},
+            },
+        )
+        self.assertEqual(r_resubmit.status_code, 200, r_resubmit.text)
+        self.assertEqual(r_resubmit.json()["order"]["trocaPecaAprovacaoStatus"], "AGUARDANDO_ADM")
+
+        # Admin approves part swap via flat route -> APROVADO
+        r_approve = self.client.post(
+            "/api/oficina/approve-part-swap",
+            headers=admin_headers,
+            json={"orderId": snap_id, "approve": True, "note": "Autorizado com suporte"},
+        )
+        self.assertEqual(r_approve.status_code, 200, r_approve.text)
+        self.assertEqual(r_approve.json()["order"]["trocaPecaAprovacaoStatus"], "APROVADO")
+        self.assertTrue(r_approve.json()["order"]["trocaPecaAprovadoPor"])
+
+        # Flat conclude & flat return-to-tech & flat dismiss-reopen all work end-to-end
+        r_conc = self.client.post(
+            "/api/oficina/conclude",
+            headers=admin_headers,
+            json={"orderId": snap_id},
+        )
+        self.assertEqual(r_conc.status_code, 200, r_conc.text)
+        self.assertTrue(r_conc.json()["order"]["concluidoManual"])
+
+        r_ret = self.client.post(
+            "/api/oficina/return-to-tech",
+            headers=admin_headers,
+            json={"orderId": snap_id, "motivo": "Faltou etiqueta"},
+        )
+        self.assertEqual(r_ret.status_code, 200, r_ret.text)
+        self.assertFalse(r_ret.json()["order"]["concluidoManual"])
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

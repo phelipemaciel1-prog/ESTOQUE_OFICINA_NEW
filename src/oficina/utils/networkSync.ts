@@ -588,43 +588,185 @@ export async function techUndoOrder(
   }
 }
 
-export async function concludeOficinaOrder(
-  orderId: string
+async function postAdminWorkflowWithFallback(
+  orderId: string,
+  flatPath: string,
+  paramPathSuffix: string,
+  body: Record<string, unknown>,
+  defaultError: string,
+  orderSnapshot?: ServiceOrder | null,
+  legacyPatchBuilder?: (base: ServiceOrder) => ServiceOrder
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  const safeSnapshot =
+    orderSnapshot && typeof orderSnapshot === 'object' ? orderSnapshot : undefined;
+  const effectiveId = String(orderId || safeSnapshot?.id || '').trim();
+  const fullPayload: Record<string, unknown> = {
+    ...body,
+    orderId: effectiveId,
+    rg: String(body.rg || safeSnapshot?.rg || '').trim(),
+    ...(safeSnapshot ? { orderSnapshot: safeSnapshot } : {}),
+  };
+
   try {
     return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/conclude`,
+      flatPath,
       {
         method: 'POST',
-        body: JSON.stringify({}),
+        body: JSON.stringify(fullPayload),
       }
     );
-  } catch (err: unknown) {
+  } catch (flatErr: unknown) {
+    const flatStatus = (flatErr as { status?: number })?.status;
+    if (flatStatus !== 404 && flatStatus !== 405) {
+      return {
+        ok: false,
+        error: flatErr instanceof Error ? flatErr.message : defaultError,
+      };
+    }
+
+    if (effectiveId && !effectiveId.startsWith('stock-virtual-')) {
+      try {
+        return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+          `/api/oficina/orders/${encodeURIComponent(effectiveId)}/${paramPathSuffix}`,
+          {
+            method: 'POST',
+            body: JSON.stringify(fullPayload),
+          }
+        );
+      } catch (paramErr: unknown) {
+        const paramStatus = (paramErr as { status?: number })?.status;
+        if ((paramStatus !== 404 && paramStatus !== 405) || !safeSnapshot || !legacyPatchBuilder) {
+          return {
+            ok: false,
+            error: paramErr instanceof Error ? paramErr.message : defaultError,
+          };
+        }
+      }
+    }
+
+    if (safeSnapshot && legacyPatchBuilder) {
+      const patched = legacyPatchBuilder(safeSnapshot);
+      const isVirtual = !patched.id || String(patched.id).startsWith('stock-virtual-');
+      const saveRes = await saveSingleOficinaOrder(
+        {
+          ...patched,
+          id: isVirtual ? `os-adm-${Date.now()}-${Math.random().toString(36).slice(2, 7)}` : patched.id,
+        },
+        isVirtual ? { isNew: true } : { forceOverwrite: true }
+      );
+      if ('ok' in saveRes && saveRes.ok) {
+        return {
+          ok: true,
+          order: saveRes.order,
+          version: saveRes.version,
+          updatedAt: saveRes.updatedAt,
+        };
+      }
+      if (!isVirtual && 'error' in saveRes && /não encontrada|404/i.test(String(saveRes.error || ''))) {
+        const createRes = await saveSingleOficinaOrder(patched, { isNew: true });
+        if ('ok' in createRes && createRes.ok) {
+          return {
+            ok: true,
+            order: createRes.order,
+            version: createRes.version,
+            updatedAt: createRes.updatedAt,
+          };
+        }
+      }
+      return {
+        ok: false,
+        error: 'error' in saveRes && saveRes.error ? saveRes.error : defaultError,
+      };
+    }
+
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao concluir OS.',
+      error: flatErr instanceof Error ? flatErr.message : defaultError,
     };
   }
 }
 
+export async function concludeOficinaOrder(
+  orderId: string,
+  orderSnapshot?: ServiceOrder
+): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  const stamp = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  const todayBr = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  return postAdminWorkflowWithFallback(
+    orderId,
+    '/api/oficina/conclude',
+    'conclude',
+    {},
+    'Falha ao concluir OS.',
+    orderSnapshot,
+    (base) => ({
+      ...base,
+      concluidoManual: true,
+      concluidoEm: stamp,
+      aguardandoConferenciaPor: '',
+      aguardandoConferenciaEm: '',
+      aguardandoConferenciaObs: '',
+      aguardandoConferenciaOrigem: '',
+      devolvidoAoTecnicoPor: '',
+      devolvidoAoTecnicoEm: '',
+      devolvidoAoTecnicoMotivo: '',
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
+      dataFinalizacao: String(base.dataFinalizacao || '').trim() || todayBr,
+      situacaoAtual: 'CONCLUÍDA',
+      statusOS: 'CONCLUÍDA',
+      historico: [
+        ...(Array.isArray(base.historico) ? base.historico : []),
+        { at: stamp, action: 'OS Concluída pelo ADM', detail: 'Conferida e movida para Concluídas' },
+      ],
+    })
+  );
+}
+
 export async function returnOrderToTech(
   orderId: string,
-  motivo: string
+  motivo: string,
+  orderSnapshot?: ServiceOrder
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
-  try {
-    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/return-to-tech`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ motivo }),
-      }
-    );
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao devolver OS ao técnico.',
-    };
-  }
+  const stamp = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  return postAdminWorkflowWithFallback(
+    orderId,
+    '/api/oficina/return-to-tech',
+    'return-to-tech',
+    { motivo },
+    'Falha ao devolver OS ao técnico.',
+    orderSnapshot,
+    (base) => ({
+      ...base,
+      concluidoManual: false,
+      concluidoPor: '',
+      concluidoEm: '',
+      dataFinalizacao: '',
+      dataConclusao: '',
+      situacaoAtual: 'EM CONSERTO',
+      statusOS: 'EM CONSERTO',
+      autorizadoTecnico: true,
+      aguardandoConferenciaPor: '',
+      aguardandoConferenciaEm: '',
+      aguardandoConferenciaObs: '',
+      aguardandoConferenciaOrigem: '',
+      conferido: false,
+      conferidoEm: '',
+      conferidoPor: '',
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
+      devolvidoAoTecnicoEm: stamp,
+      devolvidoAoTecnicoMotivo: motivo,
+      historico: [
+        ...(Array.isArray(base.historico) ? base.historico : []),
+        { at: stamp, action: 'Devolvida ao técnico pelo ADM', detail: `Motivo: ${motivo}` },
+      ],
+    })
+  );
 }
 
 export async function requestOrderReopen(
@@ -649,22 +791,32 @@ export async function requestOrderReopen(
 
 export async function dismissOrderReopen(
   orderId: string,
-  motivo?: string
+  motivoOrSnapshot?: string | ServiceOrder,
+  orderSnapshotArg?: ServiceOrder
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
-  try {
-    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/dismiss-reopen`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ motivo: motivo || '' }),
-      }
-    );
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao dispensar solicitação de reabertura.',
-    };
-  }
+  const motivo = typeof motivoOrSnapshot === 'string' ? motivoOrSnapshot : '';
+  const orderSnapshot =
+    typeof motivoOrSnapshot === 'object' && motivoOrSnapshot !== null ? motivoOrSnapshot : orderSnapshotArg;
+  const stamp = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  return postAdminWorkflowWithFallback(
+    orderId,
+    '/api/oficina/dismiss-reopen',
+    'dismiss-reopen',
+    { motivo },
+    'Falha ao dispensar solicitação de reabertura.',
+    orderSnapshot,
+    (base) => ({
+      ...base,
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
+      historico: [
+        ...(Array.isArray(base.historico) ? base.historico : []),
+        { at: stamp, action: 'Solicitação de reabertura dispensada', detail: motivo || 'OS mantida no status atual' },
+      ],
+    })
+  );
 }
 
 export async function fetchOficinaTechnicianUsers(): Promise<
@@ -777,22 +929,44 @@ export async function fetchPendingPartRequestsCount(): Promise<number> {
 
 export async function authorizeOrderOnServer(
   orderId: string,
-  payload: { authorized: boolean; tecnicoResponsavel?: string; prioridadeDiaData?: string }
+  payload: {
+    authorized: boolean;
+    tecnicoResponsavel?: string;
+    prioridadeDiaData?: string;
+    orderSnapshot?: ServiceOrder;
+  },
+  orderSnapshot?: ServiceOrder
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
-  try {
-    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/authorize`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao atualizar autorização da OS.',
-    };
-  }
+  const { orderSnapshot: payloadSnapshot, ...bodyPayload } = payload;
+  const resolvedSnapshot = orderSnapshot || payloadSnapshot;
+  const stamp = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  return postAdminWorkflowWithFallback(
+    orderId,
+    '/api/oficina/authorize',
+    'authorize',
+    bodyPayload,
+    'Falha ao atualizar autorização da OS.',
+    resolvedSnapshot,
+    (base) => ({
+      ...base,
+      autorizadoTecnico: payload.authorized !== false,
+      autorizadoEm: payload.authorized !== false ? stamp : '',
+      ...(typeof payload.tecnicoResponsavel === 'string'
+        ? { tecnicoResponsavel: payload.tecnicoResponsavel.trim() }
+        : {}),
+      ...(payload.prioridadeDiaData !== undefined
+        ? { prioridadeDiaData: payload.prioridadeDiaData.trim().slice(0, 10) }
+        : {}),
+      ...(payload.authorized !== false
+        ? {
+            solicitacaoAbertura: false,
+            solicitacaoAberturaPor: '',
+            solicitacaoAberturaEm: '',
+            solicitacaoAberturaMotivo: '',
+          }
+        : {}),
+    })
+  );
 }
 
 export async function requestOpenOrderOnServer(
@@ -841,22 +1015,59 @@ export async function requestOpenOrderOnServer(
 
 export async function respondOpenRequestOnServer(
   orderId: string,
-  payload: { approve: boolean; motivo?: string; assignRequester?: boolean }
+  payload: { approve: boolean; motivo?: string; assignRequester?: boolean; orderSnapshot?: ServiceOrder },
+  orderSnapshot?: ServiceOrder
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
-  try {
-    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/respond-open-request`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao responder pedido de liberação.',
-    };
-  }
+  const { orderSnapshot: payloadSnapshot, ...bodyPayload } = payload;
+  const resolvedSnapshot = orderSnapshot || payloadSnapshot;
+  const stamp = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  const nowIso = new Date().toISOString();
+  const approve = Boolean(payload.approve);
+  const motivo = String(payload.motivo || '').trim() || (approve ? 'OS liberada pelo administrativo' : 'Pedido recusado pelo administrativo');
+  return postAdminWorkflowWithFallback(
+    orderId,
+    '/api/oficina/respond-open-request',
+    'respond-open-request',
+    bodyPayload,
+    'Falha ao responder pedido de liberação.',
+    resolvedSnapshot,
+    (base) => ({
+      ...base,
+      solicitacaoAbertura: false,
+      solicitacaoAberturaPor: '',
+      solicitacaoAberturaEm: '',
+      solicitacaoAberturaMotivo: '',
+      ...(approve
+        ? {
+            autorizadoTecnico: true,
+            autorizadoEm: stamp,
+            bloqueado: false,
+            bloqueadoMotivo: '',
+            solicitacaoAberturaRecusadaEm: '',
+            solicitacaoAberturaRecusadaPor: '',
+            solicitacaoAberturaRecusadaMotivo: '',
+            ...(payload.assignRequester && base.solicitacaoAberturaPor
+              ? { tecnicoResponsavel: base.solicitacaoAberturaPor }
+              : {}),
+          }
+        : {
+            solicitacaoAberturaRecusadaEm: stamp,
+            solicitacaoAberturaRecusadaMotivo: motivo,
+          }),
+      recados: [
+        ...(Array.isArray(base.recados) ? base.recados : []),
+        {
+          id: `note-open-${Date.now()}`,
+          at: stamp,
+          createdAtIso: nowIso,
+          authorName: 'Administrativo',
+          authorRole: 'ADMINISTRADOR',
+          side: 'OFFICE' as const,
+          text: approve ? `[LIBERAÇÃO APROVADA] ${motivo}` : `[LIBERAÇÃO RECUSADA] ${motivo}`,
+        },
+      ],
+    })
+  );
 }
 
 export async function returnOrderToAdmOnServer(
@@ -905,42 +1116,99 @@ export async function returnOrderToAdmOnServer(
 
 export async function resolveReturnToAdmOnServer(
   orderId: string,
-  resposta = ''
+  resposta = '',
+  orderSnapshot?: ServiceOrder
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
-  try {
-    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/resolve-return`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ resposta }),
-      }
-    );
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao encerrar devolução.',
-    };
-  }
+  const stamp = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  const nowIso = new Date().toISOString();
+  const finalResposta = String(resposta || '').trim() || 'Pendência analisada e liberada pelo administrativo.';
+  return postAdminWorkflowWithFallback(
+    orderId,
+    '/api/oficina/resolve-return',
+    'resolve-return',
+    { resposta: finalResposta },
+    'Falha ao encerrar devolução.',
+    orderSnapshot,
+    (base) => ({
+      ...base,
+      devolvidoAoAdm: false,
+      devolvidoAoAdmResolvidoEm: stamp,
+      devolvidoAoAdmResposta: finalResposta,
+      recados: [
+        ...(Array.isArray(base.recados) ? base.recados : []),
+        {
+          id: `note-adm-${Date.now()}`,
+          at: stamp,
+          createdAtIso: nowIso,
+          authorName: 'Administrativo',
+          authorRole: 'ADMINISTRADOR',
+          side: 'OFFICE' as const,
+          text: `[RETORNO ADM] ${finalResposta}`,
+        },
+      ],
+    })
+  );
 }
 
 export async function approvePartSwapOnServer(
   orderId: string,
-  note = ''
+  noteOrOptions: string | { approve?: boolean; note?: string; motivo?: string; orderSnapshot?: ServiceOrder } = '',
+  orderSnapshotArg?: ServiceOrder
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
-  try {
-    return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/approve-part-swap`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ note }),
-      }
-    );
-  } catch (err: unknown) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao aprovar Troca de Peça.',
-    };
-  }
+  const opts =
+    typeof noteOrOptions === 'string'
+      ? { approve: true, note: noteOrOptions, orderSnapshot: orderSnapshotArg }
+      : {
+          approve: noteOrOptions.approve !== false,
+          note: noteOrOptions.note || noteOrOptions.motivo || '',
+          orderSnapshot: noteOrOptions.orderSnapshot || orderSnapshotArg,
+        };
+  const approve = opts.approve !== false;
+  const noteText = String(opts.note || '').trim();
+  const stamp = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+  const nowIso = new Date().toISOString();
+  const finalNote = approve
+    ? noteText || 'Troca de peça aprovada pelo ADM — serviço liberado para continuidade.'
+    : noteText || 'Troca de peça recusada pelo ADM — revisar parecer técnico ou peças.';
+
+  return postAdminWorkflowWithFallback(
+    orderId,
+    '/api/oficina/approve-part-swap',
+    'approve-part-swap',
+    { approve, note: finalNote, motivo: finalNote },
+    approve ? 'Falha ao aprovar Troca de Peça.' : 'Falha ao recusar Troca de Peça.',
+    opts.orderSnapshot,
+    (base) => ({
+      ...base,
+      trocaPecaAprovacaoStatus: approve ? 'APROVADO' : 'RECUSADO',
+      ...(approve
+        ? {
+            trocaPecaAprovadoEm: stamp,
+            trocaPecaRecusadoPor: '',
+            trocaPecaRecusadoEm: '',
+            trocaPecaRecusadoMotivo: '',
+            autorizadoTecnico: true,
+          }
+        : {
+            trocaPecaAprovadoPor: '',
+            trocaPecaAprovadoEm: '',
+            trocaPecaRecusadoEm: stamp,
+            trocaPecaRecusadoMotivo: finalNote,
+          }),
+      recados: [
+        ...(Array.isArray(base.recados) ? base.recados : []),
+        {
+          id: `note-troca-${Date.now()}`,
+          at: stamp,
+          createdAtIso: nowIso,
+          authorName: 'Administrativo',
+          authorRole: 'ADMINISTRADOR',
+          side: 'OFFICE' as const,
+          text: approve ? `[TROCA DE PEÇA APROVADA] ${finalNote}` : `[TROCA DE PEÇA RECUSADA] ${finalNote}`,
+        },
+      ],
+    })
+  );
 }
 
 export async function batchUpdateOperationalStageOnServer(

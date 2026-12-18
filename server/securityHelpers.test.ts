@@ -444,6 +444,32 @@ describe('authorizeAndPrepareOficinaState', () => {
     assert.equal(isOrderLockedForTechnicianState(sanitized), true);
     assert.match(getTechnicianLockReasonMessage(sanitized), /aguardando aprovação do ADM/i);
 
+    // Quando ADM recusa, status fica RECUSADO (não trava em AGUARDANDO_ADM) e técnico não pode adulterar trocaPecaRecusado*
+    const refusedByAdm = {
+      ...sanitized,
+      trocaPecaAprovacaoStatus: 'RECUSADO',
+      trocaPecaRecusadoPor: 'Admin',
+      trocaPecaRecusadoEm: '17/12/2026 10:02',
+      trocaPecaRecusadoMotivo: 'Peça não autorizada',
+    };
+    assert.equal(isOrderWaitingTrocaPecaApprovalState(refusedByAdm), false);
+    assert.equal(isOrderLockedForTechnicianState(refusedByAdm), false);
+
+    // Ao revisar e salvar novamente TROCA DE PEÇA após recusa, volta para AGUARDANDO_ADM e mantém dados somente leitura protegidos
+    const resubmittedByTech = sanitizeTechnicianOrderMutation(
+      refusedByAdm,
+      {
+        ...refusedByAdm,
+        parecerTecnico: 'TROCA DE PEÇA',
+        resumoPecas: 'TERMOSTATO',
+        trocaPecaRecusadoMotivo: 'Adulterado',
+      },
+      'Técnico João',
+      '17/12/2026 10:03'
+    );
+    assert.equal(resubmittedByTech.trocaPecaAprovacaoStatus, 'AGUARDANDO_ADM');
+    assert.equal(resubmittedByTech.trocaPecaRecusadoMotivo, '');
+
     // Quando ADM aprova, técnico pode prosseguir normalmente
     const approvedByAdm = { ...sanitized, trocaPecaAprovacaoStatus: 'APROVADO', trocaPecaAprovadoPor: 'Admin' };
     assert.equal(isOrderWaitingTrocaPecaApprovalState(approvedByAdm), false);

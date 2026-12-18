@@ -67,6 +67,7 @@ interface OficinaKanbanBoardProps {
   canEdit: boolean;
   canConclude: boolean;
   canReturnToTech?: boolean;
+  canManageTechRequests?: boolean;
   technicianOptions?: string[];
   releasingOrderId?: string | null;
   onOpenOrder: (order: ServiceOrder) => void;
@@ -84,6 +85,7 @@ interface OficinaKanbanBoardProps {
   onAuthorizeOrder?: (order: ServiceOrder, authorized: boolean) => void;
   onRespondOpenRequest?: (order: ServiceOrder, approve: boolean) => void;
   onApprovePartSwap?: (order: ServiceOrder) => void;
+  onRefusePartSwap?: (order: ServiceOrder) => void;
   onResolveReturnToAdm?: (order: ServiceOrder) => void;
   onOpenPriorityDispatch?: (orders: ServiceOrder[]) => void;
 }
@@ -197,6 +199,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
   canEdit,
   canConclude,
   canReturnToTech = false,
+  canManageTechRequests,
   technicianOptions = [],
   releasingOrderId,
   onOpenOrder,
@@ -214,9 +217,11 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
   onAuthorizeOrder,
   onRespondOpenRequest,
   onApprovePartSwap,
+  onRefusePartSwap,
   onResolveReturnToAdm,
   onOpenPriorityDispatch,
 }) => {
+  const canManageWorkflow = canManageTechRequests ?? canEdit;
   const [search, setSearch] = useState('');
   const [quickFilter, setQuickFilter] = useState<
     'ALL' | 'OFFICE' | 'TECH' | 'ALERTS' | 'UNAUTHORIZED' | 'UNREAD'
@@ -786,20 +791,34 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                               </div>
                             )}
                             {isWaitingTroca && (
-                              <div className="px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold flex items-center justify-between gap-1.5">
-                                <span className="inline-flex items-center gap-1">
+                              <div className="px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold space-y-1">
+                                <div className="inline-flex items-center gap-1">
                                   <Clock className="w-3 h-3 shrink-0" />
-                                  Ag. Aprovação ADM (Troca de Peça)
-                                </span>
-                                {canEdit && onApprovePartSwap && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onApprovePartSwap(order)}
-                                    className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
-                                    title="Aprovar Troca de Peça e liberar continuidade"
-                                  >
-                                    Aprovar Troca
-                                  </button>
+                                  <span>Ag. Aprovação ADM (Troca de Peça)</span>
+                                </div>
+                                {canManageWorkflow && (onApprovePartSwap || onRefusePartSwap) && (
+                                  <div className="flex items-center gap-1.5">
+                                    {onApprovePartSwap && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onApprovePartSwap(order)}
+                                        className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
+                                        title="Aprovar Troca de Peça e liberar continuidade"
+                                      >
+                                        Aprovar Troca
+                                      </button>
+                                    )}
+                                    {onRefusePartSwap && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onRefusePartSwap(order)}
+                                        className="px-1.5 py-0.5 rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-bold shrink-0"
+                                        title="Recusar Troca de Peça e informar o motivo ao técnico"
+                                      >
+                                        Recusar
+                                      </button>
+                                    )}
+                                  </div>
                                 )}
                               </div>
                             )}
@@ -807,7 +826,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                               <div className="px-2 py-1 rounded bg-rose-100/80 dark:bg-rose-950/70 border border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-100 space-y-1">
                                 <div className="font-bold flex items-center justify-between gap-1">
                                   <span>Devolvida ao ADM ({order.devolvidoAoAdmPor || 'Técnico'})</span>
-                                  {canEdit && onResolveReturnToAdm && (
+                                  {canManageWorkflow && onResolveReturnToAdm && (
                                     <button
                                       type="button"
                                       onClick={() => onResolveReturnToAdm(order)}
@@ -831,7 +850,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                                 {order.solicitacaoAberturaMotivo && (
                                   <div className="line-clamp-2">{order.solicitacaoAberturaMotivo}</div>
                                 )}
-                                {canEdit && onRespondOpenRequest && (
+                                {canManageWorkflow && onRespondOpenRequest && (
                                   <div className="flex items-center gap-1.5 pt-0.5">
                                     <button
                                       type="button"

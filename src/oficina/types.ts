@@ -308,7 +308,7 @@ export const OPERATIONAL_STAGES: Array<{
   { value: 'EMBALAGEM', label: 'Embalagem', shortLabel: 'Embalagem' },
 ];
 
-export type TrocaPecaAprovacaoStatus = '' | 'AGUARDANDO_ADM' | 'APROVADO';
+export type TrocaPecaAprovacaoStatus = '' | 'AGUARDANDO_ADM' | 'APROVADO' | 'RECUSADO';
 
 export interface ServiceOrder {
   id: string;
@@ -431,6 +431,9 @@ export interface ServiceOrder {
   trocaPecaAprovacaoSolicitadaPor?: string;
   trocaPecaAprovadoPor?: string;
   trocaPecaAprovadoEm?: string;
+  trocaPecaRecusadoPor?: string;
+  trocaPecaRecusadoEm?: string;
+  trocaPecaRecusadoMotivo?: string;
   devolvidoAoAdm?: boolean;
   devolvidoAoAdmMotivo?: string;
   devolvidoAoAdmPor?: string;

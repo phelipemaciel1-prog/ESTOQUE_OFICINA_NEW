@@ -829,6 +829,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         trocaPecaAprovacaoSolicitadaPor: latest.trocaPecaAprovacaoSolicitadaPor,
         trocaPecaAprovadoPor: latest.trocaPecaAprovadoPor,
         trocaPecaAprovadoEm: latest.trocaPecaAprovadoEm,
+        trocaPecaRecusadoPor: latest.trocaPecaRecusadoPor,
+        trocaPecaRecusadoEm: latest.trocaPecaRecusadoEm,
+        trocaPecaRecusadoMotivo: latest.trocaPecaRecusadoMotivo,
         devolvidoAoAdm: latest.devolvidoAoAdm,
         devolvidoAoAdmMotivo: latest.devolvidoAoAdmMotivo,
         devolvidoAoAdmPor: latest.devolvidoAoAdmPor,
@@ -3556,6 +3559,28 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       </span>
                     )}
                   </div>
+                </div>
+              )}
+
+              {/* Banner: Troca de Peça Recusada pelo ADM */}
+              {formData.trocaPecaAprovacaoStatus === 'RECUSADO' && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border-2 border-rose-300 dark:border-rose-700 text-rose-950 dark:text-rose-100 space-y-1 text-xs">
+                  <div className="font-extrabold flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                    <span>
+                      Troca de Peça recusada pelo ADM
+                      {formData.trocaPecaRecusadoPor ? ` · ${formData.trocaPecaRecusadoPor}` : ''}
+                      {formData.trocaPecaRecusadoEm ? ` (${formData.trocaPecaRecusadoEm})` : ''}
+                    </span>
+                  </div>
+                  {formData.trocaPecaRecusadoMotivo && (
+                    <p className="text-[11px] leading-relaxed break-words">
+                      <strong>Motivo:</strong> {formData.trocaPecaRecusadoMotivo}
+                    </p>
+                  )}
+                  <p className="text-[11px] opacity-90">
+                    Revise o parecer técnico ou as peças informadas e salve novamente para reenviar.
+                  </p>
                 </div>
               )}
 

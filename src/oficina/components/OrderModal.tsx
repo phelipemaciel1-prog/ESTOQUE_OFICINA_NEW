@@ -379,8 +379,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 }) => {
   const [admReturnReply, setAdmReturnReply] = useState('');
   const [openRefuseReason, setOpenRefuseReason] = useState('');
+  const [partSwapNote, setPartSwapNote] = useState('');
   const [workflowActionBusy, setWorkflowActionBusy] = useState(false);
   const evaluatorAllowed = canRoleEvaluateOrder(userRole);
+  const canManageTechRequests = userRole !== 'TECNICO' && (rawCanEdit || canConclude || canReturnToTech);
 
   const createEmptyOrder = (): ServiceOrder => ({
     id: `os-${Date.now()}`,
@@ -521,6 +523,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     setStockAutoFill(null);
     setStockLookupStatus({ rg: '', state: 'idle' });
     setPartSearch('');
+    setAdmReturnReply('');
+    setOpenRefuseReason('');
+    setPartSwapNote('');
     setErrorMsg('');
     setAttachNotice('');
     setUploadingSlot(null);
@@ -1558,7 +1563,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                             const motivo =
                               (formData.solicitacaoReaberturaMotivo || '').trim() ||
                               'Reabertura aprovada pelo escritório';
-                            const res = await returnOrderToTech(formData.id, motivo);
+                            const res = await returnOrderToTech(formData.id, motivo, formData);
                             if (res.ok && res.order) {
                               setFormData(res.order);
                               onOrderUpdated?.(res.order, res.updatedAt);
@@ -1582,7 +1587,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       onClick={async () => {
                         setReopenBannerBusy(true);
                         try {
-                          const res = await dismissOrderReopen(formData.id);
+                          const res = await dismissOrderReopen(formData.id, formData);
                           if (res.ok && res.order) {
                             setFormData(res.order);
                             onOrderUpdated?.(res.order, res.updatedAt);
@@ -2546,19 +2551,28 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           <div className="flex items-center gap-2 pt-0.5">
                             <button
                               type="button"
-                              disabled={!canEdit}
+                              disabled={!canManageTechRequests || workflowActionBusy}
                               onClick={async () => {
                                 const nextAuth = !isOrderAuthorizedForTechnician(formData);
                                 if (initialOrder && !initialOrder.id.startsWith('stock-virtual-')) {
-                                  const res = await authorizeOrderOnServer(formData.id, {
-                                    authorized: nextAuth,
-                                    tecnicoResponsavel: formData.tecnicoResponsavel || '',
-                                  });
-                                  if (res.ok && res.order) {
-                                    setFormData((prev) => ({ ...prev, ...res.order }));
-                                    onOrderUpdated?.(res.order, res.updatedAt);
-                                    return;
+                                  setWorkflowActionBusy(true);
+                                  try {
+                                    const res = await authorizeOrderOnServer(formData.id, {
+                                      authorized: nextAuth,
+                                      tecnicoResponsavel: formData.tecnicoResponsavel || '',
+                                      orderSnapshot: formData,
+                                    });
+                                    if (res.ok && res.order) {
+                                      setErrorMsg('');
+                                      setFormData((prev) => ({ ...prev, ...res.order }));
+                                      onOrderUpdated?.(res.order, res.updatedAt);
+                                    } else {
+                                      setErrorMsg(res.error || 'Falha ao atualizar autorização técnica desta OS.');
+                                    }
+                                  } finally {
+                                    setWorkflowActionBusy(false);
                                   }
+                                  return;
                                 }
                                 setFormData((prev) => ({
                                   ...prev,
@@ -2608,24 +2622,78 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       </div>
 
                       {isOrderWaitingTrocaPecaApproval(formData) && (
-                        <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 space-y-2 text-xs">
                           <div className="text-amber-950 dark:text-amber-100">
-                            <strong>Aguardando aprovação ADM — Troca de Peça:</strong> O técnico registrou parecer TROCA DE PEÇA e a OS está travada aguardando liberação administrativa.
+                            <strong>Aguardando aprovação ADM — Troca de Peça:</strong> O técnico registrou parecer TROCA DE PEÇA e a OS está travada aguardando decisão administrativa.
                           </div>
-                          {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const res = await approvePartSwapOnServer(formData.id);
-                                if (res.ok && res.order) {
-                                  setFormData((prev) => ({ ...prev, ...res.order }));
-                                  onOrderUpdated?.(res.order, res.updatedAt);
-                                }
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
-                            >
-                              Aprovar Troca de Peça
-                            </button>
+                          {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <input
+                                type="text"
+                                value={partSwapNote}
+                                onChange={(e) => setPartSwapNote(e.target.value)}
+                                placeholder="Observação ao aprovar ou motivo caso recuse a troca de peça..."
+                                className="flex-1 px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                              />
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={workflowActionBusy}
+                                  onClick={async () => {
+                                    setWorkflowActionBusy(true);
+                                    try {
+                                      const res = await approvePartSwapOnServer(formData.id, {
+                                        approve: true,
+                                        note: partSwapNote.trim() || 'Troca de peça aprovada pelo ADM',
+                                        orderSnapshot: formData,
+                                      });
+                                      if (res.ok && res.order) {
+                                        setPartSwapNote('');
+                                        setErrorMsg('');
+                                        setFormData((prev) => ({ ...prev, ...res.order }));
+                                        onOrderUpdated?.(res.order, res.updatedAt);
+                                      } else {
+                                        setErrorMsg(res.error || 'Falha ao aprovar Troca de Peça.');
+                                      }
+                                    } finally {
+                                      setWorkflowActionBusy(false);
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0 disabled:opacity-50"
+                                >
+                                  Aprovar Troca de Peça
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={workflowActionBusy}
+                                  onClick={async () => {
+                                    setWorkflowActionBusy(true);
+                                    try {
+                                      const res = await approvePartSwapOnServer(formData.id, {
+                                        approve: false,
+                                        motivo:
+                                          partSwapNote.trim() ||
+                                          'Troca de peça não autorizada pelo ADM. Revisar parecer e peças.',
+                                        orderSnapshot: formData,
+                                      });
+                                      if (res.ok && res.order) {
+                                        setPartSwapNote('');
+                                        setErrorMsg('');
+                                        setFormData((prev) => ({ ...prev, ...res.order }));
+                                        onOrderUpdated?.(res.order, res.updatedAt);
+                                      } else {
+                                        setErrorMsg(res.error || 'Falha ao recusar Troca de Peça.');
+                                      }
+                                    } finally {
+                                      setWorkflowActionBusy(false);
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-bold shrink-0 disabled:opacity-50"
+                                >
+                                  Recusar Troca
+                                </button>
+                              </div>
+                            </div>
                           )}
                         </div>
                       )}
@@ -2636,7 +2704,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                             <strong>Devolvida ao ADM por {formData.devolvidoAoAdmPor || 'Técnico'}:</strong>{' '}
                             {formData.devolvidoAoAdmMotivo || 'Sem motivo detalhado'}
                           </div>
-                          {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                          {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
                             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                               <input
                                 type="text"
@@ -2653,12 +2721,16 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                   try {
                                     const res = await resolveReturnToAdmOnServer(
                                       formData.id,
-                                      admReturnReply.trim() || 'Pendência analisada e liberada pelo administrativo.'
+                                      admReturnReply.trim() || 'Pendência analisada e liberada pelo administrativo.',
+                                      formData
                                     );
                                     if (res.ok && res.order) {
                                       setAdmReturnReply('');
+                                      setErrorMsg('');
                                       setFormData((prev) => ({ ...prev, ...res.order }));
                                       onOrderUpdated?.(res.order, res.updatedAt);
+                                    } else {
+                                      setErrorMsg(res.error || 'Falha ao enviar retorno ao técnico.');
                                     }
                                   } finally {
                                     setWorkflowActionBusy(false);
@@ -2679,7 +2751,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                             <strong>Pedido de liberação por {formData.solicitacaoAberturaPor || 'Técnico'}:</strong>{' '}
                             {formData.solicitacaoAberturaMotivo || 'Técnico pediu liberação para iniciar'}
                           </div>
-                          {canEdit && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                          {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
                             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                               <input
                                 type="text"
@@ -2699,11 +2771,15 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                         approve: true,
                                         assignRequester: true,
                                         motivo: openRefuseReason.trim() || 'Liberada pelo administrativo',
+                                        orderSnapshot: formData,
                                       });
                                       if (res.ok && res.order) {
                                         setOpenRefuseReason('');
+                                        setErrorMsg('');
                                         setFormData((prev) => ({ ...prev, ...res.order }));
                                         onOrderUpdated?.(res.order, res.updatedAt);
+                                      } else {
+                                        setErrorMsg(res.error || 'Falha ao liberar OS para o técnico.');
                                       }
                                     } finally {
                                       setWorkflowActionBusy(false);
@@ -2724,11 +2800,15 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                         motivo:
                                           openRefuseReason.trim() ||
                                           'Aguarde orientação administrativa antes de iniciar esta OS.',
+                                        orderSnapshot: formData,
                                       });
                                       if (res.ok && res.order) {
                                         setOpenRefuseReason('');
+                                        setErrorMsg('');
                                         setFormData((prev) => ({ ...prev, ...res.order }));
                                         onOrderUpdated?.(res.order, res.updatedAt);
+                                      } else {
+                                        setErrorMsg(res.error || 'Falha ao recusar pedido de liberação.');
                                       }
                                     } finally {
                                       setWorkflowActionBusy(false);

@@ -270,6 +270,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [refuseOpenTarget, setRefuseOpenTarget] = useState<ServiceOrder | null>(null);
   const [refuseOpenReason, setRefuseOpenReason] = useState('');
   const [refuseOpenBusy, setRefuseOpenBusy] = useState(false);
+  const [refusePartSwapTarget, setRefusePartSwapTarget] = useState<ServiceOrder | null>(null);
+  const [refusePartSwapReason, setRefusePartSwapReason] = useState('');
+  const [refusePartSwapBusy, setRefusePartSwapBusy] = useState(false);
+  const [workflowActionBusyId, setWorkflowActionBusyId] = useState<string | null>(null);
   const [pendingPartRequestsCount, setPendingPartRequestsCount] = useState<number>(0);
   const [showKpiStrip, setShowKpiStrip] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : true
@@ -284,6 +288,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
   );
   const [toastMsg, setToastMsg] = useState('');
+  useEffect(() => {
+    if (!toastMsg) return;
+    const timer = window.setTimeout(() => setToastMsg(''), 6000);
+    return () => window.clearTimeout(timer);
+  }, [toastMsg]);
   const [technicianUsers, setTechnicianUsers] = useState<TechnicianUserOption[]>([]);
   const [priorityDispatchOrders, setPriorityDispatchOrders] = useState<ServiceOrder[] | null>(null);
   const [priorityDispatchUserId, setPriorityDispatchUserId] = useState<string>('');
@@ -403,6 +412,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const canDeleteParts = isAdmin || canManageParts || user.permissions.includes('delete_parts');
   const canManageSettings = isAdmin || user.permissions.includes('manage_settings');
   const canEdit = canCreateOs || canEditOs || canConcludeOs || canReopenOs || canDeleteOs || canManageParts;
+  const canManageTechRequests =
+    user.role !== 'TECNICO' && (canEditOs || canCreateOs || canConcludeOs || canReturnOsToTech);
 
   useEffect(() => {
     const clean = normalizeRgKey(focusedRg || '');
@@ -918,105 +929,209 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   }, [hydratedOrders]);
 
   const handleAuthorizeOrder = async (order: ServiceOrder, authorized: boolean) => {
-    if (!canEditOs) return;
-    const res = await authorizeOrderOnServer(order.id, {
-      authorized,
-      tecnicoResponsavel: order.tecnicoResponsavel || '',
-    });
-    if (!res.ok || !res.order) {
-      setToastMsg(res.error || 'Falha ao atualizar autorização da OS.');
+    if (!canManageTechRequests) {
+      setToastMsg('Sem permissão administrativa para alterar a autorização técnica desta OS.');
       return;
     }
-    applySingleServerOrder(res.order, res.updatedAt);
-    setToastMsg(
-      authorized
-        ? `OS ${order.osOrcamento || order.rg} autorizada para execução técnica!`
-        : `Autorização técnica revogada na OS ${order.osOrcamento || order.rg}.`
-    );
+    if (workflowActionBusyId === order.id) return;
+    setWorkflowActionBusyId(order.id);
+    try {
+      const res = await authorizeOrderOnServer(order.id, {
+        authorized,
+        tecnicoResponsavel: order.tecnicoResponsavel || '',
+        orderSnapshot: order,
+      });
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Falha ao atualizar autorização da OS.');
+        return;
+      }
+      applySingleServerOrder(res.order, res.updatedAt);
+      setToastMsg(
+        authorized
+          ? `OS ${order.osOrcamento || order.rg} autorizada para execução técnica!`
+          : `Autorização técnica revogada na OS ${order.osOrcamento || order.rg}.`
+      );
+    } finally {
+      setWorkflowActionBusyId(null);
+    }
   };
 
-  const handleRespondOpenRequest = async (order: ServiceOrder, approve: boolean, motivoOverride?: string) => {
-    if (!canEditOs) return;
+  const handleRespondOpenRequest = async (
+    order: ServiceOrder,
+    approve: boolean,
+    motivoOverride?: string
+  ): Promise<boolean> => {
+    if (!canManageTechRequests) {
+      setToastMsg('Sem permissão administrativa para responder pedidos de liberação.');
+      return false;
+    }
     if (!approve && motivoOverride === undefined) {
       setRefuseOpenTarget(order);
       setRefuseOpenReason('');
-      return;
+      return false;
     }
-    const res = await respondOpenRequestOnServer(order.id, {
-      approve,
-      assignRequester: approve,
-      motivo:
-        motivoOverride?.trim() ||
-        (approve ? 'Liberada pelo administrativo' : 'Pedido recusado pelo administrativo'),
-    });
-    if (!res.ok || !res.order) {
-      setToastMsg(res.error || 'Falha ao responder pedido de liberação.');
-      return;
+    if (workflowActionBusyId === order.id) return false;
+    setWorkflowActionBusyId(order.id);
+    try {
+      const res = await respondOpenRequestOnServer(order.id, {
+        approve,
+        assignRequester: approve,
+        motivo:
+          motivoOverride?.trim() ||
+          (approve ? 'Liberada pelo administrativo' : 'Pedido recusado pelo administrativo'),
+        orderSnapshot: order,
+      });
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Falha ao responder pedido de liberação.');
+        return false;
+      }
+      applySingleServerOrder(res.order, res.updatedAt);
+      setToastMsg(
+        approve
+          ? `OS ${order.osOrcamento || order.rg} liberada para o técnico iniciar!`
+          : `Pedido de liberação da OS ${order.osOrcamento || order.rg} recusado com aviso ao técnico.`
+      );
+      return true;
+    } finally {
+      setWorkflowActionBusyId(null);
     }
-    applySingleServerOrder(res.order, res.updatedAt);
-    setToastMsg(
-      approve
-        ? `OS ${order.osOrcamento || order.rg} liberada para o técnico iniciar!`
-        : `Pedido de liberação da OS ${order.osOrcamento || order.rg} recusado com aviso ao técnico.`
-    );
   };
 
   const handleConfirmRefuseOpenRequest = async () => {
     if (!refuseOpenTarget) return;
     setRefuseOpenBusy(true);
     try {
-      await handleRespondOpenRequest(
+      const ok = await handleRespondOpenRequest(
         refuseOpenTarget,
         false,
         refuseOpenReason.trim() || 'Aguarde orientação administrativa antes de iniciar esta OS.'
       );
-      setRefuseOpenTarget(null);
-      setRefuseOpenReason('');
+      if (ok) {
+        setRefuseOpenTarget(null);
+        setRefuseOpenReason('');
+      }
     } finally {
       setRefuseOpenBusy(false);
     }
   };
 
   const handleApprovePartSwap = async (order: ServiceOrder) => {
-    if (!canEditOs) return;
-    const res = await approvePartSwapOnServer(order.id, 'Troca de peça aprovada pelo ADM');
-    if (!res.ok || !res.order) {
-      setToastMsg(res.error || 'Falha ao aprovar Troca de Peça.');
+    if (!canManageTechRequests) {
+      setToastMsg('Sem permissão administrativa para aprovar Troca de Peça.');
       return;
     }
-    applySingleServerOrder(res.order, res.updatedAt);
-    setToastMsg(`Troca de Peça aprovada na OS ${order.osOrcamento || order.rg}! Técnico liberado para continuar.`);
+    if (workflowActionBusyId === order.id) return;
+    setWorkflowActionBusyId(order.id);
+    try {
+      const res = await approvePartSwapOnServer(order.id, {
+        approve: true,
+        note: 'Troca de peça aprovada pelo ADM',
+        orderSnapshot: order,
+      });
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Falha ao aprovar Troca de Peça.');
+        return;
+      }
+      applySingleServerOrder(res.order, res.updatedAt);
+      setToastMsg(`Troca de Peça aprovada na OS ${order.osOrcamento || order.rg}! Técnico liberado para continuar.`);
+    } finally {
+      setWorkflowActionBusyId(null);
+    }
   };
 
-  const handleResolveReturnToAdm = async (order: ServiceOrder, respostaOverride?: string) => {
-    if (!canEditOs) return;
+  const handleRefusePartSwap = async (order: ServiceOrder, motivoOverride?: string): Promise<boolean> => {
+    if (!canManageTechRequests) {
+      setToastMsg('Sem permissão administrativa para recusar Troca de Peça.');
+      return false;
+    }
+    if (motivoOverride === undefined) {
+      setRefusePartSwapTarget(order);
+      setRefusePartSwapReason('');
+      return false;
+    }
+    if (workflowActionBusyId === order.id) return false;
+    setWorkflowActionBusyId(order.id);
+    try {
+      const res = await approvePartSwapOnServer(order.id, {
+        approve: false,
+        motivo:
+          motivoOverride.trim() || 'Troca de peça não autorizada pelo ADM. Revisar parecer e peças.',
+        orderSnapshot: order,
+      });
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Falha ao recusar Troca de Peça.');
+        return false;
+      }
+      applySingleServerOrder(res.order, res.updatedAt);
+      setToastMsg(`Troca de Peça recusada na OS ${order.osOrcamento || order.rg} com aviso ao técnico.`);
+      return true;
+    } finally {
+      setWorkflowActionBusyId(null);
+    }
+  };
+
+  const handleConfirmRefusePartSwap = async () => {
+    if (!refusePartSwapTarget) return;
+    setRefusePartSwapBusy(true);
+    try {
+      const ok = await handleRefusePartSwap(
+        refusePartSwapTarget,
+        refusePartSwapReason.trim() || 'Troca de peça não autorizada pelo ADM. Revisar parecer e peças.'
+      );
+      if (ok) {
+        setRefusePartSwapTarget(null);
+        setRefusePartSwapReason('');
+      }
+    } finally {
+      setRefusePartSwapBusy(false);
+    }
+  };
+
+  const handleResolveReturnToAdm = async (
+    order: ServiceOrder,
+    respostaOverride?: string
+  ): Promise<boolean> => {
+    if (!canManageTechRequests) {
+      setToastMsg('Sem permissão administrativa para responder devoluções do técnico.');
+      return false;
+    }
     if (respostaOverride === undefined) {
       setResolveReturnTarget(order);
       setResolveReturnReply('');
-      return;
+      return false;
     }
-    const res = await resolveReturnToAdmOnServer(
-      order.id,
-      respostaOverride.trim() || 'Pendência analisada e liberada pelo administrativo.'
-    );
-    if (!res.ok || !res.order) {
-      setToastMsg(res.error || 'Falha ao responder devolução.');
-      return;
+    if (workflowActionBusyId === order.id) return false;
+    setWorkflowActionBusyId(order.id);
+    try {
+      const res = await resolveReturnToAdmOnServer(
+        order.id,
+        respostaOverride.trim() || 'Pendência analisada e liberada pelo administrativo.',
+        order
+      );
+      if (!res.ok || !res.order) {
+        setToastMsg(res.error || 'Falha ao responder devolução.');
+        return false;
+      }
+      applySingleServerOrder(res.order, res.updatedAt);
+      setToastMsg(`Retorno enviado ao técnico na OS ${order.osOrcamento || order.rg}!`);
+      return true;
+    } finally {
+      setWorkflowActionBusyId(null);
     }
-    applySingleServerOrder(res.order, res.updatedAt);
-    setToastMsg(`Retorno enviado ao técnico na OS ${order.osOrcamento || order.rg}!`);
   };
 
   const handleConfirmResolveReturn = async () => {
     if (!resolveReturnTarget) return;
     setResolveReturnBusy(true);
     try {
-      await handleResolveReturnToAdm(
+      const ok = await handleResolveReturnToAdm(
         resolveReturnTarget,
         resolveReturnReply.trim() || 'Pendência analisada e liberada pelo administrativo.'
       );
-      setResolveReturnTarget(null);
-      setResolveReturnReply('');
+      if (ok) {
+        setResolveReturnTarget(null);
+        setResolveReturnReply('');
+      }
     } finally {
       setResolveReturnBusy(false);
     }
@@ -1928,7 +2043,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   };
 
   const handleConcludeOrder = (order: ServiceOrder) => {
-    if (!canConcludeOs) return;
+    if (!canConcludeOs) {
+      setToastMsg('Sem permissão administrativa para concluir esta OS.');
+      return;
+    }
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    isApplyingRemoteRef.current = true;
     const today = getTodayFormatted();
     const stamp = getNowTimestampPtBr();
     const nextList = orders.map((o) =>
@@ -1960,13 +2083,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     setOrders(updatedOrders);
     if (updatedConfig !== config) setConfig(updatedConfig);
 
-    void concludeOficinaOrder(order.id).then((res) => {
+    void concludeOficinaOrder(order.id, order).then((res) => {
       if (res.ok && res.order) {
-        isApplyingRemoteRef.current = true;
-        setOrders((prev) => prev.map((o) => (o.id === res.order!.id ? res.order! : o)));
-        if (res.updatedAt) lastServerUpdatedAtRef.current = res.updatedAt;
-      } else if (res.error) {
-        setToastMsg(res.error);
+        applySingleServerOrder(res.order, res.updatedAt);
+      } else {
+        setToastMsg(res.error || 'Falha ao concluir OS no servidor.');
       }
     });
 
@@ -2024,8 +2145,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const handleQuickReturnOrder = useCallback(
     async (order: ServiceOrder, motivo: string): Promise<boolean> => {
-      if (!canReturnOsToTech) return false;
-      const res = await returnOrderToTech(order.id, motivo);
+      if (!canReturnOsToTech) {
+        setToastMsg('Sem permissão para devolver OS ao técnico.');
+        return false;
+      }
+      const res = await returnOrderToTech(order.id, motivo, order);
       if (!res.ok || !res.order) {
         setToastMsg(res.error || 'Falha ao devolver OS ao técnico.');
         return false;
@@ -2055,15 +2179,25 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const handleDismissReopenRequest = useCallback(
     async (order: ServiceOrder) => {
-      const res = await dismissOrderReopen(order.id);
-      if (!res.ok || !res.order) {
-        setToastMsg(res.error || 'Falha ao dispensar solicitação de reabertura.');
+      if (!canManageTechRequests) {
+        setToastMsg('Sem permissão administrativa para dispensar solicitação de reabertura.');
         return;
       }
-      applySingleServerOrder(res.order, res.updatedAt);
-      setToastMsg(`Solicitação de reabertura dispensada para RG ${order.rg || order.osOrcamento}.`);
+      if (workflowActionBusyId === order.id) return;
+      setWorkflowActionBusyId(order.id);
+      try {
+        const res = await dismissOrderReopen(order.id, order);
+        if (!res.ok || !res.order) {
+          setToastMsg(res.error || 'Falha ao dispensar solicitação de reabertura.');
+          return;
+        }
+        applySingleServerOrder(res.order, res.updatedAt);
+        setToastMsg(`Solicitação de reabertura dispensada para RG ${order.rg || order.osOrcamento}.`);
+      } finally {
+        setWorkflowActionBusyId(null);
+      }
     },
-    [applySingleServerOrder]
+    [canManageTechRequests, workflowActionBusyId, applySingleServerOrder]
   );
 
   const handleToggleConcludeManual = (order: ServiceOrder) => {
@@ -2136,7 +2270,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   };
 
   const handleBulkMarkAsConferido = (ids: string[]) => {
-    if (!canEditOs || ids.length === 0) return;
+    if (!canManageTechRequests) {
+      setToastMsg('Sem permissão administrativa para marcar OS como Conferido.');
+      return;
+    }
+    if (ids.length === 0) return;
     const idSet = new Set(ids.filter((id) => !id.startsWith('stock-virtual-')));
     if (idSet.size === 0) return;
     const stamp = getNowTimestampPtBr();
@@ -2264,7 +2402,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   };
 
   const handleOpenBlockModal = (targetOrders: ServiceOrder[]) => {
-    if (!canEditOs) return;
+    if (!canEditOs) {
+      setToastMsg('Sem permissão administrativa para bloquear OS.');
+      return;
+    }
     const valid = targetOrders.filter((o) => !o.id.startsWith('stock-virtual-') && !isOrderCompleted(o));
     if (valid.length === 0) {
       setToastMsg('Selecione ao menos uma OS cadastrada em aberto para bloquear.');
@@ -3782,11 +3923,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                         >
                           Abrir OS
                         </button>
-                        {canEditOs && (
+                        {canManageTechRequests && (
                           <button
                             type="button"
+                            disabled={workflowActionBusyId === ord.id}
                             onClick={() => void handleResolveReturnToAdm(ord)}
-                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px]"
+                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px] disabled:opacity-50"
                           >
                             Responder e Liberar
                           </button>
@@ -3833,19 +3975,21 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                         </p>
                       )}
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {canEditOs && (
+                        {canManageTechRequests && (
                           <>
                             <button
                               type="button"
+                              disabled={workflowActionBusyId === ord.id}
                               onClick={() => void handleRespondOpenRequest(ord, true)}
-                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px]"
+                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
                             >
-                              Liberar OS
+                              {workflowActionBusyId === ord.id ? 'Liberando...' : 'Liberar OS'}
                             </button>
                             <button
                               type="button"
+                              disabled={workflowActionBusyId === ord.id}
                               onClick={() => void handleRespondOpenRequest(ord, false)}
-                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] disabled:opacity-50"
                             >
                               Recusar Pedido
                             </button>
@@ -3893,14 +4037,25 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                         </p>
                       )}
                       <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {canEditOs && (
-                          <button
-                            type="button"
-                            onClick={() => void handleApprovePartSwap(ord)}
-                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px]"
-                          >
-                            Aprovar Troca de Peça
-                          </button>
+                        {canManageTechRequests && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={workflowActionBusyId === ord.id}
+                              onClick={() => void handleApprovePartSwap(ord)}
+                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                            >
+                              {workflowActionBusyId === ord.id ? 'Aprovando...' : 'Aprovar Troca de Peça'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={workflowActionBusyId === ord.id}
+                              onClick={() => void handleRefusePartSwap(ord)}
+                              className="px-2 py-1 rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-semibold text-[11px] hover:bg-rose-50 disabled:opacity-50"
+                            >
+                              Recusar
+                            </button>
+                          </>
                         )}
                         <button
                           type="button"
@@ -4316,14 +4471,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         </div>
       )}
 
-      {toastMsg && (
-        <div className="no-print p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-2">
-          <span>{toastMsg}</span>
-          <button type="button" onClick={() => setToastMsg('')} className="text-emerald-700 dark:text-emerald-300 hover:opacity-75">
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+      {toastMsg && (() => {
+        const isToastError = /falha|erro|não |sem permissão|inválid|obrigatório|bloquead|atenção/i.test(toastMsg);
+        return (
+          <div
+            className={`no-print fixed top-4 right-4 z-[220] max-w-md px-4 py-3 rounded-xl shadow-2xl border text-xs font-semibold flex items-center justify-between gap-3 ${
+              isToastError
+                ? 'bg-rose-50 dark:bg-rose-950/95 border-rose-300 dark:border-rose-700 text-rose-900 dark:text-rose-100'
+                : 'bg-emerald-50 dark:bg-emerald-950/95 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100'
+            }`}
+          >
+            <span>{toastMsg}</span>
+            <button
+              type="button"
+              onClick={() => setToastMsg('')}
+              className="opacity-70 hover:opacity-100 shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        );
+      })()}
 
       {!isTechnicianRole && stockConcludePrompt && (
         <div className="no-print p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
@@ -4442,7 +4610,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 onAuthorizeOrder={(order, auth) => void handleAuthorizeOrder(order, auth)}
                 onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
                 onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+                onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
                 onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
+                canManageTechRequests={canManageTechRequests}
                 onOpenPriorityDispatch={handleOpenPriorityDispatch}
               />
             )}
@@ -4458,6 +4628,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4503,6 +4674,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4519,6 +4691,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4564,6 +4737,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4589,6 +4763,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onlyWithoutOs={onlyWithoutOs}
               onChangeOnlyWithoutOs={setOnlyWithoutOs}
               onEdit={(order) => {
@@ -4636,6 +4811,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4652,6 +4828,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4697,6 +4874,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4713,6 +4891,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4758,6 +4937,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4774,6 +4954,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4819,6 +5000,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4835,6 +5017,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4880,6 +5063,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4896,6 +5080,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4939,6 +5124,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -4955,6 +5141,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -4999,6 +5186,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -5015,6 +5203,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
+              canManageTechRequests={canManageTechRequests}
               onEdit={(order) => {
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
@@ -5055,6 +5244,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onOpenQrLabel={(order) => setQrLabelOrders([order])}
               onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
               onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
               onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
               onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
             />
@@ -5228,6 +5418,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         canEdit={canEditOs}
         canConclude={canConcludeOs}
         canReturnToTech={canReturnOsToTech}
+        canManageTechRequests={canManageTechRequests}
         technicianOptions={Array.from(
           new Set([
             ...(config.technicians || []),
@@ -5239,12 +5430,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           handleConcludeOrder(order);
           setToastMsg(`OS ${order.osOrcamento || order.rg} aprovada e concluída!`);
         }}
-        onMarkConferido={canEditOs ? handleMarkAsConferido : undefined}
+        onMarkConferido={canManageTechRequests ? handleMarkAsConferido : undefined}
         onReturnOrderToTech={handleQuickReturnOrder}
         onDismissReopenRequest={handleDismissReopenRequest}
         onInlineUpdate={handlePatchOrder}
         onAuthorizeOrder={(order, auth) => void handleAuthorizeOrder(order, auth)}
         onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+        onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
         onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
         onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
         onOpenFullOrder={(order) => {
@@ -5565,7 +5757,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       />
 
       {priorityDispatchOrders && (
-        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
             <div className="bg-rose-600 text-white px-5 py-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
@@ -5749,7 +5941,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       )}
 
       {returnTechTarget && (
-        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
             <div className="bg-rose-600 text-white px-5 py-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
@@ -5806,7 +5998,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       )}
 
       {blockModalState && (
-        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
             <div className="bg-rose-700 text-white px-5 py-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
@@ -5884,7 +6076,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       )}
 
       {resolveReturnTarget && (
-        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
             <div className="bg-rose-700 text-white px-5 py-4 flex items-center justify-between">
               <div>
@@ -5947,7 +6139,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       )}
 
       {refuseOpenTarget && (
-        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
             <div className="bg-slate-800 text-white px-5 py-4 flex items-center justify-between">
               <div>
@@ -6009,8 +6201,69 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         </div>
       )}
 
+      {refusePartSwapTarget && (
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+            <div className="bg-amber-700 text-white px-5 py-4 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold">Recusar Troca de Peça</h3>
+                <p className="text-xs text-amber-100">
+                  RG {refusePartSwapTarget.rg || '—'} · {refusePartSwapTarget.osOrcamento ? `OS ${refusePartSwapTarget.osOrcamento}` : 'Sem OS'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRefusePartSwapTarget(null)}
+                className="text-amber-100 hover:text-white p-1 rounded-lg hover:bg-white/10"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              {refusePartSwapTarget.resumoPecas && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-100 space-y-1">
+                  <div className="font-bold">Peças informadas na OS:</div>
+                  <p className="break-words">{refusePartSwapTarget.resumoPecas}</p>
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                  Motivo da Recusa (será exibido ao técnico)
+                </label>
+                <textarea
+                  rows={3}
+                  autoFocus
+                  value={refusePartSwapReason}
+                  onChange={(e) => setRefusePartSwapReason(e.target.value)}
+                  placeholder="Ex.: Peça não autorizada para esta OS / Verificar se o reparo resolve sem troca..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  disabled={refusePartSwapBusy}
+                  onClick={() => setRefusePartSwapTarget(null)}
+                  className="px-4 py-2 rounded-xl text-sm font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={refusePartSwapBusy}
+                  onClick={() => void handleConfirmRefusePartSwap()}
+                  className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-sm font-bold shadow disabled:opacity-50"
+                >
+                  {refusePartSwapBusy ? 'Recusando...' : 'Confirmar Recusa'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {confirmDialog && (
-        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
             <div style={{ backgroundColor: 'var(--tec-primary)' }} className="text-white px-5 py-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">

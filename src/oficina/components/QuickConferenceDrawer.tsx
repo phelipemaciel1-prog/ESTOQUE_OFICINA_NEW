@@ -59,6 +59,7 @@ interface QuickConferenceDrawerProps {
   canEdit?: boolean;
   canConclude: boolean;
   canReturnToTech: boolean;
+  canManageTechRequests?: boolean;
   technicianOptions?: string[];
   onClose: () => void;
   onConcludeOrder: (order: ServiceOrder) => void;
@@ -71,6 +72,7 @@ interface QuickConferenceDrawerProps {
   onInlineUpdate?: (orderId: string, patch: Partial<ServiceOrder>) => void;
   onAuthorizeOrder?: (order: ServiceOrder, authorized: boolean) => void;
   onApprovePartSwap?: (order: ServiceOrder) => void;
+  onRefusePartSwap?: (order: ServiceOrder) => void;
   onRespondOpenRequest?: (order: ServiceOrder, approve: boolean) => void;
   onResolveReturnToAdm?: (order: ServiceOrder) => void;
 }
@@ -242,6 +244,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   canEdit = false,
   canConclude,
   canReturnToTech,
+  canManageTechRequests,
   technicianOptions = [],
   onClose,
   onConcludeOrder,
@@ -254,9 +257,11 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   onInlineUpdate,
   onAuthorizeOrder,
   onApprovePartSwap,
+  onRefusePartSwap,
   onRespondOpenRequest,
   onResolveReturnToAdm,
 }) => {
+  const canManageWorkflow = canManageTechRequests ?? canEdit;
   const [currentIndex, setCurrentIndex] = useState(0);
   const [returningMode, setReturningMode] = useState(false);
   const [returnReason, setReturnReason] = useState('');
@@ -681,7 +686,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                       </p>
                     )}
                   </div>
-                  {canEdit && onResolveReturnToAdm && (
+                  {canManageWorkflow && onResolveReturnToAdm && (
                     <button
                       type="button"
                       disabled={busy}
@@ -708,7 +713,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                       </p>
                     )}
                   </div>
-                  {canEdit && onRespondOpenRequest && (
+                  {canManageWorkflow && onRespondOpenRequest && (
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
@@ -744,15 +749,29 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                       A OS está travada para o técnico até aprovação administrativa da troca de peça.
                     </p>
                   </div>
-                  {canEdit && onApprovePartSwap && (
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => onApprovePartSwap(currentOrder)}
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shrink-0 disabled:opacity-50"
-                    >
-                      Aprovar Troca de Peça
-                    </button>
+                  {canManageWorkflow && (onApprovePartSwap || onRefusePartSwap) && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onApprovePartSwap && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onApprovePartSwap(currentOrder)}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shrink-0 disabled:opacity-50"
+                        >
+                          Aprovar Troca de Peça
+                        </button>
+                      )}
+                      {onRefusePartSwap && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => onRefusePartSwap(currentOrder)}
+                          className="px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 text-[11px] font-bold shrink-0 disabled:opacity-50"
+                        >
+                          Recusar Troca
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}

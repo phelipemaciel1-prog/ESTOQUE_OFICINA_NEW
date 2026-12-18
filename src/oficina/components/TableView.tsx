@@ -160,7 +160,9 @@ interface TableViewProps {
   canConclude?: boolean;
   canReturnToTech?: boolean;
   canDelete?: boolean;
+  canManageTechRequests?: boolean;
   onApprovePartSwap?: (order: ServiceOrder) => void;
+  onRefusePartSwap?: (order: ServiceOrder) => void;
   onRespondOpenRequest?: (order: ServiceOrder, approve: boolean) => void;
   onResolveReturnToAdm?: (order: ServiceOrder) => void;
 }
@@ -308,10 +310,13 @@ export const TableView: React.FC<TableViewProps> = ({
   canConclude = true,
   canReturnToTech = false,
   canDelete = true,
+  canManageTechRequests,
   onApprovePartSwap,
+  onRefusePartSwap,
   onRespondOpenRequest,
   onResolveReturnToAdm,
 }) => {
+  const canManageWorkflow = canManageTechRequests ?? canEdit;
   const [searchQuery, setSearchQuery] = useState(focusedRg || '');
   const prevFocusedRgRef = React.useRef<string | null | undefined>(focusedRg);
 
@@ -3090,7 +3095,7 @@ export const TableView: React.FC<TableViewProps> = ({
                         >
                           Devolvida ao ADM{order.devolvidoAoAdmPor ? ` · ${order.devolvidoAoAdmPor}` : ''}
                         </span>
-                        {canEdit && onResolveReturnToAdm && (
+                        {canManageWorkflow && onResolveReturnToAdm && (
                           <button
                             type="button"
                             onClick={() => onResolveReturnToAdm(order)}
@@ -3110,7 +3115,7 @@ export const TableView: React.FC<TableViewProps> = ({
                         >
                           Pediu liberação{order.solicitacaoAberturaPor ? ` · ${order.solicitacaoAberturaPor}` : ''}
                         </span>
-                        {canEdit && onRespondOpenRequest && (
+                        {canManageWorkflow && onRespondOpenRequest && (
                           <>
                             <button
                               type="button"
@@ -3135,13 +3140,22 @@ export const TableView: React.FC<TableViewProps> = ({
                         <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950">
                           Troca de Peça (Ag. ADM)
                         </span>
-                        {canEdit && onApprovePartSwap && (
+                        {canManageWorkflow && onApprovePartSwap && (
                           <button
                             type="button"
                             onClick={() => onApprovePartSwap(order)}
                             className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
                           >
                             Aprovar Troca
+                          </button>
+                        )}
+                        {canManageWorkflow && onRefusePartSwap && (
+                          <button
+                            type="button"
+                            onClick={() => onRefusePartSwap(order)}
+                            className="px-1.5 py-0.5 rounded border border-rose-300 bg-white text-rose-700 text-[10px] font-bold hover:bg-rose-50"
+                          >
+                            Recusar
                           </button>
                         )}
                       </div>
@@ -3692,7 +3706,7 @@ export const TableView: React.FC<TableViewProps> = ({
                       >
                         Devolvida ao ADM{order.devolvidoAoAdmPor ? ` · ${order.devolvidoAoAdmPor}` : ''}
                       </span>
-                      {canEdit && onResolveReturnToAdm && (
+                      {canManageWorkflow && onResolveReturnToAdm && (
                         <button
                           type="button"
                           onClick={() => onResolveReturnToAdm(order)}
@@ -3711,7 +3725,7 @@ export const TableView: React.FC<TableViewProps> = ({
                       >
                         Pediu liberação{order.solicitacaoAberturaPor ? ` · ${order.solicitacaoAberturaPor}` : ''}
                       </span>
-                      {canEdit && onRespondOpenRequest && (
+                      {canManageWorkflow && onRespondOpenRequest && (
                         <>
                           <button
                             type="button"
@@ -3736,13 +3750,22 @@ export const TableView: React.FC<TableViewProps> = ({
                       <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-100 border border-amber-400 text-amber-950">
                         Troca de Peça (Ag. ADM)
                       </span>
-                      {canEdit && onApprovePartSwap && (
+                      {canManageWorkflow && onApprovePartSwap && (
                         <button
                           type="button"
                           onClick={() => onApprovePartSwap(order)}
                           className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-extrabold"
                         >
                           Aprovar Troca
+                        </button>
+                      )}
+                      {canManageWorkflow && onRefusePartSwap && (
+                        <button
+                          type="button"
+                          onClick={() => onRefusePartSwap(order)}
+                          className="px-1.5 py-0.5 rounded border border-rose-300 bg-white text-rose-700 text-[10px] font-bold hover:bg-rose-50"
+                        >
+                          Recusar
                         </button>
                       )}
                     </div>

@@ -513,6 +513,7 @@ export default function App() {
         msg.action === 'open_refused' ||
         msg.action === 'return_resolved' ||
         msg.action === 'troca_peca_approved' ||
+        msg.action === 'troca_peca_refused' ||
         msg.action === 'return_to_tech' ||
         msg.action === 'priority_assigned');
 
@@ -549,6 +550,8 @@ export default function App() {
               ? 'Retorno do ADM na sua Devolução'
               : msg.action === 'troca_peca_approved'
               ? 'Troca de Peça Aprovada pelo ADM'
+              : msg.action === 'troca_peca_refused'
+              ? 'Troca de Peça Recusada pelo ADM'
               : msg.action === 'order_authorized'
               ? 'OS Liberada para Execução'
               : msg.action === 'return_to_tech'

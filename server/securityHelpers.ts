@@ -682,6 +682,9 @@ export function sanitizeTechnicianOrderMutation(
     bloqueadoEm: prev.bloqueadoEm,
     trocaPecaAprovadoPor: prev.trocaPecaAprovadoPor,
     trocaPecaAprovadoEm: prev.trocaPecaAprovadoEm,
+    trocaPecaRecusadoPor: prev.trocaPecaRecusadoPor,
+    trocaPecaRecusadoEm: prev.trocaPecaRecusadoEm,
+    trocaPecaRecusadoMotivo: prev.trocaPecaRecusadoMotivo,
   };
 
   const prevApproval = normalizeWorkshopText(prev.trocaPecaAprovacaoStatus);
@@ -691,10 +694,17 @@ export function sanitizeTechnicianOrderMutation(
       result.trocaPecaAprovacaoStatus = 'APROVADO';
     } else {
       result.trocaPecaAprovacaoStatus = 'AGUARDANDO_ADM';
-      result.trocaPecaAprovacaoSolicitadaEm = String(prev.trocaPecaAprovacaoSolicitadaEm || stamp);
-      result.trocaPecaAprovacaoSolicitadaPor = String(prev.trocaPecaAprovacaoSolicitadaPor || actorName);
+      result.trocaPecaAprovacaoSolicitadaEm =
+        prevApproval === 'RECUSADO' ? stamp : String(prev.trocaPecaAprovacaoSolicitadaEm || stamp);
+      result.trocaPecaAprovacaoSolicitadaPor =
+        prevApproval === 'RECUSADO' ? actorName : String(prev.trocaPecaAprovacaoSolicitadaPor || actorName);
+      if (prevApproval === 'RECUSADO') {
+        result.trocaPecaRecusadoPor = '';
+        result.trocaPecaRecusadoEm = '';
+        result.trocaPecaRecusadoMotivo = '';
+      }
     }
-  } else if (prevApproval === 'APROVADO' || prevApproval === 'AGUARDANDO_ADM') {
+  } else if (prevApproval === 'APROVADO' || prevApproval === 'AGUARDANDO_ADM' || prevApproval === 'RECUSADO') {
     result.trocaPecaAprovacaoStatus = prev.trocaPecaAprovacaoStatus;
   }
 

@@ -399,6 +399,9 @@ def sanitize_technician_order_mutation(
         "bloqueadoEm": prev.get("bloqueadoEm"),
         "trocaPecaAprovadoPor": prev.get("trocaPecaAprovadoPor"),
         "trocaPecaAprovadoEm": prev.get("trocaPecaAprovadoEm"),
+        "trocaPecaRecusadoPor": prev.get("trocaPecaRecusadoPor"),
+        "trocaPecaRecusadoEm": prev.get("trocaPecaRecusadoEm"),
+        "trocaPecaRecusadoMotivo": prev.get("trocaPecaRecusadoMotivo"),
     }
     prev_approval = normalize_workshop_text(prev.get("trocaPecaAprovacaoStatus"))
     if is_parecer_troca_de_peca_state(result.get("parecerTecnico")):
@@ -406,9 +409,17 @@ def sanitize_technician_order_mutation(
             result["trocaPecaAprovacaoStatus"] = "APROVADO"
         else:
             result["trocaPecaAprovacaoStatus"] = "AGUARDANDO_ADM"
-            result["trocaPecaAprovacaoSolicitadaEm"] = str(prev.get("trocaPecaAprovacaoSolicitadaEm") or stamp)
-            result["trocaPecaAprovacaoSolicitadaPor"] = str(prev.get("trocaPecaAprovacaoSolicitadaPor") or actor_name)
-    elif prev_approval in ("APROVADO", "AGUARDANDO_ADM"):
+            result["trocaPecaAprovacaoSolicitadaEm"] = (
+                stamp if prev_approval == "RECUSADO" else str(prev.get("trocaPecaAprovacaoSolicitadaEm") or stamp)
+            )
+            result["trocaPecaAprovacaoSolicitadaPor"] = (
+                actor_name if prev_approval == "RECUSADO" else str(prev.get("trocaPecaAprovacaoSolicitadaPor") or actor_name)
+            )
+            if prev_approval == "RECUSADO":
+                result["trocaPecaRecusadoPor"] = ""
+                result["trocaPecaRecusadoEm"] = ""
+                result["trocaPecaRecusadoMotivo"] = ""
+    elif prev_approval in ("APROVADO", "AGUARDANDO_ADM", "RECUSADO"):
         result["trocaPecaAprovacaoStatus"] = prev.get("trocaPecaAprovacaoStatus")
     return result
 

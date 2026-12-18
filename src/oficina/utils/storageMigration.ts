@@ -263,7 +263,7 @@ export function normalizeOrderRecord(
     solicitacaoAberturaRecusadaMotivo: text('solicitacaoAberturaRecusadaMotivo'),
     trocaPecaAprovacaoStatus: (() => {
       const rawTroca = text('trocaPecaAprovacaoStatus').trim().toUpperCase();
-      if (rawTroca === 'AGUARDANDO_ADM' || rawTroca === 'APROVADO') {
+      if (rawTroca === 'AGUARDANDO_ADM' || rawTroca === 'APROVADO' || rawTroca === 'RECUSADO') {
         return rawTroca;
       }
       return '';
@@ -272,6 +272,9 @@ export function normalizeOrderRecord(
     trocaPecaAprovacaoSolicitadaPor: text('trocaPecaAprovacaoSolicitadaPor'),
     trocaPecaAprovadoPor: text('trocaPecaAprovadoPor'),
     trocaPecaAprovadoEm: text('trocaPecaAprovadoEm'),
+    trocaPecaRecusadoPor: text('trocaPecaRecusadoPor'),
+    trocaPecaRecusadoEm: text('trocaPecaRecusadoEm'),
+    trocaPecaRecusadoMotivo: text('trocaPecaRecusadoMotivo'),
     devolvidoAoAdm: Boolean(value('devolvidoAoAdm')),
     devolvidoAoAdmMotivo: text('devolvidoAoAdmMotivo'),
     devolvidoAoAdmPor: text('devolvidoAoAdmPor'),
