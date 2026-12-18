@@ -66,7 +66,7 @@ class TestSecurityHelpers(unittest.TestCase):
         self.assertTrue(force_attach)
 
     def test_oficina_rbac(self):
-        base_order = {"id": "os-1", "rg": "RG1", "statusOS": "ABERTA"}
+        base_order = {"id": "os-1", "rg": "RG1", "statusOS": "ABERTA", "autorizadoTecnico": True}
         base_cfg = {"slaDays": 5, "partsStock": {"P1": {"qty": 1}}}
 
         with self.assertRaises(PermissionError):
@@ -94,7 +94,7 @@ class TestSecurityHelpers(unittest.TestCase):
             )
 
         # Merge-safe: stale snapshot omitting os-2 must preserve os-2 without crashing or deleting
-        order_2 = {"id": "os-2", "rg": "RG2", "situacaoAtual": "EM ABERTO"}
+        order_2 = {"id": "os-2", "rg": "RG2", "situacaoAtual": "EM ABERTO", "autorizadoTecnico": True}
         eff_orders, _, _ = security_helpers.authorize_and_prepare_oficina_state(
             role="TECNICO",
             permissions=["view_oficina", "edit_os"],
@@ -135,6 +135,20 @@ class TestSecurityHelpers(unittest.TestCase):
                 prev_config=base_cfg,
                 next_config=base_cfg,
             )
+
+        # Authorization & lock checks for technician
+        self.assertTrue(security_helpers.is_order_locked_for_technician_state({"id": "unauth", "situacaoAtual": "PENDENTE"}))
+        self.assertFalse(security_helpers.is_order_locked_for_technician_state({"id": "auth-1", "tecnicoResponsavel": "Carlos"}))
+        self.assertTrue(security_helpers.is_order_locked_for_technician_state({"id": "blk-1", "autorizadoTecnico": True, "bloqueado": True, "bloqueadoMotivo": "Aguardando cliente"}))
+        sanitized = security_helpers.sanitize_technician_order_mutation(
+            {"id": "t-1", "autorizadoTecnico": True},
+            {"id": "t-1", "parecerTecnico": "TROCA DE PEÇA", "autorizadoTecnico": False, "bloqueado": True},
+            "Carlos",
+            "17/12/2026 10:00",
+        )
+        self.assertTrue(sanitized["autorizadoTecnico"])
+        self.assertEqual(sanitized["trocaPecaAprovacaoStatus"], "AGUARDANDO_ADM")
+        self.assertTrue(security_helpers.is_order_locked_for_technician_state(sanitized))
 
         # Duplicate detection: open RG even without OS number must conflict
         conflict = security_helpers.find_backend_order_duplicate_conflict(

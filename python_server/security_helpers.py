@@ -306,20 +306,111 @@ def is_order_concluded_state(order: Dict[str, Any]) -> bool:
 _is_order_concluded = is_order_concluded_state
 
 
+def normalize_workshop_text(val: Any) -> str:
+    return _strip_accents_upper(val).strip()
+
+
+def is_parecer_troca_de_peca_state(parecer: Any) -> bool:
+    norm = normalize_workshop_text(parecer)
+    return norm == "TROCA DE PECA" or "TROCA DE PECA" in norm
+
+
+def is_order_waiting_troca_peca_approval_state(order: Dict[str, Any]) -> bool:
+    return normalize_workshop_text(order.get("trocaPecaAprovacaoStatus")) == "AGUARDANDO_ADM"
+
+
+def is_order_authorized_for_technician_state(order: Dict[str, Any]) -> bool:
+    if order.get("autorizadoTecnico") is True:
+        return True
+    if order.get("autorizadoTecnico") is False:
+        return False
+    return bool(
+        str(order.get("tecnicoResponsavel") or "").strip()
+        or str(order.get("bancadaIniciadaPor") or "").strip()
+        or order.get("prioridadeTecnicoUserId") is not None
+        or str(order.get("prioridadeTecnicoUsername") or "").strip()
+        or str(order.get("prioridadeTecnicoNome") or "").strip()
+    )
+
+
 def is_order_locked_for_technician_state(order: Dict[str, Any]) -> bool:
     if is_order_concluded_state(order):
         return True
+    if bool(order.get("bloqueado")):
+        return True
     if bool(order.get("conferido")):
         return True
-    status_os = _strip_accents_upper(order.get("statusOS"))
-    situacao_atual = _strip_accents_upper(order.get("situacaoAtual"))
-    situacao_legacy = _strip_accents_upper(order.get("situacao"))
+    if is_order_waiting_troca_peca_approval_state(order):
+        return True
+    if not is_order_authorized_for_technician_state(order):
+        return True
+    status_os = normalize_workshop_text(order.get("statusOS"))
+    situacao_atual = normalize_workshop_text(order.get("situacaoAtual"))
+    situacao_legacy = normalize_workshop_text(order.get("situacao"))
     return (
         "CONFERENCIA" in status_os
         or "CONFERENCIA" in situacao_atual
         or "CONFERENCIA" in situacao_legacy
         or bool(str(order.get("aguardandoConferenciaEm") or "").strip())
     )
+
+
+def get_technician_lock_reason_message(order: Dict[str, Any]) -> str:
+    if bool(order.get("bloqueado")):
+        reason = str(order.get("bloqueadoMotivo") or "").strip()
+        if reason:
+            return f"OS bloqueada pela Oficina ({reason}). Alterações pelo técnico estão desabilitadas."
+        return "OS bloqueada pela Oficina. Alterações pelo técnico estão desabilitadas."
+    if is_order_waiting_troca_peca_approval_state(order):
+        return 'OS bloqueada aguardando aprovação do ADM para o parecer "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.'
+    status_os = normalize_workshop_text(order.get("statusOS"))
+    situacao_atual = normalize_workshop_text(order.get("situacaoAtual"))
+    situacao_legacy = normalize_workshop_text(order.get("situacao"))
+    is_concl_or_conf = (
+        is_order_concluded_state(order)
+        or bool(order.get("conferido"))
+        or "CONFERENCIA" in status_os
+        or "CONFERENCIA" in situacao_atual
+        or "CONFERENCIA" in situacao_legacy
+        or bool(str(order.get("aguardandoConferenciaEm") or "").strip())
+    )
+    if is_concl_or_conf:
+        return 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.'
+    if not is_order_authorized_for_technician_state(order):
+        return 'OS disponível apenas para consulta. Ela ainda não foi autorizada pelo administrativo — clique em "Solicitar abertura" para pedir liberação.'
+    return "OS bloqueada para edição pelo técnico."
+
+
+def sanitize_technician_order_mutation(
+    prev_order: Optional[Dict[str, Any]],
+    next_order: Dict[str, Any],
+    actor_name: str,
+    stamp: str,
+) -> Dict[str, Any]:
+    prev = prev_order or {}
+    result: Dict[str, Any] = {
+        **next_order,
+        "autorizadoTecnico": prev.get("autorizadoTecnico"),
+        "autorizadoPor": prev.get("autorizadoPor"),
+        "autorizadoEm": prev.get("autorizadoEm"),
+        "bloqueado": prev.get("bloqueado"),
+        "bloqueadoMotivo": prev.get("bloqueadoMotivo"),
+        "bloqueadoPor": prev.get("bloqueadoPor"),
+        "bloqueadoEm": prev.get("bloqueadoEm"),
+        "trocaPecaAprovadoPor": prev.get("trocaPecaAprovadoPor"),
+        "trocaPecaAprovadoEm": prev.get("trocaPecaAprovadoEm"),
+    }
+    prev_approval = normalize_workshop_text(prev.get("trocaPecaAprovacaoStatus"))
+    if is_parecer_troca_de_peca_state(result.get("parecerTecnico")):
+        if prev_approval == "APROVADO":
+            result["trocaPecaAprovacaoStatus"] = "APROVADO"
+        else:
+            result["trocaPecaAprovacaoStatus"] = "AGUARDANDO_ADM"
+            result["trocaPecaAprovacaoSolicitadaEm"] = str(prev.get("trocaPecaAprovacaoSolicitadaEm") or stamp)
+            result["trocaPecaAprovacaoSolicitadaPor"] = str(prev.get("trocaPecaAprovacaoSolicitadaPor") or actor_name)
+    elif prev_approval in ("APROVADO", "AGUARDANDO_ADM"):
+        result["trocaPecaAprovacaoStatus"] = prev.get("trocaPecaAprovacaoStatus")
+    return result
 
 
 def find_backend_order_duplicate_conflict(
@@ -426,9 +517,7 @@ def authorize_and_prepare_oficina_state(
             continue
         if _norm_order(prev_o) != _norm_order(next_o):
             if role == "TECNICO" and is_order_locked_for_technician_state(prev_o):
-                raise PermissionError(
-                    'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.'
-                )
+                raise PermissionError(get_technician_lock_reason_message(prev_o))
             was_concl = _is_order_concluded(prev_o)
             is_concl = _is_order_concluded(next_o)
             if not was_concl and is_concl and not can_conclude_os:

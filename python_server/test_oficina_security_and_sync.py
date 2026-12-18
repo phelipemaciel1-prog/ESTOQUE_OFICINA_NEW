@@ -349,6 +349,7 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
             "osOrcamento": "889900",
             "situacaoAtual": "AGUARDANDO PEÇA",
             "statusOS": "AGUARDANDO PEÇA",
+            "autorizadoTecnico": True,
             "motivoParada": "PECA",
             "motivoParadaPecaNome": "COMPRESSOR R134A",
             "concluidoManual": False,
@@ -595,8 +596,91 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
         self.assertEqual(r_edit_ok.status_code, 200, r_edit_ok.text)
         self.assertEqual(r_edit_ok.json()["order"].get("temperaturaFinal"), "-2.5°C")
 
+    def test_request_open_return_to_adm_troca_peca_and_unknown_api_404(self):
+        admin_res = self.client.post("/api/auth/login", json={"username": "admin", "password": "tec1234"})
+        self.assertEqual(admin_res.status_code, 200, admin_res.text)
+        admin_headers = {
+            "Authorization": f"Bearer {admin_res.json()['token']}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        tech_token, _ = self._create_user_and_login("tecnico_fluxo", "senha123", "TECNICO")
+        tech_headers = {
+            "Authorization": f"Bearer {tech_token}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+
+        # 1. Request open on a virtual stock item (creates OS awaiting admin release)
+        r_req_open = self.client.post(
+            "/api/oficina/request-open",
+            headers=tech_headers,
+            json={
+                "orderId": "stock-virtual-2200777167931-6",
+                "rg": "2200777167931-6",
+                "motivo": "Equipamento já está na bancada para higienização",
+                "stockEquipment": {"rg": "2200777167931-6", "cdd": "CDD GAMA", "logomarca": "BRAHMA", "modelo": "VN50AHD486"},
+            },
+        )
+        self.assertEqual(r_req_open.status_code, 200, r_req_open.text)
+        req_order = r_req_open.json()["order"]
+        oid = req_order["id"]
+        self.assertTrue(req_order["solicitacaoAbertura"])
+        self.assertFalse(req_order["autorizadoTecnico"])
+
+        # 2. Technician cannot return unauthorized update before approval, CAN return-to-adm
+        r_ret_adm = self.client.post(
+            "/api/oficina/return-to-adm",
+            headers=tech_headers,
+            json={"orderId": oid, "rg": "2200777167931-6", "motivo": "Aguardando definição do ADM"},
+        )
+        self.assertEqual(r_ret_adm.status_code, 200, r_ret_adm.text)
+        self.assertTrue(r_ret_adm.json()["order"]["devolvidoAoAdm"])
+
+        # 3. Admin resolves return & approves open request
+        r_res_ret = self.client.post(
+            f"/api/oficina/orders/{oid}/resolve-return",
+            headers=admin_headers,
+            json={"resposta": "Pode seguir com higienização"},
+        )
+        self.assertEqual(r_res_ret.status_code, 200, r_res_ret.text)
+        self.assertFalse(r_res_ret.json()["order"]["devolvidoAoAdm"])
+
+        r_approve_open = self.client.post(
+            f"/api/oficina/orders/{oid}/respond-open-request",
+            headers=admin_headers,
+            json={"approve": True, "assignRequester": True, "motivo": "Liberado na bancada"},
+        )
+        self.assertEqual(r_approve_open.status_code, 200, r_approve_open.text)
+        self.assertTrue(r_approve_open.json()["order"]["autorizadoTecnico"])
+        self.assertFalse(r_approve_open.json()["order"]["solicitacaoAbertura"])
+
+        # 4. Batch stage update + flat tech-finish -> AGUARDANDO CONFERÊNCIA
+        r_batch = self.client.post(
+            "/api/oficina/orders/batch-stage",
+            headers=tech_headers,
+            json={"orderIds": [oid], "stage": "HIGIENIZACAO"},
+        )
+        self.assertEqual(r_batch.status_code, 200, r_batch.text)
+        self.assertEqual(r_batch.json()["orders"][0]["etapaOperacional"], "HIGIENIZACAO")
+
+        r_flat_fin = self.client.post(
+            "/api/oficina/tech-finish",
+            headers=tech_headers,
+            json={
+                "orderId": oid,
+                "obs": "Higienização finalizada",
+                "order": {**r_batch.json()["orders"][0], "parecerTecnico": "HIGIENIZAÇÃO"},
+            },
+        )
+        self.assertEqual(r_flat_fin.status_code, 200, r_flat_fin.text)
+        self.assertEqual(r_flat_fin.json()["order"]["situacaoAtual"], "AGUARDANDO CONFERÊNCIA")
+
+        # 5. Unknown POST /api/... returns JSON 404 (never 405 Method Not Allowed)
+        r_404 = self.client.post("/api/oficina/rota-inexistente-teste", headers=admin_headers, json={})
+        self.assertEqual(r_404.status_code, 404, r_404.text)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

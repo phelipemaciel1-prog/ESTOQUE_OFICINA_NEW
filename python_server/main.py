@@ -59,10 +59,16 @@ from security_helpers import (
     filter_allowed_settings_for_user,
     find_backend_order_duplicate_conflict,
     get_safe_serving_meta,
+    get_technician_lock_reason_message,
     inspect_and_validate_upload,
+    is_order_authorized_for_technician_state,
     is_order_concluded_state,
     is_order_locked_for_technician_state,
+    is_order_waiting_troca_peca_approval_state,
+    is_parecer_troca_de_peca_state,
     normalize_order_rg_key,
+    normalize_workshop_text,
+    sanitize_technician_order_mutation,
     sanitize_update_filename,
 )
 from br_time import now_br_sp, today_br_sp, today_date_sp, today_iso_sp
@@ -6451,6 +6457,196 @@ def _sync_workshop_orders_mirror(conn: sqlite3.Connection) -> int:
     return next_updated_at
 
 
+def _normalize_workshop_rg_key(val: Any) -> str:
+    return re.sub(r"^0+", "", str(val or "").strip().upper())
+
+
+def _is_workshop_order_row_completed(order: Dict[str, Any]) -> bool:
+    if isinstance(order.get("concluidoManual"), bool):
+        return bool(order.get("concluidoManual"))
+    sit = str(order.get("situacaoAtual") or "").strip().upper()
+    st = str(order.get("statusOS") or "").strip().upper()
+    return sit in ("CONCLUIDO", "CONCLUÍDO", "CONCLUIDA", "CONCLUÍDA", "PRONTO PARA RETIRADA") or st in (
+        "ENCERRADA",
+        "OK",
+        "CONCLUIDO",
+        "CONCLUÍDO",
+        "CONCLUIDOS",
+        "CONCLUÍDOS",
+    )
+
+
+def _load_workshop_order_row(conn: sqlite3.Connection, oid: str) -> Optional[Dict[str, Any]]:
+    clean_oid = str(oid or "").strip()
+    if not clean_oid:
+        return None
+    direct = conn.execute(
+        "SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?",
+        (clean_oid,),
+    ).fetchone()
+    if direct:
+        return {
+            "id": direct["id"],
+            "version": int(direct["version"] or 1),
+            "data_json": direct["data_json"],
+            "updated_by": direct["updated_by"],
+            "updated_at": direct["updated_at"],
+        }
+    try:
+        mirror_row = conn.execute(
+            "SELECT value_json, updated_at FROM oficina_state WHERE key = 'orders'"
+        ).fetchone()
+        if not mirror_row or not mirror_row["value_json"]:
+            return None
+        parsed = json.loads(mirror_row["value_json"])
+        if not isinstance(parsed, list):
+            return None
+        found = next(
+            (
+                item
+                for item in parsed
+                if isinstance(item, dict) and str(item.get("id") or "").strip() == clean_oid
+            ),
+            None,
+        )
+        if not found:
+            return None
+        ver = max(1, int(found.get("version") or 1))
+        now_iso = str(mirror_row["updated_at"] or datetime.now(timezone.utc).isoformat())
+        normalized = {**found, "id": clean_oid, "version": ver}
+        data_json = json.dumps(normalized)
+        actor = str(found.get("lastTouchedBy") or "Sistema")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (clean_oid, ver, data_json, actor, now_iso),
+        )
+        return {
+            "id": clean_oid,
+            "version": ver,
+            "data_json": data_json,
+            "updated_by": actor,
+            "updated_at": now_iso,
+        }
+    except Exception:
+        return None
+
+
+def _find_open_workshop_order_row_by_rg(
+    conn: sqlite3.Connection, raw_rg: Any
+) -> Optional[Dict[str, Any]]:
+    target_rg = _normalize_workshop_rg_key(raw_rg)
+    if not target_rg:
+        return None
+    rows = conn.execute(
+        "SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders ORDER BY updated_at DESC"
+    ).fetchall()
+    for row in rows:
+        try:
+            parsed = json.loads(row["data_json"])
+            if (
+                isinstance(parsed, dict)
+                and _normalize_workshop_rg_key(parsed.get("rg")) == target_rg
+                and not _is_workshop_order_row_completed(parsed)
+            ):
+                return {
+                    "id": row["id"],
+                    "version": int(row["version"] or 1),
+                    "data_json": row["data_json"],
+                    "updated_by": row["updated_by"],
+                    "updated_at": row["updated_at"],
+                }
+        except Exception:
+            pass
+    try:
+        mirror_row = conn.execute(
+            "SELECT value_json, updated_at FROM oficina_state WHERE key = 'orders'"
+        ).fetchone()
+        if not mirror_row or not mirror_row["value_json"]:
+            return None
+        parsed_list = json.loads(mirror_row["value_json"])
+        if not isinstance(parsed_list, list):
+            return None
+        found = next(
+            (
+                item
+                for item in parsed_list
+                if isinstance(item, dict)
+                and _normalize_workshop_rg_key(item.get("rg")) == target_rg
+                and not _is_workshop_order_row_completed(item)
+            ),
+            None,
+        )
+        if not found or not str(found.get("id") or "").strip():
+            return None
+        return _load_workshop_order_row(conn, str(found.get("id")).strip())
+    except Exception:
+        return None
+
+
+def _build_initial_workshop_order_from_stock(
+    conn: sqlite3.Connection,
+    raw_rg: str,
+    stock_equipment: Optional[Dict[str, Any]] = None,
+    authorized: bool = False,
+    default_situation: str = "AGUARDANDO LIBERAÇÃO ADM",
+    default_status: str = "ABERTA / ENTRADA",
+) -> Dict[str, Any]:
+    st_eq = stock_equipment if isinstance(stock_equipment, dict) else {}
+    clean_rg = str(raw_rg or st_eq.get("rg") or "").strip()[:60]
+    eq = (
+        conn.execute("SELECT * FROM equipments WHERE rg = ? AND is_active = 1", (clean_rg,)).fetchone()
+        if clean_rg
+        else None
+    )
+    eq_dict = dict(eq) if eq else {}
+    today_br = today_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_id = f"os-req-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
+    return {
+        "id": new_id,
+        "version": 1,
+        "createdAt": now_iso,
+        "osOrcamento": "",
+        "osReprocesso": "",
+        "situacaoAtual": default_situation,
+        "tipoManutencao": "REPROCESSO",
+        "cdd": str(st_eq.get("cdd") or eq_dict.get("cdd") or "").strip(),
+        "marca": str(st_eq.get("logomarca") or eq_dict.get("logomarca") or "").strip(),
+        "rg": clean_rg or str(eq_dict.get("rg") or "").strip(),
+        "modelo": str(st_eq.get("modelo") or eq_dict.get("modelo") or "").strip(),
+        "referenciaAmbev": str(st_eq.get("etiqueta") or eq_dict.get("etiqueta") or "").strip(),
+        "stockOrigin": True,
+        "dataEntradaEstoque": str(st_eq.get("data_estoque") or eq_dict.get("data_estoque") or "").strip(),
+        "dataAvaliacao": today_br,
+        "dataFinalizacao": "",
+        "dataPrevisao": "",
+        "previsaoEntrega": "",
+        "dataConclusao": "",
+        "statusOS": default_status,
+        "valor": 0,
+        "tecnico": "",
+        "tecnicoResponsavel": "",
+        "autorizadoTecnico": bool(authorized),
+        "recapOrcado": "",
+        "statusChecklist": "PENDENTE",
+        "encerradoColdOrcamento": False,
+        "encerradoColdReprocesso": False,
+        "concluidoManual": False,
+        "checklistTecnico": [],
+        "parecerTecnico": "",
+        "observacoes": str(st_eq.get("observacao") or eq_dict.get("observacao") or "").strip(),
+        "pecasSelecionadas": [],
+        "resumoPecas": "",
+        "pecasObservacao": "",
+        "temperaturaFinal": "",
+        "anexos": [],
+        "historico": [],
+    }
+
+
 @app.get("/api/oficina/orders")
 def list_oficina_orders(_user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "view_stock"]))):
     conn = get_connection()
@@ -6735,10 +6931,7 @@ async def update_oficina_order(
     force_overwrite = bool(payload.get("forceOverwrite"))
 
     conn = get_connection()
-    existing = conn.execute(
-        "SELECT id, version, data_json, updated_by, updated_at FROM workshop_orders WHERE id = ?",
-        (clean_oid,),
-    ).fetchone()
+    existing = _load_workshop_order_row(conn, clean_oid)
 
     is_admin = user.get("role") == "ADMINISTRADOR"
     perms = list(user.get("permissions") or [])
@@ -6777,11 +6970,12 @@ async def update_oficina_order(
         except Exception:
             prev_parsed = {}
 
-    if existing and str(user.get("role") or "").strip().upper() == "TECNICO" and is_order_locked_for_technician_state(prev_parsed):
+    is_tech_actor = str(user.get("role") or "").strip().upper() == "TECNICO"
+    if existing and is_tech_actor and is_order_locked_for_technician_state(prev_parsed):
         conn.close()
         raise HTTPException(
             status_code=403,
-            detail='OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+            detail=get_technician_lock_reason_message(prev_parsed),
         )
 
     was_concl = is_order_concluded_state(prev_parsed) if existing else False
@@ -6822,12 +7016,47 @@ async def update_oficina_order(
         )
 
     now = datetime.now(timezone.utc).isoformat()
+    stamp = now_br_sp()
     next_ver = int(existing["version"]) + 1 if existing else 1
+    prepared_order: Dict[str, Any] = (
+        sanitize_technician_order_mutation(prev_parsed if existing else None, incoming_order, user["full_name"], stamp)
+        if is_tech_actor
+        else dict(incoming_order)
+    )
+    if (
+        not is_tech_actor
+        and prepared_order.get("autorizadoTecnico") is None
+        and str(prepared_order.get("tecnicoResponsavel") or "").strip()
+        and not str(prev_parsed.get("tecnicoResponsavel") or "").strip()
+    ):
+        prepared_order = {
+            **prepared_order,
+            "autorizadoTecnico": True,
+            "autorizadoPor": user["full_name"],
+            "autorizadoEm": stamp,
+        }
+    became_waiting_troca = (
+        is_order_waiting_troca_peca_approval_state(prepared_order)
+        and not is_order_waiting_troca_peca_approval_state(prev_parsed)
+    )
+    if became_waiting_troca:
+        prev_hist_t = prepared_order.get("historico") if isinstance(prepared_order.get("historico"), list) else []
+        prepared_order = {
+            **prepared_order,
+            "historico": [
+                *prev_hist_t,
+                {
+                    "at": stamp,
+                    "action": f'Parecer "TROCA DE PEÇA" registrado por {user["full_name"]}',
+                    "detail": "OS bloqueada automaticamente aguardando aprovação do ADM.",
+                },
+            ],
+        }
     saved_order = {
-        **incoming_order,
+        **prepared_order,
         "id": clean_oid,
         "version": next_ver,
-        "anexos": _merge_live_server_attachments_into_anexos(conn, clean_oid, incoming_order.get("anexos")),
+        "anexos": _merge_live_server_attachments_into_anexos(conn, clean_oid, prepared_order.get("anexos")),
     }
     conn.execute(
         """
@@ -7040,20 +7269,30 @@ async def delete_oficina_order(
     return {"ok": True, "updatedAt": next_updated_at}
 
 
-@app.post("/api/oficina/orders/{oid}/tech-finish")
-async def tech_finish_oficina_order(
-    oid: str,
-    payload: Dict[str, Any] = Body(default={}),
-    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os"])),
+async def _handle_tech_finish_order(
+    raw_param_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any],
 ):
-    clean_oid = str(oid or "").strip()
-    obs = str((payload or {}).get("obs") or "").strip()
-    incoming_ord = (payload or {}).get("order")
+    body = payload if isinstance(payload, dict) else {}
+    incoming_ord = body.get("order") if isinstance(body.get("order"), dict) else None
+    raw_body_id = str(body.get("orderId") or (incoming_ord or {}).get("id") or "").strip()[:120]
+    candidate_id = str(raw_param_id or "").strip()[:120] or raw_body_id
+    obs = str(body.get("obs") or "").strip()[:600]
     conn = get_connection()
-    existing = conn.execute(
-        "SELECT id, version, data_json FROM workshop_orders WHERE id = ?",
-        (clean_oid,),
-    ).fetchone()
+    existing = (
+        _load_workshop_order_row(conn, candidate_id)
+        if candidate_id and not candidate_id.startswith("stock-virtual-")
+        else None
+    )
+    if not existing and incoming_ord and incoming_ord.get("rg"):
+        existing = _find_open_workshop_order_row_by_rg(conn, incoming_ord.get("rg"))
+
+    clean_oid = (
+        str(existing["id"])
+        if existing
+        else (candidate_id if candidate_id and not candidate_id.startswith("stock-virtual-") else f"os-tech-{int(time.time() * 1000)}")
+    )
     current: Optional[Dict[str, Any]] = None
     if existing:
         try:
@@ -7064,9 +7303,9 @@ async def tech_finish_oficina_order(
             conn.close()
             raise HTTPException(
                 status_code=403,
-                detail='OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+                detail=get_technician_lock_reason_message(current),
             )
-        if isinstance(incoming_ord, dict):
+        if incoming_ord is not None:
             for f in (
                 "parecerTecnico",
                 "observacoes",
@@ -7085,11 +7324,22 @@ async def tech_finish_oficina_order(
                     if f == "anexos" and not isinstance(incoming_ord[f], list):
                         continue
                     current[f] = incoming_ord[f]
-    elif isinstance(incoming_ord, dict):
+    elif incoming_ord is not None:
         current = {**incoming_ord, "id": clean_oid}
     if current is None:
         conn.close()
         raise HTTPException(status_code=404, detail="OS não encontrada.")
+
+    if (
+        str(user.get("role") or "").strip().upper() == "TECNICO"
+        and is_parecer_troca_de_peca_state(current.get("parecerTecnico"))
+        and str(current.get("trocaPecaAprovacaoStatus") or "").strip().upper() != "APROVADO"
+    ):
+        conn.close()
+        raise HTTPException(
+            status_code=403,
+            detail='Esta OS possui parecer "TROCA DE PEÇA" e precisa de aprovação do ADM antes de continuar ou finalizar. Salve o parecer para solicitar aprovação administrativa.',
+        )
 
     parecer_raw = str(current.get("parecerTecnico") or "").strip()
     if not parecer_raw:
@@ -7116,6 +7366,9 @@ async def tech_finish_oficina_order(
         "situacaoAtual": "AGUARDANDO CONFERÊNCIA",
         "statusOS": "AGUARDANDO CONFERÊNCIA",
         "concluidoManual": False,
+        "dataConclusao": "",
+        "avaliacaoAntiga": False,
+        "bloqueado": False,
         "aguardandoConferenciaPor": user["full_name"],
         "aguardandoConferenciaEm": stamp,
         "aguardandoConferenciaObs": obs,
@@ -7128,9 +7381,14 @@ async def tech_finish_oficina_order(
         "motivoParadaPecaNome": "",
         "motivoParadaEm": "",
         "motivoParadaPor": "",
+        "devolvidoAoAdm": False,
         "devolvidoAoTecnicoPor": "",
         "devolvidoAoTecnicoEm": "",
         "devolvidoAoTecnicoMotivo": "",
+        "solicitacaoAbertura": False,
+        "solicitacaoAberturaPor": "",
+        "solicitacaoAberturaEm": "",
+        "solicitacaoAberturaMotivo": "",
         "solicitacaoReabertura": False,
         "solicitacaoReaberturaPor": "",
         "solicitacaoReaberturaEm": "",
@@ -7151,7 +7409,7 @@ async def tech_finish_oficina_order(
     }
     rg = str(updated_order.get("rg") or "").strip()
     os_label = str(updated_order.get("osOrcamento") or clean_oid)
-    summary_text = f'Técnico {user["full_name"]} clicou em "Terminei" na OS {os_label}' + (f" (RG {rg})" if rg else "") + " — Aguardando conferência" + (f": {obs}" if obs else "")
+    summary_text = f'Técnico {user["full_name"]} finalizou a OS {os_label}' + (f" (RG {rg})" if rg else "") + " — Aguardando conferência" + (f": {obs}" if obs else "")
     conn.execute(
         """
         INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
@@ -7183,6 +7441,23 @@ async def tech_finish_oficina_order(
         details={"orderId": clean_oid, "osOrcamento": os_label, "rg": rg, "actionType": "CONFERENCIA", "actorId": user["id"], "actorUsername": user.get("username", "")},
     )
     return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/tech-finish")
+async def tech_finish_oficina_order_flat(
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os"])),
+):
+    return await _handle_tech_finish_order("", payload, user)
+
+
+@app.post("/api/oficina/orders/{oid}/tech-finish")
+async def tech_finish_oficina_order(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os"])),
+):
+    return await _handle_tech_finish_order(oid, payload, user)
 
 
 @app.post("/api/oficina/orders/{oid}/tech-undo")
@@ -7333,7 +7608,7 @@ async def return_oficina_order_to_tech(
     if not motivo:
         raise HTTPException(status_code=400, detail="Informe o motivo para devolver a OS ao técnico.")
     conn = get_connection()
-    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    existing = _load_workshop_order_row(conn, clean_oid)
     if not existing:
         conn.close()
         raise HTTPException(status_code=404, detail="OS não encontrada.")
@@ -7353,6 +7628,9 @@ async def return_oficina_order_to_tech(
         "dataConclusao": "",
         "situacaoAtual": "EM CONSERTO",
         "statusOS": "EM CONSERTO",
+        "autorizadoTecnico": True,
+        "autorizadoPor": str(current.get("autorizadoPor") or user["full_name"]),
+        "autorizadoEm": str(current.get("autorizadoEm") or stamp),
         "aguardandoConferenciaPor": "",
         "aguardandoConferenciaEm": "",
         "aguardandoConferenciaObs": "",
@@ -7607,6 +7885,774 @@ async def mark_oficina_order_notes_read(
     return {"ok": True, "order": updated_order, "updatedAt": next_updated_at}
 
 
+@app.post("/api/oficina/orders/{oid}/authorize")
+async def authorize_oficina_order(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "conclude_os", "return_os_to_tech"])),
+):
+    if str(user.get("role") or "").strip().upper() == "TECNICO":
+        raise HTTPException(
+            status_code=403,
+            detail="Apenas o administrativo pode autorizar ou revogar a execução de uma OS.",
+        )
+    clean_oid = str(oid or "").strip()
+    body = payload if isinstance(payload, dict) else {}
+    authorized = body.get("authorized") is not False
+    conn = get_connection()
+    existing = _load_workshop_order_row(conn, clean_oid)
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = max(1, int(existing.get("version") or 1)) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    raw_tech = body.get("tecnicoResponsavel")
+    next_tech = raw_tech.strip()[:120] if isinstance(raw_tech, str) else str(current.get("tecnicoResponsavel") or "")
+    raw_prio_day = body.get("prioridadeDiaData")
+    next_prio_day = raw_prio_day.strip()[:10] if isinstance(raw_prio_day, str) else str(current.get("prioridadeDiaData") or "")
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "autorizadoTecnico": authorized,
+        "autorizadoPor": user["full_name"] if authorized else "",
+        "autorizadoEm": stamp if authorized else "",
+        "tecnicoResponsavel": next_tech,
+        **({"prioridadeDiaData": next_prio_day} if "prioridadeDiaData" in body else {}),
+        **(
+            {
+                "solicitacaoAbertura": False,
+                "solicitacaoAberturaPor": "",
+                "solicitacaoAberturaEm": "",
+                "solicitacaoAberturaMotivo": "",
+            }
+            if authorized
+            else {}
+        ),
+        "historico": [
+            *prev_hist,
+            {
+                "at": stamp,
+                "action": (
+                    f"OS autorizada para execução técnica por {user['full_name']}"
+                    if authorized
+                    else f"Autorização técnica revogada por {user['full_name']}"
+                ),
+                "detail": f"Responsável: {next_tech}" if next_tech else "Fila geral autorizada",
+            },
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    rg_label = str(updated_order.get("rg") or "").strip()
+    os_label = str(updated_order.get("osOrcamento") or "").strip()
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_AUTORIZADA_TECNICO" if authorized else "OS_AUTORIZACAO_REVOGADA",
+        f"{'OS autorizada' if authorized else 'Autorização revogada'} na OS {os_label or rg_label or clean_oid} por {user['full_name']}",
+        user["full_name"],
+        entity_rg=rg_label,
+        entity_id=clean_oid,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast(
+        "oficina",
+        "order_authorized" if authorized else "order_unauthorized",
+        clean_oid,
+        user["full_name"],
+        summary=f"{'OS liberada para execução' if authorized else 'Liberação removida'} por {user['full_name']}: "
+        + (f"OS {os_label} · " if os_label else "")
+        + f"RG {rg_label or '-'}",
+        details={
+            "orderId": clean_oid,
+            "rg": rg_label,
+            "osOrcamento": os_label,
+            "authorized": authorized,
+            "targetName": str(updated_order.get("tecnicoResponsavel") or "").strip(),
+            "actorId": user["id"],
+            "actorUsername": user.get("username", ""),
+        },
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+async def _handle_request_open_order(
+    raw_param_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any],
+):
+    body = payload if isinstance(payload, dict) else {}
+    stock_eq = body.get("stockEquipment") if isinstance(body.get("stockEquipment"), dict) else None
+    raw_body_id = str(body.get("orderId") or "").strip()[:120]
+    candidate_id = str(raw_param_id or "").strip()[:120] or raw_body_id
+    clean_rg = str(body.get("rg") or (stock_eq or {}).get("rg") or "").strip()[:60]
+    motivo = str(body.get("motivo") or "").strip()[:400]
+    conn = get_connection()
+
+    existing = (
+        _load_workshop_order_row(conn, candidate_id)
+        if candidate_id and not candidate_id.startswith("stock-virtual-")
+        else None
+    )
+    if not existing and clean_rg:
+        existing = _find_open_workshop_order_row_by_rg(conn, clean_rg)
+
+    if existing:
+        oid = str(existing["id"])
+        current = json.loads(existing["data_json"])
+        next_ver = max(1, int(existing.get("version") or 1)) + 1
+        if (
+            is_order_authorized_for_technician_state(current)
+            and not bool(current.get("bloqueado"))
+            and not bool(current.get("solicitacaoAbertura"))
+        ):
+            conn.close()
+            raise HTTPException(status_code=400, detail="Esta OS já está liberada para execução técnica.")
+    elif clean_rg or stock_eq is not None:
+        current = _build_initial_workshop_order_from_stock(
+            conn,
+            clean_rg,
+            stock_eq,
+            authorized=False,
+            default_situation="AGUARDANDO LIBERAÇÃO ADM",
+            default_status="ABERTA / ENTRADA",
+        )
+        oid = str(current["id"])
+        next_ver = 1
+    else:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada para solicitar liberação.")
+
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": oid,
+        "version": next_ver,
+        "autorizadoTecnico": False if bool(current.get("bloqueado")) else bool(current.get("autorizadoTecnico") if current.get("autorizadoTecnico") is not None else False),
+        "solicitacaoAbertura": True,
+        "solicitacaoAberturaPor": user["full_name"],
+        "solicitacaoAberturaEm": stamp,
+        "solicitacaoAberturaMotivo": motivo or "Solicitação de liberação pelo técnico",
+        "solicitacaoAberturaRecusadaEm": "",
+        "solicitacaoAberturaRecusadaPor": "",
+        "solicitacaoAberturaRecusadaMotivo": "",
+        "historico": [
+            *prev_hist,
+            {
+                "at": stamp,
+                "action": f"Pedido de liberação enviado por {user['full_name']}",
+                "detail": motivo or "Técnico pediu liberação da OS para iniciar atendimento",
+            },
+        ],
+    }
+    rg_label = str(updated_order.get("rg") or clean_rg or "").strip()
+    os_label = str(updated_order.get("osOrcamento") or "").strip()
+    open_summary = (
+        f"{user['full_name']} pediu liberação "
+        + (f"da OS {os_label}" if os_label else "da OS")
+        + (f" (RG {rg_label})" if rg_label else "")
+        + (f": {motivo[:120]}" if motivo else "")
+    )
+    conn.execute(
+        """
+        INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          version = excluded.version,
+          data_json = excluded.data_json,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (oid, next_ver, json.dumps(updated_order), user["full_name"], now_iso),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    cur = conn.execute(
+        "INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at) VALUES (?, ?, 'SOLICITACAO_LIBERACAO', ?, ?, ?, ?, 0, ?)",
+        (user["id"], user["full_name"], oid, rg_label, open_summary, json.dumps({"orderId": oid, "osOrcamento": os_label, "rg": rg_label, "motivo": motivo}), now_iso),
+    )
+    tech_log_id = cur.lastrowid
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_SOLICITACAO_ABERTURA",
+        open_summary,
+        user["full_name"],
+        entity_rg=rg_label,
+        entity_id=oid,
+        details={"motivo": motivo},
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast(
+        "oficina",
+        "open_requested",
+        oid,
+        user["full_name"],
+        summary=open_summary,
+        details={"orderId": oid, "rg": rg_label, "osOrcamento": os_label, "motivo": motivo, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
+    await ws_manager.broadcast(
+        "technician_activity",
+        "open_requested",
+        tech_log_id or oid,
+        user["full_name"],
+        summary=open_summary,
+        details={"orderId": oid, "rg": rg_label, "osOrcamento": os_label, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/request-open")
+async def request_open_oficina_order_flat(
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "edit_os"])),
+):
+    return await _handle_request_open_order("", payload, user)
+
+
+@app.post("/api/oficina/orders/{oid}/request-open")
+async def request_open_oficina_order(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "edit_os"])),
+):
+    return await _handle_request_open_order(oid, payload, user)
+
+
+@app.post("/api/oficina/orders/{oid}/respond-open-request")
+async def respond_oficina_open_request(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "conclude_os", "return_os_to_tech"])),
+):
+    if str(user.get("role") or "").strip().upper() == "TECNICO":
+        raise HTTPException(
+            status_code=403,
+            detail="Apenas o administrativo pode aprovar ou recusar pedidos de liberação.",
+        )
+    clean_oid = str(oid or "").strip()
+    body = payload if isinstance(payload, dict) else {}
+    approve = bool(body.get("approve"))
+    motivo = str(body.get("motivo") or "").strip()[:400]
+    assign_requester = bool(body.get("assignRequester"))
+    conn = get_connection()
+    existing = _load_workshop_order_row(conn, clean_oid)
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = max(1, int(existing.get("version") or 1)) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
+    requester = str(current.get("solicitacaoAberturaPor") or "").strip()
+    final_reason = motivo or ("OS liberada pelo administrativo" if approve else "Pedido recusado pelo administrativo")
+    office_note = {
+        "id": f"note-open-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "at": stamp,
+        "createdAtIso": now_iso,
+        "authorName": user["full_name"],
+        "authorRole": user.get("role", ""),
+        "side": "OFFICE",
+        "text": f"[LIBERAÇÃO APROVADA] {final_reason}" if approve else f"[LIBERAÇÃO RECUSADA] {final_reason}",
+    }
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "solicitacaoAbertura": False,
+        "solicitacaoAberturaPor": "",
+        "solicitacaoAberturaEm": "",
+        "solicitacaoAberturaMotivo": "",
+        "recados": [*prev_notes, office_note],
+        "recadosLidosEscritorioEm": now_iso,
+        **(
+            {
+                "autorizadoTecnico": True,
+                "autorizadoPor": user["full_name"],
+                "autorizadoEm": stamp,
+                "bloqueado": False,
+                "bloqueadoMotivo": "",
+                "solicitacaoAberturaRecusadaEm": "",
+                "solicitacaoAberturaRecusadaPor": "",
+                "solicitacaoAberturaRecusadaMotivo": "",
+                **({"tecnicoResponsavel": requester} if (assign_requester and requester) else {}),
+            }
+            if approve
+            else {
+                "solicitacaoAberturaRecusadaEm": stamp,
+                "solicitacaoAberturaRecusadaPor": user["full_name"],
+                "solicitacaoAberturaRecusadaMotivo": final_reason,
+            }
+        ),
+        "historico": [
+            *prev_hist,
+            {
+                "at": stamp,
+                "action": (
+                    f"Pedido de liberação aprovado por {user['full_name']}"
+                    if approve
+                    else f"Pedido de liberação recusado por {user['full_name']}"
+                ),
+                "detail": (
+                    f"OS liberada para execução técnica{f' (solicitante: {requester})' if requester else ''}{f' — {motivo}' if motivo else ''}"
+                    if approve
+                    else final_reason
+                ),
+            },
+        ],
+    }
+    rg_label = str(updated_order.get("rg") or "").strip()
+    os_label = str(updated_order.get("osOrcamento") or "").strip()
+    target_name = requester or str(updated_order.get("tecnicoResponsavel") or "").strip()
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_ABERTURA_APROVADA" if approve else "OS_ABERTURA_RECUSADA",
+        f"Pedido de liberação {'aprovado' if approve else 'recusado'} na OS {os_label or rg_label or clean_oid} por {user['full_name']}",
+        user["full_name"],
+        entity_rg=rg_label,
+        entity_id=clean_oid,
+        details={"motivo": final_reason, "requester": requester},
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast(
+        "oficina",
+        "open_approved" if approve else "open_refused",
+        clean_oid,
+        user["full_name"],
+        summary=(
+            f"{user['full_name']} aprovou e liberou {f'a OS {os_label}' if os_label else 'a OS'}{f' (RG {rg_label})' if rg_label else ''} para execução"
+            if approve
+            else f"{user['full_name']} recusou a liberação {f'da OS {os_label}' if os_label else 'da OS'}{f' (RG {rg_label})' if rg_label else ''}: {final_reason}"
+        ),
+        details={
+            "orderId": clean_oid,
+            "rg": rg_label,
+            "osOrcamento": os_label,
+            "approve": approve,
+            "motivo": final_reason,
+            "targetName": target_name,
+            "actorId": user["id"],
+            "actorUsername": user.get("username", ""),
+        },
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+async def _handle_return_to_adm_order(
+    raw_param_id: str,
+    payload: Dict[str, Any],
+    user: Dict[str, Any],
+):
+    body = payload if isinstance(payload, dict) else {}
+    stock_eq = body.get("stockEquipment") if isinstance(body.get("stockEquipment"), dict) else None
+    raw_body_id = str(body.get("orderId") or "").strip()[:120]
+    candidate_id = str(raw_param_id or "").strip()[:120] or raw_body_id
+    clean_rg = str(body.get("rg") or (stock_eq or {}).get("rg") or "").strip()[:60]
+    motivo = str(body.get("motivo") or "").strip()[:600]
+    if not motivo:
+        raise HTTPException(status_code=400, detail="Informe o motivo, dúvida ou problema para devolver a OS ao ADM.")
+
+    conn = get_connection()
+    existing = (
+        _load_workshop_order_row(conn, candidate_id)
+        if candidate_id and not candidate_id.startswith("stock-virtual-")
+        else None
+    )
+    if not existing and clean_rg:
+        existing = _find_open_workshop_order_row_by_rg(conn, clean_rg)
+
+    if existing:
+        oid = str(existing["id"])
+        current = json.loads(existing["data_json"])
+        next_ver = max(1, int(existing.get("version") or 1)) + 1
+    elif clean_rg or stock_eq is not None:
+        current = _build_initial_workshop_order_from_stock(
+            conn,
+            clean_rg,
+            stock_eq,
+            authorized=False,
+            default_situation="PENDENTE",
+            default_status="ABERTA / ENTRADA",
+        )
+        oid = str(current["id"])
+        next_ver = 1
+    else:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
+    return_note = {
+        "id": f"note-ret-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "at": stamp,
+        "createdAtIso": now_iso,
+        "authorName": user["full_name"],
+        "authorRole": user.get("role", ""),
+        "side": "TECH",
+        "text": f"[DEVOLVIDA AO ADM] {motivo}",
+    }
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": oid,
+        "version": next_ver,
+        "devolvidoAoAdm": True,
+        "devolvidoAoAdmMotivo": motivo,
+        "devolvidoAoAdmPor": user["full_name"],
+        "devolvidoAoAdmEm": stamp,
+        "devolvidoAoAdmResolvidoEm": "",
+        "devolvidoAoAdmResolvidoPor": "",
+        "devolvidoAoAdmResposta": "",
+        "recados": [*prev_notes, return_note],
+        "recadosLidosTecnicoEm": now_iso,
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"OS devolvida ao ADM por {user['full_name']}", "detail": motivo},
+        ],
+    }
+    rg_label = str(updated_order.get("rg") or clean_rg or "").strip()
+    os_label = str(updated_order.get("osOrcamento") or "").strip()
+    return_summary = (
+        f"{user['full_name']} devolveu "
+        + (f"a OS {os_label}" if os_label else "a OS")
+        + (f" (RG {rg_label})" if rg_label else "")
+        + f" ao ADM: {motivo[:120]}"
+    )
+    conn.execute(
+        """
+        INSERT INTO workshop_orders (id, version, data_json, updated_by, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          version = excluded.version,
+          data_json = excluded.data_json,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+        """,
+        (oid, next_ver, json.dumps(updated_order), user["full_name"], now_iso),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    cur = conn.execute(
+        "INSERT INTO technician_activity_logs (user_id, user_name, action_type, order_id, rg, summary, details_json, is_read, created_at) VALUES (?, ?, 'DEVOLVIDA_ADM', ?, ?, ?, ?, 0, ?)",
+        (user["id"], user["full_name"], oid, rg_label, return_summary, json.dumps({"orderId": oid, "osOrcamento": os_label, "rg": rg_label, "motivo": motivo}), now_iso),
+    )
+    tech_log_id = cur.lastrowid
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_DEVOLVIDA_ADM",
+        return_summary,
+        user["full_name"],
+        entity_rg=rg_label,
+        entity_id=oid,
+        details={"motivo": motivo},
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast(
+        "oficina",
+        "returned_to_adm",
+        oid,
+        user["full_name"],
+        summary=return_summary,
+        details={"orderId": oid, "rg": rg_label, "osOrcamento": os_label, "motivo": motivo, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
+    await ws_manager.broadcast(
+        "technician_activity",
+        "returned_to_adm",
+        tech_log_id or oid,
+        user["full_name"],
+        summary=return_summary,
+        details={"orderId": oid, "rg": rg_label, "osOrcamento": os_label, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/return-to-adm")
+async def return_to_adm_oficina_order_flat(
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "edit_os"])),
+):
+    return await _handle_return_to_adm_order("", payload, user)
+
+
+@app.post("/api/oficina/orders/{oid}/return-to-adm")
+async def return_to_adm_oficina_order(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["view_oficina", "edit_os"])),
+):
+    return await _handle_return_to_adm_order(oid, payload, user)
+
+
+@app.post("/api/oficina/orders/{oid}/resolve-return")
+async def resolve_oficina_order_return(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "conclude_os", "return_os_to_tech"])),
+):
+    if str(user.get("role") or "").strip().upper() == "TECNICO":
+        raise HTTPException(
+            status_code=403,
+            detail="Apenas o administrativo pode responder e encerrar a devolução.",
+        )
+    clean_oid = str(oid or "").strip()
+    resposta = str((payload if isinstance(payload, dict) else {}).get("resposta") or "").strip()[:500]
+    conn = get_connection()
+    existing = _load_workshop_order_row(conn, clean_oid)
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = max(1, int(existing.get("version") or 1)) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
+    prev_devolvido_por = str(current.get("devolvidoAoAdmPor") or "").strip()
+    final_resposta = resposta or "Pendência analisada e liberada pelo administrativo."
+    office_note = {
+        "id": f"note-adm-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "at": stamp,
+        "createdAtIso": now_iso,
+        "authorName": user["full_name"],
+        "authorRole": user.get("role", ""),
+        "side": "OFFICE",
+        "text": f"[RETORNO ADM] {final_resposta}",
+    }
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "devolvidoAoAdm": False,
+        "devolvidoAoAdmResolvidoEm": stamp,
+        "devolvidoAoAdmResolvidoPor": user["full_name"],
+        "devolvidoAoAdmResposta": final_resposta,
+        "recados": [*prev_notes, office_note],
+        "recadosLidosEscritorioEm": now_iso,
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"Devolução respondida pelo ADM ({user['full_name']})", "detail": final_resposta},
+        ],
+    }
+    rg_label = str(updated_order.get("rg") or "").strip()
+    os_label = str(updated_order.get("osOrcamento") or "").strip()
+    target_name = prev_devolvido_por or str(updated_order.get("tecnicoResponsavel") or "").strip()
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_DEVOLUCAO_RESOLVIDA",
+        f"Devolução da OS {os_label or rg_label or clean_oid} respondida por {user['full_name']}",
+        user["full_name"],
+        entity_rg=rg_label,
+        entity_id=clean_oid,
+        details={"resposta": final_resposta},
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast(
+        "oficina",
+        "return_resolved",
+        clean_oid,
+        user["full_name"],
+        summary=f"{user['full_name']} respondeu sua devolução {f'na OS {os_label}' if os_label else ''}{f' (RG {rg_label})' if rg_label else ''}: {final_resposta[:120]}",
+        details={"orderId": clean_oid, "rg": rg_label, "osOrcamento": os_label, "resposta": final_resposta, "targetName": target_name, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/{oid}/approve-part-swap")
+async def approve_oficina_part_swap(
+    oid: str,
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "conclude_os", "return_os_to_tech"])),
+):
+    if str(user.get("role") or "").strip().upper() == "TECNICO":
+        raise HTTPException(
+            status_code=403,
+            detail="Apenas o administrativo pode aprovar a continuidade de Troca de Peça.",
+        )
+    clean_oid = str(oid or "").strip()
+    note = str((payload if isinstance(payload, dict) else {}).get("note") or "").strip()[:400]
+    conn = get_connection()
+    existing = _load_workshop_order_row(conn, clean_oid)
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="OS não encontrada.")
+    current = json.loads(existing["data_json"])
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    next_ver = max(1, int(existing.get("version") or 1)) + 1
+    prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+    prev_notes = current.get("recados") if isinstance(current.get("recados"), list) else []
+    final_note = note or "Troca de peça aprovada pelo ADM — serviço liberado para continuidade."
+    office_note = {
+        "id": f"note-troca-{int(time.time() * 1000)}-{secrets.token_hex(3)}",
+        "at": stamp,
+        "createdAtIso": now_iso,
+        "authorName": user["full_name"],
+        "authorRole": user.get("role", ""),
+        "side": "OFFICE",
+        "text": f"[TROCA DE PEÇA APROVADA] {final_note}",
+    }
+    updated_order: Dict[str, Any] = {
+        **current,
+        "id": clean_oid,
+        "version": next_ver,
+        "trocaPecaAprovacaoStatus": "APROVADO",
+        "trocaPecaAprovadoPor": user["full_name"],
+        "trocaPecaAprovadoEm": stamp,
+        "autorizadoTecnico": True,
+        "autorizadoPor": str(current.get("autorizadoPor") or user["full_name"]),
+        "autorizadoEm": str(current.get("autorizadoEm") or stamp),
+        "recados": [*prev_notes, office_note],
+        "recadosLidosEscritorioEm": now_iso,
+        "historico": [
+            *prev_hist,
+            {"at": stamp, "action": f"Troca de Peça aprovada pelo ADM ({user['full_name']})", "detail": final_note},
+        ],
+    }
+    rg_label = str(updated_order.get("rg") or "").strip()
+    os_label = str(updated_order.get("osOrcamento") or "").strip()
+    target_name = str(current.get("trocaPecaAprovacaoSolicitadaPor") or "").strip() or str(updated_order.get("tecnicoResponsavel") or "").strip()
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, clean_oid),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_TROCA_PECA_APROVADA",
+        f"Troca de Peça aprovada na OS {os_label or rg_label or clean_oid} por {user['full_name']}",
+        user["full_name"],
+        entity_rg=rg_label,
+        entity_id=clean_oid,
+        details={"note": final_note},
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast(
+        "oficina",
+        "troca_peca_approved",
+        clean_oid,
+        user["full_name"],
+        summary=f"Troca de Peça aprovada por {user['full_name']} {f'na OS {os_label}' if os_label else ''}{f' (RG {rg_label})' if rg_label else ''}",
+        details={"orderId": clean_oid, "rg": rg_label, "osOrcamento": os_label, "note": final_note, "targetName": target_name, "actorId": user["id"], "actorUsername": user.get("username", "")},
+    )
+    return {"ok": True, "order": updated_order, "version": next_ver, "updatedAt": next_updated_at}
+
+
+@app.post("/api/oficina/orders/batch-stage")
+async def batch_update_oficina_stage(
+    payload: Dict[str, Any] = Body(default={}),
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "create_os", "conclude_os"])),
+):
+    body = payload if isinstance(payload, dict) else {}
+    raw_ids = body.get("orderIds") if isinstance(body.get("orderIds"), list) else []
+    order_ids = [str(i or "").strip() for i in raw_ids if str(i or "").strip()]
+    stage_raw = str(body.get("stage") or "").strip().upper()
+    stage_labels = {
+        "AVALIACAO": "Avaliação",
+        "REPARO": "Reparo",
+        "HIGIENIZACAO": "Higienização",
+        "TESTE": "Teste",
+        "EMBALAGEM": "Embalagem",
+    }
+    if not order_ids:
+        raise HTTPException(status_code=400, detail="Selecione ao menos uma OS para atualizar a etapa.")
+    if stage_raw not in stage_labels:
+        raise HTTPException(status_code=400, detail="Etapa operacional inválida.")
+
+    is_tech = str(user.get("role") or "").strip().upper() == "TECNICO"
+    conn = get_connection()
+    stamp = now_br_sp()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updated_orders: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, str]] = []
+    next_updated_at = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    for oid in order_ids:
+        existing = _load_workshop_order_row(conn, oid)
+        if not existing:
+            skipped.append({"id": oid, "reason": "OS não encontrada"})
+            continue
+        current = json.loads(existing["data_json"])
+        if is_tech and is_order_locked_for_technician_state(current):
+            skipped.append({"id": oid, "reason": get_technician_lock_reason_message(current)})
+            continue
+        next_ver = max(1, int(existing.get("version") or 1)) + 1
+        prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
+        next_order: Dict[str, Any] = {
+            **current,
+            "id": oid,
+            "version": next_ver,
+            "etapaOperacional": stage_raw,
+            **({"tecnicoResponsavel": user["full_name"]} if (is_tech and not str(current.get("tecnicoResponsavel") or "").strip()) else {}),
+            "historico": [
+                *prev_hist,
+                {
+                    "at": stamp,
+                    "action": f"Etapa alterada para {stage_labels[stage_raw]} por {user['full_name']}",
+                    "detail": f"Atualização em lote ({len(order_ids)} OS)" if len(order_ids) > 1 else "Atualização individual",
+                },
+            ],
+        }
+        conn.execute(
+            "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+            (next_ver, json.dumps(next_order), user["full_name"], now_iso, oid),
+        )
+        updated_orders.append(next_order)
+        record_audit_log(
+            conn,
+            "OFICINA",
+            "OS_ETAPA_ATUALIZADA",
+            f"Etapa da OS {next_order.get('osOrcamento') or next_order.get('rg') or oid} alterada para {stage_labels[stage_raw]} por {user['full_name']}",
+            user["full_name"],
+            entity_rg=str(next_order.get("rg") or ""),
+            entity_id=oid,
+            user_id=user["id"],
+        )
+
+    if updated_orders:
+        next_updated_at = _sync_workshop_orders_mirror(conn)
+    conn.commit()
+    conn.close()
+    if updated_orders:
+        await ws_manager.broadcast("oficina", "batch_stage_updated", ",".join(str(o["id"]) for o in updated_orders), user["full_name"])
+    return {"ok": True, "orders": updated_orders, "skipped": skipped, "updatedAt": next_updated_at}
+
+
 @app.post("/api/oficina/orders/{oid}/start-bench")
 async def start_oficina_order_bench(
     oid: str,
@@ -7614,7 +8660,7 @@ async def start_oficina_order_bench(
 ):
     clean_oid = str(oid or "").strip()
     conn = get_connection()
-    existing = conn.execute("SELECT id, version, data_json FROM workshop_orders WHERE id = ?", (clean_oid,)).fetchone()
+    existing = _load_workshop_order_row(conn, clean_oid)
     if not existing:
         conn.close()
         raise HTTPException(status_code=404, detail="OS não encontrada.")
@@ -7623,7 +8669,7 @@ async def start_oficina_order_bench(
         conn.close()
         raise HTTPException(
             status_code=403,
-            detail='OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+            detail=get_technician_lock_reason_message(current),
         )
     stamp = now_br_sp()
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -8863,17 +9909,19 @@ async def technician_update_order(
                 idx = i
                 break
 
+    prev_order_snapshot: Optional[Dict[str, Any]] = dict(orders[idx]) if idx >= 0 else None
+
     if idx >= 0:
         if str(user.get("role") or "").strip().upper() == "TECNICO" and is_order_locked_for_technician_state(orders[idx]):
             conn.close()
             raise HTTPException(
                 status_code=403,
-                detail='OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.',
+                detail=get_technician_lock_reason_message(orders[idx]),
             )
         updated_order = dict(orders[idx])
     else:
         eq = conn.execute("SELECT * FROM equipments WHERE rg = ? AND is_active = 1", (clean_rg,)).fetchone() if clean_rg else None
-        today_br = datetime.now().strftime("%d/%m/%Y")
+        today_br = today_br_sp()
         updated_order = {
             "id": clean_order_id or f"os-tech-{int(datetime.now(timezone.utc).timestamp() * 1000)}",
             "createdAt": now,
@@ -8917,22 +9965,52 @@ async def technician_update_order(
         "parecerTecnico", "pecasSelecionadas", "pecasQuantidades", "pecasObservacoesMapa",
         "resumoPecas", "pecasObservacao", "observacoes", "temperaturaFinal",
         "checklistTecnico", "statusChecklist", "checklistPdfData", "anexos",
-        "tecnicoResponsavel", "avaliado", "avaliadoPor", "avaliadoEm",
+        "tecnicoResponsavel", "etapaOperacional", "motivoParada", "motivoParadaDetalhe",
+        "motivoParadaPecaNome", "motivoParadaEm", "motivoParadaPor",
+        "situacaoAtual", "statusOS",
+        "avaliado", "avaliadoPor", "avaliadoEm",
         "avaliadoPorPerfil", "avaliadoResumo",
         "auditadoPor", "auditadoEm", "auditadoPorPerfil", "auditadoResumo",
         "enviadoMetalfrio", "enviadoMetalfrioEm", "enviadoMetalfrioPor",
         "lastTouchedBy", "lastTouchedAt", "lastTouchedSummary",
     )
+    valid_stages = {"", "AVALIACAO", "REPARO", "HIGIENIZACAO", "TESTE", "EMBALAGEM"}
+    valid_pause_reasons = {"", "PECA", "TECNICO", "METALFRIO", "OUTRO"}
+    allowed_tech_situations = {
+        "AGUARDANDO AVALIACAO",
+        "AGUARDANDO PECA",
+        "PARADA",
+        "EM CONSERTO",
+        "EM ANALISE",
+        "PENDENTE",
+        "EM ABERTO",
+    }
+    can_evaluate = str(user.get("role") or "").strip().upper() == "TECNICO"
     for k in allowed_tech_fields:
         if k in patch:
             if k == "anexos" and not isinstance(patch[k], list):
                 continue
+            if k == "etapaOperacional":
+                st_norm = str(patch[k] or "").strip().upper()
+                if st_norm not in valid_stages:
+                    continue
+                updated_order[k] = st_norm
+                continue
+            if k == "motivoParada":
+                pause_norm = str(patch[k] or "").strip().upper()
+                if pause_norm not in valid_pause_reasons:
+                    continue
+                updated_order[k] = pause_norm
+                continue
+            if k in ("situacaoAtual", "statusOS") and can_evaluate:
+                if normalize_workshop_text(patch[k]) not in allowed_tech_situations:
+                    continue
             updated_order[k] = patch[k]
     if not isinstance(updated_order.get("anexos"), list):
         updated_order["anexos"] = []
 
-    can_evaluate = str(user.get("role") or "").strip().upper() == "TECNICO"
-    if can_evaluate and not str(updated_order.get("parecerTecnico") or "").strip():
+    is_pause_update = bool(str(patch.get("motivoParada") or "").strip())
+    if can_evaluate and not is_pause_update and not str(updated_order.get("parecerTecnico") or "").strip():
         conn.close()
         raise HTTPException(
             status_code=400,
@@ -8944,6 +10022,7 @@ async def technician_update_order(
         or str(updated_order.get("devolvidoAoTecnicoEm") or "").strip()
         or str(updated_order.get("devolvidoAoTecnicoPor") or "").strip()
     )
+    stamp_br = now_br_sp()
     if can_evaluate and patch.get("avaliado") is not False:
         updated_order["avaliado"] = True
         updated_order["avaliadoPor"] = str(patch.get("avaliadoPor") or user["full_name"])
@@ -8976,6 +10055,13 @@ async def technician_update_order(
         updated_order["auditadoPorPerfil"] = str(user.get("role") or "")
         updated_order["auditadoResumo"] = str(patch.get("auditadoResumo") or summary_text or "Auditoria / Revisão")
 
+    if can_evaluate:
+        updated_order = sanitize_technician_order_mutation(prev_order_snapshot, updated_order, user["full_name"], stamp_br)
+    became_waiting_troca = (
+        is_order_waiting_troca_peca_approval_state(updated_order)
+        and not is_order_waiting_troca_peca_approval_state(prev_order_snapshot or {})
+    )
+
     hist_entry = payload.get("historyEntry")
     if isinstance(hist_entry, dict):
         prev_hist = updated_order.get("historico") if isinstance(updated_order.get("historico"), list) else []
@@ -8984,9 +10070,19 @@ async def technician_update_order(
         prev_hist = updated_order.get("historico") if isinstance(updated_order.get("historico"), list) else []
         updated_order["historico"] = [
             {
-                "at": now_br_sp(),
+                "at": stamp_br,
                 "action": f"Tratativa de devolução salva por {user['full_name']}",
                 "detail": f"Motivo tratado: {prev_return_motivo}" if prev_return_motivo else "Devolução tratada pelo técnico",
+            },
+            *prev_hist,
+        ][:80]
+    if became_waiting_troca:
+        prev_hist = updated_order.get("historico") if isinstance(updated_order.get("historico"), list) else []
+        updated_order["historico"] = [
+            {
+                "at": stamp_br,
+                "action": f'Parecer "TROCA DE PEÇA" registrado por {user["full_name"]}',
+                "detail": "OS bloqueada automaticamente aguardando aprovação do ADM.",
             },
             *prev_hist,
         ][:80]
@@ -9096,6 +10192,17 @@ async def technician_update_order(
         summary=act_summary,
         details={"orderId": final_order_id, "rg": final_rg, "osOrcamento": str(updated_order.get("osOrcamento") or "").strip(), "actionType": "ATUALIZACAO", "checklistDone": checklist_done, "actorId": user["id"], "actorUsername": user.get("username", "")},
     )
+    if became_waiting_troca:
+        os_label_t = str(updated_order.get("osOrcamento") or final_order_id)
+        troca_summary = f"OS {os_label_t}{f' (RG {final_rg})' if final_rg else ''} marcou TROCA DE PEÇA e aguarda aprovação do ADM"
+        await ws_manager.broadcast(
+            "oficina",
+            "troca_peca_pending",
+            final_order_id,
+            user["full_name"],
+            summary=troca_summary,
+            details={"orderId": final_order_id, "rg": final_rg, "osOrcamento": os_label_t, "actorId": user["id"], "actorUsername": user.get("username", "")},
+        )
     return {"ok": True, "updatedAt": next_updated_at, "order": updated_order}
 
 
@@ -9515,11 +10622,12 @@ def _save_oficina_attachment_to_disk(
         ord_row = conn.execute("SELECT data_json FROM workshop_orders WHERE id = ?", (order_id.strip(),)).fetchone()
         if ord_row and ord_row["data_json"]:
             try:
-                if is_order_locked_for_technician_state(json.loads(ord_row["data_json"])):
+                parsed_att_ord = json.loads(ord_row["data_json"])
+                if is_order_locked_for_technician_state(parsed_att_ord):
                     conn.close()
                     raise HTTPException(
                         status_code=403,
-                        detail='OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+                        detail=get_technician_lock_reason_message(parsed_att_ord),
                     )
             except HTTPException:
                 raise
@@ -9632,11 +10740,12 @@ async def delete_oficina_order_attachments(
         ord_row = conn.execute("SELECT data_json FROM workshop_orders WHERE id = ?", (order_id.strip(),)).fetchone()
         if ord_row and ord_row["data_json"]:
             try:
-                if is_order_locked_for_technician_state(json.loads(ord_row["data_json"])):
+                parsed_att_ord2 = json.loads(ord_row["data_json"])
+                if is_order_locked_for_technician_state(parsed_att_ord2):
                     conn.close()
                     raise HTTPException(
                         status_code=403,
-                        detail='OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+                        detail=get_technician_lock_reason_message(parsed_att_ord2),
                     )
             except HTTPException:
                 raise
@@ -9670,11 +10779,12 @@ async def delete_oficina_attachment(
         ord_row = conn.execute("SELECT data_json FROM workshop_orders WHERE id = ?", (target_oid,)).fetchone() if target_oid else None
         if ord_row and ord_row["data_json"]:
             try:
-                if is_order_locked_for_technician_state(json.loads(ord_row["data_json"])):
+                parsed_att_ord3 = json.loads(ord_row["data_json"])
+                if is_order_locked_for_technician_state(parsed_att_ord3):
                     conn.close()
                     raise HTTPException(
                         status_code=403,
-                        detail='OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura".',
+                        detail=get_technician_lock_reason_message(parsed_att_ord3),
                     )
             except HTTPException:
                 raise
@@ -11999,6 +13109,14 @@ async def serve_official_manual_file(
             "Content-Disposition": f'{disposition}; filename="{safe_name}"',
             "Cache-Control": "private, max-age=300",
         },
+    )
+
+
+@app.api_route("/api/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+async def api_not_found_fallback(full_path: str):
+    return JSONResponse(
+        status_code=404,
+        content={"error": "Rota da API não encontrada.", "detail": f"Rota da API não encontrada: /api/{full_path}"},
     )
 
 
