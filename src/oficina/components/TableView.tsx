@@ -88,6 +88,7 @@ import {
   RotateCcw,
   Flame,
   FileCheck2,
+  KeyRound,
   Lock,
   Unlock,
 } from 'lucide-react';
@@ -105,6 +106,7 @@ interface TableViewProps {
     | 'awaiting_higienizacao'
     | 'legacy_eval'
     | 'awaiting_conference'
+    | 'open_requests'
     | 'checked'
     | 'blocked';
   kpiScopeAllOpen?: boolean;
@@ -458,6 +460,9 @@ export const TableView: React.FC<TableViewProps> = ({
     }
     if (tableMode === 'awaiting_conference') {
       return orders.filter((o) => !isOrderCompleted(o) && !isOrderBlocked(o) && isOrderAwaitingConference(o));
+    }
+    if (tableMode === 'open_requests') {
+      return orders.filter((o) => !isOrderCompleted(o) && Boolean(o.solicitacaoAbertura));
     }
     if (tableMode === 'awaiting_os_reprocesso' || tableMode === 'budget_closed') {
       return orders.filter((o) => isAwaitingOsReprocessoOrder(o));
@@ -1202,6 +1207,12 @@ export const TableView: React.FC<TableViewProps> = ({
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-100 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-800 font-bold">
                 <UserCheck className="w-3.5 h-3.5" />
                 Avaliadas ({activeOrders.length})
+              </span>
+            )}
+            {tableMode === 'open_requests' && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-100 dark:bg-indigo-950/50 text-indigo-900 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-800 font-bold">
+                <KeyRound className="w-3.5 h-3.5" />
+                Pedidos de Liberação ({activeOrders.length})
               </span>
             )}
             {tableMode === 'blocked' && (
@@ -1962,6 +1973,8 @@ export const TableView: React.FC<TableViewProps> = ({
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-8 text-center text-slate-400 font-medium border border-slate-100 dark:border-slate-800">
             {tableMode === 'blocked'
               ? 'Nenhuma ordem de serviço bloqueada no momento.'
+              : tableMode === 'open_requests'
+              ? 'Nenhum pedido de liberação pendente no momento.'
               : 'Nenhuma ordem de serviço em aberto encontrada.'}
           </div>
         ) : (
@@ -4207,6 +4220,10 @@ export const TableView: React.FC<TableViewProps> = ({
                   >
                     {tableMode === 'blocked'
                       ? 'Nenhuma ordem de serviço bloqueada no momento.'
+                      : tableMode === 'open_requests'
+                      ? 'Nenhum pedido de liberação de OS pendente no momento.'
+                      : tableMode === 'awaiting_conference'
+                      ? 'Nenhuma OS aguardando conferência no momento.'
                       : tableMode === 'budget_closed'
                       ? 'Nenhuma OS com orçamento encerrado no Cold neste filtro.'
                       : 'Nenhuma ordem de serviço em aberto encontrada com os filtros atuais.'}

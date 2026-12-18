@@ -14,6 +14,7 @@ import {
   Flame,
   FolderOpen,
   GitMerge,
+  KeyRound,
   LayoutGrid,
   List,
   Lock,
@@ -177,6 +178,7 @@ interface OficinaViewProps {
 
 type OficinaSubTab =
   | 'awaiting_conference'
+  | 'open_requests'
   | 'checked'
   | 'awaiting_os_reprocesso'
   | 'awaiting_reprocesso'
@@ -412,6 +414,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       setSubTab('blocked');
     } else if (matchedOrders.some((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o))) {
       setSubTab('awaiting_conference');
+    } else if (matchedOrders.some((o) => !isOrderCompleted(o) && Boolean(o.solicitacaoAbertura))) {
+      setSubTab('open_requests');
     } else if (matchedOrders.some((o) => isOrderChecked(o))) {
       setSubTab('checked');
     } else if (matchedOrders.some((o) => isAwaitingOsReprocessoOrder(o))) {
@@ -2983,6 +2987,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             <button
               type="button"
               onClick={() => {
+                setSubTab('open_requests');
+                setOnlyWithoutOs(false);
+                setKpiQuickFilter(null);
+              }}
+              title="Pedidos enviados pelos técnicos solicitando liberação de OS para iniciar o atendimento"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                subTab === 'open_requests'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : openRequestOrders.length > 0
+                  ? 'border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/40'
+                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Pedidos de Liberação</span>
+              <span className="font-mono tabular-nums text-[11px] opacity-85">({openRequestOrders.length})</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
                 setSubTab('checked');
                 setKpiQuickFilter(null);
               }}
@@ -3720,7 +3745,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         )}
 
         {/* Alertas Administrativos: Devolvidas ao ADM, Solicitações de Abertura e Aprovação Troca de Peça */}
-        {(returnedToAdmOrders.length > 0 || openRequestOrders.length > 0 || trocaPecaPendingOrders.length > 0) && (
+        {(returnedToAdmOrders.length > 0 || (openRequestOrders.length > 0 && subTab !== 'open_requests') || trocaPecaPendingOrders.length > 0) && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-xs">
             {returnedToAdmOrders.length > 0 && (
               <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/30 space-y-2">
@@ -3773,10 +3798,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               </div>
             )}
 
-            {openRequestOrders.length > 0 && (
+            {openRequestOrders.length > 0 && subTab !== 'open_requests' && (
               <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/30 space-y-2">
                 <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
                   <span>Pedidos de Liberação de OS ({openRequestOrders.length})</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubTab('open_requests');
+                      setKpiQuickFilter(null);
+                    }}
+                    className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold shrink-0"
+                  >
+                    Abrir aba
+                  </button>
                 </div>
                 <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
                   {openRequestOrders.map((ord) => (
@@ -4417,6 +4452,67 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               orders={hydratedOrders}
               config={config}
               tableMode="awaiting_conference"
+              focusedRg={focusedRg}
+              stockMaintenanceEquipments={[]}
+              canEdit={canEditOs}
+              canConclude={canConcludeOs}
+              canReturnToTech={canReturnOsToTech}
+              canDelete={canDeleteOs}
+              onEdit={(order) => {
+                setEditingOrder(order);
+                setIsOrderModalOpen(true);
+              }}
+              onDelete={handleDeleteOrder}
+              onViewSummary={(order) => {
+                setSummaryOrder(order);
+                setIsSummaryOpen(true);
+              }}
+              onConclude={handleConcludeOrder}
+              onReturnToTech={(order) => {
+                setReturnTechTarget(order);
+                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
+              }}
+              onDismissReopenRequest={handleDismissReopenRequest}
+              onMarkConferido={handleMarkAsConferido}
+              onBulkMarkConferido={handleBulkMarkAsConferido}
+              onUnmarkConferido={handleUnmarkConferido}
+              onSendToOfficeConference={handleSendToOfficeConference}
+              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onBlockOrders={handleOpenBlockModal}
+              onUnblockOrders={handleUnblockOrders}
+              onToggleConcludeManual={handleToggleConcludeManual}
+              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
+              onToggleColdFlag={handleToggleColdFlag}
+              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
+              onInlineUpdate={handleInlineUpdate}
+              onBulkUpdate={handleBulkUpdate}
+              onOpenPriorityDispatch={handleOpenPriorityDispatch}
+              onBulkConclude={handleBulkConclude}
+              onBulkDelete={handleBulkDelete}
+              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
+              onOpenQuickView={handleOpenQuickViewForSelected}
+              tableZoom={tableZoom}
+              onChangeZoom={(z) => {
+                setTableZoom(z);
+                setConfig((prev) => ({ ...prev, tableZoom: z }));
+              }}
+              onOpenRgHistory={(rg, currentOrderId) =>
+                setRgHistoryState({ isOpen: true, rg, currentOrderId })
+              }
+              onOpenPartsTab={() => setSubTab('catalog')}
+              onOpenQrLabel={(order) => setQrLabelOrders([order])}
+              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
+              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
+              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
+              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
+            />
+          )}
+
+          {subTab === 'open_requests' && (
+            <TableView
+              orders={hydratedOrders}
+              config={config}
+              tableMode="open_requests"
               focusedRg={focusedRg}
               stockMaintenanceEquipments={[]}
               canEdit={canEditOs}

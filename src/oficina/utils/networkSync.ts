@@ -535,18 +535,36 @@ export async function techFinishOrder(
   orderId: string,
   payload: { obs?: string; order?: ServiceOrder }
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  const bodyPayload = { orderId, ...payload };
   try {
     return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/tech-finish`,
+      '/api/oficina/tech-finish',
       {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(bodyPayload),
       }
     );
-  } catch (err: unknown) {
+  } catch (primaryErr: unknown) {
+    const status = (primaryErr as { status?: number })?.status;
+    if ((status === 404 || status === 405) && orderId) {
+      try {
+        return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+          `/api/oficina/orders/${encodeURIComponent(orderId)}/tech-finish`,
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        );
+      } catch (fallbackErr: unknown) {
+        return {
+          ok: false,
+          error: fallbackErr instanceof Error ? fallbackErr.message : 'Falha ao enviar OS para conferência.',
+        };
+      }
+    }
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao enviar OS para conferência.',
+      error: primaryErr instanceof Error ? primaryErr.message : 'Falha ao enviar OS para conferência.',
     };
   }
 }
@@ -779,20 +797,44 @@ export async function authorizeOrderOnServer(
 
 export async function requestOpenOrderOnServer(
   orderId: string,
-  motivo = ''
+  motivo = '',
+  extra?: { rg?: string; stockEquipment?: StockMaintenanceEquipment | null }
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  const payload = {
+    orderId: orderId || '',
+    rg: extra?.rg || extra?.stockEquipment?.rg || '',
+    motivo,
+    stockEquipment: extra?.stockEquipment || undefined,
+  };
   try {
     return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/request-open`,
+      '/api/oficina/request-open',
       {
         method: 'POST',
-        body: JSON.stringify({ motivo }),
+        body: JSON.stringify(payload),
       }
     );
-  } catch (err: unknown) {
+  } catch (primaryErr: unknown) {
+    const status = (primaryErr as { status?: number })?.status;
+    if ((status === 404 || status === 405) && orderId && !orderId.startsWith('stock-virtual-')) {
+      try {
+        return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+          `/api/oficina/orders/${encodeURIComponent(orderId)}/request-open`,
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        );
+      } catch (fallbackErr: unknown) {
+        return {
+          ok: false,
+          error: fallbackErr instanceof Error ? fallbackErr.message : 'Falha ao enviar pedido de liberação.',
+        };
+      }
+    }
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao solicitar abertura da OS.',
+      error: primaryErr instanceof Error ? primaryErr.message : 'Falha ao enviar pedido de liberação.',
     };
   }
 }
@@ -812,27 +854,51 @@ export async function respondOpenRequestOnServer(
   } catch (err: unknown) {
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao responder solicitação de abertura.',
+      error: err instanceof Error ? err.message : 'Falha ao responder pedido de liberação.',
     };
   }
 }
 
 export async function returnOrderToAdmOnServer(
   orderId: string,
-  motivo: string
+  motivo: string,
+  extra?: { rg?: string; stockEquipment?: StockMaintenanceEquipment | null }
 ): Promise<{ ok: boolean; order?: ServiceOrder; version?: number; updatedAt?: number; error?: string }> {
+  const payload = {
+    orderId: orderId || '',
+    rg: extra?.rg || extra?.stockEquipment?.rg || '',
+    motivo,
+    stockEquipment: extra?.stockEquipment || undefined,
+  };
   try {
     return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
-      `/api/oficina/orders/${encodeURIComponent(orderId)}/return-to-adm`,
+      '/api/oficina/return-to-adm',
       {
         method: 'POST',
-        body: JSON.stringify({ motivo }),
+        body: JSON.stringify(payload),
       }
     );
-  } catch (err: unknown) {
+  } catch (primaryErr: unknown) {
+    const status = (primaryErr as { status?: number })?.status;
+    if ((status === 404 || status === 405) && orderId && !orderId.startsWith('stock-virtual-')) {
+      try {
+        return await apiFetch<{ ok: boolean; order: ServiceOrder; version: number; updatedAt: number }>(
+          `/api/oficina/orders/${encodeURIComponent(orderId)}/return-to-adm`,
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        );
+      } catch (fallbackErr: unknown) {
+        return {
+          ok: false,
+          error: fallbackErr instanceof Error ? fallbackErr.message : 'Falha ao devolver OS ao ADM.',
+        };
+      }
+    }
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Falha ao devolver OS ao ADM.',
+      error: primaryErr instanceof Error ? primaryErr.message : 'Falha ao devolver OS ao ADM.',
     };
   }
 }

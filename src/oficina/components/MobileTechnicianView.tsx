@@ -2321,43 +2321,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   };
 
-  const ensureServerOrderId = async (): Promise<ServiceOrder | null> => {
-    if (!formData) return null;
-    const alreadyExists = !selectedItem?.stockEq || orders.some((o) => o.id === formData.id);
-    if (alreadyExists) return formData;
-    const seedOrder: ServiceOrder = {
-      ...formData,
-      parecerTecnico: (formData.parecerTecnico || '').trim() || 'EM ANÁLISE',
-      stockOrigin: true,
-    };
-    const syncRes = await syncTechnicianFullUpdate({
-      orderId: seedOrder.id,
-      rg: seedOrder.rg,
-      patch: seedOrder,
-      summary: `OS aberta a partir do Estoque (RG ${seedOrder.rg}) por ${user.full_name}`,
-    });
-    if (!syncRes.ok) {
-      setToastMsg(syncRes.error || 'Não foi possível registrar a OS no servidor antes desta ação.');
-      setTimeout(() => setToastMsg(''), 3500);
-      return null;
-    }
-    const persisted = syncRes.order ? { ...seedOrder, ...syncRes.order } : seedOrder;
-    setFormData(persisted);
-    setSelectedItem({ order: persisted });
-    onSaveOrder(persisted, { alreadySavedOnServer: true, updatedAt: syncRes.updatedAt });
-    return persisted;
-  };
-
   const handleSubmitOpenRequest = async () => {
     if (!formData) return;
     setOpenReqBusy(true);
     try {
-      const persisted = await ensureServerOrderId();
-      if (!persisted) return;
-      const res = await requestOpenOrderOnServer(persisted.id, openReqReason.trim());
+      const res = await requestOpenOrderOnServer(formData.id, openReqReason.trim(), {
+        rg: formData.rg,
+        stockEquipment: selectedItem?.stockEq || null,
+      });
       if (!res.ok || !res.order) {
-        setToastMsg(res.error || 'Não foi possível enviar solicitação de abertura.');
-        setTimeout(() => setToastMsg(''), 3500);
+        setToastMsg(res.error || 'Não foi possível enviar pedido de liberação.');
+        setTimeout(() => setToastMsg(''), 4000);
         return;
       }
       setFormData(res.order);
@@ -2366,8 +2340,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setOpenReqModalOpen(false);
       setOpenReqReason('');
       playScannerTone('valid');
-      setToastMsg('Solicitação de abertura enviada ao administrativo!');
-      setTimeout(() => setToastMsg(''), 3500);
+      setToastMsg('Pedido de liberação enviado ao ADM! Aparecerá na aba Pedidos de Liberação.');
+      setTimeout(() => setToastMsg(''), 3800);
     } finally {
       setOpenReqBusy(false);
     }
@@ -2383,12 +2357,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
     setReturnAdmBusy(true);
     try {
-      const persisted = await ensureServerOrderId();
-      if (!persisted) return;
-      const res = await returnOrderToAdmOnServer(persisted.id, clean);
+      const res = await returnOrderToAdmOnServer(formData.id, clean, {
+        rg: formData.rg,
+        stockEquipment: selectedItem?.stockEq || null,
+      });
       if (!res.ok || !res.order) {
         setToastMsg(res.error || 'Não foi possível devolver a OS ao administrativo.');
-        setTimeout(() => setToastMsg(''), 3500);
+        setTimeout(() => setToastMsg(''), 4000);
         return;
       }
       setFormData(res.order);
