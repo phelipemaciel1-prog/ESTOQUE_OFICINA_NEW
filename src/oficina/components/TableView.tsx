@@ -40,6 +40,14 @@ import {
   isOpenQueueOrder,
   isOrderBlocked,
   isOrderWaitingTrocaPecaApproval,
+  isOrderSegregatedInOficina,
+  isOrderCheckedInOficina,
+  isOrderPendingAdminReview,
+  isOrderNotEvaluatedInOficina,
+  isOrderUrgentAdminAction,
+  isOrderCorrectedByTechnician,
+  getWorkshopActionOwner,
+  formatIsoDateBr,
   sortOptionsPtBr,
 } from '../types';
 import { getStockOrderFields } from '../utils/stockOrderFields';
@@ -91,6 +99,7 @@ import {
   KeyRound,
   Lock,
   Unlock,
+  Calendar,
 } from 'lucide-react';
 import type { StockMaintenanceEquipment } from '../utils/networkSync';
 
@@ -98,6 +107,10 @@ interface TableViewProps {
   orders: ServiceOrder[];
   config: AppConfig;
   tableMode?:
+    | 'stock_maint'
+    | 'not_evaluated'
+    | 'to_check'
+    | 'segregated'
     | 'open'
     | 'evaluated'
     | 'budget_closed'
@@ -355,10 +368,21 @@ export const TableView: React.FC<TableViewProps> = ({
     'ALL' | 'ANY_SEAL' | 'PRIORIDADE' | 'URGENTE' | 'ANALISE_ANTIGOS'
   >('ALL');
   const [priorityTechFilter, setPriorityTechFilter] = useState('');
+  const [toCheckSubFilter, setToCheckSubFilter] = useState<
+    'ALL' | 'URGENT_ADM' | 'BENCH' | 'CONFERENCE' | 'OPEN_REQ' | 'PART_SWAP' | 'RETURNED_ADM'
+  >('ALL');
+  const [segregatedSubFilter, setSegregatedSubFilter] = useState<'ALL' | 'BLOCKED' | 'LEGACY'>('ALL');
   const [columnItemFilters, setColumnItemFilters] = useState<ColumnItemFilterMap>({});
   const [showExtraFilters, setShowExtraFilters] = useState(false);
   const [compactView, setCompactView] = useState(false);
   const [openActionMenuId, setOpenActionMenuId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedIds([]);
+    setCurrentPage(1);
+    setToCheckSubFilter('ALL');
+    setSegregatedSubFilter('ALL');
+  }, [tableMode]);
 
   useEffect(() => {
     if (!openActionMenuId) return;
@@ -443,25 +467,31 @@ export const TableView: React.FC<TableViewProps> = ({
       }));
   }, [stockMaintenanceEquipments, openOficinaRgSet]);
 
-  // COMBINED: awaiting_conference, checked, awaiting_os_reprocesso, awaiting_reprocesso, awaiting_higienizacao, blocked, open, evaluated, budget_closed, legacy_eval
+  // COMBINED: stock_maint, not_evaluated, to_check, checked, segregated (+ legacy modes for backwards compatibility)
   const activeOrders = useMemo(() => {
     if (showReopenRequests) {
       return orders.filter((o) => hasReopenRequest(o));
     }
+    if (kpiScopeAllOpen) {
+      return orders.filter((o) => !isOrderCompleted(o) && !isOrderBlocked(o));
+    }
+    if (tableMode === 'stock_maint') {
+      return virtualStockOrders;
+    }
+    if (tableMode === 'not_evaluated') {
+      return orders.filter((o) => isOrderNotEvaluatedInOficina(o));
+    }
+    if (tableMode === 'to_check') {
+      return orders.filter((o) => isOrderPendingAdminReview(o));
+    }
+    if (tableMode === 'segregated') {
+      return orders.filter((o) => isOrderSegregatedInOficina(o));
+    }
     if (tableMode === 'blocked') {
       return orders.filter((o) => isOrderBlocked(o));
     }
-    if (kpiScopeAllOpen) {
-      return orders.filter(
-        (o) =>
-          !isOrderCompleted(o) &&
-          !isOrderBlocked(o) &&
-          !isOrderChecked(o) &&
-          !isLegacyEvaluationOrder(o)
-      );
-    }
     if (tableMode === 'checked') {
-      return orders.filter((o) => isOrderChecked(o));
+      return orders.filter((o) => isOrderCheckedInOficina(o));
     }
     if (tableMode === 'awaiting_conference') {
       return orders.filter((o) => !isOrderCompleted(o) && !isOrderBlocked(o) && isOrderAwaitingConference(o));
@@ -639,6 +669,8 @@ export const TableView: React.FC<TableViewProps> = ({
       onlyWithoutOs ||
       quickFilter !== 'ALL' ||
       statusFocusFilter !== 'ALL' ||
+      toCheckSubFilter !== 'ALL' ||
+      segregatedSubFilter !== 'ALL' ||
       metalfrioFilter !== 'ALL' ||
       prioritySealFilter !== 'ALL' ||
       priorityTechFilter ||
@@ -663,6 +695,8 @@ export const TableView: React.FC<TableViewProps> = ({
     setOnlyWithoutOs(false);
     setQuickFilter('ALL');
     setStatusFocusFilter('ALL');
+    setToCheckSubFilter('ALL');
+    setSegregatedSubFilter('ALL');
     setMetalfrioFilter('ALL');
     setPrioritySealFilter('ALL');
     setPriorityTechFilter('');
@@ -696,6 +730,8 @@ export const TableView: React.FC<TableViewProps> = ({
         (o.tecnicoResponsavel || '').toLowerCase().includes(q) ||
         (o.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
         (o.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
+        (o.prioridadeDiaData || '').toLowerCase().includes(q) ||
+        formatIsoDateBr(o.prioridadeDiaData).toLowerCase().includes(q) ||
         (isTechPriorityOrder(o) ? getTechPrioritySealMeta(o).label.toLowerCase().includes(q) : false) ||
         (o.bloqueadoMotivo || '').toLowerCase().includes(q) ||
         (o.resumoPecas || '').toLowerCase().includes(q) ||
@@ -758,6 +794,28 @@ export const TableView: React.FC<TableViewProps> = ({
         !priorityTechFilter ||
         String(o.prioridadeTecnicoNome || '').trim().toLowerCase() === priorityTechFilter.trim().toLowerCase();
 
+      const matchesToCheckSub =
+        tableMode !== 'to_check' || toCheckSubFilter === 'ALL'
+          ? true
+          : toCheckSubFilter === 'URGENT_ADM'
+          ? isOrderUrgentAdminAction(o)
+          : toCheckSubFilter === 'BENCH'
+          ? !isOrderUrgentAdminAction(o) && hasOrderBeenTouched(o)
+          : toCheckSubFilter === 'CONFERENCE'
+          ? isOrderAwaitingConference(o)
+          : toCheckSubFilter === 'OPEN_REQ'
+          ? Boolean(o.solicitacaoAbertura)
+          : toCheckSubFilter === 'PART_SWAP'
+          ? isOrderWaitingTrocaPecaApproval(o)
+          : Boolean(o.devolvidoAoAdm);
+
+      const matchesSegregatedSub =
+        tableMode !== 'segregated' || segregatedSubFilter === 'ALL'
+          ? true
+          : segregatedSubFilter === 'BLOCKED'
+          ? isOrderBlocked(o)
+          : isLegacyEvaluationOrder(o);
+
       return (
         matchesGlobal &&
         matchesData &&
@@ -778,7 +836,9 @@ export const TableView: React.FC<TableViewProps> = ({
         matchesFocus &&
         matchesMetalfrio &&
         matchesPrioritySeal &&
-        matchesPriorityTech
+        matchesPriorityTech &&
+        matchesToCheckSub &&
+        matchesSegregatedSub
       );
     });
   }, [
@@ -803,6 +863,9 @@ export const TableView: React.FC<TableViewProps> = ({
     metalfrioFilter,
     prioritySealFilter,
     priorityTechFilter,
+    tableMode,
+    toCheckSubFilter,
+    segregatedSubFilter,
     slaWarn,
   ]);
 
@@ -1193,6 +1256,90 @@ export const TableView: React.FC<TableViewProps> = ({
         {/* Linha única de filtros de foco do fluxo */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
           <div className="flex flex-wrap items-center gap-1.5">
+            {tableMode === 'stock_maint' && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+                Puxados do Estoque Manutenção ({activeOrders.length}) · Marque os itens desejados para agendar em lote para o técnico
+              </span>
+            )}
+            {tableMode === 'to_check' && (() => {
+              const urgentAdmCount = activeOrders.filter((o) => isOrderUrgentAdminAction(o)).length;
+              const benchCount = activeOrders.filter(
+                (o) => !isOrderUrgentAdminAction(o) && hasOrderBeenTouched(o)
+              ).length;
+              const confCount = activeOrders.filter((o) => isOrderAwaitingConference(o)).length;
+              const openReqCount = activeOrders.filter((o) => Boolean(o.solicitacaoAbertura)).length;
+              const partSwapCount = activeOrders.filter((o) => isOrderWaitingTrocaPecaApproval(o)).length;
+              const retAdmCount = activeOrders.filter((o) => Boolean(o.devolvidoAoAdm)).length;
+              const subItems: Array<{
+                id: 'ALL' | 'URGENT_ADM' | 'BENCH' | 'CONFERENCE' | 'OPEN_REQ' | 'PART_SWAP' | 'RETURNED_ADM';
+                label: string;
+                count: number;
+                accent?: boolean;
+              }> = [
+                { id: 'URGENT_ADM', label: 'Ação do ADM (Urgente)', count: urgentAdmCount, accent: true },
+                { id: 'BENCH', label: 'Avaliadas / Em bancada', count: benchCount },
+                { id: 'ALL', label: 'Todas p/ Conferir', count: activeOrders.length },
+                ...(confCount > 0 ? [{ id: 'CONFERENCE' as const, label: 'Finalizadas', count: confCount }] : []),
+                ...(openReqCount > 0 ? [{ id: 'OPEN_REQ' as const, label: 'Liberação', count: openReqCount }] : []),
+                ...(partSwapCount > 0 ? [{ id: 'PART_SWAP' as const, label: 'Troca Peça', count: partSwapCount }] : []),
+                ...(retAdmCount > 0 ? [{ id: 'RETURNED_ADM' as const, label: 'Dev. ADM', count: retAdmCount }] : []),
+              ];
+              return (
+                <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  {subItems.map((it) => (
+                    <button
+                      key={it.id}
+                      type="button"
+                      onClick={() => {
+                        setToCheckSubFilter(it.id);
+                        setCurrentPage(1);
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap tabular-nums ${
+                        toCheckSubFilter === it.id
+                          ? it.accent
+                            ? 'bg-purple-600 text-white shadow-xs'
+                            : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : it.accent && it.count > 0
+                          ? 'text-purple-700 dark:text-purple-300 hover:text-purple-900 dark:hover:text-purple-100'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {it.label} ({it.count})
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
+            {tableMode === 'segregated' && (() => {
+              const blkCount = activeOrders.filter((o) => isOrderBlocked(o)).length;
+              const legCount = activeOrders.filter((o) => isLegacyEvaluationOrder(o)).length;
+              const subItems: Array<{ id: 'ALL' | 'BLOCKED' | 'LEGACY'; label: string; count: number }> = [
+                { id: 'ALL', label: 'Todos Segregados', count: activeOrders.length },
+                { id: 'BLOCKED', label: 'Bloqueadas', count: blkCount },
+                { id: 'LEGACY', label: 'Antigas / Outro Téc.', count: legCount },
+              ];
+              return (
+                <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  {subItems.map((it) => (
+                    <button
+                      key={it.id}
+                      type="button"
+                      onClick={() => {
+                        setSegregatedSubFilter(it.id);
+                        setCurrentPage(1);
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap tabular-nums ${
+                        segregatedSubFilter === it.id
+                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {it.label} ({it.count})
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
             {(tableMode === 'budget_closed' || tableMode === 'awaiting_os_reprocesso') && (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-100 dark:bg-sky-950/50 text-sky-900 dark:text-sky-200 border border-sky-300 dark:border-sky-800 font-bold">
                 Aguardando OS Reprocesso ({activeOrders.length})
@@ -1227,7 +1374,11 @@ export const TableView: React.FC<TableViewProps> = ({
               </span>
             )}
 
-            {tableMode !== 'evaluated' && (
+            {tableMode !== 'evaluated' &&
+              tableMode !== 'stock_maint' &&
+              tableMode !== 'not_evaluated' &&
+              tableMode !== 'to_check' &&
+              tableMode !== 'segregated' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1244,7 +1395,7 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
-            {tableMode === 'open' && (
+            {(tableMode === 'open' || tableMode === 'not_evaluated') && (
               <>
                 <button
                   type="button"
@@ -1328,22 +1479,24 @@ export const TableView: React.FC<TableViewProps> = ({
               </>
             )}
 
-            <button
-              type="button"
-              onClick={() => {
-                setMetalfrioFilter((prev) => (prev === 'PENDING' ? 'ALL' : 'PENDING'));
-                setCurrentPage(1);
-              }}
-              className={`inline-flex items-center gap-1 font-semibold px-2 py-1 rounded-lg border transition ${
-                metalfrioFilter === 'PENDING'
-                  ? 'bg-amber-600 text-white border-amber-700'
-                  : 'bg-amber-50 dark:bg-amber-950/30 hover:bg-amber-100 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
-              }`}
-              title="Mostrar apenas OS ainda não enviadas para Metalfrio"
-            >
-              <Send className="w-3 h-3" />
-              <span>Pend. MTF ({metalfrioPendingCount})</span>
-            </button>
+            {tableMode !== 'stock_maint' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMetalfrioFilter((prev) => (prev === 'PENDING' ? 'ALL' : 'PENDING'));
+                  setCurrentPage(1);
+                }}
+                className={`inline-flex items-center gap-1 font-semibold px-2 py-1 rounded-lg border transition ${
+                  metalfrioFilter === 'PENDING'
+                    ? 'bg-amber-600 text-white border-amber-700'
+                    : 'bg-amber-50 dark:bg-amber-950/30 hover:bg-amber-100 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                }`}
+                title="Mostrar apenas OS ainda não enviadas para Metalfrio"
+              >
+                <Send className="w-3 h-3" />
+                <span>Pend. MTF ({metalfrioPendingCount})</span>
+              </button>
+            )}
 
             {tableMode === 'evaluated' && (
               <button
@@ -1637,7 +1790,19 @@ export const TableView: React.FC<TableViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {canEdit && (
+            {canEdit && onOpenPriorityDispatch && (
+              <button
+                type="button"
+                onClick={() => onOpenPriorityDispatch(selectedOrders)}
+                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold flex items-center space-x-1.5 transition shadow-sm whitespace-nowrap"
+                title="Agendar em lote a data e o técnico para olhar os equipamentos selecionados (cria OS automaticamente para itens do Estoque Manut.)"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                <span>Agendar Dia p/ Técnico</span>
+              </button>
+            )}
+
+            {canEdit && tableMode !== 'stock_maint' && (
               <>
                 <span className="font-bold text-amber-200">Alterar em massa:</span>
                 <select
@@ -1714,28 +1879,21 @@ export const TableView: React.FC<TableViewProps> = ({
               </>
             )}
 
-            {canEdit && onOpenPriorityDispatch && (
-              <button
-                type="button"
-                onClick={() => onOpenPriorityDispatch(selectedOrders)}
-                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm"
-                title="Escolher um usuário técnico e enviar as OS selecionadas para a aba Prioridades dele, com observação"
-              >
-                <Flame className="w-3.5 h-3.5" />
-                <span>Prioridade p/ Técnico</span>
-              </button>
-            )}
-
-            {canEdit && (
-              tableMode === 'legacy_eval' ? (
+            {canEdit && tableMode !== 'stock_maint' && (
+              tableMode === 'legacy_eval' || tableMode === 'segregated' ? (
                 <button
                   type="button"
                   onClick={() => {
-                    onBulkUpdate(selectedIds, { avaliacaoAntiga: false });
+                    const restoreIds = selectedOrders
+                      .filter((o) => !o.id.startsWith('stock-virtual-') && (isOrderBlocked(o) || o.avaliacaoAntiga))
+                      .map((o) => o.id);
+                    if (restoreIds.length > 0) {
+                      onBulkUpdate(restoreIds, { bloqueado: false, avaliacaoAntiga: false });
+                    }
                     setSelectedIds([]);
                   }}
-                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
-                  title="Remover a marcação de avaliação antiga e devolver as OS selecionadas para a fila ativa"
+                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
+                  title="Remover de Segregados (desbloquear / restaurar) e devolver as OS selecionadas para a fila ativa"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                   <span>Voltar p/ Fila Ativa</span>
@@ -1750,16 +1908,16 @@ export const TableView: React.FC<TableViewProps> = ({
                     });
                     setSelectedIds([]);
                   }}
-                  className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg font-bold flex items-center space-x-1 transition"
-                  title="Marcar as OS selecionadas como avaliação antiga / outro técnico (muda a cor e move para a aba Antigas / Outro Téc.)"
+                  className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
+                  title="Mover as OS selecionadas para a aba Segregados (Antigas / Outro Técnico)"
                 >
                   <Archive className="w-3.5 h-3.5" />
-                  <span>Antiga / Outro Téc.</span>
+                  <span>Segregar</span>
                 </button>
               )
             )}
 
-            {canEdit && (
+            {canEdit && tableMode !== 'stock_maint' && (
               <button
                 type="button"
                 onClick={() =>
@@ -1768,7 +1926,7 @@ export const TableView: React.FC<TableViewProps> = ({
                     enviadoMetalfrioEm: getNowTimestampPtBr(),
                   })
                 }
-                className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+                className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
                 title="Marcar todas as selecionadas como Enviadas para a Metalfrio"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -1776,7 +1934,12 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
-            {canEdit && onBulkMarkConferido && tableMode !== 'checked' && tableMode !== 'blocked' && (
+            {canEdit &&
+              onBulkMarkConferido &&
+              tableMode !== 'checked' &&
+              tableMode !== 'blocked' &&
+              tableMode !== 'segregated' &&
+              tableMode !== 'stock_maint' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1791,7 +1954,13 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
-            {canEdit && onBulkSendToOfficeConference && tableMode !== 'awaiting_conference' && tableMode !== 'blocked' && (
+            {canEdit &&
+              onBulkSendToOfficeConference &&
+              tableMode !== 'awaiting_conference' &&
+              tableMode !== 'to_check' &&
+              tableMode !== 'blocked' &&
+              tableMode !== 'segregated' &&
+              tableMode !== 'stock_maint' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1799,14 +1968,18 @@ export const TableView: React.FC<TableViewProps> = ({
                   setSelectedIds([]);
                 }}
                 className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-700 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm whitespace-nowrap"
-                title="Marcar as OS selecionadas para Conferência pelo PC (cor ciano, distinta das do técnico)"
+                title="Enviar as OS selecionadas para a aba Conferir"
               >
                 <Send className="w-3.5 h-3.5" />
-                <span>Enviar p/ Conferência</span>
+                <span>Enviar p/ Conferir</span>
               </button>
             )}
 
-            {canEdit && onBlockOrders && tableMode !== 'blocked' && (
+            {canEdit &&
+              onBlockOrders &&
+              tableMode !== 'blocked' &&
+              tableMode !== 'segregated' &&
+              tableMode !== 'stock_maint' && (
               <button
                 type="button"
                 onClick={() => {
@@ -1814,14 +1987,17 @@ export const TableView: React.FC<TableViewProps> = ({
                   if (realSelected.length > 0) onBlockOrders(realSelected);
                 }}
                 className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm whitespace-nowrap"
-                title="Bloquear as OS selecionadas com motivo (move para a aba Bloqueado e trava alterações do técnico)"
+                title="Bloquear as OS selecionadas com motivo (move para Segregados e trava alterações do técnico)"
               >
                 <Lock className="w-3.5 h-3.5" />
                 <span>Bloquear</span>
               </button>
             )}
 
-            {canEdit && onUnblockOrders && (tableMode === 'blocked' || selectedOrders.some((o) => isOrderBlocked(o))) && (
+            {canEdit &&
+              onUnblockOrders &&
+              tableMode !== 'segregated' &&
+              (tableMode === 'blocked' || selectedOrders.some((o) => isOrderBlocked(o))) && (
               <button
                 type="button"
                 onClick={() => {
@@ -1839,13 +2015,13 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
-            {canConclude && (
+            {canConclude && tableMode !== 'stock_maint' && (
               <button
                 onClick={() => onBulkConclude(selectedIds)}
-                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
+                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Concluir</span>
+                <span>Finalizar</span>
               </button>
             )}
 
@@ -1959,7 +2135,7 @@ export const TableView: React.FC<TableViewProps> = ({
               </button>
             )}
 
-            {canDelete && (
+            {canDelete && tableMode !== 'stock_maint' && (
               <button
                 onClick={() => onBulkDelete(selectedIds)}
                 className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold flex items-center space-x-1 transition"
@@ -1976,11 +2152,17 @@ export const TableView: React.FC<TableViewProps> = ({
       <div className="md:hidden space-y-3" style={{ zoom: tableZoom / 100 } as React.CSSProperties}>
         {currentOrders.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-8 text-center text-slate-400 font-medium border border-slate-100 dark:border-slate-800">
-            {tableMode === 'blocked'
-              ? 'Nenhuma ordem de serviço bloqueada no momento.'
+            {tableMode === 'stock_maint'
+              ? 'Nenhum equipamento pendente puxado do Estoque em Manutenção.'
+              : tableMode === 'not_evaluated'
+              ? 'Nenhuma OS aguardando avaliação técnica no momento.'
+              : tableMode === 'to_check'
+              ? 'Nenhum envio ou movimentação do técnico aguardando conferência.'
+              : tableMode === 'segregated' || tableMode === 'blocked'
+              ? 'Nenhuma ordem de serviço segregada ou bloqueada no momento.'
               : tableMode === 'open_requests'
               ? 'Nenhum pedido de liberação pendente no momento.'
-              : 'Nenhuma ordem de serviço em aberto encontrada.'}
+              : 'Nenhuma ordem de serviço encontrada.'}
           </div>
         ) : (
           currentOrders.map(order => {
@@ -2025,6 +2207,40 @@ export const TableView: React.FC<TableViewProps> = ({
                               <Flame className="w-2.5 h-2.5" />
                               {seal.label} · {order.prioridadeTecnicoNome || 'Técnico'}
                             </span>
+                          );
+                        })()}
+                        {order.prioridadeDiaData && (
+                          <span
+                            title={`Agendada para o técnico em ${formatIsoDateBr(order.prioridadeDiaData)}`}
+                            className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 font-mono tabular-nums"
+                          >
+                            <Calendar className="w-2.5 h-2.5" />
+                            Agenda {formatIsoDateBr(order.prioridadeDiaData)}
+                          </span>
+                        )}
+                        {!order.id.startsWith('stock-virtual-') && (() => {
+                          const owner = getWorkshopActionOwner(order);
+                          const corrected = isOrderCorrectedByTechnician(order);
+                          return (
+                            <>
+                              {corrected && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                  Corrigida p/ conferir
+                                </span>
+                              )}
+                              {(owner.side === 'ADM' || owner.side === 'TECNICO') && (
+                                <span
+                                  title={`${owner.label}: ${owner.detail}`}
+                                  className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                    owner.side === 'ADM'
+                                      ? 'bg-purple-50 text-purple-800 border-purple-200'
+                                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {owner.side === 'ADM' ? `ADM · ${owner.detail}` : `Técnico · ${owner.detail}`}
+                                </span>
+                              )}
+                            </>
                           );
                         })()}
                         {order.avaliacaoAntiga && (
@@ -2723,6 +2939,38 @@ export const TableView: React.FC<TableViewProps> = ({
                         </span>
                       );
                     })()}
+                    {order.prioridadeDiaData && (
+                      <span
+                        title={`Agendada para o técnico olhar em ${formatIsoDateBr(order.prioridadeDiaData)}`}
+                        className="inline-flex items-center gap-1 text-[10px] font-bold text-blue-700 font-mono tabular-nums w-fit"
+                      >
+                        <Calendar className="w-2.5 h-2.5 shrink-0" />
+                        Agenda {formatIsoDateBr(order.prioridadeDiaData)}
+                      </span>
+                    )}
+                    {!order.id.startsWith('stock-virtual-') && (() => {
+                      const owner = getWorkshopActionOwner(order);
+                      const corrected = isOrderCorrectedByTechnician(order);
+                      return (
+                        <>
+                          {corrected && (
+                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 w-fit">
+                              Corrigida pelo técnico
+                            </span>
+                          )}
+                          {(owner.side === 'ADM' || owner.side === 'TECNICO') && (
+                            <span
+                              title={`${owner.label}: ${owner.detail}`}
+                              className={`text-[10px] font-semibold w-fit ${
+                                owner.side === 'ADM' ? 'text-purple-700' : 'text-slate-500'
+                              }`}
+                            >
+                              {owner.side === 'ADM' ? `Sua vez · ${owner.detail}` : `Técnico · ${owner.detail}`}
+                            </span>
+                          )}
+                        </>
+                      );
+                    })()}
                     {order.avaliacaoAntiga && (
                       <span
                         title={order.avaliacaoAntigaPor ? `Marcada por ${order.avaliacaoAntigaPor}${order.avaliacaoAntigaEm ? ` em ${order.avaliacaoAntigaEm}` : ''}` : 'Avaliação antiga / outro técnico'}
@@ -3368,6 +3616,38 @@ export const TableView: React.FC<TableViewProps> = ({
                           {seal.label} · {order.prioridadeTecnicoNome || 'Técnico'}
                         </span>
                       </span>
+                    );
+                  })()}
+                  {order.prioridadeDiaData && (
+                    <span
+                      title={`Agendada para o técnico em ${formatIsoDateBr(order.prioridadeDiaData)}`}
+                      className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 font-mono tabular-nums w-fit leading-tight"
+                    >
+                      <Calendar className="w-2.5 h-2.5 shrink-0" />
+                      Agenda {formatIsoDateBr(order.prioridadeDiaData)}
+                    </span>
+                  )}
+                  {!order.id.startsWith('stock-virtual-') && (() => {
+                    const owner = getWorkshopActionOwner(order);
+                    const corrected = isOrderCorrectedByTechnician(order);
+                    return (
+                      <>
+                        {corrected && (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 w-fit leading-tight">
+                            Corrigida pelo técnico
+                          </span>
+                        )}
+                        {(owner.side === 'ADM' || owner.side === 'TECNICO') && (
+                          <span
+                            title={`${owner.label}: ${owner.detail}`}
+                            className={`text-[10px] font-semibold w-fit leading-tight ${
+                              owner.side === 'ADM' ? 'text-purple-700' : 'text-slate-500'
+                            }`}
+                          >
+                            {owner.side === 'ADM' ? `Sua vez · ${owner.detail}` : `Técnico · ${owner.detail}`}
+                          </span>
+                        )}
+                      </>
                     );
                   })()}
                   {order.avaliacaoAntiga && (
@@ -4241,15 +4521,21 @@ export const TableView: React.FC<TableViewProps> = ({
                     colSpan={compactView ? 8 : tableCols.length + 3}
                     className="text-center py-12 text-slate-400 font-medium text-sm"
                   >
-                    {tableMode === 'blocked'
-                      ? 'Nenhuma ordem de serviço bloqueada no momento.'
+                    {tableMode === 'stock_maint'
+                      ? 'Nenhum equipamento pendente puxado do Estoque em Manutenção.'
+                      : tableMode === 'not_evaluated'
+                      ? 'Nenhuma ordem de serviço não avaliada encontrada.'
+                      : tableMode === 'to_check'
+                      ? 'Nenhuma OS enviada ou alterada pelo técnico aguardando conferência.'
+                      : tableMode === 'segregated' || tableMode === 'blocked'
+                      ? 'Nenhuma ordem de serviço segregada ou bloqueada no momento.'
                       : tableMode === 'open_requests'
                       ? 'Nenhum pedido de liberação de OS pendente no momento.'
                       : tableMode === 'awaiting_conference'
                       ? 'Nenhuma OS aguardando conferência no momento.'
                       : tableMode === 'budget_closed'
                       ? 'Nenhuma OS com orçamento encerrado no Cold neste filtro.'
-                      : 'Nenhuma ordem de serviço em aberto encontrada com os filtros atuais.'}
+                      : 'Nenhuma ordem de serviço encontrada com os filtros atuais.'}
                   </td>
                 </tr>
               ) : (
@@ -4359,7 +4645,7 @@ export const TableView: React.FC<TableViewProps> = ({
                             title={canEdit ? 'Abrir OS, Peças e Anexos' : 'Ver detalhes da OS'}
                           >
                             <Edit2 className="w-3.5 h-3.5" />
-                            <span>Abrir</span>
+                            <span>{order.id.startsWith('stock-virtual-') ? 'Abrir OS' : 'Abrir'}</span>
                             {attCount > 0 && (
                               <span className="inline-flex items-center gap-0.5 ml-0.5 px-1 rounded bg-white/80 text-indigo-900 text-[10px]">
                                 <Paperclip className="w-2.5 h-2.5" />

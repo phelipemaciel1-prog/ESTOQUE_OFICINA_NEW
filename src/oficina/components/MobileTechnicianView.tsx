@@ -88,6 +88,7 @@ import {
   SucataMotivo,
   canRoleEvaluateOrder,
   compareOrdersByPriorityAndAge,
+  formatIsoDateBr,
   formatPartsSummaryWithQuantities,
   getNowTimestampPtBr,
   getOperationalStageLabel,
@@ -97,7 +98,9 @@ import {
   getPauseReasonLabel,
   getTechPrioritySealMeta,
   getTodayFormatted,
+  getTodayIsoLocal,
   getUnreadNotesCountForSide,
+  getWorkshopActionOwner,
   hasOrderBeenTouched,
   hasReopenRequest,
   isChecklistDone,
@@ -116,8 +119,10 @@ import {
   isTechPriorityAssignedToUser,
   isTechPriorityOrder,
   resolveOrderOperationalStage,
+  shiftIsoDateLocal,
   DEFAULT_TECHNICIAN_PERMISSIONS,
 } from '../types';
+import { CopyRgButton } from '../../components/ui/CopyRgButton';
 import {
   buildAttachmentFileName,
   deleteAttachmentFile,
@@ -245,12 +250,15 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     | 'PRIORIDADES_DIA'
     | 'URGENTES'
     | 'FILA_SERVICOS'
+    | 'AGUARDANDO_ADM'
+    | 'ENVIADAS_HIST'
     | 'EM_ANDAMENTO'
     | 'AGUARDANDO_PECA'
     | 'DEVOLVIDAS_ADM'
     | 'FAZER_AGORA'
     | 'PARADAS_ENVIADAS'
     | 'BLOQUEADAS'
+    | 'CONFERIDAS'
     | 'CONCLUIDAS'
     | 'PRIORIDADES'
     | 'MINHAS_OS'
@@ -264,6 +272,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     | 'SEM_OS';
 
   const [filterMode, setFilterMode] = useState<TechFilterMode>('FILA_SERVICOS');
+  const [selectedDemandDate, setSelectedDemandDate] = useState<string>(() => getTodayIsoLocal());
   const [stageFilter, setStageFilter] = useState<OperationalStage | 'ALL'>('ALL');
   const [batchMode, setBatchMode] = useState(false);
   const [selectedBatchIds, setSelectedBatchIds] = useState<string[]>([]);
@@ -608,7 +617,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     ]).map((name) => ({ name, color: '#10B981' }));
   }, [catalogs, config.situacoes]);
 
-  // Unified items in maintenance (ocultando avaliações antigas, salvo se bloqueada, em conferência ou marcada como Prioridade para o técnico)
+  // Unified items in maintenance (ocultando avaliações antigas, salvo se bloqueada, em conferência, agendada para data ou marcada como Prioridade para o técnico)
   const openOrders = useMemo(
     () =>
       orders.filter(
@@ -617,7 +626,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           (isOrderBlocked(o) ||
             !isLegacyEvaluationOrder(o) ||
             isOrderAwaitingConference(o) ||
-            isTechPriorityOrder(o))
+            isTechPriorityOrder(o) ||
+            Boolean(String(o.prioridadeDiaData || '').trim()))
       ),
     [orders]
   );
@@ -625,14 +635,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const openOrderRgSet = useMemo(() => {
     const set = new Set<string>();
     for (const o of openOrders) {
-      const k = (o.rg || '').trim().toUpperCase();
+      const k = normRgKey(o.rg || '');
       if (k) set.add(k);
     }
     return set;
   }, [openOrders]);
 
   const stockMaintWithoutOs = useMemo(
-    () => allStockMaint.filter((eq) => !openOrderRgSet.has((eq.rg || '').trim().toUpperCase())),
+    () => allStockMaint.filter((eq) => !openOrderRgSet.has(normRgKey(eq.rg || ''))),
     [allStockMaint, openOrderRgSet]
   );
 
@@ -753,11 +763,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
 
     if (!adminRgFilterSet) return list;
-    return list.filter(
-      (item) =>
-        adminRgFilterSet.has(item.rg.trim().toUpperCase()) ||
-        (item.order ? isTechPriorityAssignedToUser(item.order, user) : false)
-    );
+    return list.filter((item) => {
+      if (adminRgFilterSet.has(item.rg.trim().toUpperCase())) return true;
+      if (!item.order) return false;
+      if (isTechPriorityAssignedToUser(item.order, user)) return true;
+      const hasScheduledDate = Boolean(String(item.order.prioridadeDiaData || '').trim());
+      if (hasScheduledDate && !item.order.prioridadeTecnicoUserId && !item.order.prioridadeTecnicoUsername) {
+        return true;
+      }
+      return false;
+    });
   }, [openOrders, stockMaintWithoutOs, adminRgFilterSet, user, mapOrderToUnifiedItem, resolveOficinaAttachments, resolveStockAttachments]);
 
   const completedItems = useMemo<UnifiedTechItem[]>(() => {
@@ -808,12 +823,41 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (!prev || prev.id !== openId) return prev;
       const latestVer = Number(latest.version || 0);
       const prevVer = Number(prev.version || 0);
-      if (latestVer <= prevVer && (latest.recados?.length || 0) <= (prev.recados?.length || 0)) {
+      const workflowChanged =
+        latestVer > prevVer ||
+        (latest.recados?.length || 0) !== (prev.recados?.length || 0) ||
+        latest.autorizadoTecnico !== prev.autorizadoTecnico ||
+        latest.solicitacaoAbertura !== prev.solicitacaoAbertura ||
+        latest.solicitacaoAberturaRecusadaEm !== prev.solicitacaoAberturaRecusadaEm ||
+        latest.trocaPecaAprovacaoStatus !== prev.trocaPecaAprovacaoStatus ||
+        latest.devolvidoAoAdm !== prev.devolvidoAoAdm ||
+        latest.devolvidoAoAdmResolvidoEm !== prev.devolvidoAoAdmResolvidoEm ||
+        latest.bloqueado !== prev.bloqueado ||
+        latest.bloqueadoMotivo !== prev.bloqueadoMotivo ||
+        latest.devolvidoAoTecnicoEm !== prev.devolvidoAoTecnicoEm ||
+        latest.aguardandoConferenciaEm !== prev.aguardandoConferenciaEm ||
+        latest.conferido !== prev.conferido ||
+        latest.concluidoManual !== prev.concluidoManual ||
+        latest.pecaLiberadaNome !== prev.pecaLiberadaNome ||
+        latest.pecaLiberadaEm !== prev.pecaLiberadaEm ||
+        latest.solicitacaoReabertura !== prev.solicitacaoReabertura ||
+        latest.prioridade !== prev.prioridade ||
+        latest.prioridadeTecnico !== prev.prioridadeTecnico ||
+        latest.prioridadeTecnicoSelo !== prev.prioridadeTecnicoSelo ||
+        latest.prioridadeTecnicoObs !== prev.prioridadeTecnicoObs ||
+        latest.prioridadeDiaData !== prev.prioridadeDiaData ||
+        latest.osOrcamento !== prev.osOrcamento ||
+        latest.osReprocesso !== prev.osReprocesso ||
+        latest.tecnicoResponsavel !== prev.tecnicoResponsavel;
+      if (!workflowChanged) {
         return prev;
       }
       return {
         ...prev,
         version: latest.version ?? prev.version,
+        osOrcamento: latest.osOrcamento ?? prev.osOrcamento,
+        osReprocesso: latest.osReprocesso ?? prev.osReprocesso,
+        tecnicoResponsavel: latest.tecnicoResponsavel ?? prev.tecnicoResponsavel,
         autorizadoTecnico: latest.autorizadoTecnico,
         autorizadoPor: latest.autorizadoPor,
         autorizadoEm: latest.autorizadoEm,
@@ -852,7 +896,20 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         conferido: latest.conferido,
         conferidoEm: latest.conferidoEm,
         conferidoPor: latest.conferidoPor,
+        concluidoManual: latest.concluidoManual,
+        dataFinalizacao: latest.dataFinalizacao ?? prev.dataFinalizacao,
+        pecaLiberadaNome: latest.pecaLiberadaNome,
+        pecaLiberadaPor: latest.pecaLiberadaPor,
+        pecaLiberadaEm: latest.pecaLiberadaEm,
+        solicitacaoReabertura: latest.solicitacaoReabertura,
+        solicitacaoReaberturaPor: latest.solicitacaoReaberturaPor,
+        solicitacaoReaberturaEm: latest.solicitacaoReaberturaEm,
+        solicitacaoReaberturaMotivo: latest.solicitacaoReaberturaMotivo,
         prioridade: latest.prioridade,
+        prioridadeTecnico: latest.prioridadeTecnico,
+        prioridadeTecnicoUserId: latest.prioridadeTecnicoUserId,
+        prioridadeTecnicoUsername: latest.prioridadeTecnicoUsername,
+        prioridadeTecnicoNome: latest.prioridadeTecnicoNome,
         prioridadeTecnicoSelo: latest.prioridadeTecnicoSelo,
         prioridadeTecnicoObs: latest.prioridadeTecnicoObs,
         prioridadeDiaData: latest.prioridadeDiaData,
@@ -897,11 +954,53 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     [user]
   );
 
-  const isDailyPriorityItem = useCallback((item: UnifiedTechItem) => {
-    if (!item.order) return false;
-    if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
-    return isPriorityOfToday(item.order);
-  }, []);
+  const isDailyPriorityItem = useCallback(
+    (item: UnifiedTechItem) => {
+      if (!item.order) return false;
+      if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+      const isViewingToday = selectedDemandDate === getTodayIsoLocal();
+      const returnedForAdjustment =
+        isViewingToday &&
+        !isOrderLockedForTechnician(item.order) &&
+        Boolean(item.order.devolvidoAoTecnicoMotivo);
+      if (returnedForAdjustment) return true;
+      if (!isPriorityOfToday(item.order, selectedDemandDate)) return false;
+      if (
+        isRestrictedTech &&
+        (item.order.prioridadeTecnicoUserId || item.order.prioridadeTecnicoUsername) &&
+        !isTechPriorityAssignedToUser(item.order, user)
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [selectedDemandDate, isRestrictedTech, user]
+  );
+
+  const scheduledDatesSummary = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of baseItems) {
+      const o = item.order;
+      if (!o || isOrderBlocked(o) || isOrderCompleted(o)) continue;
+      const d = String(o.prioridadeDiaData || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
+      if (
+        isRestrictedTech &&
+        (o.prioridadeTecnicoUserId || o.prioridadeTecnicoUsername) &&
+        !isTechPriorityAssignedToUser(o, user)
+      ) {
+        continue;
+      }
+      counts.set(d, (counts.get(d) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([dateIso, count]) => ({
+        dateIso,
+        shortLabel: formatIsoDateBr(dateIso).slice(0, 5),
+        count,
+      }));
+  }, [baseItems, isRestrictedTech, user]);
 
   const isUrgentItem = useCallback((item: UnifiedTechItem) => {
     if (!item.order) return false;
@@ -914,6 +1013,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     if (isOrderBlocked(item.order) || isOrderCompleted(item.order) || isOrderAwaitingConference(item.order) || isOrderChecked(item.order)) return false;
     if (isOrderPaused(item.order)) return false;
     if (isOrderWaitingTrocaPecaApproval(item.order)) return false;
+    if (Boolean(item.order.devolvidoAoAdm)) return false;
     return isOrderAuthorizedForTechnician(item.order);
   }, []);
 
@@ -955,9 +1055,29 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     return isOrderPaused(item.order) || isOrderAwaitingConference(item.order) || isOrderChecked(item.order);
   }, []);
 
+  const isWaitingAdmOrPartItem = useCallback((item: UnifiedTechItem) => {
+    if (!item.order) return false;
+    if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+    const hasPendingAdmAction = Boolean(
+      isOrderWaitingTrocaPecaApproval(item.order) ||
+        item.order.devolvidoAoAdm ||
+        item.order.solicitacaoAbertura
+    );
+    if (hasPendingAdmAction) return true;
+    if (isOrderAwaitingConference(item.order) || isOrderChecked(item.order)) return false;
+    const sit = String(item.order.situacaoAtual || '').toUpperCase();
+    return Boolean(
+      isOrderPaused(item.order) ||
+        item.order.motivoParada === 'PECA' ||
+        sit.includes('PEÇA') ||
+        sit.includes('PECA')
+    );
+  }, []);
+
   const dailyPriorityCount = useMemo(() => baseItems.filter(isDailyPriorityItem).length, [baseItems, isDailyPriorityItem]);
   const urgentCount = useMemo(() => baseItems.filter(isUrgentItem).length, [baseItems, isUrgentItem]);
   const serviceQueueCount = useMemo(() => baseItems.filter(isServiceQueueItem).length, [baseItems, isServiceQueueItem]);
+  const waitingAdmCount = useMemo(() => baseItems.filter(isWaitingAdmOrPartItem).length, [baseItems, isWaitingAdmOrPartItem]);
   const waitingPartCount = useMemo(() => baseItems.filter(isWaitingPartItem).length, [baseItems, isWaitingPartItem]);
   const returnedToAdmCount = useMemo(() => baseItems.filter(isReturnedToAdmItem).length, [baseItems, isReturnedToAdmItem]);
 
@@ -992,7 +1112,21 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   );
   const myOsCount = useMemo(() => baseItems.filter(isAssignedToCurrentTech).length, [baseItems, isAssignedToCurrentTech]);
   const awaitingConfCount = useMemo(
-    () => baseItems.filter((i) => i.order && isOrderAwaitingConference(i.order)).length,
+    () =>
+      baseItems.filter(
+        (i) => i.order && !isOrderBlocked(i.order) && isOrderAwaitingConference(i.order)
+      ).length,
+    [baseItems]
+  );
+  const checkedCount = useMemo(
+    () =>
+      baseItems.filter(
+        (i) =>
+          i.order &&
+          !isOrderBlocked(i.order) &&
+          !isOrderAwaitingConference(i.order) &&
+          isOrderChecked(i.order)
+      ).length,
     [baseItems]
   );
   const pausedCount = useMemo(
@@ -1056,7 +1190,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           tag: `priority-${orderIdTag}`,
           requireInteraction: true,
           notifyWhenVisible: browserNotifPrefs.notifyWhenVisible,
-          onClick: () => selectFilterMode('PRIORIDADES'),
+          onClick: () => selectFilterMode('URGENTES'),
         });
       }
     }
@@ -1095,19 +1229,32 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const matchesSearchTerm = useCallback((item: UnifiedTechItem, q: string) => {
     if (!q) return true;
+    const qDigits = q.replace(/\D/g, '');
+    const rgDigits = item.rg.replace(/\D/g, '');
+    const schedIso = String(item.order?.prioridadeDiaData || '').trim();
+    const schedBr = schedIso ? formatIsoDateBr(schedIso) : '';
     return (
       item.rg.toLowerCase().includes(q) ||
+      (qDigits.length >= 3 && rgDigits.includes(qDigits)) ||
       item.etiqueta.toLowerCase().includes(q) ||
       item.osNumber.toLowerCase().includes(q) ||
+      (item.order?.osOrcamento || '').toLowerCase().includes(q) ||
+      (item.order?.osReprocesso || '').toLowerCase().includes(q) ||
       item.cdd.toLowerCase().includes(q) ||
       item.marca.toLowerCase().includes(q) ||
       item.modelo.toLowerCase().includes(q) ||
       item.parecer.toLowerCase().includes(q) ||
+      item.situacao.toLowerCase().includes(q) ||
       item.resumoPecas.toLowerCase().includes(q) ||
       item.observacoes.toLowerCase().includes(q) ||
+      (item.order?.statusOS || '').toLowerCase().includes(q) ||
+      (item.order?.tecnicoResponsavel || '').toLowerCase().includes(q) ||
+      (item.order?.avaliadoPor || '').toLowerCase().includes(q) ||
       (item.order?.prioridadeTecnicoObs || '').toLowerCase().includes(q) ||
       (item.order?.prioridadeTecnicoNome || '').toLowerCase().includes(q) ||
       (item.order?.bloqueadoMotivo || '').toLowerCase().includes(q) ||
+      (schedIso ? schedIso.toLowerCase().includes(q) : false) ||
+      (schedBr ? schedBr.toLowerCase().includes(q) : false) ||
       (item.order && isTechPriorityOrder(item.order)
         ? getTechPrioritySealMeta(item.order).label.toLowerCase().includes(q)
         : false) ||
@@ -1116,17 +1263,71 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     );
   }, []);
 
-  const completedSearchMatches = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    if (!q || filterMode === 'CONCLUIDAS') return [];
-    return completedItems.filter((item) => matchesSearchTerm(item, q));
-  }, [completedItems, filterMode, matchesSearchTerm, search]);
+  // Índice global de pesquisa: todas as OS (abertas, conferência, conferidas, bloqueadas, antigas e concluídas) + Estoque Manutenção sem OS aberta
+  const allGlobalSearchItems = useMemo<UnifiedTechItem[]>(() => {
+    const list: UnifiedTechItem[] = orders.map(mapOrderToUnifiedItem);
+    const nonCompletedOrderRgs = new Set<string>();
+    for (const o of orders) {
+      if (isOrderCompleted(o)) continue;
+      const k = normRgKey(o.rg || '');
+      if (k) nonCompletedOrderRgs.add(k);
+    }
+    for (const eq of allStockMaint) {
+      const k = normRgKey(eq.rg || '');
+      if (k && nonCompletedOrderRgs.has(k)) continue;
+      const oficinaAnexos = resolveOficinaAttachments(undefined, eq.rg, []);
+      const stockAnexos = resolveStockAttachments(eq.rg);
+      list.push({
+        key: `stock-${eq.rg}`,
+        rg: eq.rg || '',
+        etiqueta: eq.etiqueta || '',
+        cdd: eq.cdd || '',
+        marca: eq.logomarca || '',
+        modelo: eq.modelo || '',
+        osNumber: '',
+        situacao: 'EM MANUTENÇÃO (ESTOQUE)',
+        parecer: eq.tag_comment || 'AGUARDANDO AVALIAÇÃO TÉCNICA',
+        observacoes: eq.tag_comment || '',
+        isStockOnly: true,
+        stockEq: eq,
+        oficinaAnexos,
+        stockAnexos,
+        attachmentsCount: oficinaAnexos.length + stockAnexos.length,
+        updatedAt: eq.updated_at || eq.data_estoque || '',
+        checklistDone: oficinaAnexos.some((a) => a.slot === 'CHECKLIST'),
+        touched: false,
+        pecasCount: 0,
+        resumoPecas: '',
+        sucataMotivos: [],
+      });
+    }
+    return list;
+  }, [orders, allStockMaint, mapOrderToUnifiedItem, resolveOficinaAttachments, resolveStockAttachments]);
 
   const unifiedList = useMemo<UnifiedTechItem[]>(() => {
     const q = search.trim().toLowerCase();
+
+    // Pesquisa Global: ignora filtro/aba/data atual e busca em toda a oficina (abertas, bloqueadas, antigas, concluídas e estoque manut.)
+    if (q) {
+      const matches = allGlobalSearchItems.filter((item) => matchesSearchTerm(item, q));
+      return [...matches].sort((a, b) => {
+        const aComp = a.order && isOrderCompleted(a.order) ? 1 : 0;
+        const bComp = b.order && isOrderCompleted(b.order) ? 1 : 0;
+        if (aComp !== bComp) return aComp - bComp;
+
+        const aDay = a.order && isPriorityOfToday(a.order, selectedDemandDate) ? 0 : 1;
+        const bDay = b.order && isPriorityOfToday(b.order, selectedDemandDate) ? 0 : 1;
+        if (aDay !== bDay) return aDay - bDay;
+
+        if (a.order && b.order) return compareOrdersByPriorityAndAge(a.order, b.order);
+        if (a.order && !b.order) return -1;
+        if (!a.order && b.order) return 1;
+        return a.updatedAt.localeCompare(b.updatedAt);
+      });
+    }
+
     if (filterMode === 'CONCLUIDAS') {
-      const filteredCompleted = completedItems.filter((item) => matchesSearchTerm(item, q));
-      return [...filteredCompleted].sort((a, b) => {
+      return [...completedItems].sort((a, b) => {
         const aReq = a.order && hasReopenRequest(a.order) ? 0 : 1;
         const bReq = b.order && hasReopenRequest(b.order) ? 0 : 1;
         if (aReq !== bReq) return aReq - bReq;
@@ -1135,23 +1336,56 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       });
     }
 
+    if (filterMode === 'ENVIADAS_HIST') {
+      const sentAndBlocked = baseItems.filter(
+        (item) =>
+          item.order &&
+          (isOrderAwaitingConference(item.order) ||
+            isOrderChecked(item.order) ||
+            isOrderBlocked(item.order))
+      );
+      return [...sentAndBlocked, ...completedItems].sort((a, b) => {
+        const aConf = a.order && isOrderAwaitingConference(a.order) ? 0 : 1;
+        const bConf = b.order && isOrderAwaitingConference(b.order) ? 0 : 1;
+        if (aConf !== bConf) return aConf - bConf;
+        const aComp = a.order && isOrderCompleted(a.order) ? 1 : 0;
+        const bComp = b.order && isOrderCompleted(b.order) ? 1 : 0;
+        if (aComp !== bComp) return aComp - bComp;
+        if (a.order && b.order) return compareOrdersByPriorityAndAge(a.order, b.order);
+        return a.updatedAt.localeCompare(b.updatedAt);
+      });
+    }
+
     const filtered = baseItems.filter((item) => {
-      // Se o usuário estiver pesquisando um RG/OS específico, permita localizar em todos os registros se não estiver em Concluídas
-      if (q && filterMode !== 'BLOQUEADAS') {
-        return matchesSearchTerm(item, q);
-      }
       if (filterMode === 'PRIORIDADES_DIA' && !isDailyPriorityItem(item)) return false;
       if (filterMode === 'URGENTES' && !isUrgentItem(item)) return false;
       if (filterMode === 'FILA_SERVICOS' && !isServiceQueueItem(item)) return false;
+      if (filterMode === 'AGUARDANDO_ADM' && !isWaitingAdmOrPartItem(item)) return false;
       if (filterMode === 'AGUARDANDO_PECA' && !isWaitingPartItem(item)) return false;
       if (filterMode === 'DEVOLVIDAS_ADM' && !isReturnedToAdmItem(item)) return false;
       if (filterMode === 'FAZER_AGORA' && !isDoNowItem(item)) return false;
       if (filterMode === 'EM_ANDAMENTO' && !isInProgressItem(item)) return false;
       if (filterMode === 'PARADAS_ENVIADAS' && !isPausedOrSentItem(item)) return false;
       if (filterMode === 'BLOQUEADAS' && !(item.order && isOrderBlocked(item.order))) return false;
+      if (
+        filterMode === 'CONFERIDAS' &&
+        !(
+          item.order &&
+          !isOrderBlocked(item.order) &&
+          !isOrderAwaitingConference(item.order) &&
+          isOrderChecked(item.order)
+        )
+      ) {
+        return false;
+      }
       if (filterMode === 'PRIORIDADES' && !isPriorityForCurrentView(item)) return false;
       if (filterMode === 'MINHAS_OS' && !isAssignedToCurrentTech(item)) return false;
-      if (filterMode === 'AGUARDANDO_CONF' && !(item.order && isOrderAwaitingConference(item.order))) return false;
+      if (
+        filterMode === 'AGUARDANDO_CONF' &&
+        !(item.order && !isOrderBlocked(item.order) && isOrderAwaitingConference(item.order))
+      ) {
+        return false;
+      }
       if (filterMode === 'PARADAS' && !(item.order && isOrderPaused(item.order))) return false;
       if (filterMode === 'COM_OS' && item.isStockOnly) return false;
       if (filterMode === 'SEM_OS' && !item.isStockOnly) return false;
@@ -1161,13 +1395,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (stageFilter !== 'ALL') {
         if (!item.order || resolveOrderOperationalStage(item.order) !== stageFilter) return false;
       }
-      return matchesSearchTerm(item, q);
+      return true;
     });
 
-    // Prioridades do dia, Devolvidas, Peça Liberada e Urgentes primeiro; depois idade
+    // Demanda do dia selecionado, Devolvidas, Peça Liberada e Urgentes primeiro; depois idade
     return [...filtered].sort((a, b) => {
-      const aDay = a.order && isPriorityOfToday(a.order) ? 0 : 1;
-      const bDay = b.order && isPriorityOfToday(b.order) ? 0 : 1;
+      const aDay = a.order && isPriorityOfToday(a.order, selectedDemandDate) ? 0 : 1;
+      const bDay = b.order && isPriorityOfToday(b.order, selectedDemandDate) ? 0 : 1;
       if (aDay !== bDay) return aDay - bDay;
 
       const aReturned = a.order?.devolvidoAoTecnicoMotivo && !isOrderLockedForTechnician(a.order) ? 0 : 1;
@@ -1190,15 +1424,18 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       return a.updatedAt.localeCompare(b.updatedAt);
     });
   }, [
+    allGlobalSearchItems,
     baseItems,
     completedItems,
     search,
+    selectedDemandDate,
     filterMode,
     stageFilter,
     matchesSearchTerm,
     isDailyPriorityItem,
     isUrgentItem,
     isServiceQueueItem,
+    isWaitingAdmOrPartItem,
     isWaitingPartItem,
     isReturnedToAdmItem,
     isDoNowItem,
@@ -1397,17 +1634,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setIsScannerOpen(false);
       setScanRgInput('');
 
+      const targetNorm = normRgKey(target);
+      const targetUpper = target.toUpperCase();
+      const matchesExact = (i: UnifiedTechItem) =>
+        (targetNorm.length > 0 && normRgKey(i.rg) === targetNorm) ||
+        i.rg.trim().toUpperCase() === targetUpper ||
+        (i.etiqueta.trim().length > 0 && i.etiqueta.trim().toUpperCase() === targetUpper);
       const exact =
-        baseItems.find(
-          (i) =>
-            i.rg.trim().toUpperCase() === target.toUpperCase() ||
-            i.etiqueta.trim().toUpperCase() === target.toUpperCase()
-        ) ||
-        completedItems.find(
-          (i) =>
-            i.rg.trim().toUpperCase() === target.toUpperCase() ||
-            i.etiqueta.trim().toUpperCase() === target.toUpperCase()
-        );
+        baseItems.find(matchesExact) ||
+        completedItems.find(matchesExact) ||
+        allGlobalSearchItems.find(matchesExact);
       if (exact) {
         if (exact.order && isOrderCompleted(exact.order)) {
           selectFilterMode('CONCLUIDAS');
@@ -1415,7 +1651,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         handleOpenItem(exact);
       }
     },
-    [baseItems, completedItems, selectFilterMode, stopScanCamera]
+    [baseItems, completedItems, allGlobalSearchItems, selectFilterMode, stopScanCamera]
   );
 
   const startScanCamera = async () => {
@@ -2343,7 +2579,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setOpenReqModalOpen(false);
       setOpenReqReason('');
       playScannerTone('valid');
-      setToastMsg('Pedido de liberação enviado ao ADM! Aparecerá na aba Pedidos de Liberação.');
+      setToastMsg('Pedido de liberação enviado ao ADM! Aparecerá na aba Conferir (Ação do ADM).');
       setTimeout(() => setToastMsg(''), 3800);
     } finally {
       setOpenReqBusy(false);
@@ -2522,24 +2758,41 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           </div>
         </div>
 
-        {/* Search bar */}
-        <div className="mt-2.5 relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Pesquisar RG, etiqueta, modelo, OS ou CDD..."
-            className="w-full pl-9 pr-8 py-2 text-xs font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
-          />
-          {search && (
-            <button
-              type="button"
-              onClick={() => setSearch('')}
-              className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 p-0.5"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+        {/* Pesquisa Global */}
+        <div className="mt-2.5 space-y-1.5">
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Pesquisa global: RG, OS, etiqueta, marca, modelo, técnico..."
+              className="w-full pl-9 pr-8 py-2 text-xs font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 p-0.5"
+                aria-label="Limpar pesquisa"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          {search.trim() && (
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 text-[11px] font-semibold text-blue-800 dark:text-blue-200">
+              <span className="truncate">
+                Pesquisa global · <strong className="tabular-nums">{unifiedList.length}</strong> resultado(s) em toda a oficina
+              </span>
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="text-[11px] font-bold text-blue-700 dark:text-blue-300 underline shrink-0"
+              >
+                Limpar
+              </button>
+            </div>
           )}
         </div>
 
@@ -2553,7 +2806,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  selectFilterMode('PRIORIDADES');
+                  selectFilterMode('URGENTES');
                   setNewPriorityAlert(null);
                 }}
                 className="px-2.5 py-1 rounded-lg bg-white text-rose-700 text-[11px] font-extrabold hover:bg-rose-50 transition"
@@ -2673,179 +2926,409 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
         {/* Painel Inicial Operacional (Atalhos visíveis sem menus ocultos) */}
         <section aria-label="Painel operacional do técnico" className="space-y-2">
-          <div className="grid grid-cols-2 gap-2">
-            {/* Prioridades do Dia (separadas das prioridades gerais, com data em destaque) */}
-            <button
-              type="button"
-              onClick={() => selectFilterMode('PRIORIDADES_DIA')}
-              className={`min-h-[60px] p-2.5 rounded-2xl border text-left transition flex flex-col justify-between ${
-                filterMode === 'PRIORIDADES_DIA'
-                  ? 'bg-amber-600 text-white border-amber-700 shadow-md'
-                  : dailyPriorityCount > 0
-                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 border-amber-300 dark:border-amber-700'
-                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1 w-full">
-                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide">
-                  <Calendar className="w-3.5 h-3.5 shrink-0" />
-                  Prioridades do Dia
-                </span>
-                <span className="font-mono text-base font-black tabular-nums">{dailyPriorityCount}</span>
-              </div>
-              <div className={`text-[10px] font-semibold tabular-nums ${filterMode === 'PRIORIDADES_DIA' ? 'text-amber-100' : 'text-amber-700 dark:text-amber-300'}`}>
-                Hoje · {getTodayFormatted()}
-              </div>
-            </button>
+          {(() => {
+            const todayIso = getTodayIsoLocal();
+            const tomorrowIso = shiftIsoDateLocal(todayIso, 1);
+            const selectedDateLabel =
+              selectedDemandDate === todayIso
+                ? `Hoje · ${formatIsoDateBr(selectedDemandDate)}`
+                : selectedDemandDate === tomorrowIso
+                ? `Amanhã · ${formatIsoDateBr(selectedDemandDate)}`
+                : `Dia · ${formatIsoDateBr(selectedDemandDate)}`;
+            return (
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  {/* Demanda do Dia (com seletor de data abaixo para consultar qualquer dia) */}
+                  <button
+                    type="button"
+                    onClick={() => selectFilterMode('PRIORIDADES_DIA')}
+                    className={`min-h-[60px] p-2.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+                      filterMode === 'PRIORIDADES_DIA'
+                        ? 'bg-amber-600 text-white border-amber-700 shadow-md'
+                        : dailyPriorityCount > 0
+                        ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-950 dark:text-amber-100 border-amber-300 dark:border-amber-700'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 w-full">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide">
+                        <Calendar className="w-3.5 h-3.5 shrink-0" />
+                        Demanda do Dia
+                      </span>
+                      <span className="font-mono text-base font-black tabular-nums">{dailyPriorityCount}</span>
+                    </div>
+                    <div className={`text-[10px] font-semibold tabular-nums ${filterMode === 'PRIORIDADES_DIA' ? 'text-amber-100' : 'text-amber-700 dark:text-amber-300'}`}>
+                      {selectedDateLabel}
+                    </div>
+                  </button>
 
-            {/* Urgentes (destaque vermelho forte) */}
-            <button
-              type="button"
-              onClick={() => selectFilterMode('URGENTES')}
-              className={`min-h-[60px] p-2.5 rounded-2xl border text-left transition flex flex-col justify-between ${
-                filterMode === 'URGENTES'
-                  ? 'bg-rose-600 text-white border-rose-700 shadow-md'
-                  : urgentCount > 0
-                  ? 'bg-rose-600/10 dark:bg-rose-950/50 text-rose-900 dark:text-rose-100 border-rose-400 dark:border-rose-700'
-                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1 w-full">
-                <span className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide">
-                  <Flame className="w-3.5 h-3.5 shrink-0" />
-                  Urgentes
-                </span>
-                <span className="font-mono text-base font-black tabular-nums">{urgentCount}</span>
-              </div>
-              <div className={`text-[10px] font-semibold ${filterMode === 'URGENTES' ? 'text-rose-100' : 'text-rose-700 dark:text-rose-300'}`}>
-                Atenção imediata / ADM
-              </div>
-            </button>
-          </div>
+                  {/* Urgentes (destaque vermelho forte) */}
+                  <button
+                    type="button"
+                    onClick={() => selectFilterMode('URGENTES')}
+                    className={`min-h-[60px] p-2.5 rounded-2xl border text-left transition flex flex-col justify-between ${
+                      filterMode === 'URGENTES'
+                        ? 'bg-rose-600 text-white border-rose-700 shadow-md'
+                        : urgentCount > 0
+                        ? 'bg-rose-600/10 dark:bg-rose-950/50 text-rose-900 dark:text-rose-100 border-rose-400 dark:border-rose-700'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 w-full">
+                      <span className="inline-flex items-center gap-1 text-[11px] font-extrabold uppercase tracking-wide">
+                        <Flame className="w-3.5 h-3.5 shrink-0" />
+                        Urgentes
+                      </span>
+                      <span className="font-mono text-base font-black tabular-nums">{urgentCount}</span>
+                    </div>
+                    <div className={`text-[10px] font-semibold ${filterMode === 'URGENTES' ? 'text-rose-100' : 'text-rose-700 dark:text-rose-300'}`}>
+                      Atenção imediata / ADM
+                    </div>
+                  </button>
+                </div>
 
-          <div className="grid grid-cols-5 gap-1.5">
-            {[
-              { id: 'FILA_SERVICOS' as TechFilterMode, label: 'Fila', count: serviceQueueCount, activeCls: 'bg-blue-600 text-white border-blue-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
-              { id: 'EM_ANDAMENTO' as TechFilterMode, label: 'Andam.', count: inProgressCount, activeCls: 'bg-indigo-600 text-white border-indigo-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
-              { id: 'PARADAS' as TechFilterMode, label: 'Paradas', count: pausedCount, activeCls: 'bg-orange-600 text-white border-orange-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
-              { id: 'AGUARDANDO_PECA' as TechFilterMode, label: 'Ag. Peça', count: waitingPartCount, activeCls: 'bg-amber-600 text-white border-amber-700', idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
-              { id: 'DEVOLVIDAS_ADM' as TechFilterMode, label: 'Dev. ADM', count: returnedToAdmCount, activeCls: 'bg-violet-600 text-white border-violet-700', idleCls: returnedToAdmCount > 0 ? 'bg-violet-50 dark:bg-violet-950/40 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-700' : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800' },
-            ].map((tile) => (
-              <button
-                key={tile.id}
-                type="button"
-                onClick={() => selectFilterMode(tile.id)}
-                className={`min-h-[48px] px-1.5 py-1.5 rounded-xl border text-center transition flex flex-col items-center justify-center ${
-                  filterMode === tile.id ? `${tile.activeCls} shadow-sm` : tile.idleCls
-                }`}
-              >
-                <span className="font-mono text-sm font-black tabular-nums leading-tight">{tile.count}</span>
-                <span className="text-[10px] font-bold truncate max-w-full">{tile.label}</span>
-              </button>
-            ))}
-          </div>
+                {/* Seletor de Data da Demanda (permite ver outros dias agendados pelo ADM) */}
+                <div className="p-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDemandDate((prev) => shiftIsoDateLocal(prev, -1));
+                        selectFilterMode('PRIORIDADES_DIA');
+                      }}
+                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                      title="Dia anterior"
+                      aria-label="Dia anterior"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <input
+                      type="date"
+                      value={selectedDemandDate}
+                      onChange={(e) => {
+                        const next = e.target.value || getTodayIsoLocal();
+                        setSelectedDemandDate(next);
+                        selectFilterMode('PRIORIDADES_DIA');
+                      }}
+                      aria-label="Escolher data da demanda"
+                      className="flex-1 min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-100 tabular-nums"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDemandDate((prev) => shiftIsoDateLocal(prev, 1));
+                        selectFilterMode('PRIORIDADES_DIA');
+                      }}
+                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+                      title="Próximo dia"
+                      aria-label="Próximo dia"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDemandDate(todayIso);
+                        selectFilterMode('PRIORIDADES_DIA');
+                      }}
+                      className={`min-h-[40px] px-2.5 rounded-xl border text-[11px] font-bold whitespace-nowrap transition ${
+                        selectedDemandDate === todayIso && filterMode === 'PRIORIDADES_DIA'
+                          ? 'bg-amber-600 text-white border-amber-700'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      Hoje
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedDemandDate(tomorrowIso);
+                        selectFilterMode('PRIORIDADES_DIA');
+                      }}
+                      className={`min-h-[40px] px-2.5 rounded-xl border text-[11px] font-bold whitespace-nowrap transition ${
+                        selectedDemandDate === tomorrowIso && filterMode === 'PRIORIDADES_DIA'
+                          ? 'bg-amber-600 text-white border-amber-700'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      Amanhã
+                    </button>
+                  </div>
 
-          {/* Categorias diretas sempre visíveis (Bloqueados, Prioridades, Minhas OSs, Todos, Ag. Conferência, Concluídos, Parados) */}
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs font-bold">
-            {[
-              { id: 'PRIORIDADES' as TechFilterMode, label: 'Prioridades', count: priorityCount, active: 'bg-rose-600 text-white border-rose-700', idle: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700' },
-              { id: 'MINHAS_OS' as TechFilterMode, label: 'Minhas OSs', count: myOsCount, active: 'bg-blue-700 text-white border-blue-800', idle: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700' },
-              { id: 'TODOS' as TechFilterMode, label: 'Todos RGs', count: baseItems.length, active: 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900', idle: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700' },
-              { id: 'AGUARDANDO_CONF' as TechFilterMode, label: 'Ag. Conferência', count: awaitingConfCount, active: 'bg-purple-600 text-white border-purple-700', idle: 'bg-white dark:bg-slate-900 text-purple-800 dark:text-purple-200 border-purple-200 dark:border-purple-800' },
-              { id: 'BLOQUEADAS' as TechFilterMode, label: 'Bloqueados', count: blockedCount, active: 'bg-rose-700 text-white border-rose-800', idle: blockedCount > 0 ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border-rose-300 dark:border-rose-700' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700' },
-              { id: 'CONCLUIDAS' as TechFilterMode, label: 'Concluídos', count: completedCount, active: 'bg-emerald-700 text-white border-emerald-800', idle: 'bg-white dark:bg-slate-900 text-emerald-800 dark:text-emerald-200 border-emerald-200 dark:border-emerald-800' },
-            ].map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => selectFilterMode(cat.id)}
-                className={`min-h-[38px] px-3 py-1.5 rounded-xl border whitespace-nowrap transition tabular-nums inline-flex items-center gap-1.5 ${
-                  filterMode === cat.id ? `${cat.active} shadow-xs` : cat.idle
-                }`}
-              >
-                <span>{cat.label}</span>
-                <span className="font-mono text-[11px] opacity-85">({cat.count})</span>
-              </button>
-            ))}
-          </div>
+                  {scheduledDatesSummary.length > 0 && (
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px] font-bold">
+                      <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                        Dias agendados:
+                      </span>
+                      {scheduledDatesSummary.map((entry) => {
+                        const isSelected = entry.dateIso === selectedDemandDate && filterMode === 'PRIORIDADES_DIA';
+                        return (
+                          <button
+                            key={entry.dateIso}
+                            type="button"
+                            onClick={() => {
+                              setSelectedDemandDate(entry.dateIso);
+                              selectFilterMode('PRIORIDADES_DIA');
+                            }}
+                            className={`px-2 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
+                              isSelected
+                                ? 'bg-amber-600 text-white border-amber-700'
+                                : 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 border-amber-200 dark:border-amber-800'
+                            }`}
+                          >
+                            {entry.shortLabel} ({entry.count})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })()}
 
-          {/* Filtro por Etapa Operacional + Modo Lote (Avaliação, Reparo, Higienização, Teste, Embalagem) */}
-          <div className="p-2.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-wide text-slate-600 dark:text-slate-300">
-                <Layers className="w-3.5 h-3.5 text-blue-600" />
-                <span>Etapas da Fila</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setBatchMode((prev) => {
-                    if (prev) setSelectedBatchIds([]);
-                    return !prev;
-                  });
-                }}
-                className={`min-h-[34px] px-2.5 py-1 rounded-lg text-[11px] font-extrabold inline-flex items-center gap-1.5 border transition ${
-                  batchMode
-                    ? 'bg-blue-600 text-white border-blue-700 shadow-xs'
-                    : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                <CheckSquare className="w-3.5 h-3.5" />
-                <span>{batchMode ? `Lote ativo (${selectedBatchIds.length})` : 'Avançar em Lote'}</span>
-              </button>
-            </div>
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5 text-[11px] font-bold">
-              <button
-                type="button"
-                onClick={() => setStageFilter('ALL')}
-                className={`px-2.5 py-1 rounded-lg border whitespace-nowrap transition ${
-                  stageFilter === 'ALL'
-                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900'
-                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                }`}
-              >
-                Todas
-              </button>
-              {OPERATIONAL_STAGES.map((st) => (
-                <button
-                  key={st.value}
-                  type="button"
-                  onClick={() => setStageFilter(st.value)}
-                  className={`px-2.5 py-1 rounded-lg border whitespace-nowrap transition ${
-                    stageFilter === st.value
-                      ? 'bg-blue-600 text-white border-blue-700'
-                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                  }`}
-                >
-                  {st.label}
-                </button>
-              ))}
-            </div>
-
-            {batchMode && (
-              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-2">
-                <select
-                  value={batchStageTarget}
-                  onChange={(e) => setBatchStageTarget(e.target.value as OperationalStage)}
-                  className="flex-1 min-w-[140px] min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
-                >
-                  {OPERATIONAL_STAGES.map((st) => (
-                    <option key={st.value} value={st.value}>
-                      Mover para: {st.label}
-                    </option>
+          {/* 4 Filas Principais Limpas do Técnico */}
+          {(() => {
+            const isSentHistoryGroup =
+              filterMode === 'ENVIADAS_HIST' ||
+              filterMode === 'AGUARDANDO_CONF' ||
+              filterMode === 'CONFERIDAS' ||
+              filterMode === 'CONCLUIDAS' ||
+              filterMode === 'BLOQUEADAS';
+            const sentHistoryTotal = awaitingConfCount + checkedCount + completedCount + blockedCount;
+            return (
+              <>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[
+                    {
+                      id: 'FILA_SERVICOS' as TechFilterMode,
+                      label: 'Em Bancada',
+                      count: serviceQueueCount,
+                      active: filterMode === 'FILA_SERVICOS' || filterMode === 'EM_ANDAMENTO',
+                      activeCls: 'bg-blue-600 text-white border-blue-700',
+                      idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800',
+                    },
+                    {
+                      id: 'AGUARDANDO_ADM' as TechFilterMode,
+                      label: 'Ag. ADM / Peça',
+                      count: waitingAdmCount,
+                      active:
+                        filterMode === 'AGUARDANDO_ADM' ||
+                        filterMode === 'PARADAS' ||
+                        filterMode === 'AGUARDANDO_PECA' ||
+                        filterMode === 'DEVOLVIDAS_ADM',
+                      activeCls: 'bg-violet-600 text-white border-violet-700',
+                      idleCls:
+                        waitingAdmCount > 0
+                          ? 'bg-violet-50/70 dark:bg-violet-950/35 text-violet-900 dark:text-violet-200 border-violet-300 dark:border-violet-800'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800',
+                    },
+                    {
+                      id: 'ENVIADAS_HIST' as TechFilterMode,
+                      label: 'Enviadas / Hist.',
+                      count: sentHistoryTotal,
+                      active: isSentHistoryGroup,
+                      activeCls: 'bg-purple-600 text-white border-purple-700',
+                      idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800',
+                    },
+                    {
+                      id: 'TODOS' as TechFilterMode,
+                      label: 'Todos',
+                      count: baseItems.length,
+                      active: filterMode === 'TODOS' || filterMode === 'MINHAS_OS' || filterMode === 'PRIORIDADES',
+                      activeCls: 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900',
+                      idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800',
+                    },
+                  ].map((tile) => (
+                    <button
+                      key={tile.id}
+                      type="button"
+                      onClick={() => selectFilterMode(tile.id)}
+                      className={`min-h-[48px] px-1.5 py-1.5 rounded-xl border text-center transition flex flex-col items-center justify-center ${
+                        tile.active ? `${tile.activeCls} shadow-sm` : tile.idleCls
+                      }`}
+                    >
+                      <span className="font-mono text-sm font-black tabular-nums leading-tight">{tile.count}</span>
+                      <span className="text-[10px] font-bold truncate max-w-full">{tile.label}</span>
+                    </button>
                   ))}
-                </select>
-                <button
-                  type="button"
-                  disabled={selectedBatchIds.length === 0 || batchBusy}
-                  onClick={() => void handleApplyBatchStage()}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs"
-                >
-                  {batchBusy ? 'Aplicando...' : `Aplicar (${selectedBatchIds.length})`}
-                </button>
-              </div>
-            )}
-          </div>
+                </div>
+
+                {/* Sub-filtro limpo apenas quando estiver em Enviadas / Histórico */}
+                {isSentHistoryGroup && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px] font-bold">
+                    {[
+                      { id: 'ENVIADAS_HIST' as TechFilterMode, label: 'Tudo', count: sentHistoryTotal },
+                      { id: 'AGUARDANDO_CONF' as TechFilterMode, label: 'Ag. Conferência', count: awaitingConfCount },
+                      ...(checkedCount > 0
+                        ? [{ id: 'CONFERIDAS' as TechFilterMode, label: 'Conferidas', count: checkedCount }]
+                        : []),
+                      { id: 'CONCLUIDAS' as TechFilterMode, label: 'Concluídas', count: completedCount },
+                      { id: 'BLOQUEADAS' as TechFilterMode, label: 'Bloqueadas', count: blockedCount },
+                    ].map((sub) => (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => selectFilterMode(sub.id)}
+                        className={`min-h-[34px] px-2.5 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
+                          filterMode === sub.id
+                            ? 'bg-purple-600 text-white border-purple-700'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {sub.label} ({sub.count})
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Controles compactos recolhíveis: Etapas da Fila, Minhas OSs e Avançar em Lote */}
+                <div className="flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvancedFilters((v) => !v)}
+                    className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center gap-1.5 border transition ${
+                      showAdvancedFilters || stageFilter !== 'ALL' || filterMode === 'MINHAS_OS' || filterMode === 'PRIORIDADES'
+                        ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" />
+                    <span>
+                      {stageFilter !== 'ALL'
+                        ? `Etapa: ${getOperationalStageLabel(stageFilter)}`
+                        : 'Etapas / Mais filtros'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatchMode((prev) => {
+                        if (prev) setSelectedBatchIds([]);
+                        return !prev;
+                      });
+                    }}
+                    className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[11px] font-extrabold inline-flex items-center gap-1.5 border transition ${
+                      batchMode
+                        ? 'bg-blue-600 text-white border-blue-700 shadow-xs'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    <span>{batchMode ? `Lote ativo (${selectedBatchIds.length})` : 'Avançar em Lote'}</span>
+                  </button>
+                </div>
+
+                {(showAdvancedFilters || batchMode) && (
+                  <div className="p-2.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                    {showAdvancedFilters && (
+                      <>
+                        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px] font-bold">
+                          <button
+                            type="button"
+                            onClick={() => selectFilterMode('MINHAS_OS')}
+                            className={`px-2.5 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
+                              filterMode === 'MINHAS_OS'
+                                ? 'bg-blue-700 text-white border-blue-800'
+                                : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            Minhas OSs ({myOsCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => selectFilterMode('PRIORIDADES')}
+                            className={`px-2.5 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
+                              filterMode === 'PRIORIDADES'
+                                ? 'bg-rose-600 text-white border-rose-700'
+                                : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            Prioridades ({priorityCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => selectFilterMode('EM_ANDAMENTO')}
+                            className={`px-2.5 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
+                              filterMode === 'EM_ANDAMENTO'
+                                ? 'bg-indigo-600 text-white border-indigo-700'
+                                : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            Em Andamento ({inProgressCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => selectFilterMode('DEVOLVIDAS_ADM')}
+                            className={`px-2.5 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
+                              filterMode === 'DEVOLVIDAS_ADM'
+                                ? 'bg-violet-600 text-white border-violet-700'
+                                : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            Devolvidas ao ADM ({returnedToAdmCount})
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1 overflow-x-auto pb-0.5 text-[11px] font-bold">
+                          <span className="text-[10px] font-semibold text-slate-500 mr-1 shrink-0">Etapa:</span>
+                          <button
+                            type="button"
+                            onClick={() => setStageFilter('ALL')}
+                            className={`px-2.5 py-1 rounded-lg border whitespace-nowrap transition ${
+                              stageFilter === 'ALL'
+                                ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900'
+                                : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            Todas
+                          </button>
+                          {OPERATIONAL_STAGES.map((st) => (
+                            <button
+                              key={st.value}
+                              type="button"
+                              onClick={() => setStageFilter(st.value)}
+                              className={`px-2.5 py-1 rounded-lg border whitespace-nowrap transition ${
+                                stageFilter === st.value
+                                  ? 'bg-blue-600 text-white border-blue-700'
+                                  : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {st.label}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+
+                    {batchMode && (
+                      <div className={`${showAdvancedFilters ? 'pt-2 border-t border-slate-200 dark:border-slate-800' : ''} flex flex-wrap items-center gap-2`}>
+                        <select
+                          value={batchStageTarget}
+                          onChange={(e) => setBatchStageTarget(e.target.value as OperationalStage)}
+                          className="flex-1 min-w-[140px] min-h-[38px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                        >
+                          {OPERATIONAL_STAGES.map((st) => (
+                            <option key={st.value} value={st.value}>
+                              Mover para: {st.label}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          disabled={selectedBatchIds.length === 0 || batchBusy}
+                          onClick={() => void handleApplyBatchStage()}
+                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs"
+                        >
+                          {batchBusy ? 'Aplicando...' : `Aplicar (${selectedBatchIds.length})`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            );
+          })()}
         </section>
         {/* Aviso verde: Peça separada / liberada pelo escritório */}
         {releasedPartsItems.length > 0 && (
@@ -2888,10 +3371,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         {unifiedList.length === 0 ? (
           <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 text-slate-500 text-xs space-y-3">
             <div>Nenhum equipamento em manutenção encontrado com os filtros atuais.</div>
-            {filterMode !== 'TODOS' && (
+            {(filterMode !== 'TODOS' || stageFilter !== 'ALL') && (
               <button
                 type="button"
-                onClick={() => setFilterMode('TODOS')}
+                onClick={() => {
+                  setStageFilter('ALL');
+                  selectFilterMode('TODOS');
+                }}
                 className="px-4 py-2 rounded-xl bg-blue-600 text-white font-bold text-xs"
               >
                 Ver todas as OS disponíveis ({baseItems.length})
@@ -2917,7 +3403,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 !waitingPartSwap &&
                 !isAuthorized
             );
-            const isDayPrio = Boolean(item.order && isPriorityOfToday(item.order));
+            const isDayPrio = Boolean(item.order && isPriorityOfToday(item.order, selectedDemandDate));
+            const hasOtherScheduledDate = Boolean(
+              item.order?.prioridadeDiaData && !isDayPrio && !blockedByOffice && !completed
+            );
             const isUrgentCard = Boolean(item.order && item.order.prioridade === 'URGENTE');
             const stageCode = item.order ? resolveOrderOperationalStage(item.order) : 'AVALIACAO';
             const stageLabel = getOperationalStageLabel(stageCode);
@@ -2990,14 +3479,25 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 </div>
               )}
 
-              {/* Faixa Prioridade do Dia (quando não é urgente) */}
+              {/* Faixa Demanda do Dia (quando agendada para o dia selecionado) */}
               {isDayPrio && !isUrgentCard && !blockedByOffice && item.order?.prioridadeDiaData && (
                 <div className="px-2.5 py-1.5 rounded-xl bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-700 text-amber-950 dark:text-amber-100 text-[11px] font-extrabold flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1">
                     <Calendar className="w-3.5 h-3.5 text-amber-700 dark:text-amber-300" />
-                    PRIORIDADE DO DIA
+                    DEMANDA DO DIA
                   </span>
-                  <span className="font-mono">{item.order.prioridadeDiaData.split('-').reverse().join('/')}</span>
+                  <span className="font-mono tabular-nums">{formatIsoDateBr(item.order.prioridadeDiaData)}</span>
+                </div>
+              )}
+
+              {/* Indicação discreta quando agendada para outra data */}
+              {hasOtherScheduledDate && !isUrgentCard && item.order?.prioridadeDiaData && (
+                <div className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-[11px] font-bold flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1">
+                    <Calendar className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                    Agendado para
+                  </span>
+                  <span className="font-mono tabular-nums">{formatIsoDateBr(item.order.prioridadeDiaData)}</span>
                 </div>
               )}
 
@@ -3047,6 +3547,24 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   )}
                 </div>
               )}
+
+              {item.order && !blockedByOffice && !completed && (() => {
+                const owner = getWorkshopActionOwner(item.order);
+                if (owner.side !== 'ADM' && owner.side !== 'TECNICO') return null;
+                return (
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+                    <span
+                      className={
+                        owner.side === 'ADM'
+                          ? 'text-purple-700 dark:text-purple-300'
+                          : 'text-blue-700 dark:text-blue-300'
+                      }
+                    >
+                      {owner.side === 'ADM' ? `Aguardando ADM · ${owner.detail}` : `Com você · ${owner.detail}`}
+                    </span>
+                  </div>
+                );
+              })()}
 
               {returnedMotivo && (
                 <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-200 flex items-start gap-2">
@@ -3317,21 +3835,6 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             );
           })
         )}
-
-        {completedSearchMatches.length > 0 && (
-          <div className="p-3 rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 flex items-center justify-between gap-2 text-xs">
-            <div className="min-w-0 text-emerald-950 dark:text-emerald-100 font-semibold">
-              Encontramos <strong>{completedSearchMatches.length}</strong> OS concluída(s) com &quot;{search.trim()}&quot;.
-            </div>
-            <button
-              type="button"
-              onClick={() => selectFilterMode('CONCLUIDAS')}
-              className="px-3 py-1.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold shrink-0"
-            >
-              Ver Concluídas
-            </button>
-          </div>
-        )}
       </main>
 
       {/* Technician Action Sheet / Modal */}
@@ -3354,6 +3857,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   <span className="font-mono font-bold text-base text-slate-900 dark:text-white">
                     RG: {formData.rg}
                   </span>
+                  <CopyRgButton rg={formData.rg} compact />
                   <span className="text-xs font-semibold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300">
                     {formData.cdd || 'Sem CDD'}
                   </span>

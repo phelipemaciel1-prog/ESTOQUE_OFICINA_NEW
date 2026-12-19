@@ -57,6 +57,7 @@ import {
 } from '../types';
 import { BarcodeLabelModal } from './BarcodeLabelModal';
 import { PrintOptionsModal, type PrintSheetSections } from './PrintOptionsModal';
+import { CopyRgButton } from './ui/CopyRgButton';
 
 interface EquipmentDetailModalProps {
   rg: string | null;
@@ -810,6 +811,7 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
                 <span className="font-mono text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
                   RG {rg}
                 </span>
+                <CopyRgButton rg={rg} compact />
                 {eq && (
                   <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate max-w-full">
                     · {eq.cdd} · {eq.logomarca} · {eq.modelo}

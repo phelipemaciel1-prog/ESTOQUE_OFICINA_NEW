@@ -148,7 +148,7 @@ const COLUMNS: Array<{
   },
   {
     key: 'BLOQUEADO',
-    title: '7. Bloqueados',
+    title: '7. Segregados / Bloqueados',
     subtitle: 'Bloqueio administrativo ativo',
     headerAccent: 'border-b-rose-500 dark:border-b-rose-500',
     countClass: 'text-rose-700 dark:text-rose-300',
@@ -163,6 +163,7 @@ function classifyAdminKanbanColumn(order: ServiceOrder): AdminKanbanColumnKey {
   if (
     isOrderWaitingTrocaPecaApproval(order) ||
     Boolean(order.devolvidoAoAdm) ||
+    Boolean(order.solicitacaoAbertura) ||
     isAwaitingOsReprocessoOrder(order) ||
     isBudgetClosedInCold(order)
   ) {

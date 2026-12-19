@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { apiFetch } from '../../lib/api';
+import { CopyRgButton } from '../../components/ui/CopyRgButton';
 import type { Equipment } from '../../types';
 import {
   ServiceOrder,
@@ -1368,6 +1369,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 <span className="font-mono text-base sm:text-lg font-bold text-slate-900 dark:text-slate-100">
                   {headerTitle}
                 </span>
+                {formData.rg.trim() && <CopyRgButton rg={formData.rg} compact />}
                 {headerMetaParts.length > 0 && (
                   <span className="text-xs font-medium text-slate-600 dark:text-slate-300 truncate max-w-full">
                     · {headerMetaParts.join(' · ')}

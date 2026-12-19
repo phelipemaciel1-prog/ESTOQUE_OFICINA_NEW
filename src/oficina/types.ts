@@ -516,6 +516,24 @@ export function getTodayIsoLocal(): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+export function shiftIsoDateLocal(isoDate: string, deltaDays: number): string {
+  const clean = String(isoDate || '').trim().slice(0, 10);
+  const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  const base = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date();
+  base.setDate(base.getDate() + deltaDays);
+  const yyyy = base.getFullYear();
+  const mm = String(base.getMonth() + 1).padStart(2, '0');
+  const dd = String(base.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+export function formatIsoDateBr(isoDate?: string | null): string {
+  const clean = String(isoDate || '').trim().slice(0, 10);
+  const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return clean;
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
 export function isPriorityOfToday(order?: Partial<ServiceOrder> | null, todayIso?: string): boolean {
   if (!order) return false;
   const ref = (todayIso || getTodayIsoLocal()).slice(0, 10);
@@ -1036,6 +1054,135 @@ export function isOrderLockedForTechnician(order: ServiceOrder): boolean {
 
 export function hasReopenRequest(order: Pick<ServiceOrder, 'solicitacaoReabertura'>): boolean {
   return Boolean(order.solicitacaoReabertura);
+}
+
+export function isOrderSegregatedInOficina(order: ServiceOrder): boolean {
+  if (isOrderCompleted(order)) return false;
+  return isOrderBlocked(order) || isLegacyEvaluationOrder(order);
+}
+
+export function isOrderCheckedInOficina(order: ServiceOrder): boolean {
+  return !isOrderCompleted(order) && !isOrderSegregatedInOficina(order) && Boolean(order.conferido);
+}
+
+export function isOrderPendingAdminReview(order: ServiceOrder): boolean {
+  if (isOrderCompleted(order) || isOrderSegregatedInOficina(order) || isOrderCheckedInOficina(order)) {
+    return false;
+  }
+  return Boolean(
+    isOrderAwaitingConference(order) ||
+      order.solicitacaoAbertura ||
+      isOrderWaitingTrocaPecaApproval(order) ||
+      order.devolvidoAoAdm ||
+      hasReopenRequest(order) ||
+      hasOrderBeenTouched(order)
+  );
+}
+
+export function isOrderNotEvaluatedInOficina(order: ServiceOrder): boolean {
+  return (
+    !isOrderCompleted(order) &&
+    !isOrderSegregatedInOficina(order) &&
+    !isOrderCheckedInOficina(order) &&
+    !isOrderPendingAdminReview(order)
+  );
+}
+
+export function isOrderUrgentAdminAction(order: ServiceOrder): boolean {
+  if (isOrderCompleted(order) || isOrderSegregatedInOficina(order)) {
+    return false;
+  }
+  return Boolean(
+    isOrderAwaitingConference(order) ||
+      order.solicitacaoAbertura ||
+      isOrderWaitingTrocaPecaApproval(order) ||
+      order.devolvidoAoAdm ||
+      hasReopenRequest(order)
+  );
+}
+
+export function isOrderCorrectedByTechnician(order: ServiceOrder): boolean {
+  if (!isOrderAwaitingConference(order)) return false;
+  const hist = Array.isArray(order.historico) ? order.historico : [];
+  return hist.some((h) => /devolvida ao t[eé]cnico/i.test(String(h?.action || '')));
+}
+
+export function isOrderOverdueScheduled(order: ServiceOrder, todayIso?: string): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderBlocked(order) ||
+    isOrderChecked(order) ||
+    isOrderAwaitingConference(order)
+  ) {
+    return false;
+  }
+  const ref = (todayIso || getTodayIsoLocal()).slice(0, 10);
+  const sched = String(order.prioridadeDiaData || '').trim().slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(sched)) return false;
+  return sched < ref;
+}
+
+export interface WorkshopActionOwner {
+  side: 'ADM' | 'TECNICO' | 'CONCLUIDO' | 'SEGREGADO';
+  label: string;
+  detail: string;
+}
+
+export function getWorkshopActionOwner(order: ServiceOrder): WorkshopActionOwner {
+  if (isOrderCompleted(order)) {
+    return { side: 'CONCLUIDO', label: 'Finalizada', detail: 'OS concluída' };
+  }
+  if (isOrderSegregatedInOficina(order)) {
+    return {
+      side: 'SEGREGADO',
+      label: isOrderBlocked(order) ? 'Bloqueada' : 'Segregada',
+      detail: order.bloqueadoMotivo || 'Antiga / Outro técnico',
+    };
+  }
+  if (order.solicitacaoAbertura) {
+    return { side: 'ADM', label: 'Aguardando ADM', detail: 'Liberar OS' };
+  }
+  if (isOrderWaitingTrocaPecaApproval(order)) {
+    return { side: 'ADM', label: 'Aguardando ADM', detail: 'Aprovar troca de peça' };
+  }
+  if (order.devolvidoAoAdm) {
+    return { side: 'ADM', label: 'Aguardando ADM', detail: 'Responder devolução' };
+  }
+  if (hasReopenRequest(order)) {
+    return { side: 'ADM', label: 'Aguardando ADM', detail: 'Pedido de reabertura' };
+  }
+  if (isOrderAwaitingConference(order)) {
+    return {
+      side: 'ADM',
+      label: 'Aguardando ADM',
+      detail: isOrderCorrectedByTechnician(order) ? 'Corrigida p/ conferir' : 'Conferir serviço',
+    };
+  }
+  if (isOrderCheckedInOficina(order)) {
+    return { side: 'ADM', label: 'Com o ADM', detail: 'Conferida · pronta p/ finalizar' };
+  }
+  if (order.devolvidoAoTecnicoMotivo) {
+    return { side: 'TECNICO', label: 'Com o Técnico', detail: 'Devolvida p/ ajuste' };
+  }
+  if (isOrderPaused(order)) {
+    const waitingOffice = order.motivoParada === 'PECA' || order.motivoParada === 'METALFRIO';
+    return {
+      side: waitingOffice ? 'ADM' : 'TECNICO',
+      label: waitingOffice ? 'Aguardando ADM' : 'Com o Técnico',
+      detail: getPauseReasonLabel(order.motivoParada),
+    };
+  }
+  if (order.prioridadeDiaData) {
+    return {
+      side: 'TECNICO',
+      label: 'Com o Técnico',
+      detail: `Agendada ${formatIsoDateBr(order.prioridadeDiaData)}`,
+    };
+  }
+  if (hasOrderBeenTouched(order)) {
+    return { side: 'TECNICO', label: 'Com o Técnico', detail: 'Em bancada / avaliada' };
+  }
+  return { side: 'TECNICO', label: 'Não avaliada', detail: 'Aguardando avaliação' };
 }
 
 export function isOrderAwaitingParts(order: Pick<ServiceOrder, 'situacaoAtual' | 'statusOS' | 'motivoParada'>): boolean {

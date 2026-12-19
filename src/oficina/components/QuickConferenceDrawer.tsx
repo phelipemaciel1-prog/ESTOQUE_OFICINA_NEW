@@ -42,10 +42,12 @@ import {
   tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import { OrderNotesBox } from './OrderNotesBox';
+import { CopyRgButton } from '../../components/ui/CopyRgButton';
 import {
   OPERATIONAL_STAGES,
   type OperationalStage,
   isOrderAuthorizedForTechnician,
+  isOrderCorrectedByTechnician,
   isOrderWaitingTrocaPecaApproval,
   resolveOrderOperationalStage,
 } from '../types';
@@ -65,6 +67,7 @@ interface QuickConferenceDrawerProps {
   onConcludeOrder: (order: ServiceOrder) => void;
   onMarkConferido?: (order: ServiceOrder) => void;
   onReturnOrderToTech: (order: ServiceOrder, motivo: string) => Promise<boolean>;
+  onBlockOrder?: (order: ServiceOrder) => void;
   onDismissReopenRequest?: (order: ServiceOrder) => Promise<void> | void;
   onOpenFullOrder: (order: ServiceOrder) => void;
   onOpenAttachment: (orderId: string, meta: OrderAttachmentMeta) => void;
@@ -250,6 +253,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   onConcludeOrder,
   onMarkConferido,
   onReturnOrderToTech,
+  onBlockOrder,
   onDismissReopenRequest,
   onOpenFullOrder,
   onOpenAttachment,
@@ -560,6 +564,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                     <span className="font-mono text-lg font-bold text-slate-900 dark:text-white">
                       RG {currentOrder.rg || 'Sem RG'}
                     </span>
+                    <CopyRgButton rg={currentOrder.rg} compact />
                     <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
                       · {currentOrder.osOrcamento ? `OS ${currentOrder.osOrcamento}` : 'Sem nº OS'}
                       {currentOrder.osReprocesso ? ` / Rep ${currentOrder.osReprocesso}` : ''}
@@ -569,6 +574,12 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                     {[currentOrder.marca, currentOrder.modelo, currentOrder.cdd].filter(Boolean).join(' · ') || 'Sem detalhes do equipamento'}
                   </div>
                   <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {isOrderCorrectedByTechnician(currentOrder) && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-200 text-[11px] font-bold">
+                        <CheckCircle2 className="w-3 h-3" />
+                        Corrigida pelo técnico
+                      </span>
+                    )}
                     {currentAwaitingConf ? (
                       currentConfOrigin === 'ESCRITORIO' ? (
                         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-100 dark:bg-cyan-950/60 border border-cyan-300 dark:border-cyan-700 text-cyan-900 dark:text-cyan-200 text-[11px] font-bold">
@@ -1172,6 +1183,18 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                   >
                     <RotateCcw className="w-4 h-4" />
                     <span>Devolver p/ Ajuste (Técnico)</span>
+                  </button>
+                )}
+                {!currentCompleted && !isOrderBlocked(currentOrder) && onBlockOrder && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onBlockOrder(currentOrder)}
+                    className="inline-flex items-center justify-center gap-1.5 min-h-[40px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:border-rose-300 text-slate-700 dark:text-slate-200 hover:text-rose-700 dark:hover:text-rose-300 text-xs font-bold transition-colors disabled:opacity-50"
+                    title="Segregar / Bloquear OS (move para a aba Segregados)"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Segregar</span>
                   </button>
                 )}
                 {!currentCompleted && !currentChecked && onMarkConferido && (

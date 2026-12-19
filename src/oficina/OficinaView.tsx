@@ -4,17 +4,17 @@ import {
   Archive,
   BarChart3,
   BookOpen,
+  Calendar,
   CheckCircle2,
   ChevronDown,
-  ClipboardList,
+  ChevronLeft,
+  ChevronRight,
   Clock,
-  ExternalLink,
   FileCheck2,
   FileSpreadsheet,
   Flame,
   FolderOpen,
   GitMerge,
-  KeyRound,
   LayoutGrid,
   List,
   Lock,
@@ -25,13 +25,10 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
-  Search,
   Send,
   Settings,
   Smartphone,
   Tag,
-  Unlock,
-  Wrench,
   X,
 } from 'lucide-react';
 import type { AuthUser, CatalogItem, CompanySettings } from '../types';
@@ -42,35 +39,36 @@ import {
   DEFAULT_CONFIG,
   TECH_PRIORITY_SEALS,
   canRoleEvaluateOrder,
+  formatIsoDateBr,
   getNowTimestampPtBr,
   ATTACHMENT_SLOTS,
   getOrderConferenceOrigin,
-  getOrderOpenDays,
   getTechPrioritySealMeta,
   getTodayFormatted,
+  getTodayIsoLocal,
   getUnreadNotesCountForSide,
   getWeeklyWorkshopSummary,
   hasOrderBeenTouched,
   hasReopenRequest,
-  isAwaitingHigienizacaoOrder,
-  isAwaitingOsReprocessoOrder,
-  isAwaitingReprocessoOrder,
   isBudgetClosedInCold,
   isHigienizacaoOrder,
   isLegacyEvaluationOrder,
-  isOpenQueueOrder,
-  isOrderAuthorizedForTechnician,
   isOrderAwaitingConference,
   isOrderAwaitingParts,
   isOrderBlocked,
-  isOrderChecked,
+  isOrderCheckedInOficina,
   isOrderCompleted,
+  isOrderNotEvaluatedInOficina,
   isOrderOverdueEffective,
+  isOrderOverdueScheduled,
+  isOrderPendingAdminReview,
+  isOrderSegregatedInOficina,
   isOrderWaitingTrocaPecaApproval,
   isPlaceholderParecer,
+  isPriorityOfToday,
   resolveOrderOperationalStage,
+  shiftIsoDateLocal,
   situationRequiresPauseReason,
-  sortOptionsPtBr,
   type OrderAttachmentMeta,
   type OrderPriority,
   type ServiceOrder,
@@ -177,18 +175,13 @@ interface OficinaViewProps {
 }
 
 type OficinaSubTab =
-  | 'awaiting_conference'
-  | 'open_requests'
+  | 'stock_maint'
+  | 'not_evaluated'
+  | 'to_check'
   | 'checked'
-  | 'awaiting_os_reprocesso'
-  | 'awaiting_reprocesso'
-  | 'awaiting_higienizacao'
-  | 'open'
-  | 'evaluated'
   | 'completed'
+  | 'segregated'
   | 'labels'
-  | 'legacy_eval'
-  | 'blocked'
   | 'catalog'
   | 'dashboard';
 
@@ -217,7 +210,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   browserNotifPrefs,
   onOpenBrowserNotifications,
 }) => {
-  const [subTab, setSubTab] = useState<OficinaSubTab>('awaiting_conference');
+  const [subTab, setSubTab] = useState<OficinaSubTab>('to_check');
   const [isMobileTechMode, setIsMobileTechMode] = useState<boolean>(() => user.role === 'TECNICO');
   const [orders, setOrders] = useState<ServiceOrder[]>(() => loadOrdersWithMigration([]));
   const [parts, setParts] = useState<string[]>(() => loadPartsWithMigration());
@@ -230,9 +223,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [stockMaintenance, setStockMaintenance] = useState<StockMaintenanceEquipment[]>([]);
   const [serverAttachmentList, setServerAttachmentList] = useState<ServerAttachmentListItem[]>([]);
   const [stockAttachmentList, setStockAttachmentList] = useState<StockAttachmentListItem[]>([]);
-  const [showMaintBannerList, setShowMaintBannerList] = useState(false);
-  const [maintOnlyWithoutOs, setMaintOnlyWithoutOs] = useState(true);
-  const [maintSearch, setMaintSearch] = useState('');
   const [onlyWithoutOs, setOnlyWithoutOs] = useState(false);
   const [kpiQuickFilter, setKpiQuickFilter] = useState<
     | null
@@ -275,10 +265,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [refusePartSwapBusy, setRefusePartSwapBusy] = useState(false);
   const [workflowActionBusyId, setWorkflowActionBusyId] = useState<string | null>(null);
   const [pendingPartRequestsCount, setPendingPartRequestsCount] = useState<number>(0);
-  const [showKpiStrip, setShowKpiStrip] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
-  );
+  const [showKpiStrip, setShowKpiStrip] = useState(false);
   const [showWeeklySummary, setShowWeeklySummary] = useState(false);
+  const [pcAgendaDate, setPcAgendaDate] = useState<string>(() => getTodayIsoLocal());
+  const [filterByPcAgendaDate, setFilterByPcAgendaDate] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [syncStatus, setSyncStatus] = useState<'checking' | 'connected' | 'local-only'>('checking');
@@ -296,7 +286,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [technicianUsers, setTechnicianUsers] = useState<TechnicianUserOption[]>([]);
   const [priorityDispatchOrders, setPriorityDispatchOrders] = useState<ServiceOrder[] | null>(null);
   const [priorityDispatchUserId, setPriorityDispatchUserId] = useState<string>('');
-  const [priorityDispatchSeal, setPriorityDispatchSeal] = useState<TechPrioritySeal>('PRIORIDADE');
+  const [priorityDispatchMode, setPriorityDispatchMode] = useState<'AGENDA' | TechPrioritySeal>('AGENDA');
   const [priorityDispatchObs, setPriorityDispatchObs] = useState<string>('');
   const [priorityDispatchDayDate, setPriorityDispatchDayDate] = useState<string>('');
   const [stockConcludePrompt, setStockConcludePrompt] = useState<{
@@ -421,30 +411,22 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const matchedOrders = orders.filter((o) => normalizeRgKey(o.rg) === clean);
     setOnlyWithoutOs(false);
     setKpiQuickFilter(null);
-    if (matchedOrders.some((o) => isOrderBlocked(o))) {
-      setSubTab('blocked');
-    } else if (matchedOrders.some((o) => !isOrderCompleted(o) && isOrderAwaitingConference(o))) {
-      setSubTab('awaiting_conference');
-    } else if (matchedOrders.some((o) => !isOrderCompleted(o) && Boolean(o.solicitacaoAbertura))) {
-      setSubTab('open_requests');
-    } else if (matchedOrders.some((o) => isOrderChecked(o))) {
+    if (matchedOrders.some((o) => isOrderSegregatedInOficina(o))) {
+      setSubTab('segregated');
+    } else if (matchedOrders.some((o) => isOrderPendingAdminReview(o))) {
+      setSubTab('to_check');
+    } else if (matchedOrders.some((o) => isOrderCheckedInOficina(o))) {
       setSubTab('checked');
-    } else if (matchedOrders.some((o) => isAwaitingOsReprocessoOrder(o))) {
-      setSubTab('awaiting_os_reprocesso');
-    } else if (matchedOrders.some((o) => isAwaitingReprocessoOrder(o))) {
-      setSubTab('awaiting_reprocesso');
-    } else if (matchedOrders.some((o) => isAwaitingHigienizacaoOrder(o))) {
-      setSubTab('awaiting_higienizacao');
-    } else if (matchedOrders.some((o) => isOpenQueueOrder(o))) {
-      setSubTab('open');
-    } else if (matchedOrders.some((o) => isLegacyEvaluationOrder(o))) {
-      setSubTab('legacy_eval');
+    } else if (matchedOrders.some((o) => isOrderNotEvaluatedInOficina(o))) {
+      setSubTab('not_evaluated');
     } else if (matchedOrders.some((o) => isOrderCompleted(o))) {
       setSubTab('completed');
+    } else if (stockMaintenance.some((eq) => normalizeRgKey(eq.rg) === clean)) {
+      setSubTab('stock_maint');
     } else {
-      setSubTab('open');
+      setSubTab('not_evaluated');
     }
-  }, [focusedRg, orders]);
+  }, [focusedRg, orders, stockMaintenance]);
 
   const syncFromServer = useCallback(
     async (allowInitialSnapshot = false) => {
@@ -694,53 +676,29 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
 
-  const legacyEvalOrders = useMemo(
-    () => hydratedOrders.filter((o) => isLegacyEvaluationOrder(o)),
+  const notEvaluatedOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderNotEvaluatedInOficina(o)),
     [hydratedOrders]
   );
-  const legacyEvalCount = legacyEvalOrders.length;
+  const notEvaluatedCount = notEvaluatedOrders.length;
 
-  const openOrders = useMemo(
-    () => hydratedOrders.filter((o) => isOpenQueueOrder(o)),
+  const toCheckOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderPendingAdminReview(o)),
     [hydratedOrders]
   );
-  const openOrdersCount = openOrders.length;
+  const toCheckCount = toCheckOrders.length;
+
   const checkedOrders = useMemo(
-    () => hydratedOrders.filter((o) => isOrderChecked(o)),
+    () => hydratedOrders.filter((o) => isOrderCheckedInOficina(o)),
     [hydratedOrders]
   );
   const checkedOrdersCount = checkedOrders.length;
-  const awaitingOsReprocessoOrders = useMemo(
-    () => hydratedOrders.filter((o) => isAwaitingOsReprocessoOrder(o)),
+
+  const segregatedOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderSegregatedInOficina(o)),
     [hydratedOrders]
   );
-  const awaitingOsReprocessoCount = awaitingOsReprocessoOrders.length;
-  const awaitingReprocessoOrders = useMemo(
-    () => hydratedOrders.filter((o) => isAwaitingReprocessoOrder(o)),
-    [hydratedOrders]
-  );
-  const awaitingReprocessoCount = awaitingReprocessoOrders.length;
-  const awaitingHigienizacaoOrders = useMemo(
-    () => hydratedOrders.filter((o) => isAwaitingHigienizacaoOrder(o)),
-    [hydratedOrders]
-  );
-  const awaitingHigienizacaoCount = awaitingHigienizacaoOrders.length;
-  const blockedOrders = useMemo(
-    () => hydratedOrders.filter((o) => isOrderBlocked(o)),
-    [hydratedOrders]
-  );
-  const blockedOrdersCount = blockedOrders.length;
-  const evaluatedOrdersCount = useMemo(
-    () =>
-      hydratedOrders.filter(
-        (o) =>
-          !isOrderCompleted(o) &&
-          !isOrderBlocked(o) &&
-          !isLegacyEvaluationOrder(o) &&
-          hasOrderBeenTouched(o)
-      ).length,
-    [hydratedOrders]
-  );
+  const segregatedOrdersCount = segregatedOrders.length;
   const metalfrioPendingCount = useMemo(
     () =>
       hydratedOrders.filter(
@@ -763,15 +721,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [completedOrders]
   );
 
-  // Fila operacional completa para indicadores do Painel do Dia (inclui Em Aberto, Ag. OS Reprocesso, Ag. Reprocesso e Ag. Higienização)
+  // Fila operacional completa para indicadores do Painel do Dia (inclui Não Avaliados e Conferir)
   const activeOpenKpiOrders = useMemo(
     () =>
       hydratedOrders.filter(
         (o) =>
           !isOrderCompleted(o) &&
-          !isOrderBlocked(o) &&
-          !isOrderChecked(o) &&
-          !isLegacyEvaluationOrder(o)
+          !isOrderSegregatedInOficina(o) &&
+          !isOrderCheckedInOficina(o)
       ),
     [hydratedOrders]
   );
@@ -1157,12 +1114,50 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
 
+  const pcAgendaStats = useMemo(() => {
+    const scheduled = hydratedOrders.filter(
+      (o) => !isOrderBlocked(o) && isPriorityOfToday(o, pcAgendaDate)
+    );
+    const done = scheduled.filter(
+      (o) => isOrderCompleted(o) || isOrderCheckedInOficina(o) || isOrderAwaitingConference(o)
+    ).length;
+    return {
+      total: scheduled.length,
+      done,
+      pending: Math.max(0, scheduled.length - done),
+    };
+  }, [hydratedOrders, pcAgendaDate]);
+
+  const overdueScheduledOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderOverdueScheduled(o)),
+    [hydratedOrders]
+  );
+
   const openTableOrders = useMemo(() => {
-    if (!kpiQuickFilter) return hydratedOrders;
-    if (kpiQuickFilter === 'awaiting_conference') return awaitingConferenceOrders;
-    if (kpiQuickFilter === 'unread_notes') return unreadOfficeNotesOrders;
-    if (kpiQuickFilter === 'reopen_requests') return reopenRequestsOrders;
-    return activeOpenKpiOrders.filter((o) => {
+    let base = hydratedOrders;
+    if (filterByPcAgendaDate) {
+      base = base.filter((o) => isPriorityOfToday(o, pcAgendaDate));
+    }
+    if (!kpiQuickFilter) return base;
+    if (kpiQuickFilter === 'awaiting_conference') {
+      return filterByPcAgendaDate
+        ? awaitingConferenceOrders.filter((o) => isPriorityOfToday(o, pcAgendaDate))
+        : awaitingConferenceOrders;
+    }
+    if (kpiQuickFilter === 'unread_notes') {
+      return filterByPcAgendaDate
+        ? unreadOfficeNotesOrders.filter((o) => isPriorityOfToday(o, pcAgendaDate))
+        : unreadOfficeNotesOrders;
+    }
+    if (kpiQuickFilter === 'reopen_requests') {
+      return filterByPcAgendaDate
+        ? reopenRequestsOrders.filter((o) => isPriorityOfToday(o, pcAgendaDate))
+        : reopenRequestsOrders;
+    }
+    const source = filterByPcAgendaDate
+      ? activeOpenKpiOrders.filter((o) => isPriorityOfToday(o, pcAgendaDate))
+      : activeOpenKpiOrders;
+    return source.filter((o) => {
       if (kpiQuickFilter === 'awaiting_return') return isOrderAwaitingReturn(o);
       if (kpiQuickFilter === 'overdue') return isOrderOverdue(o);
       if (kpiQuickFilter === 'no_tech') return !(o.tecnicoResponsavel || '').trim();
@@ -1173,6 +1168,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     hydratedOrders,
     activeOpenKpiOrders,
     kpiQuickFilter,
+    filterByPcAgendaDate,
+    pcAgendaDate,
     awaitingConferenceOrders,
     unreadOfficeNotesOrders,
     reopenRequestsOrders,
@@ -1206,19 +1203,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     () => stockMaintenance.filter((eq) => !openOrderRgsInOficina.has(normalizeRgKey(eq.rg))),
     [stockMaintenance, openOrderRgsInOficina]
   );
-
-  const displayedMaintList = useMemo(() => {
-    const base = maintOnlyWithoutOs ? stockMaintWithoutOs : stockMaintenance;
-    const q = maintSearch.trim().toLowerCase();
-    if (!q) return base;
-    return base.filter(
-      (eq) =>
-        (eq.rg || '').toLowerCase().includes(q) ||
-        (eq.cdd || '').toLowerCase().includes(q) ||
-        (eq.logomarca || '').toLowerCase().includes(q) ||
-        (eq.modelo || '').toLowerCase().includes(q)
-    );
-  }, [maintOnlyWithoutOs, stockMaintWithoutOs, stockMaintenance, maintSearch]);
 
   const stockMaintenanceRgs = useMemo(
     () => new Set(stockMaintenance.map((m) => normalizeRgKey(m.rg))),
@@ -1317,6 +1301,24 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         }
       }
       return;
+    }
+
+    // Garante que uma linha virtual do Estoque Manut. nunca seja gravada com ID "stock-virtual-..."
+    if (order.id.startsWith('stock-virtual-')) {
+      const cleanSit =
+        String(order.situacaoAtual || '').trim().toUpperCase() === 'EM MANUTENÇÃO (ESTOQUE)'
+          ? 'PENDENTE'
+          : order.situacaoAtual || 'PENDENTE';
+      const cleanStatus =
+        String(order.statusOS || '').trim().toUpperCase() === 'EM MANUTENÇÃO (ESTOQUE)'
+          ? 'PENDENTE'
+          : order.statusOS || cleanSit;
+      order = {
+        ...order,
+        id: `os-${Date.now()}`,
+        situacaoAtual: cleanSit,
+        statusOS: cleanStatus,
+      };
     }
 
     const exists = orders.some((o) => o.id === order.id);
@@ -2345,12 +2347,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           {
             at: stamp,
             action: `Removida de Conferidos por ${user.full_name}`,
-            detail: 'Retornou para a fila Em Aberto',
+            detail: 'Retornou para a fila ativa da Oficina',
           },
         ],
       };
     });
-    pushOrdersImmediately(nextList, `RG ${order.rg} voltou para a aba Em Aberto.`);
+    pushOrdersImmediately(nextList, `RG ${order.rg} voltou para a fila ativa da Oficina.`);
   };
 
   const handleBulkSendToOfficeConference = (ids: string[]) => {
@@ -2445,8 +2447,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     pushOrdersImmediately(
       nextList,
       idSet.size === 1
-        ? 'OS bloqueada e movida para a aba Bloqueado!'
-        : `${idSet.size} OS bloqueadas e movidas para a aba Bloqueado!`
+        ? 'OS bloqueada e movida para a aba Segregados!'
+        : `${idSet.size} OS bloqueadas e movidas para a aba Segregados!`
     );
   };
 
@@ -2521,6 +2523,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             conferidoPor: '',
           }
         : {}),
+      ...(updates.bloqueado === false
+        ? {
+            bloqueadoMotivo: '',
+            bloqueadoPor: '',
+            bloqueadoEm: '',
+          }
+        : {}),
       ...(updates.avaliacaoAntiga === true
         ? {
             avaliacaoAntigaPor: updates.avaliacaoAntigaPor || user.full_name,
@@ -2549,9 +2558,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : updates.prioridade !== undefined
         ? `Prioridade alterada em massa para ${updates.prioridade} (${user.full_name})`
         : updates.avaliacaoAntiga === true
-        ? `Marcada como Avaliação Antiga / Outro Técnico (${user.full_name})`
-        : updates.avaliacaoAntiga === false
-        ? `Restaurada para fila ativa (${user.full_name})`
+        ? `Segregada (Avaliação Antiga / Outro Técnico) por ${user.full_name}`
+        : updates.bloqueado === false || updates.avaliacaoAntiga === false
+        ? `Restaurada de Segregados para fila ativa (${user.full_name})`
         : `Edição em massa (${user.full_name})`;
 
     const nextList = orders.map((o) => {
@@ -2589,8 +2598,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : updates.prioridade !== undefined
         ? `Prioridade de ${ids.length} OS alterada para ${updates.prioridade}.`
         : updates.avaliacaoAntiga === true
-        ? `${ids.length} OS movida(s) para "Antigas / Outro Téc.".`
-        : updates.avaliacaoAntiga === false
+        ? `${ids.length} OS movida(s) para a aba Segregados.`
+        : updates.bloqueado === false || updates.avaliacaoAntiga === false
         ? `${ids.length} OS restaurada(s) para a fila ativa.`
         : '';
 
@@ -2618,12 +2627,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   };
 
   const handleOpenPriorityDispatch = (selected: ServiceOrder[]) => {
-    const valid = selected.filter((o) => !o.id.startsWith('stock-virtual-'));
-    if (valid.length === 0) {
-      setToastMsg('Selecione ao menos uma OS cadastrada para enviar como prioridade.');
+    if (!selected || selected.length === 0) {
+      setToastMsg('Selecione ao menos um equipamento ou OS para agendar.');
       return;
     }
-    const first = valid[0];
+    const first = selected[0];
     const matchedTech =
       (first.prioridadeTecnicoUserId
         ? technicianUsers.find((u) => u.id === first.prioridadeTecnicoUserId)
@@ -2636,63 +2644,253 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       (technicianUsers.length === 1 ? technicianUsers[0] : undefined);
 
     setPriorityDispatchUserId(matchedTech ? String(matchedTech.id) : '');
-    setPriorityDispatchSeal(
-      first.prioridadeTecnico
+    setPriorityDispatchMode(
+      selected.length === 1 && first.prioridadeTecnico
         ? getTechPrioritySealMeta(first).value
-        : first.avaliacaoAntiga
-        ? 'ANALISE_ANTIGOS'
-        : 'PRIORIDADE'
+        : 'AGENDA'
     );
-    setPriorityDispatchObs(valid.length === 1 ? first.prioridadeTecnicoObs || '' : '');
-    setPriorityDispatchDayDate(valid.length === 1 ? first.prioridadeDiaData || '' : '');
-    setPriorityDispatchOrders(valid);
+    setPriorityDispatchObs(selected.length === 1 ? first.prioridadeTecnicoObs || '' : '');
+    setPriorityDispatchDayDate(
+      selected.length === 1 && first.prioridadeDiaData
+        ? first.prioridadeDiaData
+        : getTodayIsoLocal()
+    );
+    setPriorityDispatchOrders(selected);
   };
 
   const handleConfirmPriorityDispatch = (remove = false) => {
     if (!priorityDispatchOrders || priorityDispatchOrders.length === 0) return;
-    const ids = priorityDispatchOrders.map((o) => o.id);
+    const realIds = priorityDispatchOrders
+      .filter((o) => !o.id.startsWith('stock-virtual-'))
+      .map((o) => o.id);
+    const virtualOrders = priorityDispatchOrders.filter((o) => o.id.startsWith('stock-virtual-'));
+
     if (remove) {
-      handleBulkUpdate(ids, {
-        prioridadeTecnico: false,
-        prioridadeTecnicoSelo: '',
-        prioridadeTecnicoUserId: null,
-        prioridadeTecnicoUsername: '',
-        prioridadeTecnicoNome: '',
-        prioridadeTecnicoObs: '',
-        prioridadeTecnicoPor: '',
-        prioridadeTecnicoEm: '',
-        prioridadeDiaData: '',
-      });
+      if (realIds.length > 0) {
+        handleBulkUpdate(realIds, {
+          prioridadeTecnico: false,
+          prioridadeTecnicoSelo: '',
+          prioridadeTecnicoUserId: null,
+          prioridadeTecnicoUsername: '',
+          prioridadeTecnicoNome: '',
+          prioridadeTecnicoObs: '',
+          prioridadeTecnicoPor: '',
+          prioridadeTecnicoEm: '',
+          prioridadeDiaData: '',
+        });
+      }
       setPriorityDispatchOrders(null);
       return;
     }
 
+    const dayIso = priorityDispatchDayDate.trim();
     const chosenUser = technicianUsers.find((u) => String(u.id) === priorityDispatchUserId);
-    if (!chosenUser) {
-      setToastMsg('Selecione qual usuário técnico receberá essa prioridade.');
+    const isPrioritySeal = priorityDispatchMode !== 'AGENDA';
+    if (!dayIso && !chosenUser && !isPrioritySeal) {
+      setToastMsg('Escolha uma data de agendamento, um técnico responsável ou um selo de prioridade.');
       return;
     }
 
-    const sealMeta = getTechPrioritySealMeta({ prioridadeTecnicoSelo: priorityDispatchSeal });
+    const sealMeta = isPrioritySeal
+      ? getTechPrioritySealMeta({ prioridadeTecnicoSelo: priorityDispatchMode })
+      : null;
     const stamp = getNowTimestampPtBr();
-    handleBulkUpdate(ids, {
-      prioridade: sealMeta.defaultOrderPriority as OrderPriority,
-      prioridadeTecnico: true,
-      prioridadeTecnicoSelo: sealMeta.value,
-      prioridadeTecnicoUserId: chosenUser.id,
-      prioridadeTecnicoUsername: chosenUser.username,
-      prioridadeTecnicoNome: chosenUser.full_name,
+    const dateBr = formatIsoDateBr(dayIso);
+
+    const schedulePatch: Partial<ServiceOrder> = {
+      prioridadeDiaData: dayIso,
       prioridadeTecnicoObs: priorityDispatchObs.trim(),
       prioridadeTecnicoPor: user.full_name,
       prioridadeTecnicoEm: stamp,
-      prioridadeDiaData: priorityDispatchDayDate.trim(),
-      tecnicoResponsavel: chosenUser.full_name,
       autorizadoTecnico: true,
       autorizadoPor: user.full_name,
       autorizadoEm: stamp,
+      ...(chosenUser
+        ? {
+            prioridadeTecnicoUserId: chosenUser.id,
+            prioridadeTecnicoUsername: chosenUser.username,
+            prioridadeTecnicoNome: chosenUser.full_name,
+            tecnicoResponsavel: chosenUser.full_name,
+          }
+        : {
+            prioridadeTecnicoUserId: null,
+            prioridadeTecnicoUsername: '',
+            prioridadeTecnicoNome: '',
+          }),
+      ...(isPrioritySeal && sealMeta
+        ? {
+            prioridade: sealMeta.defaultOrderPriority as OrderPriority,
+            prioridadeTecnico: true,
+            prioridadeTecnicoSelo: sealMeta.value,
+          }
+        : {
+            prioridadeTecnico: false,
+            prioridadeTecnicoSelo: '',
+          }),
+    };
+
+    const actionLabel = [
+      dateBr ? `Agendada para ${dateBr}` : 'Direcionada ao técnico',
+      chosenUser ? `(${chosenUser.full_name})` : '(todos os técnicos)',
+      isPrioritySeal && sealMeta ? `· Selo ${sealMeta.label}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const realIdSet = new Set(realIds);
+    const createdFromStock: ServiceOrder[] = [];
+    const baseTs = Date.now();
+    virtualOrders.forEach((virt, idx) => {
+      const virtRg = virt.id.replace('stock-virtual-', '');
+      const stockEq = stockMaintenance.find((e) => e.rg === virtRg);
+      if (!stockEq) return;
+      const newOrd: ServiceOrder = {
+        ...getStockOrderFields(stockEq),
+        id: `os-${baseTs}-${idx}`,
+        dataAvaliacao: stockEq.data_estoque || getTodayFormatted(),
+        dataFinalizacao: '',
+        osOrcamento: '',
+        parecerTecnico: 'AGUARDANDO AVALIAÇÃO',
+        statusChecklist: 'PENDENTE',
+        osReprocesso: '',
+        statusOS: 'PENDENTE',
+        pecasObservacao: '',
+        pecasSelecionadas: [],
+        resumoPecas: '',
+        situacaoAtual: 'PENDENTE',
+        anexos: [],
+        tecnicoResponsavel: chosenUser ? chosenUser.full_name : '',
+        checklistTecnico: [],
+        temperaturaFinal: '',
+        avaliado: false,
+        concluidoManual: false,
+        enviadoMetalfrio: false,
+        estoqueBaixado: [],
+        ...schedulePatch,
+        historico: [
+          {
+            at: stamp,
+            action: `${actionLabel} a partir do Estoque Manut. por ${user.full_name}`,
+          },
+        ],
+      };
+      createdFromStock.push(newOrd);
     });
+
+    const nextList = [
+      ...createdFromStock,
+      ...orders.map((o) => {
+        if (!realIdSet.has(o.id)) return o;
+        return {
+          ...o,
+          ...schedulePatch,
+          historico: [...(o.historico || []), { at: stamp, action: `${actionLabel} por ${user.full_name}` }],
+        };
+      }),
+    ];
+
+    const totalScheduled = realIds.length + createdFromStock.length;
+    if (totalScheduled === 0) {
+      setPriorityDispatchOrders(null);
+      return;
+    }
+
+    const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    isApplyingRemoteRef.current = true;
+    setOrders(updatedOrders);
+    if (updatedConfig !== config) setConfig(updatedConfig);
+
+    const toastSummary =
+      `${totalScheduled} OS agendada(s)` +
+      (dateBr ? ` para ${dateBr}` : '') +
+      (chosenUser ? ` (${chosenUser.full_name})` : ' (todos os técnicos)') +
+      (createdFromStock.length > 0 ? ` · ${createdFromStock.length} criada(s) do Estoque Manut.` : '') +
+      '.';
+    setToastMsg(toastSummary);
     setPriorityDispatchOrders(null);
+
+    void pushServerSyncState({
+      orders: updatedOrders,
+      parts,
+      config: updatedConfig,
+    }).then((pushed) => {
+      if (pushed?.ok) {
+        lastServerUpdatedAtRef.current = pushed.updatedAt;
+        try {
+          localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+        } catch {
+          // ignore
+        }
+      } else {
+        setToastMsg(
+          'Atenção: agendamento salvo localmente — falha ao sincronizar com o servidor. Clique em Sincronizar.'
+        );
+      }
+    });
   };
+
+  const handleRescheduleOverdue = useCallback(
+    (targetIso: string) => {
+      if (!canManageTechRequests) {
+        setToastMsg('Sem permissão para reagendar OS para o técnico.');
+        return;
+      }
+      if (overdueScheduledOrders.length === 0) return;
+      const overdueIds = new Set(overdueScheduledOrders.map((o) => o.id));
+      const stamp = getNowTimestampPtBr();
+      const targetBr = formatIsoDateBr(targetIso);
+      const nextList = orders.map((o) => {
+        if (!overdueIds.has(o.id)) return o;
+        return {
+          ...o,
+          prioridadeDiaData: targetIso,
+          autorizadoTecnico: true,
+          autorizadoPor: o.autorizadoPor || user.full_name,
+          autorizadoEm: o.autorizadoEm || stamp,
+          historico: [
+            ...(o.historico || []),
+            {
+              at: stamp,
+              action: `Reagendada de ${formatIsoDateBr(o.prioridadeDiaData)} para ${targetBr} por ${user.full_name}`,
+            },
+          ],
+        };
+      });
+
+      if (pushTimerRef.current !== null) {
+        window.clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = null;
+      }
+      isApplyingRemoteRef.current = true;
+      setOrders(nextList);
+      setPcAgendaDate(targetIso);
+      setToastMsg(`${overdueIds.size} OS pendente(s) de dias anteriores reagendada(s) para ${targetBr}.`);
+
+      void pushServerSyncState({
+        orders: nextList,
+        parts,
+        config,
+      }).then((pushed) => {
+        if (pushed?.ok) {
+          lastServerUpdatedAtRef.current = pushed.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+          } catch {
+            // ignore
+          }
+        } else {
+          setToastMsg(
+            'Atenção: reagendamento salvo localmente — falha ao sincronizar com o servidor. Clique em Sincronizar.'
+          );
+        }
+      });
+    },
+    [canManageTechRequests, overdueScheduledOrders, orders, user.full_name, parts, config]
+  );
 
   const handleBulkConclude = (ids: string[]) => {
     if (!canConcludeOs) return;
@@ -2866,22 +3064,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     if (isOrc && nextVal && !isOrderCompleted(updated)) {
       if ((updated.osReprocesso || '').trim()) {
         if (isHigienizacaoOrder(updated)) {
-          setToastMsg(`RG ${order.rg} direcionado para "Ag. Higienização" (OS de Reprocesso informada).`);
+          setToastMsg(`RG ${order.rg} atualizado: orçamento encerrado no Cold (Ag. Higienização com OS de Reprocesso).`);
         } else {
-          setToastMsg(`RG ${order.rg} movido para a aba "Ag. Reprocesso".`);
+          setToastMsg(`RG ${order.rg} atualizado: orçamento encerrado no Cold (Ag. Reprocesso).`);
         }
       } else {
-        setToastMsg(`RG ${order.rg} movido para a aba "Ag. OS Reprocesso".`);
+        setToastMsg(`RG ${order.rg} atualizado: orçamento encerrado no Cold (aguardando nº OS de Reprocesso).`);
       }
     } else if (isOrc && !nextVal) {
       if ((updated.osReprocesso || '').trim()) {
-        if (isHigienizacaoOrder(updated)) {
-          setToastMsg(`RG ${order.rg} permanece em "Ag. Higienização" (possui OS de Reprocesso).`);
-        } else {
-          setToastMsg(`RG ${order.rg} permanece em "Ag. Reprocesso" (possui OS de Reprocesso).`);
-        }
+        setToastMsg(`RG ${order.rg}: encerramento no Cold desmarcado (possui OS de Reprocesso).`);
       } else {
-        setToastMsg(`RG ${order.rg} retornou para "Em Aberto".`);
+        setToastMsg(`RG ${order.rg}: encerramento no Cold desmarcado e mantido na fila ativa.`);
       }
     } else {
       setToastMsg(`${actionLabel}.`);
@@ -3100,285 +3294,105 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     <div className="space-y-4 text-slate-900 dark:text-slate-100">
       {/* Cabeçalho guiado por etapas e ações — oculto para perfil TECNICO */}
       {!isTechnicianRole && (
-      <div className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-3">
+      <div className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5">
+        {/* Linha 1: 6 Abas Limpas de Status + Ações Principais */}
         <div className="flex flex-wrap items-center justify-between gap-2.5">
-          {/* Esteira Guiada do Fluxo da Oficina + Peças / Resumo */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('awaiting_conference');
-                setOnlyWithoutOs(false);
-                setKpiQuickFilter(null);
-              }}
-              title="Equipamentos finalizados pelo técnico ou enviados do PC aguardando conferência"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'awaiting_conference'
-                  ? 'bg-purple-600 text-white shadow-sm'
-                  : awaitingConferenceCount > 0
-                  ? 'border border-purple-300 dark:border-purple-700 bg-purple-50/90 dark:bg-purple-950/30 text-purple-900 dark:text-purple-200 hover:bg-purple-100 dark:hover:bg-purple-900/40'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span className="text-[10px] font-mono opacity-75">1.</span>
-              <span>Aguardando Conferência</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({awaitingConferenceCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('open_requests');
-                setOnlyWithoutOs(false);
-                setKpiQuickFilter(null);
-              }}
-              title="Pedidos enviados pelos técnicos solicitando liberação de OS para iniciar o atendimento"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'open_requests'
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : openRequestOrders.length > 0
-                  ? 'border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/40 text-indigo-900 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/40'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <KeyRound className="w-3.5 h-3.5" />
-              <span>Pedidos de Liberação</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({openRequestOrders.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('checked');
-                setKpiQuickFilter(null);
-              }}
-              title="Equipamentos já conferidos aguardando sua decisão final de concluir ou não"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'checked'
-                  ? 'bg-purple-600 text-white shadow-sm'
-                  : checkedOrdersCount > 0
-                  ? 'border border-purple-300 dark:border-purple-700 bg-purple-50/90 dark:bg-purple-950/30 text-purple-900 dark:text-purple-200 hover:bg-purple-100 dark:hover:bg-purple-900/40'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span className="text-[10px] font-mono opacity-75">2.</span>
-              <FileCheck2 className="w-3.5 h-3.5" />
-              <span>Conferidos</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({checkedOrdersCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('awaiting_os_reprocesso');
-                setKpiQuickFilter(null);
-              }}
-              style={subTab === 'awaiting_os_reprocesso' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              title="Orçamento encerrado no Cold, aguardando informar a OS de Reprocesso"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'awaiting_os_reprocesso'
-                  ? 'text-white shadow-sm'
-                  : awaitingOsReprocessoCount > 0
-                  ? 'border border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 hover:bg-amber-100'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span className="text-[10px] font-mono opacity-75">3.</span>
-              <span>Ag. OS Reprocesso</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({awaitingOsReprocessoCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('awaiting_reprocesso');
-                setKpiQuickFilter(null);
-              }}
-              style={subTab === 'awaiting_reprocesso' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              title="OS de Reprocesso informada, aguardando execução do reprocesso"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'awaiting_reprocesso'
-                  ? 'text-white shadow-sm'
-                  : awaitingReprocessoCount > 0
-                  ? 'border border-cyan-300 dark:border-cyan-700 bg-cyan-50/80 dark:bg-cyan-950/30 text-cyan-900 dark:text-cyan-200 hover:bg-cyan-100'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span className="text-[10px] font-mono opacity-75">4.</span>
-              <span>Ag. Reprocesso</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({awaitingReprocessoCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('awaiting_higienizacao');
-                setKpiQuickFilter(null);
-              }}
-              style={subTab === 'awaiting_higienizacao' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              title="Apenas equipamentos de Higienização que já possuem OS de Reprocesso informada"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'awaiting_higienizacao'
-                  ? 'text-white shadow-sm'
-                  : awaitingHigienizacaoCount > 0
-                  ? 'border border-teal-300 dark:border-teal-700 bg-teal-50/80 dark:bg-teal-950/30 text-teal-900 dark:text-teal-200 hover:bg-teal-100'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span className="text-[10px] font-mono opacity-75">5.</span>
-              <span>Ag. Higienização</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({awaitingHigienizacaoCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('open');
-                setOnlyWithoutOs(false);
-                setKpiQuickFilter(null);
-              }}
-              style={subTab === 'open' && !onlyWithoutOs && !kpiQuickFilter ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'open' && !onlyWithoutOs && !kpiQuickFilter
-                  ? 'text-white shadow-sm'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span>Em Aberto</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({openOrdersCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('evaluated');
-                setKpiQuickFilter(null);
-              }}
-              style={subTab === 'evaluated' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              title="Equipamentos já avaliados por Técnico, Admin ou Supervisor"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'evaluated'
-                  ? 'text-white shadow-sm'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span>Avaliadas</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({evaluatedOrdersCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('completed');
-                setKpiQuickFilter(null);
-              }}
-              style={subTab === 'completed' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'completed'
-                  ? 'text-white shadow-sm'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span>Concluídas</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({completedOrdersCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('labels');
-                setKpiQuickFilter(null);
-              }}
-              title="Fila dedicada de impressão de etiquetas dos equipamentos concluídos (com controle de Já Impressa)"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'labels'
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : labelsPendingCount > 0
-                  ? 'border border-emerald-300 dark:border-emerald-700 bg-emerald-50/90 dark:bg-emerald-950/30 text-emerald-900 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/40'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Tag className="w-3.5 h-3.5" />
-              <span>Etiquetas</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">
-                ({labelsPendingCount}/{completedOrdersCount})
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('legacy_eval');
-                setKpiQuickFilter(null);
-              }}
-              title="Avaliações antigas ou feitas por outro técnico, separadas da fila ativa"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'legacy_eval'
-                  ? 'bg-amber-700 text-white shadow-sm'
-                  : legacyEvalCount > 0
-                  ? 'border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Archive className="w-3.5 h-3.5" />
-              <span>Antigas / Outro Téc.</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({legacyEvalCount})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('blocked');
-                setKpiQuickFilter(null);
-              }}
-              title="OS bloqueadas pela Oficina com motivo visível ao técnico (somente leitura para o técnico)"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'blocked'
-                  ? 'bg-rose-700 text-white shadow-sm'
-                  : blockedOrdersCount > 0
-                  ? 'border border-rose-300 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/30 text-rose-900 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-900/40'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Lock className="w-3.5 h-3.5" />
-              <span>Bloqueado</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({blockedOrdersCount})</span>
-            </button>
-
-            <span className="hidden sm:inline-block h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5" />
-
-            <button
-              type="button"
-              onClick={() => setSubTab('catalog')}
-              style={subTab === 'catalog' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'catalog'
-                  ? 'text-white shadow-sm'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <Package className="w-3.5 h-3.5" />
-              <span>Peças</span>
-              <span className="font-mono tabular-nums text-[11px] opacity-85">({parts.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSubTab('dashboard')}
-              style={subTab === 'dashboard' ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                subTab === 'dashboard'
-                  ? 'text-white shadow-sm'
-                  : 'border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
-              }`}
-            >
-              <BarChart3 className="w-3.5 h-3.5" />
-              <span>Resumo</span>
-            </button>
+          <div
+            role="tablist"
+            aria-label="Filas de status da Oficina"
+            className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80"
+          >
+            {(
+              [
+                {
+                  id: 'stock_maint' as const,
+                  label: 'Estoque Manut.',
+                  count: stockMaintWithoutOs.length,
+                  title: 'Equipamentos puxados do Estoque em Manutenção que ainda não possuem OS aberta',
+                  accentDot: false,
+                },
+                {
+                  id: 'not_evaluated' as const,
+                  label: 'Não Avaliados',
+                  count: notEvaluatedCount,
+                  title: 'OS em aberto ainda não avaliadas pelo técnico',
+                  accentDot: false,
+                },
+                {
+                  id: 'to_check' as const,
+                  label: 'Conferir',
+                  count: toCheckCount,
+                  title:
+                    'OS em que o técnico avaliou, finalizou, devolveu ou enviou solicitação para conferência do ADM',
+                  accentDot:
+                    awaitingConferenceCount +
+                      openRequestOrders.length +
+                      trocaPecaPendingOrders.length +
+                      returnedToAdmOrders.length +
+                      reopenRequestsCount >
+                    0,
+                },
+                {
+                  id: 'checked' as const,
+                  label: 'Conferidos',
+                  count: checkedOrdersCount,
+                  title: 'OS já conferidas pelo ADM aguardando conclusão',
+                  accentDot: false,
+                },
+                {
+                  id: 'completed' as const,
+                  label: 'Finalizados',
+                  count: completedOrdersCount,
+                  title: 'OS concluídas e finalizadas',
+                  accentDot: false,
+                },
+                {
+                  id: 'segregated' as const,
+                  label: 'Segregados',
+                  count: segregatedOrdersCount,
+                  title: 'OS bloqueadas e avaliações antigas / outro técnico separadas da fila ativa',
+                  accentDot: false,
+                },
+              ] as const
+            ).map((tab) => {
+              const active = subTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => {
+                    setSubTab(tab.id);
+                    setOnlyWithoutOs(false);
+                    setKpiQuickFilter(null);
+                  }}
+                  title={tab.title}
+                  style={active ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+                    active
+                      ? 'text-white shadow-xs'
+                      : 'text-slate-700 dark:text-slate-200 hover:bg-white/80 dark:hover:bg-slate-700/70'
+                  }`}
+                >
+                  {tab.accentDot && !active && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-purple-600 dark:bg-purple-400 shrink-0" />
+                  )}
+                  <span>{tab.label}</span>
+                  <span
+                    className={`font-mono tabular-nums text-[11px] ${
+                      active ? 'text-white/90' : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    ({tab.count})
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
-          {/* Ações Principais + Menu "Mais ações" (No celular: Nova OS em destaque e demais ações em "Mais ações") */}
-          <div className="flex flex-wrap items-center gap-2 md:gap-1.5 w-full md:w-auto">
+          {/* Ações Principais + Menu "Mais ações" */}
+          <div className="flex flex-wrap items-center gap-1.5 w-full md:w-auto">
             {canCreateOs && (
               <button
                 type="button"
@@ -3387,161 +3401,171 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   setIsOrderModalOpen(true);
                 }}
                 style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-4 py-2.5 md:px-3 md:py-1.5 rounded-xl md:rounded-lg text-sm md:text-xs font-bold md:font-semibold text-white shadow-sm hover:opacity-95"
+                className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 min-h-[40px] md:min-h-0 px-3.5 py-2 md:px-3 md:py-1.5 rounded-lg text-xs font-semibold text-white shadow-xs hover:opacity-95 whitespace-nowrap"
               >
-                <Plus className="w-4 h-4 md:w-3.5 md:h-3.5" />
-                Nova OS
+                <Plus className="w-3.5 h-3.5" />
+                <span>Nova OS</span>
               </button>
             )}
-            {canEditOs && (
-              <button
-                type="button"
-                onClick={() => setIsMetalfrioBatchOpen(true)}
-                title="Gerar planilha ou resumo dos equipamentos avaliados e marcar envio Metalfrio em lote"
-                className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                  metalfrioPendingCount > 0
-                    ? 'bg-violet-600 hover:bg-violet-700 text-white shadow-sm'
-                    : 'border border-violet-300 dark:border-violet-700 bg-violet-50 dark:bg-violet-950/30 text-violet-700 dark:text-violet-300 hover:bg-violet-100'
-                }`}
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>Lote Metalfrio</span>
-                {metalfrioPendingCount > 0 && (
-                  <span className="font-mono tabular-nums text-xs font-bold">({metalfrioPendingCount})</span>
-                )}
-              </button>
-            )}
-            {canEditOs && (
-              <button
-                type="button"
-                onClick={() => setIsColdReconcileOpen(true)}
-                title="Cruzar planilha do Cold para preencher OS, marcar Não Integrou ou Encerrado"
-                className="hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/30 hover:bg-sky-100 dark:hover:bg-sky-900/40 text-sky-800 dark:text-sky-200"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Conciliar Cold</span>
-              </button>
-            )}
-            {stockMaintenance.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setShowMaintBannerList((prev) => !prev);
-                  setMaintOnlyWithoutOs(true);
-                }}
-                title={`Equipamentos em manutenção no Estoque (${stockMaintWithoutOs.length} sem OS)`}
-                className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-                  showMaintBannerList
-                    ? 'bg-amber-600 text-white border-amber-600'
-                    : 'border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100'
-                }`}
-              >
-                <span>Estoque Manut.</span>
-                {stockMaintWithoutOs.length > 0 && (
-                  <span className="font-mono tabular-nums text-xs font-bold">({stockMaintWithoutOs.length})</span>
-                )}
-              </button>
-            )}
+
             <button
               type="button"
               onClick={() => setIsMobileTechMode((prev) => !prev)}
-              className={`hidden md:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+              className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap transition-colors ${
                 isMobileTechMode
-                  ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                  : 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/40'
+                  ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                  : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700'
               }`}
               title="Abrir painel mobile para técnico"
             >
-              <Smartphone className="w-3.5 h-3.5" />
-              <span>{isMobileTechMode ? 'Tabela' : 'Modo Técnico'}</span>
+              <Smartphone className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+              <span>{isMobileTechMode ? 'Voltar p/ PC' : 'Modo Técnico'}</span>
             </button>
 
-            {duplicateGroups.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setIsDuplicatesModalOpen(true)}
-                className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3 py-2 md:px-2.5 md:py-1.5 rounded-xl md:rounded-lg text-xs font-semibold border border-amber-400 dark:border-amber-600 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 transition-colors"
-                title="Revisar e unificar RGs ou OS duplicadas na Oficina"
-              >
-                <GitMerge className="w-3.5 h-3.5" />
-                <span>Duplicidades</span>
-                <span className="font-mono tabular-nums font-bold">({duplicateGroups.length})</span>
-              </button>
-            )}
-
-            {/* Menu agrupado "Mais ações" para utilitários secundários (no celular agrupa tudo além de Nova OS) */}
             <div className="relative" ref={moreMenuRef}>
               <button
                 type="button"
                 onClick={() => setMoreMenuOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 min-h-[44px] md:min-h-0 px-3.5 py-2.5 md:px-2.5 md:py-1.5 rounded-xl md:rounded-lg text-xs font-semibold md:font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+                className="inline-flex items-center gap-1.5 min-h-[40px] md:min-h-0 px-3 py-2 md:px-2.5 md:py-1.5 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 whitespace-nowrap"
               >
-                <MoreHorizontal className="w-4 h-4 md:w-3.5 md:h-3.5" />
+                <MoreHorizontal className="w-3.5 h-3.5" />
                 <span>Mais ações</span>
-                <ChevronDown className="w-3.5 h-3.5 md:w-3 md:h-3 opacity-70" />
+                <ChevronDown className="w-3 h-3 opacity-70" />
               </button>
               {moreMenuOpen && (
-                <div className="absolute right-0 mt-1.5 w-60 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl py-1.5 z-40 text-xs">
-                  {/* Ações extras acessíveis no celular dentro de "Mais ações" */}
-                  <div className="md:hidden">
+                <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl py-1.5 z-40 text-xs">
+                  <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Módulos da Oficina
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setSubTab('labels');
+                      setKpiQuickFilter(null);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                      subTab === 'labels'
+                        ? 'font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50/70 dark:bg-emerald-950/30'
+                        : 'text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Tag className="w-4 h-4 text-emerald-600" />
+                      Etiquetas de Impressão
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                      {labelsPendingCount}/{completedOrdersCount}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setSubTab('catalog');
+                      setKpiQuickFilter(null);
+                    }}
+                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                      subTab === 'catalog'
+                        ? 'font-bold text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/30'
+                        : 'text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Package className="w-4 h-4 text-blue-600" />
+                      Catálogo de Peças
+                    </span>
+                    <span className="font-mono tabular-nums text-[11px] text-slate-500">
+                      ({parts.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setSubTab('dashboard');
+                      setKpiQuickFilter(null);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 ${
+                      subTab === 'dashboard'
+                        ? 'font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50/70 dark:bg-indigo-950/30'
+                        : 'text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    <BarChart3 className="w-4 h-4 text-indigo-600" />
+                    Resumo / Dashboard
+                  </button>
+
+                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                  <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    Integrações &amp; Lotes
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setIsMobileTechMode((prev) => !prev);
+                    }}
+                    className="md:hidden w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-blue-700 dark:text-blue-300 font-semibold"
+                  >
+                    <Smartphone className="w-4 h-4" />
+                    {isMobileTechMode ? 'Voltar para Lista de OS' : 'Abrir Modo Técnico'}
+                  </button>
+
+                  {canEditOs && (
                     <button
                       type="button"
                       onClick={() => {
                         setMoreMenuOpen(false);
-                        setIsMobileTechMode((prev) => !prev);
+                        setIsMetalfrioBatchOpen(true);
                       }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-blue-700 dark:text-blue-300 font-semibold"
+                      className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
                     >
-                      <Smartphone className="w-4 h-4" />
-                      {isMobileTechMode ? 'Voltar para Lista de OS' : 'Abrir Modo Técnico'}
-                    </button>
-                    {canEditOs && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          setIsMetalfrioBatchOpen(true);
-                        }}
-                        className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-violet-700 dark:text-violet-300 font-medium"
-                      >
-                        <span className="flex items-center gap-2.5">
-                          <Send className="w-4 h-4" />
-                          Lote Metalfrio
+                      <span className="flex items-center gap-2.5">
+                        <Send className="w-4 h-4 text-violet-600" />
+                        Lote Metalfrio
+                      </span>
+                      {metalfrioPendingCount > 0 && (
+                        <span className="font-mono tabular-nums font-bold text-violet-700 dark:text-violet-300">
+                          ({metalfrioPendingCount})
                         </span>
-                        {metalfrioPendingCount > 0 && (
-                          <span className="font-mono font-bold">({metalfrioPendingCount})</span>
-                        )}
-                      </button>
-                    )}
-                    {canEditOs && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          setIsColdReconcileOpen(true);
-                        }}
-                        className="w-full flex items-center gap-2.5 px-3 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-sky-700 dark:text-sky-300 font-medium"
-                      >
-                        <RefreshCw className="w-4 h-4" />
-                        Conciliar Planilha Cold
-                      </button>
-                    )}
-                    {stockMaintenance.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMoreMenuOpen(false);
-                          setShowMaintBannerList((prev) => !prev);
-                          setMaintOnlyWithoutOs(true);
-                        }}
-                        className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-amber-700 dark:text-amber-300 font-medium"
-                      >
-                        <span>Estoque em Manutenção</span>
-                        <span className="font-mono font-bold">({stockMaintWithoutOs.length})</span>
-                      </button>
-                    )}
-                    <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-                  </div>
+                      )}
+                    </button>
+                  )}
+
+                  {canEditOs && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setIsColdReconcileOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    >
+                      <RefreshCw className="w-4 h-4 text-sky-600" />
+                      Conciliar Planilha Cold
+                    </button>
+                  )}
+
+                  {duplicateGroups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setIsDuplicatesModalOpen(true);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-amber-800 dark:text-amber-300 font-semibold"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <GitMerge className="w-4 h-4 text-amber-600" />
+                        Revisar Duplicidades
+                      </span>
+                      <span className="font-mono tabular-nums font-bold">({duplicateGroups.length})</span>
+                    </button>
+                  )}
+
+                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
 
                   {canCreateOs && (
                     <button
@@ -3550,7 +3574,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                         setMoreMenuOpen(false);
                         setIsImportOpen(true);
                       }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
                     >
                       <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
                       Importar Planilha de OS
@@ -3562,7 +3586,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                       setMoreMenuOpen(false);
                       setFolderModalState({ isOpen: true, pickTargetSlot: null, onPickCallback: null });
                     }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
                   >
                     <FolderOpen className="w-4 h-4 text-amber-600" />
                     Galeria de Fotos &amp; Anexos
@@ -3573,7 +3597,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                       setMoreMenuOpen(false);
                       setIsBackupOpen(true);
                     }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
                   >
                     <Archive className="w-4 h-4 text-sky-600" />
                     Backup .json da Oficina
@@ -3585,7 +3609,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                         setMoreMenuOpen(false);
                         setIsSettingsOpen(true);
                       }}
-                      className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                      className="w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
                     >
                       <Settings className="w-4 h-4 text-slate-500" />
                       Configurações da Oficina
@@ -3597,22 +3621,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                       setMoreMenuOpen(false);
                       setIsManualOpen(true);
                     }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
+                    className="w-full flex items-center gap-2.5 px-3 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200"
                   >
                     <BookOpen className="w-4 h-4 text-indigo-500" />
                     Manual do Sistema
-                  </button>
-                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      setShowKpiStrip((v) => !v);
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2.5 md:py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
-                  >
-                    <BarChart3 className="w-4 h-4 text-blue-600" />
-                    {showKpiStrip ? 'Ocultar cartões de atenção' : 'Mostrar cartões de atenção'}
                   </button>
                 </div>
               )}
@@ -3622,25 +3634,52 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               type="button"
               disabled={isSyncing}
               onClick={() => void syncFromServer(true)}
-              title={syncStatus === 'connected' ? 'Sincronizado com servidor — clique para atualizar' : 'Modo local — clique para sincronizar'}
-              className="inline-flex items-center justify-center min-h-[44px] min-w-[44px] md:min-h-0 md:min-w-0 px-2.5 py-2 md:px-2 md:py-1.5 rounded-xl md:rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-50"
+              title={
+                syncStatus === 'connected'
+                  ? 'Sincronizado com servidor — clique para atualizar'
+                  : 'Modo local — clique para sincronizar'
+              }
+              className="inline-flex items-center justify-center min-h-[40px] min-w-[40px] md:min-h-0 md:min-w-0 px-2.5 py-2 md:px-2 md:py-1.5 rounded-lg text-xs font-medium border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 disabled:opacity-50"
             >
-              <RefreshCw className={`w-4 h-4 md:w-3.5 md:h-3.5 ${isSyncing ? 'animate-spin' : syncStatus === 'connected' ? 'text-emerald-600' : 'text-amber-600'}`} />
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${
+                  isSyncing
+                    ? 'animate-spin'
+                    : syncStatus === 'connected'
+                    ? 'text-emerald-600'
+                    : 'text-amber-600'
+                }`}
+              />
             </button>
           </div>
         </div>
 
+        {/* Linha 2: Controles compactos de Visualização, Conferência Rápida e Indicadores recolhíveis */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-          {/* Esquerda: Alternador Tabela | Kanban + Botão Conferência Rápida */}
           <div className="flex flex-wrap items-center gap-2">
-            {(subTab === 'awaiting_conference' ||
+            {(subTab === 'labels' || subTab === 'catalog' || subTab === 'dashboard') && (
+              <div className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                <span>
+                  {subTab === 'labels'
+                    ? 'Etiquetas de Impressão'
+                    : subTab === 'catalog'
+                    ? 'Catálogo de Peças'
+                    : 'Resumo / Dashboard'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSubTab('to_check')}
+                  className="text-blue-600 dark:text-blue-400 hover:underline font-semibold"
+                >
+                  Voltar p/ filas
+                </button>
+              </div>
+            )}
+
+            {(subTab === 'not_evaluated' ||
+              subTab === 'to_check' ||
               subTab === 'checked' ||
-              subTab === 'awaiting_os_reprocesso' ||
-              subTab === 'awaiting_reprocesso' ||
-              subTab === 'awaiting_higienizacao' ||
-              subTab === 'blocked' ||
-              subTab === 'open' ||
-              subTab === 'evaluated') && (
+              subTab === 'segregated') && (
               <div
                 role="tablist"
                 aria-label="Modo de visualização da Oficina"
@@ -3685,12 +3724,25 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   setQuickConferenceOrderId(awaitingConferenceOrders[0]?.id || null);
                   setQuickConferenceOpen(true);
                 }}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white shadow-xs transition-colors"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-purple-600 hover:bg-purple-700 text-white shadow-xs transition-colors whitespace-nowrap"
                 title="Abrir fila de Conferência Rápida com fotos, checklist e aprovar/devolver em 1 clique"
               >
                 <FileCheck2 className="w-3.5 h-3.5" />
                 <span>Conferência Rápida</span>
                 <span className="font-mono tabular-nums font-bold">({awaitingConferenceCount})</span>
+              </button>
+            )}
+
+            {duplicateGroups.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setIsDuplicatesModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 hover:bg-amber-100 whitespace-nowrap"
+                title="Revisar e unificar RGs ou OS duplicadas na Oficina"
+              >
+                <GitMerge className="w-3.5 h-3.5" />
+                <span>Duplicidades</span>
+                <span className="font-mono tabular-nums font-bold">({duplicateGroups.length})</span>
               </button>
             )}
           </div>
@@ -3699,393 +3751,476 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             <button
               type="button"
               onClick={() => setShowWeeklySummary((v) => !v)}
-              className="py-1 text-blue-600 dark:text-blue-400 hover:underline font-semibold"
+              className="py-1 text-blue-600 dark:text-blue-400 hover:underline font-semibold whitespace-nowrap"
             >
-              {showWeeklySummary ? 'Ocultar resumo semanal' : 'Resumo semanal (7d)'}
+              {showWeeklySummary ? 'Ocultar resumo (7d)' : 'Resumo (7d)'}
             </button>
             <button
               type="button"
               onClick={() => setShowKpiStrip((v) => !v)}
-              className="py-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white font-semibold"
+              className="py-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white font-semibold whitespace-nowrap"
             >
-              {showKpiStrip ? 'Recolher indicadores' : 'Mostrar indicadores'}
+              {showKpiStrip ? 'Ocultar indicadores' : 'Indicadores'}
             </button>
           </div>
         </div>
 
-        {/* Barra compacta "Depende de mim agora" (Ações imediatas do Escritório) */}
-        {(subTab === 'awaiting_conference' ||
-          subTab === 'checked' ||
-          subTab === 'awaiting_os_reprocesso' ||
-          subTab === 'awaiting_reprocesso' ||
-          subTab === 'awaiting_higienizacao' ||
-          subTab === 'open' ||
-          subTab === 'evaluated') &&
-          (evaluatedWithoutOsCount > 0 ||
-            awaitingConferenceCount > 0 ||
-            pendingPartRequestsCount > 0 ||
-            unreadOfficeNotesCount > 0 ||
-            reopenRequestsCount > 0) && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 rounded-lg border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/20 text-xs">
-              <span className="font-bold text-slate-700 dark:text-slate-200 shrink-0">
-                Depende do escritório agora:
-              </span>
-              {reopenRequestsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSubTab('open');
-                    handleSelectViewLayout('table');
-                    setOnlyWithoutOs(false);
-                    setKpiQuickFilter((prev) => (prev === 'reopen_requests' ? null : 'reopen_requests'));
-                  }}
-                  className="inline-flex items-center gap-1 font-bold text-amber-700 dark:text-amber-300 hover:underline tabular-nums"
-                >
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  <span>{reopenRequestsCount} solicitação(ões) de reabertura</span>
-                </button>
-              )}
-              {evaluatedWithoutOsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSubTab('open');
-                    setKpiQuickFilter(null);
-                    setOnlyWithoutOs(true);
-                  }}
-                  className="inline-flex items-center gap-1 font-semibold text-blue-700 dark:text-blue-300 hover:underline tabular-nums"
-                >
-                  <span>{evaluatedWithoutOsCount} avaliada(s) sem nº OS</span>
-                </button>
-              )}
-              {awaitingConferenceCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuickConferenceOrderId(awaitingConferenceOrders[0]?.id || null);
-                    setQuickConferenceOpen(true);
-                  }}
-                  className="inline-flex items-center gap-1 font-semibold text-purple-700 dark:text-purple-300 hover:underline tabular-nums"
-                >
-                  <FileCheck2 className="w-3.5 h-3.5" />
-                  <span>{awaitingConferenceCount} p/ conferir</span>
-                </button>
-              )}
-              {pendingPartRequestsCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setSubTab('catalog')}
-                  className="inline-flex items-center gap-1 font-semibold text-orange-700 dark:text-orange-300 hover:underline tabular-nums"
-                >
-                  <PackageCheck className="w-3.5 h-3.5" />
-                  <span>{pendingPartRequestsCount} pedido(s) de peça</span>
-                </button>
-              )}
-              {unreadOfficeNotesCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (unreadOfficeNotesOrders.length === 1) {
-                      setEditingOrder(unreadOfficeNotesOrders[0]);
-                      setIsOrderModalOpen(true);
-                    } else {
-                      setSubTab('open');
-                      setOnlyWithoutOs(false);
-                      setKpiQuickFilter((prev) => (prev === 'unread_notes' ? null : 'unread_notes'));
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300 hover:underline tabular-nums"
-                >
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  <span>
-                    {unreadOfficeNotesCount} recado(s) do técnico ({unreadOfficeNotesOrders.length} OS)
+        {/* Barra compacta de Agenda do Dia (PC) + Alerta de Agendamentos Vencidos */}
+        {(subTab === 'stock_maint' ||
+          subTab === 'not_evaluated' ||
+          subTab === 'to_check' ||
+          subTab === 'checked') && (() => {
+          const todayIso = getTodayIsoLocal();
+          const tomorrowIso = shiftIsoDateLocal(todayIso, 1);
+          const dateTitle =
+            pcAgendaDate === todayIso
+              ? `Hoje (${formatIsoDateBr(pcAgendaDate)})`
+              : pcAgendaDate === tomorrowIso
+              ? `Amanhã (${formatIsoDateBr(pcAgendaDate)})`
+              : formatIsoDateBr(pcAgendaDate);
+          return (
+            <div className="space-y-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                    <Calendar className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    Agenda do técnico:
                   </span>
-                </button>
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setPcAgendaDate((d) => shiftIsoDateLocal(d, -1))}
+                      className="p-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
+                      title="Dia anterior"
+                      aria-label="Dia anterior"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <input
+                      type="date"
+                      value={pcAgendaDate}
+                      onChange={(e) => setPcAgendaDate(e.target.value || todayIso)}
+                      aria-label="Data da agenda do técnico"
+                      className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100 tabular-nums"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setPcAgendaDate((d) => shiftIsoDateLocal(d, 1))}
+                      className="p-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300"
+                      title="Próximo dia"
+                      aria-label="Próximo dia"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPcAgendaDate(todayIso)}
+                    className={`px-2 py-1 rounded-md border text-[11px] font-semibold transition ${
+                      pcAgendaDate === todayIso
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Hoje
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPcAgendaDate(tomorrowIso)}
+                    className={`px-2 py-1 rounded-md border text-[11px] font-semibold transition ${
+                      pcAgendaDate === tomorrowIso
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    Amanhã
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 tabular-nums">
+                  <span className="text-slate-600 dark:text-slate-300">
+                    {dateTitle}: <strong className="text-slate-900 dark:text-white">{pcAgendaStats.total}</strong> agendada(s)
+                    {pcAgendaStats.total > 0 && (
+                      <>
+                        {' · '}
+                        <strong className="text-emerald-700 dark:text-emerald-400">{pcAgendaStats.done} feita(s)</strong>
+                        {' · '}
+                        <strong className="text-amber-700 dark:text-amber-400">{pcAgendaStats.pending} pendente(s)</strong>
+                      </>
+                    )}
+                  </span>
+                  {(pcAgendaStats.total > 0 || filterByPcAgendaDate) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilterByPcAgendaDate((prev) => {
+                          const next = !prev;
+                          if (next && subTab === 'stock_maint') {
+                            setSubTab('not_evaluated');
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold transition whitespace-nowrap ${
+                        filterByPcAgendaDate
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800 hover:bg-blue-100'
+                      }`}
+                    >
+                      {filterByPcAgendaDate ? 'Mostrando só este dia ✕' : 'Filtrar só este dia'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {overdueScheduledOrders.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-100">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>
+                      <strong className="tabular-nums">{overdueScheduledOrders.length}</strong> equipamento(s) agendado(s) em dias anteriores ainda pendente(s) pelo técnico.
+                    </span>
+                  </div>
+                  {canManageTechRequests && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleRescheduleOverdue(todayIso)}
+                        className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold transition whitespace-nowrap"
+                      >
+                        Reagendar p/ Hoje
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRescheduleOverdue(tomorrowIso)}
+                        className="px-2.5 py-1 rounded-md border border-amber-400 dark:border-amber-700 bg-white dark:bg-slate-900 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 text-[11px] font-bold transition whitespace-nowrap"
+                      >
+                        Reagendar p/ Amanhã
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Cartões de Ação Imediata do Técnico — exibidos somente dentro da aba Conferir para manter as demais abas limpas */}
+        {subTab === 'to_check' &&
+          (reopenRequestsCount > 0 ||
+            returnedToAdmOrders.length > 0 ||
+            openRequestOrders.length > 0 ||
+            trocaPecaPendingOrders.length > 0) && (
+            <div className="space-y-2 pt-1">
+              {reopenRequestsCount > 0 && (
+                <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                      <span>Solicitações de Reabertura do Técnico ({reopenRequestsCount})</span>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {reopenRequestsOrders.map((reqOrder) => (
+                      <div
+                        key={reqOrder.id}
+                        className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                            RG {reqOrder.rg || '—'} ·{' '}
+                            {reqOrder.osOrcamento ? `OS ${reqOrder.osOrcamento}` : 'Sem OS'}
+                            {reqOrder.solicitacaoReaberturaPor ? (
+                              <span className="font-sans font-semibold text-amber-800 dark:text-amber-300 ml-1.5">
+                                · {reqOrder.solicitacaoReaberturaPor}
+                              </span>
+                            ) : null}
+                          </div>
+                          {reqOrder.solicitacaoReaberturaMotivo && (
+                            <div className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
+                              <strong>Motivo:</strong> {reqOrder.solicitacaoReaberturaMotivo}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          {canReturnOsToTech && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setReturnTechTarget(reqOrder);
+                                setReturnTechReason(reqOrder.solicitacaoReaberturaMotivo || '');
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Devolver ao Técnico</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingOrder(reqOrder);
+                              setIsOrderModalOpen(true);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-50"
+                          >
+                            Abrir OS
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDismissReopenRequest(reqOrder)}
+                            className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                          >
+                            Dispensar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(returnedToAdmOrders.length > 0 ||
+                openRequestOrders.length > 0 ||
+                trocaPecaPendingOrders.length > 0) && (
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-xs">
+                  {returnedToAdmOrders.length > 0 && (
+                    <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/30 space-y-2">
+                      <div className="font-bold text-rose-900 dark:text-rose-200 flex items-center justify-between gap-2">
+                        <span>Devolvidas ao ADM ({returnedToAdmOrders.length})</span>
+                      </div>
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                        {returnedToAdmOrders.map((ord) => (
+                          <div
+                            key={ord.id}
+                            className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-rose-200 dark:border-rose-800 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                                RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
+                              </span>
+                              <span className="text-[10px] text-rose-700 dark:text-rose-300 shrink-0">
+                                {ord.devolvidoAoAdmPor || 'Técnico'}
+                              </span>
+                            </div>
+                            {ord.devolvidoAoAdmMotivo && (
+                              <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
+                                {ord.devolvidoAoAdmMotivo}
+                              </p>
+                            )}
+                            <div className="flex items-center gap-1.5 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingOrder(ord);
+                                  setIsOrderModalOpen(true);
+                                }}
+                                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-[11px]"
+                              >
+                                Abrir OS
+                              </button>
+                              {canManageTechRequests && (
+                                <button
+                                  type="button"
+                                  disabled={workflowActionBusyId === ord.id}
+                                  onClick={() => void handleResolveReturnToAdm(ord)}
+                                  className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                                >
+                                  Responder e Liberar
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {openRequestOrders.length > 0 && (
+                    <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/30 space-y-2">
+                      <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
+                        <span>Pedidos de Liberação ({openRequestOrders.length})</span>
+                      </div>
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                        {openRequestOrders.map((ord) => (
+                          <div
+                            key={ord.id}
+                            className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-indigo-200 dark:border-indigo-800 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                                RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
+                              </span>
+                              <span className="text-[10px] text-indigo-700 dark:text-indigo-300 shrink-0">
+                                {ord.solicitacaoAberturaPor || 'Técnico'}
+                              </span>
+                            </div>
+                            {ord.solicitacaoAberturaMotivo && (
+                              <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
+                                {ord.solicitacaoAberturaMotivo}
+                              </p>
+                            )}
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {canManageTechRequests && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={workflowActionBusyId === ord.id}
+                                    onClick={() => void handleRespondOpenRequest(ord, true)}
+                                    className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                                  >
+                                    {workflowActionBusyId === ord.id ? 'Liberando...' : 'Liberar OS'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={workflowActionBusyId === ord.id}
+                                    onClick={() => void handleRespondOpenRequest(ord, false)}
+                                    className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] disabled:opacity-50"
+                                  >
+                                    Recusar Pedido
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingOrder(ord);
+                                  setIsOrderModalOpen(true);
+                                }}
+                                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
+                              >
+                                Abrir OS
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {trocaPecaPendingOrders.length > 0 && (
+                    <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2">
+                      <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
+                        <span>Troca de Peça — Ag. Aprovação ({trocaPecaPendingOrders.length})</span>
+                      </div>
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                        {trocaPecaPendingOrders.map((ord) => (
+                          <div
+                            key={ord.id}
+                            className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-amber-200 dark:border-amber-800 space-y-1"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
+                                RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
+                              </span>
+                              <span className="text-[10px] text-amber-700 dark:text-amber-300 shrink-0">
+                                {ord.trocaPecaAprovacaoSolicitadaPor || ord.tecnicoResponsavel || 'Técnico'}
+                              </span>
+                            </div>
+                            {ord.resumoPecas && (
+                              <p className="text-[11px] text-slate-700 dark:text-slate-300 line-clamp-2">
+                                Peças: {ord.resumoPecas}
+                              </p>
+                            )}
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {canManageTechRequests && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={workflowActionBusyId === ord.id}
+                                    onClick={() => void handleApprovePartSwap(ord)}
+                                    className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                                  >
+                                    {workflowActionBusyId === ord.id ? 'Aprovando...' : 'Aprovar Troca de Peça'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={workflowActionBusyId === ord.id}
+                                    onClick={() => void handleRefusePartSwap(ord)}
+                                    className="px-2 py-1 rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-semibold text-[11px] hover:bg-rose-50 disabled:opacity-50"
+                                  >
+                                    Recusar
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingOrder(ord);
+                                  setIsOrderModalOpen(true);
+                                }}
+                                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
+                              >
+                                Abrir OS
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}
 
-        {reopenRequestsCount > 0 && (
-          <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
-                <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                <span>Solicitações de Reabertura do Técnico ({reopenRequestsCount})</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSubTab('open');
-                  handleSelectViewLayout('table');
-                  setOnlyWithoutOs(false);
-                  setKpiQuickFilter((prev) => (prev === 'reopen_requests' ? null : 'reopen_requests'));
-                }}
-                className="text-[11px] font-bold text-amber-800 dark:text-amber-300 hover:underline"
-              >
-                {kpiQuickFilter === 'reopen_requests' ? 'Mostrar todas as OS' : 'Filtrar na tabela'}
-              </button>
-            </div>
-            <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-              {reopenRequestsOrders.map((reqOrder) => (
-                <div
-                  key={reqOrder.id}
-                  className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                      RG {reqOrder.rg || '—'} ·{' '}
-                      {reqOrder.osOrcamento ? `OS ${reqOrder.osOrcamento}` : 'Sem OS'}
-                      {reqOrder.solicitacaoReaberturaPor ? (
-                        <span className="font-sans font-semibold text-amber-800 dark:text-amber-300 ml-1.5">
-                          · {reqOrder.solicitacaoReaberturaPor}
-                        </span>
-                      ) : null}
-                    </div>
-                    {reqOrder.solicitacaoReaberturaMotivo && (
-                      <div className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
-                        <strong>Motivo:</strong> {reqOrder.solicitacaoReaberturaMotivo}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {canReturnOsToTech && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setReturnTechTarget(reqOrder);
-                          setReturnTechReason(reqOrder.solicitacaoReaberturaMotivo || '');
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Devolver ao Técnico</span>
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingOrder(reqOrder);
-                        setIsOrderModalOpen(true);
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-50"
-                    >
-                      Abrir OS
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleDismissReopenRequest(reqOrder)}
-                      className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
-                    >
-                      Dispensar
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Alertas Administrativos: Devolvidas ao ADM, Solicitações de Abertura e Aprovação Troca de Peça */}
-        {(returnedToAdmOrders.length > 0 || (openRequestOrders.length > 0 && subTab !== 'open_requests') || trocaPecaPendingOrders.length > 0) && (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-xs">
-            {returnedToAdmOrders.length > 0 && (
-              <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/30 space-y-2">
-                <div className="font-bold text-rose-900 dark:text-rose-200 flex items-center justify-between gap-2">
-                  <span>Devolvidas ao ADM ({returnedToAdmOrders.length})</span>
-                </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                  {returnedToAdmOrders.map((ord) => (
-                    <div
-                      key={ord.id}
-                      className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-rose-200 dark:border-rose-800 space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                          RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
-                        </span>
-                        <span className="text-[10px] text-rose-700 dark:text-rose-300 shrink-0">
-                          {ord.devolvidoAoAdmPor || 'Técnico'}
-                        </span>
-                      </div>
-                      {ord.devolvidoAoAdmMotivo && (
-                        <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
-                          {ord.devolvidoAoAdmMotivo}
-                        </p>
-                      )}
-                      <div className="flex items-center gap-1.5 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingOrder(ord);
-                            setIsOrderModalOpen(true);
-                          }}
-                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-[11px]"
-                        >
-                          Abrir OS
-                        </button>
-                        {canManageTechRequests && (
-                          <button
-                            type="button"
-                            disabled={workflowActionBusyId === ord.id}
-                            onClick={() => void handleResolveReturnToAdm(ord)}
-                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px] disabled:opacity-50"
-                          >
-                            Responder e Liberar
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {openRequestOrders.length > 0 && subTab !== 'open_requests' && (
-              <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/30 space-y-2">
-                <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
-                  <span>Pedidos de Liberação de OS ({openRequestOrders.length})</span>
+        {/* Indicadores & Cartões de Atenção (recolhidos por padrão — 1 clique em "Indicadores") */}
+        {showKpiStrip && (
+          <div className="space-y-2.5 pt-1">
+            {(evaluatedWithoutOsCount > 0 ||
+              pendingPartRequestsCount > 0 ||
+              unreadOfficeNotesCount > 0) && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 rounded-lg border border-blue-200/80 dark:border-blue-900/70 bg-blue-50/50 dark:bg-blue-950/20 text-xs">
+                <span className="font-bold text-slate-700 dark:text-slate-200 shrink-0">
+                  Pendências do escritório:
+                </span>
+                {evaluatedWithoutOsCount > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      setSubTab('open_requests');
+                      setSubTab('to_check');
                       setKpiQuickFilter(null);
+                      setOnlyWithoutOs(true);
                     }}
-                    className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold shrink-0"
+                    className="inline-flex items-center gap-1 font-semibold text-blue-700 dark:text-blue-300 hover:underline tabular-nums"
                   >
-                    Abrir aba
+                    <span>{evaluatedWithoutOsCount} avaliada(s) sem nº OS</span>
                   </button>
-                </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                  {openRequestOrders.map((ord) => (
-                    <div
-                      key={ord.id}
-                      className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-indigo-200 dark:border-indigo-800 space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                          RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
-                        </span>
-                        <span className="text-[10px] text-indigo-700 dark:text-indigo-300 shrink-0">
-                          {ord.solicitacaoAberturaPor || 'Técnico'}
-                        </span>
-                      </div>
-                      {ord.solicitacaoAberturaMotivo && (
-                        <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
-                          {ord.solicitacaoAberturaMotivo}
-                        </p>
-                      )}
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {canManageTechRequests && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={workflowActionBusyId === ord.id}
-                              onClick={() => void handleRespondOpenRequest(ord, true)}
-                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
-                            >
-                              {workflowActionBusyId === ord.id ? 'Liberando...' : 'Liberar OS'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={workflowActionBusyId === ord.id}
-                              onClick={() => void handleRespondOpenRequest(ord, false)}
-                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] disabled:opacity-50"
-                            >
-                              Recusar Pedido
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingOrder(ord);
-                            setIsOrderModalOpen(true);
-                          }}
-                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
-                        >
-                          Abrir OS
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                )}
+                {pendingPartRequestsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('catalog')}
+                    className="inline-flex items-center gap-1 font-semibold text-orange-700 dark:text-orange-300 hover:underline tabular-nums"
+                  >
+                    <PackageCheck className="w-3.5 h-3.5" />
+                    <span>{pendingPartRequestsCount} pedido(s) de peça</span>
+                  </button>
+                )}
+                {unreadOfficeNotesCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (unreadOfficeNotesOrders.length === 1) {
+                        setEditingOrder(unreadOfficeNotesOrders[0]);
+                        setIsOrderModalOpen(true);
+                      } else {
+                        setSubTab('to_check');
+                        setOnlyWithoutOs(false);
+                        setKpiQuickFilter((prev) => (prev === 'unread_notes' ? null : 'unread_notes'));
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-300 hover:underline tabular-nums"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>
+                      {unreadOfficeNotesCount} recado(s) do técnico ({unreadOfficeNotesOrders.length} OS)
+                    </span>
+                  </button>
+                )}
               </div>
             )}
 
-            {trocaPecaPendingOrders.length > 0 && (
-              <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2">
-                <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
-                  <span>Troca de Peça — Ag. Aprovação ADM ({trocaPecaPendingOrders.length})</span>
-                </div>
-                <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                  {trocaPecaPendingOrders.map((ord) => (
-                    <div
-                      key={ord.id}
-                      className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-amber-200 dark:border-amber-800 space-y-1"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                          RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
-                        </span>
-                        <span className="text-[10px] text-amber-700 dark:text-amber-300 shrink-0">
-                          {ord.trocaPecaAprovacaoSolicitadaPor || ord.tecnicoResponsavel || 'Técnico'}
-                        </span>
-                      </div>
-                      {ord.resumoPecas && (
-                        <p className="text-[11px] text-slate-700 dark:text-slate-300 line-clamp-2">
-                          Peças: {ord.resumoPecas}
-                        </p>
-                      )}
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                        {canManageTechRequests && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={workflowActionBusyId === ord.id}
-                              onClick={() => void handleApprovePartSwap(ord)}
-                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
-                            >
-                              {workflowActionBusyId === ord.id ? 'Aprovando...' : 'Aprovar Troca de Peça'}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={workflowActionBusyId === ord.id}
-                              onClick={() => void handleRefusePartSwap(ord)}
-                              className="px-2 py-1 rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-semibold text-[11px] hover:bg-rose-50 disabled:opacity-50"
-                            >
-                              Recusar
-                            </button>
-                          </>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingOrder(ord);
-                            setIsOrderModalOpen(true);
-                          }}
-                          className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
-                        >
-                          Abrir OS
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Indicadores de Produtividade & Etapas da Oficina (dados reais) */}
-        {(subTab === 'awaiting_conference' ||
-          subTab === 'checked' ||
-          subTab === 'awaiting_os_reprocesso' ||
-          subTab === 'awaiting_reprocesso' ||
-          subTab === 'awaiting_higienizacao' ||
-          subTab === 'blocked' ||
-          subTab === 'open' ||
-          subTab === 'evaluated') && (
-          <div className="space-y-2">
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
               <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
                 <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Em Higienização</div>
@@ -4112,7 +4247,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 </div>
               </div>
               <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 col-span-2 sm:col-span-1">
-                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Concluídos</div>
+                <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Finalizados</div>
                 <div className="mt-0.5 text-xl font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                   {productivityMetrics.concluidos}
                 </div>
@@ -4140,137 +4275,127 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 ))}
               </div>
             )}
-          </div>
-        )}
 
-        {/* Painel do Dia: Atrasadas, Sem técnico, Esperando peça e Aguardando conferência */}
-        {showKpiStrip &&
-          (subTab === 'awaiting_conference' ||
-            subTab === 'checked' ||
-            subTab === 'awaiting_os_reprocesso' ||
-            subTab === 'awaiting_reprocesso' ||
-            subTab === 'awaiting_higienizacao' ||
-            subTab === 'open' ||
-            subTab === 'evaluated') && (
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1">
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('open');
-                setOnlyWithoutOs(false);
-                setKpiQuickFilter((prev) => (prev === 'overdue' ? null : 'overdue'));
-              }}
-              className={`text-left p-3 rounded-xl border transition-colors ${
-                subTab === 'open' && kpiQuickFilter === 'overdue'
-                  ? 'border-rose-500 bg-rose-50/80 dark:bg-rose-950/40 ring-1 ring-rose-400'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-rose-300 dark:hover:border-rose-700'
-              }`}
-            >
-              <div className="flex items-center gap-1 text-[11px] font-semibold text-rose-700 dark:text-rose-400">
-                <Clock className="w-3.5 h-3.5" />
-                <span>Atrasadas</span>
-              </div>
-              <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-rose-700 dark:text-rose-400">
-                {overdueOpenCount}
-              </div>
-              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                Prazo vencido ou {slaLimitDays}d+ em aberto
-              </div>
-            </button>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setSubTab('not_evaluated');
+                  setOnlyWithoutOs(false);
+                  setKpiQuickFilter((prev) => (prev === 'overdue' ? null : 'overdue'));
+                }}
+                className={`text-left p-3 rounded-xl border transition-colors ${
+                  kpiQuickFilter === 'overdue'
+                    ? 'border-rose-500 bg-rose-50/80 dark:bg-rose-950/40 ring-1 ring-rose-400'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-rose-300 dark:hover:border-rose-700'
+                }`}
+              >
+                <div className="flex items-center gap-1 text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+                  <Clock className="w-3.5 h-3.5" />
+                  <span>Atrasadas</span>
+                </div>
+                <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-rose-700 dark:text-rose-400">
+                  {overdueOpenCount}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Prazo vencido ou {slaLimitDays}d+ em aberto
+                </div>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('open');
-                setOnlyWithoutOs(false);
-                setKpiQuickFilter((prev) => (prev === 'no_tech' ? null : 'no_tech'));
-              }}
-              className={`text-left p-3 rounded-xl border transition-colors ${
-                subTab === 'open' && kpiQuickFilter === 'no_tech'
-                  ? 'border-amber-500 bg-amber-50/80 dark:bg-amber-950/40 ring-1 ring-amber-400'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-amber-300 dark:hover:border-amber-700'
-              }`}
-            >
-              <div className="flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
-                <AlertTriangle className="w-3.5 h-3.5" />
-                <span>Sem técnico</span>
-              </div>
-              <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-amber-700 dark:text-amber-400">
-                {noTechOpenCount}
-              </div>
-              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                {openWithoutOsCount} sem nº de OS · Clique p/ filtrar
-              </div>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubTab('not_evaluated');
+                  setOnlyWithoutOs(false);
+                  setKpiQuickFilter((prev) => (prev === 'no_tech' ? null : 'no_tech'));
+                }}
+                className={`text-left p-3 rounded-xl border transition-colors ${
+                  kpiQuickFilter === 'no_tech'
+                    ? 'border-amber-500 bg-amber-50/80 dark:bg-amber-950/40 ring-1 ring-amber-400'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-amber-300 dark:hover:border-amber-700'
+                }`}
+              >
+                <div className="flex items-center gap-1 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Sem técnico</span>
+                </div>
+                <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-amber-700 dark:text-amber-400">
+                  {noTechOpenCount}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {openWithoutOsCount} sem nº de OS · Clique p/ filtrar
+                </div>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('open');
-                setOnlyWithoutOs(false);
-                setKpiQuickFilter((prev) => (prev === 'awaiting_parts' ? null : 'awaiting_parts'));
-              }}
-              className={`text-left p-3 rounded-xl border transition-colors ${
-                subTab === 'open' && kpiQuickFilter === 'awaiting_parts'
-                  ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 ring-1 ring-orange-400'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-orange-300 dark:hover:border-orange-700'
-              }`}
-            >
-              <div className="flex items-center gap-1 text-[11px] font-semibold text-orange-700 dark:text-orange-400">
-                <Package className="w-3.5 h-3.5" />
-                <span>Esperando peça</span>
-              </div>
-              <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-orange-700 dark:text-orange-400">
-                {awaitingPartsCount}
-              </div>
-              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                Paradas por peça · {awaitingReturnCount} ag. retorno
-              </div>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubTab('not_evaluated');
+                  setOnlyWithoutOs(false);
+                  setKpiQuickFilter((prev) => (prev === 'awaiting_parts' ? null : 'awaiting_parts'));
+                }}
+                className={`text-left p-3 rounded-xl border transition-colors ${
+                  kpiQuickFilter === 'awaiting_parts'
+                    ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 ring-1 ring-orange-400'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-orange-300 dark:hover:border-orange-700'
+                }`}
+              >
+                <div className="flex items-center gap-1 text-[11px] font-semibold text-orange-700 dark:text-orange-400">
+                  <Package className="w-3.5 h-3.5" />
+                  <span>Esperando peça</span>
+                </div>
+                <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-orange-700 dark:text-orange-400">
+                  {awaitingPartsCount}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Paradas por peça · {awaitingReturnCount} ag. retorno
+                </div>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setSubTab('awaiting_conference');
-                setOnlyWithoutOs(false);
-                setKpiQuickFilter(null);
-              }}
-              className={`text-left p-3 rounded-xl border transition-colors ${
-                subTab === 'awaiting_conference'
-                  ? 'border-purple-600 bg-purple-50 dark:bg-purple-950/50 ring-2 ring-purple-400'
-                  : awaitingConferenceCount > 0
-                  ? 'border-purple-400 dark:border-purple-700 bg-purple-50/70 dark:bg-purple-950/30 hover:border-purple-500'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-purple-300 dark:hover:border-purple-700'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-purple-700 dark:text-purple-300">
-                <span className="inline-flex items-center gap-1">
-                  <FileCheck2 className="w-3.5 h-3.5" />
-                  <span>Aguardando conferência</span>
-                </span>
-                {awaitingConferenceCount > 0 && (
-                  <span className="w-2 h-2 rounded-full bg-purple-600 animate-pulse" />
-                )}
-              </div>
-              <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-purple-700 dark:text-purple-300">
-                {awaitingConferenceCount}
-              </div>
-              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
-                {officeConferenceCount > 0 ? (
-                  <>
-                    <span className="font-semibold text-purple-700 dark:text-purple-300">
-                      {techConferenceCount} Técnico
-                    </span>
-                    <span>·</span>
-                    <span className="font-semibold text-cyan-700 dark:text-cyan-300">
-                      {officeConferenceCount} PC
-                    </span>
-                  </>
-                ) : (
-                  <span>Finalizadas pelo técnico p/ conferir</span>
-                )}
-              </div>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSubTab('to_check');
+                  setOnlyWithoutOs(false);
+                  setKpiQuickFilter((prev) => (prev === 'awaiting_conference' ? null : 'awaiting_conference'));
+                }}
+                className={`text-left p-3 rounded-xl border transition-colors ${
+                  kpiQuickFilter === 'awaiting_conference' || subTab === 'to_check'
+                    ? 'border-purple-600 bg-purple-50 dark:bg-purple-950/50 ring-1 ring-purple-400'
+                    : awaitingConferenceCount > 0
+                    ? 'border-purple-400 dark:border-purple-700 bg-purple-50/70 dark:bg-purple-950/30 hover:border-purple-500'
+                    : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-purple-300 dark:hover:border-purple-700'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 text-[11px] font-semibold text-purple-700 dark:text-purple-300">
+                  <span className="inline-flex items-center gap-1">
+                    <FileCheck2 className="w-3.5 h-3.5" />
+                    <span>Aguardando conferência</span>
+                  </span>
+                  {awaitingConferenceCount > 0 && (
+                    <span className="w-2 h-2 rounded-full bg-purple-600" />
+                  )}
+                </div>
+                <div className="mt-0.5 text-xl font-display font-bold tabular-nums text-purple-700 dark:text-purple-300">
+                  {awaitingConferenceCount}
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                  {officeConferenceCount > 0 ? (
+                    <>
+                      <span className="font-semibold text-purple-700 dark:text-purple-300">
+                        {techConferenceCount} Técnico
+                      </span>
+                      <span>·</span>
+                      <span className="font-semibold text-cyan-700 dark:text-cyan-300">
+                        {officeConferenceCount} PC
+                      </span>
+                    </>
+                  ) : (
+                    <span>Finalizadas pelo técnico p/ conferir</span>
+                  )}
+                </div>
+              </button>
+            </div>
           </div>
         )}
 
@@ -4316,142 +4441,43 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           </div>
         )}
 
-        {kpiQuickFilter && subTab === 'open' && (
-          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-200">
-            <span>
-              Filtro do Painel do Dia ativo:{' '}
-              <strong>
-                {kpiQuickFilter === 'awaiting_return'
-                  ? 'Aguardando Retorno / Peças'
-                  : kpiQuickFilter === 'no_tech'
-                  ? 'OS sem Técnico atribuído'
-                  : kpiQuickFilter === 'awaiting_parts'
-                  ? 'OS esperando Peça'
-                  : kpiQuickFilter === 'awaiting_conference'
-                  ? 'OS Aguardando Conferência'
-                  : kpiQuickFilter === 'unread_notes'
-                  ? 'OS com recados não lidos do técnico'
-                  : kpiQuickFilter === 'reopen_requests'
-                  ? 'OS com solicitação de reabertura do técnico'
-                  : `Atrasadas (prazo vencido ou ${slaLimitDays}+ dias)`}
-              </strong>
+        {(kpiQuickFilter || filterByPcAgendaDate) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs text-blue-800 dark:text-blue-200">
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span>Filtro rápido ativo:</span>
+              {filterByPcAgendaDate && (
+                <strong>Agenda do dia {formatIsoDateBr(pcAgendaDate)} ({pcAgendaStats.total} OS)</strong>
+              )}
+              {filterByPcAgendaDate && kpiQuickFilter && <span>·</span>}
+              {kpiQuickFilter && (
+                <strong>
+                  {kpiQuickFilter === 'awaiting_return'
+                    ? 'Aguardando Retorno / Peças'
+                    : kpiQuickFilter === 'no_tech'
+                    ? 'OS sem Técnico atribuído'
+                    : kpiQuickFilter === 'awaiting_parts'
+                    ? 'OS esperando Peça'
+                    : kpiQuickFilter === 'awaiting_conference'
+                    ? 'OS Aguardando Conferência'
+                    : kpiQuickFilter === 'unread_notes'
+                    ? 'OS com recados não lidos do técnico'
+                    : kpiQuickFilter === 'reopen_requests'
+                    ? 'OS com solicitação de reabertura do técnico'
+                    : `Atrasadas (prazo vencido ou ${slaLimitDays}+ dias)`}
+                </strong>
+              )}
             </span>
             <button
               type="button"
-              onClick={() => setKpiQuickFilter(null)}
+              onClick={() => {
+                setKpiQuickFilter(null);
+                setFilterByPcAgendaDate(false);
+              }}
               className="inline-flex items-center gap-1 font-semibold underline hover:no-underline"
             >
               <X className="w-3.5 h-3.5" />
               Limpar filtro
             </button>
-          </div>
-        )}
-
-        {showMaintBannerList && stockMaintenance.length > 0 && (
-          <div className="border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 space-y-2.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setMaintOnlyWithoutOs(true)}
-                  className={`px-2.5 py-1 rounded-lg font-medium border ${
-                    maintOnlyWithoutOs
-                      ? 'bg-blue-600 text-white border-blue-600'
-                      : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                  }`}
-                >
-                  Sem OS na Oficina ({stockMaintWithoutOs.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMaintOnlyWithoutOs(false)}
-                  className={`px-2.5 py-1 rounded-lg font-medium border ${
-                    !maintOnlyWithoutOs
-                      ? 'bg-blue-600 text-white border-blue-600'
-                      : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200'
-                  }`}
-                >
-                  Todos em manutenção ({stockMaintenance.length})
-                </button>
-              </div>
-              <div className="relative w-full sm:w-64">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={maintSearch}
-                  onChange={(e) => setMaintSearch(e.target.value)}
-                  placeholder="Filtrar RG, CDD, marca..."
-                  className="w-full pl-8 pr-3 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
-                />
-              </div>
-            </div>
-
-            {displayedMaintList.length === 0 ? (
-              <div className="py-4 text-center text-slate-500 dark:text-slate-400">
-                {maintOnlyWithoutOs
-                  ? 'Todos os equipamentos em manutenção do Estoque já possuem OS de Orçamento ou Reprocesso na Oficina.'
-                  : 'Nenhum equipamento encontrado para este filtro.'}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 max-h-60 overflow-y-auto">
-                {displayedMaintList.map((eq) => {
-                  const rgKey = normalizeRgKey(eq.rg);
-                  const matchingOs = orders.find((o) => normalizeRgKey(o.rg) === rgKey && !isOrderCompleted(o));
-                  const hasOsNum = Boolean(
-                    matchingOs && ((matchingOs.osOrcamento || '').trim() || (matchingOs.osReprocesso || '').trim())
-                  );
-                  return (
-                    <div
-                      key={eq.rg}
-                      className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-2.5 flex items-center justify-between gap-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                          RG {eq.rg}{' '}
-                          <span className="font-sans font-normal text-slate-500 dark:text-slate-400">
-                            · {eq.cdd || '-'} · {eq.logomarca || '-'}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {eq.modelo || '-'} ·{' '}
-                          {hasOsNum ? (
-                            <span className="text-emerald-600 dark:text-emerald-400 font-semibold">
-                              OS {matchingOs?.osOrcamento || matchingOs?.osReprocesso}
-                            </span>
-                          ) : matchingOs ? (
-                            <span className="text-amber-600 dark:text-amber-400 font-semibold">
-                              Na fila sem nº de OS
-                            </span>
-                          ) : (
-                            <span className="text-amber-600 dark:text-amber-400 font-semibold">
-                              Sem OS na Oficina
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenOrCreateOrderForStockEq(eq)}
-                          style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                          className="px-2 py-1 rounded text-white font-medium hover:opacity-90"
-                        >
-                          {matchingOs ? 'Abrir' : 'Criar OS'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenEquipmentInStock(eq.rg)}
-                          className="p-1.5 rounded border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          title="Abrir ficha completa no Estoque"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
           </div>
         )}
       </div>
@@ -4562,18 +4588,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         </div>
       ) : (
         <>
-          {/* Conteúdo principal: Modo Kanban unificado em todas as abas operacionais OU Tabela da aba */}
+          {/* Conteúdo principal: Modo Kanban unificado OU Tabela limpa da aba ativa */}
           {viewLayout === 'kanban' &&
-            (subTab === 'awaiting_conference' ||
+            (subTab === 'not_evaluated' ||
+              subTab === 'to_check' ||
               subTab === 'checked' ||
-              subTab === 'awaiting_os_reprocesso' ||
-              subTab === 'awaiting_reprocesso' ||
-              subTab === 'awaiting_higienizacao' ||
-              subTab === 'blocked' ||
-              subTab === 'open' ||
-              subTab === 'evaluated') && (
+              subTab === 'segregated') && (
               <OficinaKanbanBoard
-                orders={subTab === 'evaluated' ? hydratedOrders.filter((o) => hasOrderBeenTouched(o)) : hydratedOrders}
+                orders={kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders}
                 slaLimitDays={slaLimitDays}
                 canEdit={canEditOs}
                 canConclude={canConcludeOs}
@@ -4617,156 +4639,42 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               />
             )}
 
-          {subTab === 'awaiting_conference' && viewLayout === 'table' && (
+          {(subTab === 'stock_maint' ||
+            (viewLayout === 'table' &&
+              (subTab === 'not_evaluated' ||
+                subTab === 'to_check' ||
+                subTab === 'checked' ||
+                subTab === 'segregated'))) && (
             <TableView
-              orders={hydratedOrders}
+              orders={kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders}
               config={config}
-              tableMode="awaiting_conference"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
-              onUnmarkConferido={handleUnmarkConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'open_requests' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="open_requests"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
-              onUnmarkConferido={handleUnmarkConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'open' && viewLayout === 'table' && (
-            <TableView
-              orders={openTableOrders}
-              config={config}
-              tableMode={kpiQuickFilter === 'awaiting_conference' ? 'awaiting_conference' : 'open'}
-              kpiScopeAllOpen={Boolean(kpiQuickFilter)}
+              tableMode={subTab}
+              kpiScopeAllOpen={Boolean(kpiQuickFilter) || filterByPcAgendaDate}
               showReopenRequests={kpiQuickFilter === 'reopen_requests'}
               focusedRg={focusedRg}
-              stockMaintenanceEquipments={
-                kpiQuickFilter === 'awaiting_conference' ||
-                kpiQuickFilter === 'unread_notes' ||
-                kpiQuickFilter === 'reopen_requests'
-                  ? []
-                  : stockMaintWithoutOs
+              stockMaintenanceEquipments={subTab === 'stock_maint' ? stockMaintWithoutOs : []}
+              onOpenOrCreateForStockEq={
+                subTab === 'stock_maint' ? handleOpenOrCreateOrderForStockEq : undefined
               }
-              onOpenOrCreateForStockEq={handleOpenOrCreateOrderForStockEq}
               canEdit={canEditOs}
               canConclude={canConcludeOs}
               canReturnToTech={canReturnOsToTech}
               canDelete={canDeleteOs}
               canManageTechRequests={canManageTechRequests}
-              onlyWithoutOs={onlyWithoutOs}
-              onChangeOnlyWithoutOs={setOnlyWithoutOs}
+              onlyWithoutOs={subTab === 'to_check' || subTab === 'not_evaluated' ? onlyWithoutOs : false}
+              onChangeOnlyWithoutOs={
+                subTab === 'to_check' || subTab === 'not_evaluated' ? setOnlyWithoutOs : undefined
+              }
               onEdit={(order) => {
+                if (order.id.startsWith('stock-virtual-')) {
+                  const stockEq = stockMaintenance.find(
+                    (e) => normalizeRgKey(e.rg) === normalizeRgKey(order.rg)
+                  );
+                  if (stockEq) {
+                    handleOpenOrCreateOrderForStockEq(stockEq);
+                    return;
+                  }
+                }
                 setEditingOrder(order);
                 setIsOrderModalOpen(true);
               }}
@@ -4781,444 +4689,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
               }}
               onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
+              onMarkConferido={subTab !== 'checked' ? handleMarkAsConferido : undefined}
+              onBulkMarkConferido={subTab !== 'checked' ? handleBulkMarkAsConferido : undefined}
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'evaluated' && viewLayout === 'table' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="evaluated"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
-              onUnmarkConferido={handleUnmarkConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'awaiting_os_reprocesso' && viewLayout === 'table' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="awaiting_os_reprocesso"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
-              onUnmarkConferido={handleUnmarkConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'awaiting_reprocesso' && viewLayout === 'table' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="awaiting_reprocesso"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
-              onUnmarkConferido={handleUnmarkConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'awaiting_higienizacao' && viewLayout === 'table' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="awaiting_higienizacao"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
-              onUnmarkConferido={handleUnmarkConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'checked' && viewLayout === 'table' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="checked"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onUnmarkConferido={handleUnmarkConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'legacy_eval' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="legacy_eval"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
-              onMarkConferido={handleMarkAsConferido}
-              onBulkMarkConferido={handleBulkMarkAsConferido}
-              onSendToOfficeConference={handleSendToOfficeConference}
-              onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
-              onBlockOrders={handleOpenBlockModal}
-              onUnblockOrders={handleUnblockOrders}
-              onToggleConcludeManual={handleToggleConcludeManual}
-              onToggleMetalfrioFlag={handleToggleMetalfrioFlag}
-              onToggleColdFlag={handleToggleColdFlag}
-              onOpenChecklistPdf={(order) => setChecklistPdfOrder(order)}
-              onInlineUpdate={handleInlineUpdate}
-              onBulkUpdate={handleBulkUpdate}
-              onOpenPriorityDispatch={handleOpenPriorityDispatch}
-              onBulkConclude={handleBulkConclude}
-              onBulkDelete={handleBulkDelete}
-              onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
-              onOpenQuickView={handleOpenQuickViewForSelected}
-              tableZoom={tableZoom}
-              onChangeZoom={(z) => {
-                setTableZoom(z);
-                setConfig((prev) => ({ ...prev, tableZoom: z }));
-              }}
-              onOpenRgHistory={(rg, currentOrderId) =>
-                setRgHistoryState({ isOpen: true, rg, currentOrderId })
-              }
-              onOpenPartsTab={() => setSubTab('catalog')}
-              onOpenQrLabel={(order) => setQrLabelOrders([order])}
-              onOpenBatchQrLabels={(selected) => setQrLabelOrders(selected.slice(0, 10))}
-              onApprovePartSwap={(order) => void handleApprovePartSwap(order)}
-              onRefusePartSwap={(order) => void handleRefusePartSwap(order)}
-              onRespondOpenRequest={(order, approve) => void handleRespondOpenRequest(order, approve)}
-              onResolveReturnToAdm={(order) => void handleResolveReturnToAdm(order)}
-            />
-          )}
-
-          {subTab === 'blocked' && viewLayout === 'table' && (
-            <TableView
-              orders={hydratedOrders}
-              config={config}
-              tableMode="blocked"
-              focusedRg={focusedRg}
-              stockMaintenanceEquipments={[]}
-              canEdit={canEditOs}
-              canConclude={canConcludeOs}
-              canReturnToTech={canReturnOsToTech}
-              canDelete={canDeleteOs}
-              canManageTechRequests={canManageTechRequests}
-              onEdit={(order) => {
-                setEditingOrder(order);
-                setIsOrderModalOpen(true);
-              }}
-              onDelete={handleDeleteOrder}
-              onViewSummary={(order) => {
-                setSummaryOrder(order);
-                setIsSummaryOpen(true);
-              }}
-              onConclude={handleConcludeOrder}
-              onReturnToTech={(order) => {
-                setReturnTechTarget(order);
-                setReturnTechReason(order.solicitacaoReaberturaMotivo || '');
-              }}
-              onDismissReopenRequest={handleDismissReopenRequest}
               onBlockOrders={handleOpenBlockModal}
               onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
@@ -5432,6 +4907,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         }}
         onMarkConferido={canManageTechRequests ? handleMarkAsConferido : undefined}
         onReturnOrderToTech={handleQuickReturnOrder}
+        onBlockOrder={canManageTechRequests ? (ord) => handleOpenBlockModal([ord]) : undefined}
         onDismissReopenRequest={handleDismissReopenRequest}
         onInlineUpdate={handlePatchOrder}
         onAuthorizeOrder={(order, auth) => void handleAuthorizeOrder(order, auth)}
@@ -5648,7 +5124,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         mimeType={viewerState.meta?.mimeType || ''}
         uploadedAt={viewerState.meta?.uploadedAt}
         gallery={(() => {
-          const ord = orders.find((o) => o.id === viewerState.orderId);
+          const ord = hydratedOrders.find((o) => o.id === viewerState.orderId);
           if (!ord || !Array.isArray(ord.anexos)) return [];
           return ord.anexos.map((a) => ({
             slot: a.slot,
@@ -5660,7 +5136,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         })()}
         onSelectGalleryItem={(item) => {
           setViewerState((prev) => {
-            const ord = orders.find((o) => o.id === prev.orderId);
+            const ord = hydratedOrders.find((o) => o.id === prev.orderId);
             const matchedMeta = ord?.anexos?.find((a) => a.slot === item.slot);
             return {
               ...prev,
@@ -5759,15 +5235,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       {priorityDispatchOrders && (
         <div className="no-print fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[130] flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 dark:border dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
-            <div className="bg-rose-600 text-white px-5 py-4 flex items-center justify-between">
+            <div className="bg-blue-600 text-white px-5 py-4 flex items-center justify-between">
               <div className="flex items-center space-x-2.5">
-                <Flame className="w-5 h-5 text-white" />
+                <Calendar className="w-5 h-5 text-white" />
                 <div>
                   <h3 className="text-base font-bold leading-tight">
-                    Marcar Prioridade para Técnico
+                    Agendar Dia para Técnico
                   </h3>
-                  <p className="text-[11px] text-rose-100">
-                    Aparece na aba Prioridades do painel do técnico escolhido
+                  <p className="text-[11px] text-blue-100">
+                    Aparece na Demanda do Dia escolhida no painel do técnico
                   </p>
                 </div>
               </div>
@@ -5782,10 +5258,17 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
             <div className="p-5 space-y-4">
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs space-y-1.5">
-                <div className="font-bold text-slate-700 dark:text-slate-200">
-                  {priorityDispatchOrders.length === 1
-                    ? '1 OS selecionada:'
-                    : `${priorityDispatchOrders.length} OS selecionadas:`}
+                <div className="flex items-center justify-between gap-2 font-bold text-slate-700 dark:text-slate-200">
+                  <span>
+                    {priorityDispatchOrders.length === 1
+                      ? '1 equipamento selecionado:'
+                      : `${priorityDispatchOrders.length} equipamentos selecionados:`}
+                  </span>
+                  {priorityDispatchOrders.some((o) => o.id.startsWith('stock-virtual-')) && (
+                    <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                      Itens do Estoque criarão OS automaticamente
+                    </span>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
                   {priorityDispatchOrders.map((ord) => (
@@ -5802,18 +5285,100 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
               <div className="space-y-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
-                    Selo de Destaque *
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                    Dia para o Técnico Olhar *
                   </label>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="date"
+                      value={priorityDispatchDayDate}
+                      onChange={(e) => setPriorityDispatchDayDate(e.target.value)}
+                      className="flex-1 min-w-[160px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setPriorityDispatchDayDate(getTodayIsoLocal())}
+                      className={`px-3 py-2 rounded-xl border text-xs font-bold transition-colors ${
+                        priorityDispatchDayDate === getTodayIsoLocal()
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Hoje
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPriorityDispatchDayDate(shiftIsoDateLocal(getTodayIsoLocal(), 1))}
+                      className={`px-3 py-2 rounded-xl border text-xs font-bold transition-colors ${
+                        priorityDispatchDayDate === shiftIsoDateLocal(getTodayIsoLocal(), 1)
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Amanhã
+                    </button>
+                    {priorityDispatchDayDate && (
+                      <button
+                        type="button"
+                        onClick={() => setPriorityDispatchDayDate('')}
+                        className="px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                      >
+                        Sem data
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                    Técnico Responsável (opcional)
+                  </label>
+                  <select
+                    value={priorityDispatchUserId}
+                    onChange={(e) => setPriorityDispatchUserId(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="">Qualquer técnico (todos os técnicos veem)</option>
+                    {[...technicianUsers]
+                      .sort((a, b) =>
+                        `${a.full_name} (@${a.username})`.localeCompare(
+                          `${b.full_name} (@${b.username})`,
+                          'pt-BR',
+                          { sensitivity: 'base' }
+                        )
+                      )
+                      .map((t) => (
+                        <option key={t.id} value={String(t.id)}>
+                          {t.full_name} (@{t.username})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1.5">
+                    Tipo de Envio
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPriorityDispatchMode('AGENDA')}
+                      className={`px-2.5 py-2 rounded-xl border text-[11px] font-bold transition text-center ${
+                        priorityDispatchMode === 'AGENDA'
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      Agenda do Dia
+                    </button>
                     {TECH_PRIORITY_SEALS.map((seal) => {
-                      const active = priorityDispatchSeal === seal.value;
+                      const active = priorityDispatchMode === seal.value;
                       return (
                         <button
                           key={seal.value}
                           type="button"
-                          onClick={() => setPriorityDispatchSeal(seal.value)}
-                          className={`px-2.5 py-2.5 rounded-xl border text-[11px] font-black uppercase tracking-wide transition text-center ${
+                          onClick={() => setPriorityDispatchMode(seal.value)}
+                          className={`px-2.5 py-2 rounded-xl border text-[11px] font-black uppercase tracking-wide transition text-center ${
                             active ? seal.buttonActiveClass : seal.buttonIdleClass
                           }`}
                         >
@@ -5823,95 +5388,29 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                     })}
                   </div>
                 </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                    Usuário Técnico *
-                  </label>
-                  {technicianUsers.length === 0 ? (
-                    <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-[11px] text-amber-900 dark:text-amber-200">
-                      Nenhum usuário ativo com perfil <strong>Técnico</strong> encontrado. Cadastre um usuário com perfil Técnico em Usuários.
-                    </div>
-                  ) : (
-                    <select
-                      value={priorityDispatchUserId}
-                      onChange={(e) => setPriorityDispatchUserId(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
-                    >
-                      <option value="">Selecione o técnico...</option>
-                      {[...technicianUsers]
-                        .sort((a, b) =>
-                          `${a.full_name} (@${a.username})`.localeCompare(
-                            `${b.full_name} (@${b.username})`,
-                            'pt-BR',
-                            { sensitivity: 'base' }
-                          )
-                        )
-                        .map((t) => (
-                          <option key={t.id} value={String(t.id)}>
-                            {t.full_name} (@{t.username})
-                          </option>
-                        ))}
-                    </select>
-                  )}
-                </div>
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                    Prioridade do Dia (Data opcional)
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="date"
-                      value={priorityDispatchDayDate}
-                      onChange={(e) => setPriorityDispatchDayDate(e.target.value)}
-                      className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const d = new Date();
-                        const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-                        setPriorityDispatchDayDate(iso);
-                      }}
-                      className="px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 text-xs font-bold hover:bg-amber-100"
-                    >
-                      Hoje
-                    </button>
-                    {priorityDispatchDayDate && (
-                      <button
-                        type="button"
-                        onClick={() => setPriorityDispatchDayDate('')}
-                        className="px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
-                      >
-                        Limpar
-                      </button>
-                    )}
-                  </div>
-                </div>
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                  Observação / Recado para o Técnico
+                  Observação / Recado para o Técnico (opcional)
                 </label>
                 <textarea
-                  rows={3}
+                  rows={2}
                   value={priorityDispatchObs}
                   onChange={(e) => setPriorityDispatchObs(e.target.value)}
-                  placeholder="Ex.: BO antigo — cliente cobrando retorno, priorizar diagnóstico e trocar peça hoje..."
-                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+                  placeholder="Ex.: Avaliar primeiro pela manhã, cliente aguardando retorno..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
                 />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                {priorityDispatchOrders.some((o) => o.prioridadeTecnico) ? (
+                {priorityDispatchOrders.some((o) => o.prioridadeTecnico || o.prioridadeDiaData) ? (
                   <button
                     type="button"
                     onClick={() => handleConfirmPriorityDispatch(true)}
                     className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
                   >
-                    Remover prioridade
+                    Remover agendamento
                   </button>
                 ) : (
                   <span />
@@ -5926,12 +5425,28 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={!priorityDispatchUserId || technicianUsers.length === 0}
+                    disabled={
+                      !priorityDispatchDayDate.trim() &&
+                      !priorityDispatchUserId &&
+                      priorityDispatchMode === 'AGENDA'
+                    }
                     onClick={() => handleConfirmPriorityDispatch(false)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-xs font-bold shadow-sm"
+                    className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl disabled:opacity-40 text-white text-xs font-bold shadow-sm ${
+                      priorityDispatchMode !== 'AGENDA'
+                        ? 'bg-rose-600 hover:bg-rose-700'
+                        : 'bg-blue-600 hover:bg-blue-700'
+                    }`}
                   >
-                    <Flame className="w-3.5 h-3.5" />
-                    <span>Enviar p/ Prioridades</span>
+                    {priorityDispatchMode !== 'AGENDA' ? (
+                      <Flame className="w-3.5 h-3.5" />
+                    ) : (
+                      <Calendar className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {priorityDispatchDayDate
+                        ? `Agendar p/ ${formatIsoDateBr(priorityDispatchDayDate)}`
+                        : 'Salvar Agendamento'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -6004,9 +5519,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <div className="flex items-center space-x-2.5">
                 <Lock className="w-5 h-5 text-white" />
                 <div>
-                  <h3 className="text-base font-bold leading-tight">Bloquear OS na Oficina</h3>
+                  <h3 className="text-base font-bold leading-tight">Segregar / Bloquear OS na Oficina</h3>
                   <p className="text-[11px] text-rose-100">
-                    Move para a aba Bloqueado e impede alterações pelo técnico
+                    Move para a aba Segregados e impede alterações pelo técnico
                   </p>
                 </div>
               </div>
