@@ -12,6 +12,8 @@ import {
   CANONICAL_OFICINA_SITUATIONS,
   ORDER_PRIORITIES,
   OficinaColumnConfig,
+  OficinaMoveTargetTab,
+  CUSTOM_OFICINA_TAB_COLORS,
   isOrderCompleted,
   isBudgetClosedInCold,
   isLegacyEvaluationOrder,
@@ -42,6 +44,9 @@ import {
   isOrderWaitingTrocaPecaApproval,
   isOrderSegregatedInOficina,
   isOrderCheckedInOficina,
+  isOrderInAwaitingOsReprocessoTab,
+  isOrderInAwaitingPartsTab,
+  isOrderInCustomTab,
   isOrderPendingAdminReview,
   isOrderNotEvaluatedInOficina,
   isOrderUrgentAdminAction,
@@ -100,8 +105,12 @@ import {
   Lock,
   Unlock,
   Calendar,
+  GripVertical,
+  FolderInput,
 } from 'lucide-react';
 import type { StockMaintenanceEquipment } from '../utils/networkSync';
+
+const OFICINA_DRAG_MIME = 'application/x-oficina-order-ids';
 
 interface TableViewProps {
   orders: ServiceOrder[];
@@ -109,19 +118,21 @@ interface TableViewProps {
   tableMode?:
     | 'stock_maint'
     | 'not_evaluated'
+    | 'awaiting_os_reprocesso'
+    | 'awaiting_parts'
     | 'to_check'
     | 'segregated'
     | 'open'
     | 'evaluated'
     | 'budget_closed'
-    | 'awaiting_os_reprocesso'
     | 'awaiting_reprocesso'
     | 'awaiting_higienizacao'
     | 'legacy_eval'
     | 'awaiting_conference'
     | 'open_requests'
     | 'checked'
-    | 'blocked';
+    | 'blocked'
+    | `custom:${string}`;
   kpiScopeAllOpen?: boolean;
   onEdit: (order: ServiceOrder) => void;
   onDelete: (id: string) => void;
@@ -135,6 +146,9 @@ interface TableViewProps {
   onUnmarkConferido?: (order: ServiceOrder) => void;
   onSendToOfficeConference?: (order: ServiceOrder) => void;
   onBulkSendToOfficeConference?: (ids: string[]) => void;
+  onMoveOrdersToTab?: (orderIds: string[], targetTabId: OficinaMoveTargetTab) => void;
+  onOrderDragStart?: (orderIds: string[]) => void;
+  onOrderDragEnd?: () => void;
   onBlockOrders?: (orders: ServiceOrder[]) => void;
   onUnblockOrders?: (orders: ServiceOrder[]) => void;
   onToggleConcludeManual?: (order: ServiceOrder) => void;
@@ -295,6 +309,9 @@ export const TableView: React.FC<TableViewProps> = ({
   onUnmarkConferido,
   onSendToOfficeConference,
   onBulkSendToOfficeConference,
+  onMoveOrdersToTab,
+  onOrderDragStart,
+  onOrderDragEnd,
   onBlockOrders,
   onUnblockOrders,
   onToggleConcludeManual,
@@ -467,7 +484,65 @@ export const TableView: React.FC<TableViewProps> = ({
       }));
   }, [stockMaintenanceEquipments, openOficinaRgSet]);
 
-  // COMBINED: stock_maint, not_evaluated, to_check, checked, segregated (+ legacy modes for backwards compatibility)
+  const customOficinaTabs = useMemo(
+    () => (Array.isArray(config.customOficinaTabs) ? config.customOficinaTabs : []),
+    [config.customOficinaTabs]
+  );
+
+  const moveTabTargets = useMemo(() => {
+    const list: Array<{
+      id: OficinaMoveTargetTab;
+      label: string;
+      dotClass: string;
+      isCustom?: boolean;
+    }> = [
+      { id: 'not_evaluated', label: 'Não Avaliados', dotClass: 'bg-slate-400' },
+      { id: 'awaiting_os_reprocesso', label: 'Ag. OS Reprocesso', dotClass: 'bg-amber-500' },
+      { id: 'awaiting_parts', label: 'Ag. Peça', dotClass: 'bg-orange-500' },
+      { id: 'to_check', label: 'Conferir', dotClass: 'bg-purple-500' },
+      ...customOficinaTabs.map((ct) => {
+        const cm =
+          CUSTOM_OFICINA_TAB_COLORS.find((c) => c.value === ct.color) ||
+          CUSTOM_OFICINA_TAB_COLORS[0];
+        return {
+          id: `custom:${ct.id}` as OficinaMoveTargetTab,
+          label: ct.label,
+          dotClass: cm.dotClass,
+          isCustom: true,
+        };
+      }),
+      { id: 'checked', label: 'Conferidos', dotClass: 'bg-violet-500' },
+      ...(canConclude
+        ? [{ id: 'completed' as OficinaMoveTargetTab, label: 'Finalizados', dotClass: 'bg-emerald-500' }]
+        : []),
+      { id: 'segregated', label: 'Segregados', dotClass: 'bg-rose-500' },
+    ];
+    return list.filter((item) => item.id !== tableMode);
+  }, [customOficinaTabs, canConclude, tableMode]);
+
+  const handleRowDragStart = (e: React.DragEvent<HTMLTableRowElement>, order: ServiceOrder) => {
+    if (!canEdit || order.id.startsWith('stock-virtual-')) {
+      e.preventDefault();
+      return;
+    }
+    const realSelected = selectedIds.filter((id) => !id.startsWith('stock-virtual-'));
+    const dragIds =
+      realSelected.includes(order.id) && realSelected.length > 0 ? realSelected : [order.id];
+    try {
+      e.dataTransfer.setData(OFICINA_DRAG_MIME, JSON.stringify(dragIds));
+      e.dataTransfer.setData('text/plain', dragIds.join(','));
+      e.dataTransfer.effectAllowed = 'move';
+    } catch {
+      // ignore dataTransfer errors
+    }
+    onOrderDragStart?.(dragIds);
+  };
+
+  const handleRowDragEnd = () => {
+    onOrderDragEnd?.();
+  };
+
+  // COMBINED: stock_maint, not_evaluated, awaiting_os_reprocesso, awaiting_parts, to_check, custom:*, checked, segregated
   const activeOrders = useMemo(() => {
     if (showReopenRequests) {
       return orders.filter((o) => hasReopenRequest(o));
@@ -478,11 +553,21 @@ export const TableView: React.FC<TableViewProps> = ({
     if (tableMode === 'stock_maint') {
       return virtualStockOrders;
     }
+    if (tableMode?.startsWith('custom:')) {
+      const customId = tableMode.slice('custom:'.length);
+      return orders.filter((o) => isOrderInCustomTab(o, customId, customOficinaTabs));
+    }
     if (tableMode === 'not_evaluated') {
-      return orders.filter((o) => isOrderNotEvaluatedInOficina(o));
+      return orders.filter((o) => isOrderNotEvaluatedInOficina(o, customOficinaTabs));
+    }
+    if (tableMode === 'awaiting_parts') {
+      return orders.filter((o) => isOrderInAwaitingPartsTab(o, customOficinaTabs));
+    }
+    if (tableMode === 'awaiting_os_reprocesso' || tableMode === 'budget_closed') {
+      return orders.filter((o) => isOrderInAwaitingOsReprocessoTab(o, customOficinaTabs));
     }
     if (tableMode === 'to_check') {
-      return orders.filter((o) => isOrderPendingAdminReview(o));
+      return orders.filter((o) => isOrderPendingAdminReview(o, customOficinaTabs));
     }
     if (tableMode === 'segregated') {
       return orders.filter((o) => isOrderSegregatedInOficina(o));
@@ -498,9 +583,6 @@ export const TableView: React.FC<TableViewProps> = ({
     }
     if (tableMode === 'open_requests') {
       return orders.filter((o) => !isOrderCompleted(o) && Boolean(o.solicitacaoAbertura));
-    }
-    if (tableMode === 'awaiting_os_reprocesso' || tableMode === 'budget_closed') {
-      return orders.filter((o) => isAwaitingOsReprocessoOrder(o));
     }
     if (tableMode === 'awaiting_reprocesso') {
       return orders.filter((o) => isAwaitingReprocessoOrder(o));
@@ -522,7 +604,7 @@ export const TableView: React.FC<TableViewProps> = ({
     }
     const openOficina = orders.filter((o) => isOpenQueueOrder(o));
     return [...openOficina, ...virtualStockOrders];
-  }, [orders, virtualStockOrders, tableMode, showReopenRequests, kpiScopeAllOpen]);
+  }, [orders, virtualStockOrders, tableMode, showReopenRequests, kpiScopeAllOpen, customOficinaTabs]);
   const situationColors = config.situationColors || DEFAULT_SITUATION_COLORS;
   const themeColors = config.themeColors || DEFAULT_THEME_COLORS;
   const features = useMemo(() => getEffectiveFeatures(config), [config]);
@@ -1877,6 +1959,33 @@ export const TableView: React.FC<TableViewProps> = ({
                   Aplicar
                 </button>
               </>
+            )}
+
+            {canEdit && onMoveOrdersToTab && tableMode !== 'stock_maint' && moveTabTargets.length > 0 && (
+              <div className="inline-flex items-center gap-1 bg-slate-800 border border-blue-500/60 rounded-lg px-2 py-1">
+                <FolderInput className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                <select
+                  aria-label="Mover OS selecionadas para aba"
+                  defaultValue=""
+                  onChange={(e) => {
+                    const target = e.target.value as OficinaMoveTargetTab | '';
+                    if (!target) return;
+                    onMoveOrdersToTab(selectedIds, target);
+                    setSelectedIds([]);
+                    e.target.value = '';
+                  }}
+                  className="bg-transparent text-white font-bold text-xs focus:outline-none cursor-pointer pr-1"
+                >
+                  <option value="" className="bg-slate-900 text-slate-300">
+                    Mover p/ Aba...
+                  </option>
+                  {moveTabTargets.map((t) => (
+                    <option key={t.id} value={t.id} className="bg-slate-900 text-white">
+                      {t.isCustom ? `★ ${t.label}` : t.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
 
             {canEdit && tableMode !== 'stock_maint' && (
@@ -3539,23 +3648,40 @@ export const TableView: React.FC<TableViewProps> = ({
           return (
             <tr
               key={order.id}
+              draggable={Boolean(canEdit && !isVirtual && editingCell?.id !== order.id)}
+              onDragStart={(e) => handleRowDragStart(e, order)}
+              onDragEnd={handleRowDragEnd}
               style={rowStyle.rowStyle}
               className={`transition ${isChecked ? 'ring-2 ring-inset ring-amber-400' : ''}`}
             >
-              {/* 1. Checkbox */}
+              {/* 1. Checkbox + Alça de Arrastar */}
               <td
                 onClick={e => {
                   if (e.target === e.currentTarget) toggleSelectRow(order.id);
                 }}
                 className="py-2 px-1.5 text-center cursor-pointer align-top"
               >
-                <input
-                  type="checkbox"
-                  checked={isChecked}
-                  onChange={() => toggleSelectRow(order.id)}
-                  aria-label={`Selecionar OS ${order.osOrcamento || order.rg}`}
-                  className="accent-amber-500 w-4 h-4 cursor-pointer mt-1"
-                />
+                <div className="flex flex-col items-center gap-1 mt-0.5">
+                  <input
+                    type="checkbox"
+                    checked={isChecked}
+                    onChange={() => toggleSelectRow(order.id)}
+                    aria-label={`Selecionar OS ${order.osOrcamento || order.rg}`}
+                    className="accent-amber-500 w-4 h-4 cursor-pointer"
+                  />
+                  {canEdit && !isVirtual && (
+                    <span
+                      title={
+                        isChecked && selectedIds.length > 1
+                          ? `Arraste para mover as ${selectedIds.length} OS selecionadas para outra aba`
+                          : 'Arraste esta linha até qualquer aba acima para mover a OS'
+                      }
+                      className="text-slate-400 hover:text-blue-600 cursor-grab active:cursor-grabbing"
+                    >
+                      <GripVertical className="w-3.5 h-3.5" />
+                    </span>
+                  )}
+                </div>
               </td>
 
               {/* 2. CDD / Data / Prazo */}
@@ -4246,6 +4372,33 @@ export const TableView: React.FC<TableViewProps> = ({
                         </button>
                       )}
 
+                      {canEdit && !isVirtual && onMoveOrdersToTab && moveTabTargets.length > 0 && (
+                        <>
+                          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                          <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wide text-slate-400 flex items-center gap-1">
+                            <FolderInput className="w-3 h-3" />
+                            <span>Mover para aba</span>
+                          </div>
+                          <div className="max-h-40 overflow-y-auto">
+                            {moveTabTargets.map((target) => (
+                              <button
+                                key={target.id}
+                                type="button"
+                                onClick={() => {
+                                  setOpenActionMenuId(null);
+                                  onMoveOrdersToTab([order.id], target.id);
+                                }}
+                                className="w-full px-3 py-1.5 hover:bg-blue-50 dark:hover:bg-blue-950/40 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+                              >
+                                <span className={`w-2 h-2 rounded-full shrink-0 ${target.dotClass}`} />
+                                <span className="truncate">{target.label}</span>
+                              </button>
+                            ))}
+                          </div>
+                          <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                        </>
+                      )}
+
                       {canEdit && !isVirtual && (
                         isOrderBlocked(order) ? (
                           onUnblockOrders && (
@@ -4556,6 +4709,9 @@ export const TableView: React.FC<TableViewProps> = ({
                   return (
                     <tr
                       key={order.id}
+                      draggable={Boolean(canEdit && !order.id.startsWith('stock-virtual-') && editingCell?.id !== order.id)}
+                      onDragStart={(e) => handleRowDragStart(e, order)}
+                      onDragEnd={handleRowDragEnd}
                       style={rowStyle.rowStyle}
                       className={`transition ${
                         isChecked ? 'ring-2 ring-inset ring-amber-400' : ''
@@ -4565,15 +4721,29 @@ export const TableView: React.FC<TableViewProps> = ({
                         onClick={e => {
                           if (e.target === e.currentTarget) toggleSelectRow(order.id);
                         }}
-                        className="py-2 px-2.5 text-center cursor-pointer"
+                        className="py-2 px-2 text-center cursor-pointer"
                       >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => toggleSelectRow(order.id)}
-                          aria-label={`Selecionar OS ${order.osOrcamento || order.rg}`}
-                          className="accent-amber-500 w-4 h-4 cursor-pointer"
-                        />
+                        <div className="inline-flex items-center gap-1">
+                          {canEdit && !order.id.startsWith('stock-virtual-') && (
+                            <span
+                              title={
+                                isChecked && selectedIds.length > 1
+                                  ? `Arraste para mover as ${selectedIds.length} OS selecionadas para outra aba`
+                                  : 'Arraste esta linha até qualquer aba acima para mover a OS'
+                              }
+                              className="text-slate-400 hover:text-blue-600 cursor-grab active:cursor-grabbing"
+                            >
+                              <GripVertical className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleSelectRow(order.id)}
+                            aria-label={`Selecionar OS ${order.osOrcamento || order.rg}`}
+                            className="accent-amber-500 w-4 h-4 cursor-pointer"
+                          />
+                        </div>
                       </td>
 
                       {tableCols.map((col) => renderBodyCell(order, col, rowStyle, openDays, rgCount))}
@@ -4711,6 +4881,33 @@ export const TableView: React.FC<TableViewProps> = ({
                                   <History className="w-3.5 h-3.5 text-indigo-600" />
                                   <span>Prontuário do RG</span>
                                 </button>
+                              )}
+
+                              {canEdit && !order.id.startsWith('stock-virtual-') && onMoveOrdersToTab && moveTabTargets.length > 0 && (
+                                <>
+                                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                                  <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wide text-slate-400 flex items-center gap-1">
+                                    <FolderInput className="w-3 h-3" />
+                                    <span>Mover para aba</span>
+                                  </div>
+                                  <div className="max-h-40 overflow-y-auto">
+                                    {moveTabTargets.map((target) => (
+                                      <button
+                                        key={target.id}
+                                        type="button"
+                                        onClick={() => {
+                                          setOpenActionMenuId(null);
+                                          onMoveOrdersToTab([order.id], target.id);
+                                        }}
+                                        className="w-full px-3 py-1.5 hover:bg-blue-50 dark:hover:bg-blue-950/40 flex items-center gap-2 text-slate-700 dark:text-slate-200"
+                                      >
+                                        <span className={`w-2 h-2 rounded-full shrink-0 ${target.dotClass}`} />
+                                        <span className="truncate">{target.label}</span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <div className="my-1 border-t border-slate-100 dark:border-slate-800" />
+                                </>
                               )}
 
                               {canEdit && !order.id.startsWith('stock-virtual-') && (

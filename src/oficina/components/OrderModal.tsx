@@ -22,6 +22,7 @@ import {
   DEFAULT_TECHNICIANS,
   DEFAULT_REFRIGERATION_CHECKLIST,
   type SucataMotivo,
+  buildReopenToCheckPatch,
   canRoleEvaluateOrder,
   formatPartsSummaryWithQuantities,
   getTodayFormatted,
@@ -584,6 +585,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         bloqueadoMotivo: initialOrder.bloqueadoMotivo || '',
         bloqueadoPor: initialOrder.bloqueadoPor || '',
         bloqueadoEm: initialOrder.bloqueadoEm || '',
+        customTabId: initialOrder.customTabId || '',
         checklistPdfData: { ...(initialOrder.checklistPdfData || {}) },
       });
     } else {
@@ -788,29 +790,42 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     const normNewSit = newSit.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
     const isPartsSit = normNewSit.includes('PECA');
     const isConfSit = normNewSit.includes('CONFERENCIA');
-    setFormData(prev => ({
-      ...prev,
-      situacaoAtual: newSit,
-      statusOS: newSit,
-      // Mantém a OS em Conferência ao editar qualquer campo/situação (só sai ao clicar em Conferido, Devolver ou Concluir)
-      ...(isConfSit && !isOrderAwaitingConference(prev)
-        ? {
-            aguardandoConferenciaPor: prev.aguardandoConferenciaPor || currentUserName || 'Escritório',
-            aguardandoConferenciaEm: prev.aguardandoConferenciaEm || getNowTimestampPtBr(),
-            aguardandoConferenciaOrigem: prev.aguardandoConferenciaOrigem || 'ESCRITORIO',
-            conferido: false,
-            conferidoEm: '',
-            conferidoPor: '',
-          }
-        : {}),
-      ...(needsPause
-        ? {
-            motivoParada: prev.motivoParada || (isPartsSit ? 'PECA' : ''),
-            motivoParadaEm: prev.motivoParadaEm || getNowTimestampPtBr(),
-            motivoParadaPor: prev.motivoParadaPor || currentUserName || '',
-          }
-        : {}),
-    }));
+    setFormData(prev => {
+      const currentCustomTab = (config.customOficinaTabs || []).find(
+        (t) => t.id === (prev.customTabId || '').trim()
+      );
+      const keepCustomTab =
+        currentCustomTab &&
+        currentCustomTab.linkedSituacao &&
+        currentCustomTab.linkedSituacao
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toUpperCase() === normNewSit;
+      return {
+        ...prev,
+        situacaoAtual: newSit,
+        statusOS: newSit,
+        ...(keepCustomTab ? {} : { customTabId: '' }),
+        // Mantém a OS em Conferência ao editar qualquer campo/situação (só sai ao clicar em Conferido, Devolver ou Concluir)
+        ...(isConfSit && !isOrderAwaitingConference(prev)
+          ? {
+              aguardandoConferenciaPor: prev.aguardandoConferenciaPor || currentUserName || 'Escritório',
+              aguardandoConferenciaEm: prev.aguardandoConferenciaEm || getNowTimestampPtBr(),
+              aguardandoConferenciaOrigem: prev.aguardandoConferenciaOrigem || 'ESCRITORIO',
+              conferido: false,
+              conferidoEm: '',
+              conferidoPor: '',
+            }
+          : {}),
+        ...(needsPause
+          ? {
+              motivoParada: prev.motivoParada || (isPartsSit ? 'PECA' : ''),
+              motivoParadaEm: prev.motivoParadaEm || getNowTimestampPtBr(),
+              motivoParadaPor: prev.motivoParadaPor || currentUserName || '',
+            }
+          : {}),
+      };
+    });
   };
 
   const markEvaluatedIfPermitted = (draft: ServiceOrder): ServiceOrder => {
@@ -898,6 +913,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         situacaoAtual: formData.situacaoAtual || 'ENCERRADO',
         statusOS: formData.statusOS || formData.situacaoAtual || 'ENCERRADO',
         dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
+        customTabId: '',
       };
     } else if (mode === 'conferido') {
       const nextSit =
@@ -920,6 +936,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         solicitacaoReaberturaMotivo: '',
         situacaoAtual: nextSit,
         statusOS: nextSit,
+        customTabId: '',
       };
     } else if (mode === 'office_conference') {
       const nextSit =
@@ -937,6 +954,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         aguardandoConferenciaOrigem: 'ESCRITORIO',
         situacaoAtual: nextSit,
         statusOS: nextSit,
+        customTabId: '',
       };
     } else {
       base = {
@@ -952,6 +970,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
       base.bloqueadoMotivo = (base.bloqueadoMotivo || '').trim();
       base.bloqueadoPor = base.bloqueadoPor || currentUserName || 'Usuário';
       base.bloqueadoEm = base.bloqueadoEm || nowStamp;
+      base.customTabId = '';
     } else {
       base.bloqueado = false;
       base.bloqueadoMotivo = '';
@@ -1829,6 +1848,54 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     </select>
                   </div>
 
+                  {Array.isArray(config.customOficinaTabs) && config.customOficinaTabs.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-500 mb-1">
+                        Aba Personalizada (Oficina)
+                      </label>
+                      <select
+                        disabled={!canEdit}
+                        value={formData.customTabId || ''}
+                        onChange={(e) => {
+                          const nextTabId = e.target.value;
+                          const matchedTab = (config.customOficinaTabs || []).find(
+                            (t) => t.id === nextTabId
+                          );
+                          setFormData((prev) => {
+                            if (!matchedTab) {
+                              return { ...prev, customTabId: '' };
+                            }
+                            const nextSit = (matchedTab.linkedSituacao || '').trim();
+                            return {
+                              ...prev,
+                              customTabId: matchedTab.id,
+                              ...(nextSit ? { situacaoAtual: nextSit, statusOS: nextSit } : {}),
+                              ...(matchedTab.linkedEtapa
+                                ? { etapaOperacional: matchedTab.linkedEtapa }
+                                : {}),
+                              ...(matchedTab.linkedMotivoParada
+                                ? {
+                                    motivoParada: matchedTab.linkedMotivoParada,
+                                    motivoParadaEm: prev.motivoParadaEm || getNowTimestampPtBr(),
+                                    motivoParadaPor: prev.motivoParadaPor || currentUserName || '',
+                                  }
+                                : {}),
+                            };
+                          });
+                        }}
+                        className="w-full px-3 py-2 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20 disabled:opacity-70"
+                      >
+                        <option value="">Fluxo padrão (sem vínculo fixo)</option>
+                        {config.customOficinaTabs.map((tab) => (
+                          <option key={tab.id} value={tab.id}>
+                            {tab.label}
+                            {tab.linkedSituacao ? ` (${tab.linkedSituacao})` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
                   <div>
                     <label className="block text-xs font-medium text-slate-500 mb-1">Prioridade da Fila</label>
                     <select
@@ -2115,17 +2182,34 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         type="checkbox"
                         disabled={!canEdit || !canConclude}
                         checked={Boolean(formData.concluidoManual)}
-                        onChange={e =>
-                          setFormData({
-                            ...formData,
-                            concluidoManual: e.target.checked,
-                            concluidoEm: e.target.checked ? formData.concluidoEm || getNowTimestampPtBr() : '',
-                            concluidoPor: e.target.checked ? formData.concluidoPor || currentUserName || '' : '',
-                            dataFinalizacao: e.target.checked
-                              ? formData.dataFinalizacao || getTodayFormatted()
-                              : formData.dataFinalizacao,
-                          })
-                        }
+                        onChange={e => {
+                          if (e.target.checked) {
+                            setFormData({
+                              ...formData,
+                              concluidoManual: true,
+                              concluidoEm: formData.concluidoEm || getNowTimestampPtBr(),
+                              concluidoPor: formData.concluidoPor || currentUserName || '',
+                              dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
+                            });
+                          } else {
+                            const wasAlreadyCompleted =
+                              Boolean(initialOrder && isOrderCompleted(initialOrder)) ||
+                              Boolean(formData.concluidoManual);
+                            setFormData({
+                              ...formData,
+                              ...(wasAlreadyCompleted
+                                ? buildReopenToCheckPatch(
+                                    currentUserName || 'Usuário',
+                                    getNowTimestampPtBr()
+                                  )
+                                : {
+                                    concluidoManual: false,
+                                    concluidoEm: '',
+                                    concluidoPor: '',
+                                  }),
+                            });
+                          }
+                        }}
                         className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
                       />
                       <div className="min-w-0">
@@ -2133,7 +2217,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           Concluído (Mover p/ Concluídas)
                         </div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          Só sai da fila aberta quando marcado.
+                          {formData.concluidoManual
+                            ? 'Desmarcar reabre a OS direto para a aba Conferir.'
+                            : 'Só sai da fila aberta quando marcado.'}
                         </div>
                       </div>
                     </label>

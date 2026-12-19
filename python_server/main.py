@@ -7394,6 +7394,7 @@ async def _handle_tech_finish_order(
         "solicitacaoReaberturaPor": "",
         "solicitacaoReaberturaEm": "",
         "solicitacaoReaberturaMotivo": "",
+        "customTabId": "",
         "tecnicoResponsavel": str(current.get("tecnicoResponsavel") or "").strip() or user["full_name"],
         "avaliado": True,
         "avaliadoPor": str(current.get("avaliadoPor") or "").strip() or user["full_name"],
@@ -7499,6 +7500,7 @@ async def tech_undo_oficina_order(
         "conferido": False,
         "conferidoEm": "",
         "conferidoPor": "",
+        "customTabId": "",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"Envio para conferência desfeito por {user['full_name']}", "detail": "Voltou para EM CONSERTO"},
@@ -7635,6 +7637,7 @@ async def _handle_conclude_order(
         "dataFinalizacao": str(current.get("dataFinalizacao") or "").strip() or today_br,
         "situacaoAtual": "CONCLUÍDA",
         "statusOS": "CONCLUÍDA",
+        "customTabId": "",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"OS Concluída por {user['full_name']}", "detail": "Conferida e movida para Concluídas"},
@@ -7743,6 +7746,7 @@ async def _handle_return_to_tech_order(
         "devolvidoAoTecnicoPor": user["full_name"],
         "devolvidoAoTecnicoEm": stamp,
         "devolvidoAoTecnicoMotivo": motivo,
+        "customTabId": "",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"Devolvida ao técnico por {user['full_name']}", "detail": f"Motivo: {motivo}"},
@@ -8521,6 +8525,7 @@ async def _handle_return_to_adm_order(
         "devolvidoAoAdmResolvidoEm": "",
         "devolvidoAoAdmResolvidoPor": "",
         "devolvidoAoAdmResposta": "",
+        "customTabId": "",
         "recados": [*prev_notes, return_note],
         "recadosLidosTecnicoEm": now_iso,
         "historico": [
@@ -9025,6 +9030,7 @@ async def release_oficina_order_part(
         "motivoParada": "",
         "motivoParadaDetalhe": "",
         "motivoParadaPecaNome": "",
+        "customTabId": "",
         "pecaLiberadaEm": stamp,
         "pecaLiberadaPor": user["full_name"],
         "pecaLiberadaNome": part_name,

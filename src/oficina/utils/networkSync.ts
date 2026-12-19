@@ -717,6 +717,7 @@ export async function concludeOficinaOrder(
       dataFinalizacao: String(base.dataFinalizacao || '').trim() || todayBr,
       situacaoAtual: 'CONCLUÍDA',
       statusOS: 'CONCLUÍDA',
+      customTabId: '',
       historico: [
         ...(Array.isArray(base.historico) ? base.historico : []),
         { at: stamp, action: 'OS Concluída pelo ADM', detail: 'Conferida e movida para Concluídas' },
@@ -761,6 +762,7 @@ export async function returnOrderToTech(
       solicitacaoReaberturaMotivo: '',
       devolvidoAoTecnicoEm: stamp,
       devolvidoAoTecnicoMotivo: motivo,
+      customTabId: '',
       historico: [
         ...(Array.isArray(base.historico) ? base.historico : []),
         { at: stamp, action: 'Devolvida ao técnico pelo ADM', detail: `Motivo: ${motivo}` },

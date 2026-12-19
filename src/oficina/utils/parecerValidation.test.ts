@@ -2,12 +2,18 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_CONFIG,
+  buildOrderPatchForTargetTab,
+  buildReopenToCheckPatch,
   formatIsoDateBr,
+  getOrderActiveCustomTab,
+  getOrderOficinaTabKey,
   getTechPrioritySealMeta,
   getWorkshopActionOwner,
   isOrderCheckedInOficina,
   isOrderCompleted,
   isOrderCorrectedByTechnician,
+  isOrderInAwaitingOsReprocessoTab,
+  isOrderInAwaitingPartsTab,
   isOrderNotEvaluatedInOficina,
   isOrderOverdueScheduled,
   isOrderPendingAdminReview,
@@ -17,6 +23,8 @@ import {
   isPriorityOfToday,
   isTechPriorityOrder,
   shiftIsoDateLocal,
+  type CustomOficinaTab,
+  type OficinaMoveTargetTab,
   type ServiceOrder,
 } from '../types.ts';
 import { readSpreadsheetSheets } from '../../lib/excelSafe.ts';
@@ -75,7 +83,7 @@ test('shiftIsoDateLocal, formatIsoDateBr, and isPriorityOfToday handle date navi
   assert.equal(isPriorityOfToday({ id: 's2', rg: '888' } as unknown as ServiceOrder, '2026-12-20'), false);
 });
 
-test('6-tab oficina queues partition every ServiceOrder into exactly one bucket', () => {
+test('oficina built-in + custom tabs partition every ServiceOrder into exactly one bucket', () => {
   const mk = (overrides: Partial<ServiceOrder>): ServiceOrder =>
     ({
       id: 'os-x',
@@ -95,13 +103,37 @@ test('6-tab oficina queues partition every ServiceOrder into exactly one bucket'
       ...overrides,
     }) as ServiceOrder;
 
-  const cases: Array<{ name: string; order: ServiceOrder; expected: string }> = [
+  const customTabs: CustomOficinaTab[] = [
+    {
+      id: 'tab-pintura',
+      label: 'Pintura Externa',
+      color: 'cyan',
+      linkedSituacao: 'EM PINTURA EXTERNA',
+      linkedEtapa: 'REPARO',
+    },
+    {
+      id: 'tab-terceiro',
+      label: 'Terceirizado',
+      color: 'amber',
+      linkedSituacao: 'TERCEIRIZADO',
+      linkedMotivoParada: 'OUTRO',
+    },
+  ];
+
+  const cases: Array<{ name: string; order: ServiceOrder; expected: OficinaMoveTargetTab }> = [
     { name: 'brand new open OS', order: mk({}), expected: 'not_evaluated' },
+    { name: 'awaiting OS reprocesso (Cold budget closed)', order: mk({ encerradoColdOrcamento: true, osReprocesso: '' }), expected: 'awaiting_os_reprocesso' },
+    { name: 'awaiting OS reprocesso (status)', order: mk({ situacaoAtual: 'ABRIR OS REPROCESSO' }), expected: 'awaiting_os_reprocesso' },
+    { name: 'awaiting parts (motivoParada)', order: mk({ motivoParada: 'PECA', avaliado: true }), expected: 'awaiting_parts' },
+    { name: 'awaiting parts (situacao)', order: mk({ situacaoAtual: 'AGUARDANDO PEÇA' }), expected: 'awaiting_parts' },
     { name: 'touched/evaluated OS', order: mk({ avaliado: true, parecerTecnico: 'HIGIENIZAÇÃO' }), expected: 'to_check' },
-    { name: 'awaiting conference', order: mk({ aguardandoConferenciaEm: '19/12/2026 10:00' }), expected: 'to_check' },
+    { name: 'awaiting conference overrides parts pause', order: mk({ aguardandoConferenciaEm: '19/12/2026 10:00', motivoParada: 'PECA' }), expected: 'to_check' },
     { name: 'open release request', order: mk({ solicitacaoAbertura: true }), expected: 'to_check' },
     { name: 'part swap approval', order: mk({ trocaPecaAprovacaoStatus: 'AGUARDANDO_ADM' }), expected: 'to_check' },
     { name: 'returned to ADM', order: mk({ devolvidoAoAdm: true }), expected: 'to_check' },
+    { name: 'custom tab by explicit customTabId', order: mk({ customTabId: 'tab-pintura' }), expected: 'custom:tab-pintura' },
+    { name: 'custom tab by linkedSituacao auto-match', order: mk({ situacaoAtual: 'TERCEIRIZADO' }), expected: 'custom:tab-terceiro' },
+    { name: 'deleted custom tab falls back cleanly to built-in queue', order: mk({ customTabId: 'tab-removed', avaliado: true }), expected: 'to_check' },
     { name: 'checked by ADM', order: mk({ conferido: true }), expected: 'checked' },
     { name: 'blocked OS', order: mk({ bloqueado: true, avaliado: true }), expected: 'segregated' },
     { name: 'legacy evaluation OS', order: mk({ avaliacaoAntiga: true }), expected: 'segregated' },
@@ -110,12 +142,105 @@ test('6-tab oficina queues partition every ServiceOrder into exactly one bucket'
 
   for (const c of cases) {
     const matches: string[] = [];
-    if (isOrderNotEvaluatedInOficina(c.order)) matches.push('not_evaluated');
-    if (isOrderPendingAdminReview(c.order)) matches.push('to_check');
+    if (isOrderNotEvaluatedInOficina(c.order, customTabs)) matches.push('not_evaluated');
+    if (isOrderInAwaitingOsReprocessoTab(c.order, customTabs)) matches.push('awaiting_os_reprocesso');
+    if (isOrderInAwaitingPartsTab(c.order, customTabs)) matches.push('awaiting_parts');
+    if (isOrderPendingAdminReview(c.order, customTabs)) matches.push('to_check');
+    const custom = getOrderActiveCustomTab(c.order, customTabs);
+    if (custom) matches.push(`custom:${custom.id}`);
     if (isOrderCheckedInOficina(c.order)) matches.push('checked');
     if (isOrderSegregatedInOficina(c.order)) matches.push('segregated');
     if (isOrderCompleted(c.order)) matches.push('completed');
     assert.deepEqual(matches, [c.expected], `Failed bucket for ${c.name}`);
+    assert.equal(getOrderOficinaTabKey(c.order, customTabs), c.expected);
+  }
+});
+
+test('buildOrderPatchForTargetTab mutates real OS fields so moved/dropped OS always lands in target tab', () => {
+  const customTabs: CustomOficinaTab[] = [
+    {
+      id: 'tab-pintura',
+      label: 'Pintura Externa',
+      color: 'cyan',
+      linkedSituacao: 'EM PINTURA EXTERNA',
+      linkedEtapa: 'REPARO',
+      linkedMotivoParada: 'OUTRO',
+    },
+  ];
+
+  const startOrder = {
+    id: 'os-move-1',
+    rg: '551122',
+    dataAvaliacao: '19/12/2026',
+    cdd: 'CDD 1',
+    osOrcamento: '1001',
+    osReprocesso: '',
+    marca: 'BRAHMA',
+    modelo: 'VN50',
+    parecerTecnico: 'TROCA DE PEÇA',
+    pecasSelecionadas: ['GAXETA'],
+    resumoPecas: 'GAXETA',
+    situacaoAtual: 'PENDENTE',
+    statusOS: 'PENDENTE',
+    observacoes: '',
+    avaliado: true,
+  } as ServiceOrder;
+
+  const targets: OficinaMoveTargetTab[] = [
+    'not_evaluated',
+    'awaiting_os_reprocesso',
+    'awaiting_parts',
+    'to_check',
+    'custom:tab-pintura',
+    'checked',
+    'completed',
+    'segregated',
+  ];
+
+  let current = startOrder;
+  for (const target of targets) {
+    const moveRes = buildOrderPatchForTargetTab(
+      current,
+      target,
+      customTabs,
+      'Wenes ADM',
+      '19/12/2026 14:00',
+      '19/12/2026'
+    );
+    assert.ok(moveRes, `Expected valid move result for ${target}`);
+    const updated: ServiceOrder = { ...current, ...moveRes.patch };
+    assert.equal(
+      getOrderOficinaTabKey(updated, customTabs),
+      target,
+      `Order did not land in target tab ${target}`
+    );
+
+    if (target === 'awaiting_parts') {
+      assert.equal(updated.motivoParada, 'PECA');
+      assert.equal(updated.situacaoAtual, 'AGUARDANDO PEÇA');
+    } else if (target === 'awaiting_os_reprocesso') {
+      assert.equal(updated.encerradoColdOrcamento, true);
+      assert.equal(updated.situacaoAtual, 'ABRIR OS REPROCESSO');
+    } else if (target === 'custom:tab-pintura') {
+      assert.equal(updated.customTabId, 'tab-pintura');
+      assert.equal(updated.situacaoAtual, 'EM PINTURA EXTERNA');
+      assert.equal(updated.statusOS, 'EM PINTURA EXTERNA');
+      assert.equal(updated.etapaOperacional, 'REPARO');
+      assert.equal(updated.motivoParada, 'OUTRO');
+    } else if (target === 'checked') {
+      assert.equal(updated.conferido, true);
+      assert.equal(updated.situacaoAtual, 'CONFERIDO');
+    } else if (target === 'completed') {
+      assert.equal(updated.concluidoManual, true);
+      assert.equal(updated.situacaoAtual, 'CONCLUÍDA');
+      assert.equal(moveRes.movedToCompleted, true);
+    } else if (target === 'not_evaluated') {
+      assert.equal(updated.avaliado, false);
+      assert.equal(updated.situacaoAtual, 'AGUARDANDO AVALIAÇÃO');
+    }
+
+    // Chain moves to ensure moving OUT of any state (including completed/segregated/custom) works cleanly
+    current = updated;
   }
 });
 
@@ -201,3 +326,133 @@ test('workflow helpers distinguish urgent ADM actions, corrected returns, overdu
   assert.equal(getWorkshopActionOwner(mk({ concluidoManual: true })).side, 'CONCLUIDO');
   assert.equal(getWorkshopActionOwner(mk({ bloqueado: true })).side, 'SEGREGADO');
 });
+
+test('urgent technician actions always route to Conferir even if order had customTabId set', () => {
+  const customTabs: CustomOficinaTab[] = [
+    {
+      id: 'tab-pintura',
+      label: 'Pintura',
+      linkedSituacao: 'EM PINTURA',
+      color: 'purple',
+    },
+  ];
+
+  const baseInCustom = {
+    id: 'os-custom-urgent',
+    rg: '77777',
+    osOrcamento: 'OS-777',
+    dataAvaliacao: '19/12/2026',
+    situacaoAtual: 'EM PINTURA',
+    statusOS: 'EM PINTURA',
+    customTabId: 'tab-pintura',
+    avaliado: true,
+    concluidoManual: false,
+    conferido: false,
+    bloqueado: false,
+  } as ServiceOrder;
+
+  assert.equal(getOrderOficinaTabKey(baseInCustom, customTabs), 'custom:tab-pintura');
+
+  // Technician clicks "Terminei / Conferir"
+  const finishedByTech: ServiceOrder = {
+    ...baseInCustom,
+    aguardandoConferenciaEm: '19/12/2026 10:00',
+    aguardandoConferenciaOrigem: 'TECNICO',
+  };
+  assert.equal(getOrderActiveCustomTab(finishedByTech, customTabs), null);
+  assert.equal(getOrderOficinaTabKey(finishedByTech, customTabs), 'to_check');
+
+  // Technician returns to ADM
+  const returnedToAdm: ServiceOrder = {
+    ...baseInCustom,
+    devolvidoAoAdm: true,
+    devolvidoAoAdmMotivo: 'Falta autorização',
+  };
+  assert.equal(getOrderActiveCustomTab(returnedToAdm, customTabs), null);
+  assert.equal(getOrderOficinaTabKey(returnedToAdm, customTabs), 'to_check');
+
+  // Technician requests part swap approval
+  const partSwapPending: ServiceOrder = {
+    ...baseInCustom,
+    trocaPecaAprovacaoStatus: 'AGUARDANDO_ADM',
+  };
+  assert.equal(getOrderActiveCustomTab(partSwapPending, customTabs), null);
+  assert.equal(getOrderOficinaTabKey(partSwapPending, customTabs), 'to_check');
+
+  // Moving a finalized OS back to a custom tab reopens it cleanly
+  const finalizedOrder: ServiceOrder = {
+    ...baseInCustom,
+    concluidoManual: true,
+    dataFinalizacao: '19/12/2026',
+    situacaoAtual: 'CONCLUÍDA',
+    statusOS: 'CONCLUÍDA',
+    customTabId: '',
+  };
+  const moveRes = buildOrderPatchForTargetTab(
+    finalizedOrder,
+    'custom:tab-pintura' as OficinaMoveTargetTab,
+    customTabs,
+    'Admin',
+    '19/12/2026 11:00',
+    '19/12/2026'
+  );
+  assert.ok(moveRes);
+  const movedOrder: ServiceOrder = { ...finalizedOrder, ...moveRes.patch };
+  assert.equal(isOrderCompleted(movedOrder), false);
+  assert.equal(movedOrder.situacaoAtual, 'EM PINTURA');
+  assert.equal(movedOrder.customTabId, 'tab-pintura');
+  assert.equal(getOrderOficinaTabKey(movedOrder, customTabs), 'custom:tab-pintura');
+});
+
+test('reopening any concluded OS always routes straight to Conferir regardless of previous flags', () => {
+  const customTabs: CustomOficinaTab[] = [
+    { id: 'tab-pintura', label: 'Pintura', linkedSituacao: 'EM PINTURA', color: 'purple' },
+  ];
+  const reopenPatch = buildReopenToCheckPatch('Phelipe', '19/12/2026 09:20');
+
+  const edgeConcludedOrders: ServiceOrder[] = [
+    // Never evaluated
+    {
+      id: 'c1',
+      rg: '1001',
+      concluidoManual: true,
+      avaliado: false,
+      situacaoAtual: 'CONCLUÍDA',
+      statusOS: 'CONCLUÍDA',
+    } as ServiceOrder,
+    // Had waiting parts + custom tab + blocked + legacy flags before concluding
+    {
+      id: 'c2',
+      rg: '1002',
+      concluidoManual: true,
+      avaliado: false,
+      bloqueado: true,
+      avaliacaoAntiga: true,
+      conferido: true,
+      motivoParada: 'PECA',
+      customTabId: 'tab-pintura',
+      encerradoColdOrcamento: true,
+      osReprocesso: '',
+      situacaoAtual: 'EM PINTURA',
+      statusOS: 'EM PINTURA',
+    } as ServiceOrder,
+    // Cold budget closed without reprocesso OS
+    {
+      id: 'c3',
+      rg: '1003',
+      concluidoManual: true,
+      avaliado: true,
+      encerradoColdOrcamento: true,
+      osReprocesso: '',
+      situacaoAtual: 'ENCERRADO',
+      statusOS: 'ENCERRADO',
+    } as ServiceOrder,
+  ];
+
+  for (const order of edgeConcludedOrders) {
+    const reopened: ServiceOrder = { ...order, ...reopenPatch };
+    assert.equal(isOrderCompleted(reopened), false);
+    assert.equal(getOrderOficinaTabKey(reopened, customTabs), 'to_check');
+  }
+});
+

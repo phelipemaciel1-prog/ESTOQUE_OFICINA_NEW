@@ -14,6 +14,9 @@ import {
   DEFAULT_OFICINA_COLUMNS,
   DEFAULT_TECHNICIAN_PERMISSIONS,
   OficinaColumnConfig,
+  CustomOficinaTab,
+  CustomOficinaTabColor,
+  OperationalStage,
   isLegacyOrderCompleted,
   normalizeTechPrioritySeal,
 } from '../types';
@@ -282,6 +285,7 @@ export function normalizeOrderRecord(
     devolvidoAoAdmResolvidoEm: text('devolvidoAoAdmResolvidoEm'),
     devolvidoAoAdmResolvidoPor: text('devolvidoAoAdmResolvidoPor'),
     devolvidoAoAdmResposta: text('devolvidoAoAdmResposta'),
+    customTabId: text('customTabId'),
   };
 }
 
@@ -547,6 +551,41 @@ export function mergeWithDefaultConfig(raw: Partial<AppConfig> | null | undefine
         raw.checklistPdfConfig?.staOficinaDefault?.trim() ||
         DEFAULT_CHECKLIST_PDF_CONFIG.staOficinaDefault,
     },
+    customOficinaTabs: Array.isArray(raw.customOficinaTabs)
+      ? raw.customOficinaTabs
+          .filter((t): t is CustomOficinaTab => Boolean(t && typeof t === 'object' && String(t.id || '').trim() && String(t.label || '').trim()))
+          .map((t) => {
+            const validColors: CustomOficinaTabColor[] = ['blue', 'amber', 'orange', 'purple', 'emerald', 'rose', 'cyan', 'slate'];
+            const color = validColors.includes(t.color as CustomOficinaTabColor)
+              ? (t.color as CustomOficinaTabColor)
+              : 'blue';
+            const rawStage = String(t.linkedEtapa || '').trim().toUpperCase();
+            const linkedEtapa: OperationalStage | '' =
+              rawStage === 'AVALIACAO' ||
+              rawStage === 'REPARO' ||
+              rawStage === 'HIGIENIZACAO' ||
+              rawStage === 'TESTE' ||
+              rawStage === 'EMBALAGEM'
+                ? (rawStage as OperationalStage)
+                : '';
+            const rawPause = String(t.linkedMotivoParada || '').trim().toUpperCase();
+            const linkedMotivoParada: OrderPauseReason | '' =
+              rawPause === 'PECA' ||
+              rawPause === 'TECNICO' ||
+              rawPause === 'METALFRIO' ||
+              rawPause === 'OUTRO'
+                ? (rawPause as OrderPauseReason)
+                : '';
+            return {
+              id: String(t.id).trim(),
+              label: String(t.label).trim(),
+              color,
+              linkedSituacao: String(t.linkedSituacao || '').trim(),
+              linkedEtapa,
+              linkedMotivoParada,
+            };
+          })
+      : [],
   };
 }
 

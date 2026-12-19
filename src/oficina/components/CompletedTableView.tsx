@@ -8,6 +8,7 @@ import {
   DEFAULT_TECHNICIANS,
   DEFAULT_OFICINA_COLUMNS,
   OficinaColumnConfig,
+  OficinaMoveTargetTab,
   isOrderCompleted,
   hasReopenRequest,
   hasOrderBeenTouched,
@@ -53,6 +54,8 @@ import {
   QrCode,
   Send,
   UserCheck,
+  GripVertical,
+  FolderInput,
 } from 'lucide-react';
 
 interface CompletedTableViewProps {
@@ -80,6 +83,9 @@ interface CompletedTableViewProps {
   ) => void;
   onBulkReopen: (ids: string[]) => void;
   onBulkDelete: (ids: string[]) => void;
+  onMoveOrdersToTab?: (orderIds: string[], targetTab: OficinaMoveTargetTab) => void;
+  onOrderDragStart?: (orderIds: string[]) => void;
+  onOrderDragEnd?: () => void;
   onPrintSelected: (selectedOrders: ServiceOrder[], initialMode?: 'table' | 'cards' | 'summary') => void;
   onOpenQuickView?: (selectedOrders: ServiceOrder[]) => void;
   tableZoom: number;
@@ -149,6 +155,9 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   onBulkUpdate,
   onBulkReopen,
   onBulkDelete,
+  onMoveOrdersToTab,
+  onOrderDragStart,
+  onOrderDragEnd,
   onPrintSelected,
   onOpenQuickView,
   tableZoom,
@@ -220,6 +229,22 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
   const completedOrders = useMemo(() => orders.filter(isOrderCompleted), [orders]);
   const situationColors = config.situationColors || DEFAULT_SITUATION_COLORS;
   const features = useMemo(() => getEffectiveFeatures(config), [config]);
+  const moveTabTargets = useMemo(() => {
+    const customTabs = Array.isArray(config.customOficinaTabs) ? config.customOficinaTabs : [];
+    const list: Array<{ id: OficinaMoveTargetTab; label: string }> = [
+      { id: 'not_evaluated', label: 'Não Avaliados' },
+      { id: 'awaiting_os_reprocesso', label: 'Ag. OS Reprocesso' },
+      { id: 'awaiting_parts', label: 'Ag. Peça' },
+      { id: 'to_check', label: 'Conferir' },
+      ...customTabs.map((ct) => ({
+        id: `custom:${ct.id}` as OficinaMoveTargetTab,
+        label: `Aba: ${ct.label}`,
+      })),
+      { id: 'checked', label: 'Conferidos' },
+      { id: 'segregated', label: 'Segregados' },
+    ];
+    return list;
+  }, [config.customOficinaTabs]);
 
   const rgCountsMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -857,6 +882,37 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reabrir</span>
               </button>
+            )}
+
+            {(canReopen || canEdit) && onMoveOrdersToTab && (
+              <div className="inline-flex items-center gap-1 bg-slate-800 border border-slate-600 rounded-lg px-2 py-1">
+                <FolderInput className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    const target = e.target.value as OficinaMoveTargetTab | '';
+                    e.currentTarget.value = '';
+                    if (!target) return;
+                    onMoveOrdersToTab(selectedIds, target);
+                    setSelectedIds([]);
+                  }}
+                  title="Mover OS finalizadas selecionadas diretamente para outra aba da Oficina"
+                  className="bg-transparent text-white text-xs font-bold focus:outline-none cursor-pointer max-w-[175px]"
+                >
+                  <option value="" className="bg-slate-900 text-slate-300">
+                    Mover p/ Aba...
+                  </option>
+                  {moveTabTargets.map((target) => (
+                    <option
+                      key={target.id}
+                      value={target.id}
+                      className="bg-slate-900 text-white"
+                    >
+                      {target.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
 
             {onOpenQuickView && (
@@ -1801,13 +1857,37 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                   const rgKey = (order.rg || '').trim().toUpperCase();
                   const rgCount = rgKey ? rgCountsMap.get(rgKey) || 0 : 0;
 
+                  const canDragRow = Boolean((canReopen || canEdit) && onMoveOrdersToTab);
+
                   return (
                     <tr
                       key={order.id}
+                      draggable={canDragRow}
+                      onDragStart={(e) => {
+                        if (!canDragRow) return;
+                        const dragIds =
+                          selectedIds.includes(order.id) && selectedIds.length > 1
+                            ? selectedIds
+                            : [order.id];
+                        try {
+                          e.dataTransfer.setData(
+                            'application/x-oficina-orders',
+                            JSON.stringify(dragIds)
+                          );
+                          e.dataTransfer.setData('text/plain', dragIds.join(','));
+                          e.dataTransfer.effectAllowed = 'move';
+                        } catch {
+                          // ignore
+                        }
+                        onOrderDragStart?.(dragIds);
+                      }}
+                      onDragEnd={() => {
+                        onOrderDragEnd?.();
+                      }}
                       style={rowStyle.rowStyle}
                       className={`transition ${
                         isChecked ? 'ring-2 ring-inset ring-emerald-500' : ''
-                      }`}
+                      } ${canDragRow ? 'cursor-grab active:cursor-grabbing' : ''}`}
                     >
                       <td
                         onClick={e => {
@@ -1815,13 +1895,27 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                         }}
                         className="py-2 px-2.5 text-center cursor-pointer"
                       >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => toggleSelectRow(order.id)}
-                          aria-label={`Selecionar OS ${order.osOrcamento || order.rg}`}
-                          className="accent-emerald-600 w-4 h-4 cursor-pointer"
-                        />
+                        <div className="inline-flex items-center gap-1">
+                          {canDragRow && (
+                            <span
+                              title={
+                                isChecked && selectedIds.length > 1
+                                  ? `Arraste para mover as ${selectedIds.length} OS selecionadas para qualquer aba acima`
+                                  : 'Arraste esta OS e solte em qualquer aba acima para reabrir/mover automaticamente'
+                              }
+                              className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-grab active:cursor-grabbing"
+                            >
+                              <GripVertical className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleSelectRow(order.id)}
+                            aria-label={`Selecionar OS ${order.osOrcamento || order.rg}`}
+                            className="accent-emerald-600 w-4 h-4 cursor-pointer"
+                          />
+                        </div>
                       </td>
                       {tableCols.map((col) => renderBodyCell(order, col, rowStyle, rgCount))}
                       <td className="py-2 px-2 text-center whitespace-nowrap">
@@ -1876,7 +1970,7 @@ export const CompletedTableView: React.FC<CompletedTableViewProps> = ({
                             <button
                               onClick={() => onReopen(order)}
                               className="p-1.5 bg-white/90 border border-slate-200 hover:bg-amber-500 hover:text-white text-slate-600 rounded-lg transition"
-                              title="Reabrir OS (Voltar para Controle Geral)"
+                              title="Reabrir OS (Enviar para a aba Conferir)"
                             >
                               <RotateCcw className="w-4 h-4" />
                             </button>

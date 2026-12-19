@@ -36,13 +36,20 @@ import {
   type AppConfig,
   type AttachmentSlotKey,
   type ChecklistPdfData,
+  type CustomOficinaTab,
+  type OficinaMoveTargetTab,
+  CUSTOM_OFICINA_TAB_COLORS,
   DEFAULT_CONFIG,
   TECH_PRIORITY_SEALS,
+  buildOrderPatchForTargetTab,
+  buildReopenToCheckPatch,
   canRoleEvaluateOrder,
   formatIsoDateBr,
   getNowTimestampPtBr,
   ATTACHMENT_SLOTS,
+  getOrderActiveCustomTab,
   getOrderConferenceOrigin,
+  getOrderOficinaTabKey,
   getTechPrioritySealMeta,
   getTodayFormatted,
   getTodayIsoLocal,
@@ -58,6 +65,8 @@ import {
   isOrderBlocked,
   isOrderCheckedInOficina,
   isOrderCompleted,
+  isOrderInAwaitingOsReprocessoTab,
+  isOrderInAwaitingPartsTab,
   isOrderNotEvaluatedInOficina,
   isOrderOverdueEffective,
   isOrderOverdueScheduled,
@@ -177,13 +186,39 @@ interface OficinaViewProps {
 type OficinaSubTab =
   | 'stock_maint'
   | 'not_evaluated'
+  | 'awaiting_os_reprocesso'
+  | 'awaiting_parts'
   | 'to_check'
   | 'checked'
   | 'completed'
   | 'segregated'
   | 'labels'
   | 'catalog'
-  | 'dashboard';
+  | 'dashboard'
+  | `custom:${string}`;
+
+const OFICINA_DRAG_MIME = 'application/x-oficina-order-ids';
+
+type OficinaQueueTableSubTab =
+  | 'not_evaluated'
+  | 'awaiting_os_reprocesso'
+  | 'awaiting_parts'
+  | 'to_check'
+  | 'checked'
+  | 'segregated'
+  | `custom:${string}`;
+
+function isOficinaQueueTableSubTab(tab: OficinaSubTab): tab is OficinaQueueTableSubTab {
+  return (
+    tab === 'not_evaluated' ||
+    tab === 'awaiting_os_reprocesso' ||
+    tab === 'awaiting_parts' ||
+    tab === 'to_check' ||
+    tab === 'checked' ||
+    tab === 'segregated' ||
+    tab.startsWith('custom:')
+  );
+}
 
 const SYNC_TS_KEY = 'c_oficina_server_updated_at';
 
@@ -268,6 +303,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [showKpiStrip, setShowKpiStrip] = useState(false);
   const [showWeeklySummary, setShowWeeklySummary] = useState(false);
   const [pcAgendaDate, setPcAgendaDate] = useState<string>(() => getTodayIsoLocal());
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'custom_tabs' | null>(null);
+  const [draggingOrderIds, setDraggingOrderIds] = useState<string[]>([]);
+  const [dragOverTabId, setDragOverTabId] = useState<OficinaSubTab | null>(null);
   const [filterByPcAgendaDate, setFilterByPcAgendaDate] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -405,28 +443,36 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const canManageTechRequests =
     user.role !== 'TECNICO' && (canEditOs || canCreateOs || canConcludeOs || canReturnOsToTech);
 
+  const customOficinaTabs = useMemo<CustomOficinaTab[]>(
+    () => (Array.isArray(config.customOficinaTabs) ? config.customOficinaTabs : []),
+    [config.customOficinaTabs]
+  );
+
+  // Se uma aba personalizada ativa for excluída nas Configurações, volta com segurança para "Conferir"
+  useEffect(() => {
+    if (subTab.startsWith('custom:')) {
+      const id = subTab.slice('custom:'.length);
+      if (!customOficinaTabs.some((t) => t.id === id)) {
+        setSubTab('to_check');
+      }
+    }
+  }, [subTab, customOficinaTabs]);
+
   useEffect(() => {
     const clean = normalizeRgKey(focusedRg || '');
     if (!clean) return;
     const matchedOrders = orders.filter((o) => normalizeRgKey(o.rg) === clean);
     setOnlyWithoutOs(false);
     setKpiQuickFilter(null);
-    if (matchedOrders.some((o) => isOrderSegregatedInOficina(o))) {
-      setSubTab('segregated');
-    } else if (matchedOrders.some((o) => isOrderPendingAdminReview(o))) {
-      setSubTab('to_check');
-    } else if (matchedOrders.some((o) => isOrderCheckedInOficina(o))) {
-      setSubTab('checked');
-    } else if (matchedOrders.some((o) => isOrderNotEvaluatedInOficina(o))) {
-      setSubTab('not_evaluated');
-    } else if (matchedOrders.some((o) => isOrderCompleted(o))) {
-      setSubTab('completed');
+    if (matchedOrders.length > 0) {
+      const targetTab = getOrderOficinaTabKey(matchedOrders[0], customOficinaTabs);
+      setSubTab(targetTab);
     } else if (stockMaintenance.some((eq) => normalizeRgKey(eq.rg) === clean)) {
       setSubTab('stock_maint');
     } else {
       setSubTab('not_evaluated');
     }
-  }, [focusedRg, orders, stockMaintenance]);
+  }, [focusedRg, orders, stockMaintenance, customOficinaTabs]);
 
   const syncFromServer = useCallback(
     async (allowInitialSnapshot = false) => {
@@ -677,16 +723,42 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   );
 
   const notEvaluatedOrders = useMemo(
-    () => hydratedOrders.filter((o) => isOrderNotEvaluatedInOficina(o)),
-    [hydratedOrders]
+    () => hydratedOrders.filter((o) => isOrderNotEvaluatedInOficina(o, customOficinaTabs)),
+    [hydratedOrders, customOficinaTabs]
   );
   const notEvaluatedCount = notEvaluatedOrders.length;
 
+  const awaitingOsReprocessoOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderInAwaitingOsReprocessoTab(o, customOficinaTabs)),
+    [hydratedOrders, customOficinaTabs]
+  );
+  const awaitingOsReprocessoCount = awaitingOsReprocessoOrders.length;
+
+  const awaitingPartsTabOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderInAwaitingPartsTab(o, customOficinaTabs)),
+    [hydratedOrders, customOficinaTabs]
+  );
+  const awaitingPartsTabCount = awaitingPartsTabOrders.length;
+
   const toCheckOrders = useMemo(
-    () => hydratedOrders.filter((o) => isOrderPendingAdminReview(o)),
-    [hydratedOrders]
+    () => hydratedOrders.filter((o) => isOrderPendingAdminReview(o, customOficinaTabs)),
+    [hydratedOrders, customOficinaTabs]
   );
   const toCheckCount = toCheckOrders.length;
+
+  const customTabCountsMap = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const tab of customOficinaTabs) {
+      counts.set(tab.id, 0);
+    }
+    for (const o of hydratedOrders) {
+      const matched = getOrderActiveCustomTab(o, customOficinaTabs);
+      if (matched) {
+        counts.set(matched.id, (counts.get(matched.id) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [hydratedOrders, customOficinaTabs]);
 
   const checkedOrders = useMemo(
     () => hydratedOrders.filter((o) => isOrderCheckedInOficina(o)),
@@ -1361,6 +1433,41 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       });
     }
 
+    // Em qualquer hipótese, reabrir uma OS que estava concluída envia automaticamente para a aba Conferir
+    if (existing && isOrderCompleted(existing) && !isOrderCompleted(finalOrder)) {
+      const reopenPatch = buildReopenToCheckPatch(user.full_name, stamp);
+      const normFinalSit = (finalOrder.situacaoAtual || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase()
+        .trim();
+      const shouldResetSit =
+        !normFinalSit ||
+        normFinalSit === 'PENDENTE' ||
+        normFinalSit === 'CONCLUIDA' ||
+        normFinalSit === 'CONCLUIDO' ||
+        normFinalSit === 'ENCERRADO' ||
+        normFinalSit === 'ENCERRADA' ||
+        normFinalSit === 'FINALIZADO' ||
+        normFinalSit === 'FINALIZADA';
+      finalOrder = {
+        ...finalOrder,
+        ...reopenPatch,
+        ...(shouldResetSit
+          ? {}
+          : {
+              situacaoAtual: finalOrder.situacaoAtual,
+              statusOS: finalOrder.statusOS || finalOrder.situacaoAtual,
+            }),
+      };
+      extraHistory.push({
+        at: stamp,
+        action: `Reaberta por ${user.full_name}`,
+        detail: 'Enviada automaticamente para a aba Conferir',
+      });
+      setToastMsg(`OS ${finalOrder.osOrcamento || finalOrder.rg} reaberta e enviada para a aba Conferir!`);
+    }
+
     void syncTechnicianParecerToServer({
       orderId: finalOrder.id,
       rg: finalOrder.rg,
@@ -1768,6 +1875,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         ...o,
         [field]: value,
         ...(field === 'situacaoAtual' ? { statusOS: value } : {}),
+        ...(field === 'situacaoAtual' || field === 'statusOS' || enteringConference
+          ? { customTabId: '' }
+          : {}),
         ...(enteringConference
           ? {
               aguardandoConferenciaPor: o.aguardandoConferenciaPor || user.full_name,
@@ -1946,6 +2056,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       ...(patch.situacaoAtual !== undefined && patch.statusOS === undefined
         ? { statusOS: patch.situacaoAtual }
         : {}),
+      ...(patch.customTabId === undefined &&
+      (patch.situacaoAtual !== undefined ||
+        patch.statusOS !== undefined ||
+        patch.conferido === true ||
+        enteringConference)
+        ? { customTabId: '' }
+        : {}),
       ...(enteringConference
         ? {
             aguardandoConferenciaPor: existingOrder.aguardandoConferenciaPor || user.full_name,
@@ -1974,6 +2091,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           : typeof existingOrder.concluidoManual === 'boolean'
           ? existingOrder.concluidoManual
           : isOrderCompleted(existingOrder),
+      ...(isOrderCompleted(existingOrder) && patch.concluidoManual === false
+        ? buildReopenToCheckPatch(user.full_name, stamp)
+        : {}),
       ...(!canRoleEvaluateOrder(user.role)
         ? {
             auditadoPor: user.full_name,
@@ -2073,6 +2193,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             solicitacaoReaberturaMotivo: '',
             situacaoAtual: 'CONCLUÍDA',
             statusOS: 'CONCLUÍDA',
+            customTabId: '',
             dataFinalizacao: o.dataFinalizacao || today,
             historico: [
               ...(o.historico || []),
@@ -2209,7 +2330,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
     if (currentlyCompleted) {
       handleReopenOrder(order);
-      setToastMsg(`OS ${order.osOrcamento || order.rg} desmarcada de Concluída.`);
     } else {
       handleConcludeOrder(order);
       setToastMsg(`OS ${order.osOrcamento || order.rg} marcada como Concluída!`);
@@ -2219,44 +2339,48 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const handleReopenOrder = (order: ServiceOrder) => {
     if (!canReopenOs) return;
     const stamp = getNowTimestampPtBr();
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === order.id
-          ? {
-              ...o,
-              concluidoManual: false,
-              concluidoEm: '',
-              concluidoPor: '',
-              dataFinalizacao: '',
-              dataConclusao: '',
-              conferido: false,
-              conferidoEm: '',
-              conferidoPor: '',
-              solicitacaoReabertura: false,
-              solicitacaoReaberturaPor: '',
-              solicitacaoReaberturaEm: '',
-              solicitacaoReaberturaMotivo: '',
-              situacaoAtual: 'PENDENTE',
-              statusOS: 'PENDENTE',
-              historico: [...(o.historico || []), { at: stamp, action: `Reaberta por ${user.full_name}` }],
-            }
-          : o
-      )
+    const reopenPatch = buildReopenToCheckPatch(user.full_name, stamp);
+    const nextList = orders.map((o) =>
+      o.id === order.id
+        ? {
+            ...o,
+            ...reopenPatch,
+            historico: [
+              ...(o.historico || []),
+              {
+                at: stamp,
+                action: `Reaberta por ${user.full_name}`,
+                detail: 'Enviada automaticamente para a aba Conferir',
+              },
+            ],
+          }
+        : o
+    );
+    pushOrdersImmediately(
+      nextList,
+      `OS ${order.osOrcamento || order.rg} reaberta e enviada para a aba Conferir!`
     );
   };
 
-  const pushOrdersImmediately = (nextOrders: ServiceOrder[], toastMessage?: string) => {
+  const pushOrdersImmediately = (
+    nextOrders: ServiceOrder[],
+    toastMessage?: string,
+    nextConfigOverride?: AppConfig
+  ) => {
     if (pushTimerRef.current !== null) {
       window.clearTimeout(pushTimerRef.current);
       pushTimerRef.current = null;
     }
     isApplyingRemoteRef.current = true;
     setOrders(nextOrders);
+    if (nextConfigOverride) {
+      setConfig(nextConfigOverride);
+    }
     if (toastMessage) setToastMsg(toastMessage);
     void pushServerSyncState({
       orders: nextOrders,
       parts,
-      config,
+      config: nextConfigOverride ?? config,
     }).then((pushed) => {
       if (pushed?.ok) {
         lastServerUpdatedAtRef.current = pushed.updatedAt;
@@ -2269,6 +2393,88 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         setToastMsg('Atenção: alteração salva só neste navegador — falha ao sincronizar com o servidor.');
       }
     });
+  };
+
+  const handleMoveOrdersToTab = (
+    orderIds: string[],
+    targetTabId: OficinaMoveTargetTab
+  ) => {
+    const cleanIds = Array.from(
+      new Set(orderIds.filter((id) => id && !id.startsWith('stock-virtual-')))
+    );
+    if (cleanIds.length === 0) {
+      setToastMsg('Selecione ao menos uma OS real (equipamentos do Estoque Manut. precisam abrir OS primeiro).');
+      return;
+    }
+    if (targetTabId === 'completed' && !canConcludeOs) {
+      setToastMsg('Sem permissão para finalizar/concluir OS.');
+      return;
+    }
+    if (targetTabId !== 'completed' && !canEditOs) {
+      setToastMsg('Sem permissão para mover OS entre abas.');
+      return;
+    }
+
+    const idSet = new Set(cleanIds);
+    const stamp = getNowTimestampPtBr();
+    const todayBr = getTodayFormatted();
+    let movedCount = 0;
+    let targetLabel = '';
+    let lastDetail = '';
+    let movedToCompleted = false;
+
+    const nextList = orders.map((order) => {
+      if (!idSet.has(order.id)) return order;
+      if (isOrderCompleted(order) && targetTabId !== 'completed' && !canReopenOs && !canEditOs) {
+        return order;
+      }
+      const res = buildOrderPatchForTargetTab(
+        order,
+        targetTabId,
+        customOficinaTabs,
+        user.full_name,
+        stamp,
+        todayBr
+      );
+      if (!res) return order;
+      movedCount += 1;
+      targetLabel = res.targetLabel;
+      lastDetail = res.historyDetail;
+      if (res.movedToCompleted) movedToCompleted = true;
+      return {
+        ...order,
+        ...res.patch,
+        historico: [
+          ...(order.historico || []),
+          {
+            at: stamp,
+            action: res.historyAction,
+            detail: res.historyDetail,
+          },
+        ],
+      };
+    });
+
+    if (movedCount === 0) return;
+
+    let finalOrders = nextList;
+    let nextConfigAfterDeduct: AppConfig | undefined;
+    if (movedToCompleted) {
+      const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
+      finalOrders = updatedOrders;
+      if (updatedConfig !== config) {
+        nextConfigAfterDeduct = updatedConfig;
+      }
+    }
+
+    const singleOrder =
+      movedCount === 1 ? orders.find((o) => idSet.has(o.id)) : null;
+    const toast =
+      movedCount === 1 && singleOrder
+        ? `OS RG ${singleOrder.rg || singleOrder.osOrcamento} movida para "${targetLabel}" (${lastDetail}).`
+        : `${movedCount} OS movidas para "${targetLabel}" com atualização automática na ficha.`;
+
+    pushOrdersImmediately(finalOrders, toast, nextConfigAfterDeduct);
   };
 
   const handleBulkMarkAsConferido = (ids: string[]) => {
@@ -2303,6 +2509,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         solicitacaoReaberturaMotivo: '',
         situacaoAtual: nextSit,
         statusOS: nextSit,
+        customTabId: '',
         historico: [
           ...(o.historico || []),
           {
@@ -2381,6 +2588,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         aguardandoConferenciaOrigem: 'ESCRITORIO' as const,
         situacaoAtual: nextSit,
         statusOS: nextSit,
+        customTabId: '',
         historico: [
           ...(o.historico || []),
           {
@@ -2433,6 +2641,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         bloqueadoMotivo: reason,
         bloqueadoPor: user.full_name,
         bloqueadoEm: stamp,
+        customTabId: '',
         historico: [
           ...(o.historico || []),
           {
@@ -2512,6 +2721,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         .includes('CONFERENCIA');
     const enrichedUpdates: Partial<ServiceOrder> = {
       ...updates,
+      ...(updates.customTabId === undefined &&
+      (updates.situacaoAtual !== undefined ||
+        updates.statusOS !== undefined ||
+        updates.avaliacaoAntiga === true ||
+        enteringConference)
+        ? { customTabId: '' }
+        : {}),
       // Alterar situação em massa NÃO tira a OS de conferência; só marca conferência pelo PC se escolher explicitamente "AGUARDANDO CONFERÊNCIA"
       ...(enteringConference
         ? {
@@ -2574,6 +2790,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             : typeof o.concluidoManual === 'boolean'
             ? o.concluidoManual
             : isOrderCompleted(o),
+        ...(isOrderCompleted(o) && enrichedUpdates.concluidoManual === false
+          ? buildReopenToCheckPatch(user.full_name, stamp)
+          : {}),
       };
       if (isOrderCompleted(merged) && !merged.dataFinalizacao) {
         merged.dataFinalizacao = getTodayFormatted();
@@ -2914,6 +3133,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             solicitacaoReaberturaMotivo: '',
             situacaoAtual: o.situacaoAtual || 'ENCERRADO',
             statusOS: o.statusOS || 'ENCERRADO',
+            customTabId: '',
             dataFinalizacao: o.dataFinalizacao || today,
             historico: [...(o.historico || []), { at: stamp, action: `Conclusão em massa (${user.full_name})` }],
           }
@@ -2925,32 +3145,31 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   };
 
   const handleBulkReopen = (ids: string[]) => {
-    if (!canReopenOs) return;
+    if (!canReopenOs || ids.length === 0) return;
     const idSet = new Set(ids);
     const stamp = getNowTimestampPtBr();
-    setOrders((prev) =>
-      prev.map((o) =>
-        idSet.has(o.id)
-          ? {
-              ...o,
-              concluidoManual: false,
-              concluidoEm: '',
-              concluidoPor: '',
-              dataFinalizacao: '',
-              dataConclusao: '',
-              conferido: false,
-              conferidoEm: '',
-              conferidoPor: '',
-              solicitacaoReabertura: false,
-              solicitacaoReaberturaPor: '',
-              solicitacaoReaberturaEm: '',
-              solicitacaoReaberturaMotivo: '',
-              situacaoAtual: 'PENDENTE',
-              statusOS: 'PENDENTE',
-              historico: [...(o.historico || []), { at: stamp, action: `Reabertura em massa (${user.full_name})` }],
-            }
-          : o
-      )
+    const reopenPatch = buildReopenToCheckPatch(user.full_name, stamp);
+    const nextList = orders.map((o) =>
+      idSet.has(o.id)
+        ? {
+            ...o,
+            ...reopenPatch,
+            historico: [
+              ...(o.historico || []),
+              {
+                at: stamp,
+                action: `Reabertura em massa (${user.full_name})`,
+                detail: 'Enviada automaticamente para a aba Conferir',
+              },
+            ],
+          }
+        : o
+    );
+    pushOrdersImmediately(
+      nextList,
+      ids.length === 1
+        ? 'OS reaberta e enviada para a aba Conferir!'
+        : `${ids.length} OS reabertas e enviadas para a aba Conferir!`
     );
   };
 
@@ -3295,7 +3514,26 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       {/* Cabeçalho guiado por etapas e ações — oculto para perfil TECNICO */}
       {!isTechnicianRole && (
       <div className="no-print bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5">
-        {/* Linha 1: 6 Abas Limpas de Status + Ações Principais */}
+        {/* Dica visual de arrastar e soltar quando o usuário está arrastando OS */}
+        {draggingOrderIds.length > 0 && (
+          <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/50 border border-blue-300 dark:border-blue-700 text-xs font-semibold text-blue-900 dark:text-blue-100">
+            <span>
+              Arrastando <strong className="font-mono tabular-nums">{draggingOrderIds.length}</strong> OS — solte sobre qualquer aba abaixo para mover e atualizar o status automaticamente.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setDraggingOrderIds([]);
+                setDragOverTabId(null);
+              }}
+              className="text-[11px] font-bold text-blue-700 dark:text-blue-300 hover:underline"
+            >
+              Cancelar
+            </button>
+          </div>
+        )}
+
+        {/* Linha 1: Abas Limpas de Status (Padrão + Personalizadas) com suporte a Arrastar e Soltar + Ações Principais */}
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div
             role="tablist"
@@ -3305,25 +3543,51 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             {(
               [
                 {
-                  id: 'stock_maint' as const,
+                  id: 'stock_maint' as OficinaSubTab,
                   label: 'Estoque Manut.',
                   count: stockMaintWithoutOs.length,
                   title: 'Equipamentos puxados do Estoque em Manutenção que ainda não possuem OS aberta',
                   accentDot: false,
+                  dotClass: '',
+                  activeBg: undefined as string | undefined,
+                  droppable: false,
                 },
                 {
-                  id: 'not_evaluated' as const,
+                  id: 'not_evaluated' as OficinaSubTab,
                   label: 'Não Avaliados',
                   count: notEvaluatedCount,
-                  title: 'OS em aberto ainda não avaliadas pelo técnico',
+                  title: 'OS em aberto ainda não avaliadas pelo técnico (solte OS aqui para voltar p/ Aguardando Avaliação)',
                   accentDot: false,
+                  dotClass: '',
+                  activeBg: undefined as string | undefined,
+                  droppable: true,
                 },
                 {
-                  id: 'to_check' as const,
+                  id: 'awaiting_os_reprocesso' as OficinaSubTab,
+                  label: 'Ag. OS Reprocesso',
+                  count: awaitingOsReprocessoCount,
+                  title: 'OS com orçamento encerrado aguardando abertura de OS Reprocesso (solte OS aqui para marcar ABRIR OS REPROCESSO)',
+                  accentDot: false,
+                  dotClass: 'bg-amber-500',
+                  activeBg: undefined as string | undefined,
+                  droppable: true,
+                },
+                {
+                  id: 'awaiting_parts' as OficinaSubTab,
+                  label: 'Ag. Peça',
+                  count: awaitingPartsTabCount,
+                  title: 'OS paradas aguardando chegada/liberação de peça (solte OS aqui para marcar AGUARDANDO PEÇA)',
+                  accentDot: false,
+                  dotClass: 'bg-orange-500',
+                  activeBg: undefined as string | undefined,
+                  droppable: true,
+                },
+                {
+                  id: 'to_check' as OficinaSubTab,
                   label: 'Conferir',
                   count: toCheckCount,
                   title:
-                    'OS em que o técnico avaliou, finalizou, devolveu ou enviou solicitação para conferência do ADM',
+                    'OS em que o técnico avaliou, finalizou, devolveu ou enviou solicitação para conferência do ADM (solte OS aqui para enviar p/ Conferir)',
                   accentDot:
                     awaitingConferenceCount +
                       openRequestOrders.length +
@@ -3331,31 +3595,65 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                       returnedToAdmOrders.length +
                       reopenRequestsCount >
                     0,
+                  dotClass: 'bg-purple-600 dark:bg-purple-400',
+                  activeBg: undefined as string | undefined,
+                  droppable: true,
                 },
+                ...customOficinaTabs.map((ct) => {
+                  const colorMeta =
+                    CUSTOM_OFICINA_TAB_COLORS.find((c) => c.value === ct.color) ||
+                    CUSTOM_OFICINA_TAB_COLORS[0];
+                  const autoHint = ct.linkedSituacao
+                    ? `Solte ou mova OS aqui para atualizar Situação para "${ct.linkedSituacao}"`
+                    : `Aba personalizada "${ct.label}" — solte OS aqui para mover`;
+                  return {
+                    id: `custom:${ct.id}` as OficinaSubTab,
+                    label: ct.label,
+                    count: customTabCountsMap.get(ct.id) || 0,
+                    title: autoHint,
+                    accentDot: true,
+                    dotClass: colorMeta.dotClass,
+                    activeBg: colorMeta.activeBg,
+                    droppable: true,
+                  };
+                }),
                 {
-                  id: 'checked' as const,
+                  id: 'checked' as OficinaSubTab,
                   label: 'Conferidos',
                   count: checkedOrdersCount,
-                  title: 'OS já conferidas pelo ADM aguardando conclusão',
+                  title: 'OS já conferidas pelo ADM aguardando conclusão (solte OS aqui para marcar como Conferido)',
                   accentDot: false,
+                  dotClass: '',
+                  activeBg: undefined as string | undefined,
+                  droppable: true,
                 },
                 {
-                  id: 'completed' as const,
+                  id: 'completed' as OficinaSubTab,
                   label: 'Finalizados',
                   count: completedOrdersCount,
-                  title: 'OS concluídas e finalizadas',
+                  title: 'OS concluídas e finalizadas (solte OS aqui para concluir)',
                   accentDot: false,
+                  dotClass: '',
+                  activeBg: undefined as string | undefined,
+                  droppable: canConcludeOs,
                 },
                 {
-                  id: 'segregated' as const,
+                  id: 'segregated' as OficinaSubTab,
                   label: 'Segregados',
                   count: segregatedOrdersCount,
-                  title: 'OS bloqueadas e avaliações antigas / outro técnico separadas da fila ativa',
+                  title: 'OS bloqueadas e avaliações antigas / outro técnico separadas da fila ativa (solte OS aqui para segregar)',
                   accentDot: false,
+                  dotClass: '',
+                  activeBg: undefined as string | undefined,
+                  droppable: true,
                 },
-              ] as const
+              ]
             ).map((tab) => {
               const active = subTab === tab.id;
+              const isDragActive = draggingOrderIds.length > 0;
+              const canDropHere = tab.droppable && canEditOs && tab.id !== subTab;
+              const isDropHover = dragOverTabId === tab.id && canDropHere;
+
               return (
                 <button
                   key={tab.id}
@@ -3367,21 +3665,70 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                     setOnlyWithoutOs(false);
                     setKpiQuickFilter(null);
                   }}
+                  onDragOver={(e) => {
+                    if (!tab.droppable || !canEditOs) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverTabId !== tab.id) {
+                      setDragOverTabId(tab.id);
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDragOverTabId((prev) => (prev === tab.id ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!tab.droppable || !canEditOs) return;
+                    e.preventDefault();
+                    let droppedIds: string[] = [];
+                    try {
+                      const raw = e.dataTransfer.getData(OFICINA_DRAG_MIME);
+                      if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (Array.isArray(parsed)) {
+                          droppedIds = parsed.map(String).filter(Boolean);
+                        }
+                      }
+                    } catch {
+                      // fallback to state
+                    }
+                    if (droppedIds.length === 0) {
+                      droppedIds = draggingOrderIds;
+                    }
+                    setDragOverTabId(null);
+                    setDraggingOrderIds([]);
+                    if (droppedIds.length > 0 && tab.id !== 'stock_maint' && tab.id !== 'labels' && tab.id !== 'catalog' && tab.id !== 'dashboard') {
+                      handleMoveOrdersToTab(droppedIds, tab.id as OficinaMoveTargetTab);
+                    }
+                  }}
                   title={tab.title}
-                  style={active ? { backgroundColor: 'var(--tec-button-bg)' } : undefined}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
-                    active
+                  style={
+                    isDropHover
+                      ? undefined
+                      : active
+                      ? { backgroundColor: tab.activeBg || 'var(--tec-button-bg)' }
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all ${
+                    isDropHover
+                      ? 'bg-blue-600 text-white ring-2 ring-blue-400 ring-offset-1 dark:ring-offset-slate-900 scale-[1.03] shadow-sm'
+                      : active
                       ? 'text-white shadow-xs'
+                      : isDragActive && canDropHere
+                      ? 'bg-white/95 dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-dashed border-blue-400 dark:border-blue-500 hover:bg-blue-50 dark:hover:bg-blue-950/40'
+                      : isDragActive && !tab.droppable
+                      ? 'opacity-45 text-slate-500 dark:text-slate-500 cursor-not-allowed'
                       : 'text-slate-700 dark:text-slate-200 hover:bg-white/80 dark:hover:bg-slate-700/70'
                   }`}
                 >
-                  {tab.accentDot && !active && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-purple-600 dark:bg-purple-400 shrink-0" />
+                  {(tab.accentDot || tab.dotClass) && !active && !isDropHover && (
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dotClass || 'bg-purple-600 dark:bg-purple-400'}`} />
                   )}
                   <span>{tab.label}</span>
                   <span
                     className={`font-mono tabular-nums text-[11px] ${
-                      active ? 'text-white/90' : 'text-slate-500 dark:text-slate-400'
+                      active || isDropHover ? 'text-white/90' : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
                     ({tab.count})
@@ -3389,6 +3736,21 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 </button>
               );
             })}
+
+            {canManageSettings && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSettingsFocusSection('custom_tabs');
+                  setIsSettingsOpen(true);
+                }}
+                title="Criar ou gerenciar abas personalizadas da Oficina"
+                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold text-slate-500 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-300 hover:bg-white/90 dark:hover:bg-slate-700/70 transition-colors whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Aba</span>
+              </button>
+            )}
           </div>
 
           {/* Ações Principais + Menu "Mais ações" */}
@@ -3676,10 +4038,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               </div>
             )}
 
-            {(subTab === 'not_evaluated' ||
-              subTab === 'to_check' ||
-              subTab === 'checked' ||
-              subTab === 'segregated') && (
+            {isOficinaQueueTableSubTab(subTab) && (
               <div
                 role="tablist"
                 aria-label="Modo de visualização da Oficina"
@@ -3768,8 +4127,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         {/* Barra compacta de Agenda do Dia (PC) + Alerta de Agendamentos Vencidos */}
         {(subTab === 'stock_maint' ||
           subTab === 'not_evaluated' ||
+          subTab === 'awaiting_os_reprocesso' ||
+          subTab === 'awaiting_parts' ||
           subTab === 'to_check' ||
-          subTab === 'checked') && (() => {
+          subTab === 'checked' ||
+          subTab.startsWith('custom:')) && (() => {
           const todayIso = getTodayIsoLocal();
           const tomorrowIso = shiftIsoDateLocal(todayIso, 1);
           const dateTitle =
@@ -4330,12 +4692,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setSubTab('not_evaluated');
+                  setSubTab('awaiting_parts');
                   setOnlyWithoutOs(false);
-                  setKpiQuickFilter((prev) => (prev === 'awaiting_parts' ? null : 'awaiting_parts'));
+                  setKpiQuickFilter(null);
                 }}
                 className={`text-left p-3 rounded-xl border transition-colors ${
-                  kpiQuickFilter === 'awaiting_parts'
+                  kpiQuickFilter === 'awaiting_parts' || subTab === 'awaiting_parts'
                     ? 'border-orange-500 bg-orange-50/80 dark:bg-orange-950/40 ring-1 ring-orange-400'
                     : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 hover:border-orange-300 dark:hover:border-orange-700'
                 }`}
@@ -4589,11 +4951,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       ) : (
         <>
           {/* Conteúdo principal: Modo Kanban unificado OU Tabela limpa da aba ativa */}
-          {viewLayout === 'kanban' &&
-            (subTab === 'not_evaluated' ||
-              subTab === 'to_check' ||
-              subTab === 'checked' ||
-              subTab === 'segregated') && (
+          {viewLayout === 'kanban' && isOficinaQueueTableSubTab(subTab) && (
               <OficinaKanbanBoard
                 orders={kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders}
                 slaLimitDays={slaLimitDays}
@@ -4640,15 +4998,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             )}
 
           {(subTab === 'stock_maint' ||
-            (viewLayout === 'table' &&
-              (subTab === 'not_evaluated' ||
-                subTab === 'to_check' ||
-                subTab === 'checked' ||
-                subTab === 'segregated'))) && (
+            (viewLayout === 'table' && isOficinaQueueTableSubTab(subTab))) && (
             <TableView
               orders={kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders}
               config={config}
-              tableMode={subTab}
+              tableMode={
+                subTab === 'stock_maint' || isOficinaQueueTableSubTab(subTab)
+                  ? subTab
+                  : 'to_check'
+              }
               kpiScopeAllOpen={Boolean(kpiQuickFilter) || filterByPcAgendaDate}
               showReopenRequests={kpiQuickFilter === 'reopen_requests'}
               focusedRg={focusedRg}
@@ -4694,6 +5052,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               onUnmarkConferido={handleUnmarkConferido}
               onSendToOfficeConference={handleSendToOfficeConference}
               onBulkSendToOfficeConference={handleBulkSendToOfficeConference}
+              onMoveOrdersToTab={handleMoveOrdersToTab}
+              onOrderDragStart={(ids) => setDraggingOrderIds(ids)}
+              onOrderDragEnd={() => {
+                setDraggingOrderIds([]);
+                setDragOverTabId(null);
+              }}
               onBlockOrders={handleOpenBlockModal}
               onUnblockOrders={handleUnblockOrders}
               onToggleConcludeManual={handleToggleConcludeManual}
@@ -4755,6 +5119,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           onBulkUpdate={handleBulkUpdate}
           onBulkReopen={handleBulkReopen}
           onBulkDelete={handleBulkDelete}
+          onMoveOrdersToTab={handleMoveOrdersToTab}
+          onOrderDragStart={(ids) => setDraggingOrderIds(ids)}
+          onOrderDragEnd={() => {
+            setDraggingOrderIds([]);
+            setDragOverTabId(null);
+          }}
           onPrintSelected={(selected, mode) => openPrintSelected(selected, mode || 'table')}
           onOpenQuickView={handleOpenQuickViewForSelected}
           tableZoom={tableZoom}
@@ -4955,9 +5325,36 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
       <SettingsModal
         isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
+        onClose={() => {
+          setIsSettingsOpen(false);
+          setSettingsFocusSection(null);
+        }}
         config={config}
-        onSaveConfig={(nextCfg) => setConfig(mergeWithDefaultConfig(nextCfg))}
+        focusSection={settingsFocusSection}
+        onSaveConfig={(nextCfg) => {
+          const merged = mergeWithDefaultConfig(nextCfg);
+          if (pushTimerRef.current !== null) {
+            window.clearTimeout(pushTimerRef.current);
+            pushTimerRef.current = null;
+          }
+          isApplyingRemoteRef.current = true;
+          setConfig(merged);
+          setToastMsg('Configurações e abas da Oficina salvas!');
+          void pushServerSyncState({
+            orders,
+            parts,
+            config: merged,
+          }).then((pushed) => {
+            if (pushed?.ok) {
+              lastServerUpdatedAtRef.current = pushed.updatedAt;
+              try {
+                localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+              } catch {
+                // ignore
+              }
+            }
+          });
+        }}
       />
 
       <ImportModal

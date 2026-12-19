@@ -1,6 +1,13 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   AppConfig,
+  CustomOficinaTab,
+  CustomOficinaTabColor,
+  CUSTOM_OFICINA_TAB_COLORS,
+  OperationalStage,
+  OPERATIONAL_STAGES,
+  OrderPauseReason,
+  ORDER_PAUSE_REASONS,
   DEFAULT_CONFIG,
   DEFAULT_THEME_COLORS,
   DEFAULT_SITUATION_COLORS,
@@ -36,6 +43,7 @@ import {
   UserCheck,
   Database,
   Download,
+  Layers,
 } from 'lucide-react';
 import { apiFetch, buildAuthenticatedFileUrl } from '../../lib/api';
 
@@ -43,6 +51,7 @@ interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   config: AppConfig;
+  focusSection?: 'custom_tabs' | null;
   onSaveConfig: (
     newConfig: AppConfig,
     renames?: { field: ListCategoryKey; from: string; to: string }[]
@@ -101,9 +110,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   config,
+  focusSection = null,
   onSaveConfig,
 }) => {
   const [localConfig, setLocalConfig] = useState<AppConfig>(config);
+  const customTabsSectionRef = useRef<HTMLDivElement | null>(null);
+  const customTabLabelInputRef = useRef<HTMLInputElement | null>(null);
+  const [editingCustomTabId, setEditingCustomTabId] = useState<string | null>(null);
+  const [tabDraftLabel, setTabDraftLabel] = useState('');
+  const [tabDraftColor, setTabDraftColor] = useState<CustomOficinaTabColor>('blue');
+  const [tabDraftSituacao, setTabDraftSituacao] = useState('');
+  const [tabDraftCustomSituacao, setTabDraftCustomSituacao] = useState('');
+  const [tabDraftEtapa, setTabDraftEtapa] = useState<OperationalStage | ''>('');
+  const [tabDraftMotivoParada, setTabDraftMotivoParada] = useState<OrderPauseReason | ''>('');
   const [newItem, setNewItem] = useState<{ type: ListCategoryKey; value: string }>({
     type: 'pareceres',
     value: '',
@@ -125,6 +144,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     message: string;
     filename?: string;
   } | null>(null);
+
+  const resetCustomTabDraft = () => {
+    setEditingCustomTabId(null);
+    setTabDraftLabel('');
+    setTabDraftColor('blue');
+    setTabDraftSituacao('');
+    setTabDraftCustomSituacao('');
+    setTabDraftEtapa('');
+    setTabDraftMotivoParada('');
+  };
 
   useEffect(() => {
     if (isOpen) {
@@ -180,15 +209,133 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ...DEFAULT_CHECKLIST_PDF_CONFIG,
           ...(config.checklistPdfConfig || {}),
         },
+        customOficinaTabs: Array.isArray(config.customOficinaTabs)
+          ? config.customOficinaTabs.map((t) => ({ ...t }))
+          : [],
       });
       setFeedback('');
       setEditingItem(null);
       setPendingRenames([]);
       setNewItem(prev => ({ ...prev, value: '' }));
+      resetCustomTabDraft();
+
+      if (focusSection === 'custom_tabs') {
+        window.setTimeout(() => {
+          customTabsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          customTabLabelInputRef.current?.focus();
+        }, 80);
+      }
     }
-  }, [isOpen, config]);
+  }, [isOpen, config, focusSection]);
 
   if (!isOpen) return null;
+
+  const customTabsList: CustomOficinaTab[] = Array.isArray(localConfig.customOficinaTabs)
+    ? localConfig.customOficinaTabs
+    : [];
+
+  const handleSaveCustomTab = () => {
+    const cleanLabel = tabDraftLabel.trim();
+    if (!cleanLabel) {
+      setFeedback('Informe o nome da aba personalizada antes de salvar.');
+      return;
+    }
+    const resolvedSituacao =
+      tabDraftSituacao === '__CUSTOM__'
+        ? tabDraftCustomSituacao.trim().toUpperCase()
+        : tabDraftSituacao.trim();
+
+    const nextTab: CustomOficinaTab = {
+      id: editingCustomTabId || `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      label: cleanLabel,
+      color: tabDraftColor,
+      linkedSituacao: resolvedSituacao,
+      linkedEtapa: tabDraftEtapa,
+      linkedMotivoParada: tabDraftMotivoParada,
+    };
+
+    setLocalConfig((prev) => {
+      const prevTabs = Array.isArray(prev.customOficinaTabs) ? prev.customOficinaTabs : [];
+      const updatedTabs = editingCustomTabId
+        ? prevTabs.map((t) => (t.id === editingCustomTabId ? nextTab : t))
+        : [...prevTabs, nextTab];
+
+      // Se o usuário digitou uma Situação nova, garante que ela exista na lista de Situações da OS
+      let nextSituacoes = prev.situacoes || [];
+      let nextStatusList = prev.statusList || [];
+      if (resolvedSituacao) {
+        const existsSit = nextSituacoes.some(
+          (s) => s.trim().toUpperCase() === resolvedSituacao.toUpperCase()
+        );
+        if (!existsSit) {
+          nextSituacoes = [...nextSituacoes, resolvedSituacao];
+        }
+        const existsSt = nextStatusList.some(
+          (s) => s.trim().toUpperCase() === resolvedSituacao.toUpperCase()
+        );
+        if (!existsSt) {
+          nextStatusList = [...nextStatusList, resolvedSituacao];
+        }
+      }
+
+      return {
+        ...prev,
+        customOficinaTabs: updatedTabs,
+        situacoes: nextSituacoes,
+        statusList: nextStatusList,
+      };
+    });
+
+    setFeedback(
+      editingCustomTabId
+        ? `Aba "${cleanLabel}" atualizada. Clique em "Salvar Configurações" abaixo para aplicar.`
+        : `Aba "${cleanLabel}" criada! Clique em "Salvar Configurações" abaixo para ela aparecer no painel.`
+    );
+    resetCustomTabDraft();
+  };
+
+  const handleEditCustomTab = (tab: CustomOficinaTab) => {
+    setEditingCustomTabId(tab.id);
+    setTabDraftLabel(tab.label);
+    setTabDraftColor(tab.color || 'blue');
+    const sit = (tab.linkedSituacao || '').trim();
+    const sitInList = (localConfig.situacoes || []).some(
+      (s) => s.trim().toUpperCase() === sit.toUpperCase()
+    );
+    if (!sit) {
+      setTabDraftSituacao('');
+      setTabDraftCustomSituacao('');
+    } else if (sitInList) {
+      setTabDraftSituacao(sit);
+      setTabDraftCustomSituacao('');
+    } else {
+      setTabDraftSituacao('__CUSTOM__');
+      setTabDraftCustomSituacao(sit);
+    }
+    setTabDraftEtapa(tab.linkedEtapa || '');
+    setTabDraftMotivoParada(tab.linkedMotivoParada || '');
+    customTabLabelInputRef.current?.focus();
+  };
+
+  const handleDeleteCustomTab = (tabId: string) => {
+    setLocalConfig((prev) => ({
+      ...prev,
+      customOficinaTabs: (prev.customOficinaTabs || []).filter((t) => t.id !== tabId),
+    }));
+    if (editingCustomTabId === tabId) {
+      resetCustomTabDraft();
+    }
+    setFeedback('Aba removida. As OS que estavam nela voltam automaticamente para a fila padrão ao salvar.');
+  };
+
+  const handleMoveCustomTabOrder = (index: number, direction: -1 | 1) => {
+    const target = index + direction;
+    if (target < 0 || target >= customTabsList.length) return;
+    const next = [...customTabsList];
+    const [moved] = next.splice(index, 1);
+    next.splice(target, 0, moved);
+    setLocalConfig((prev) => ({ ...prev, customOficinaTabs: next }));
+  };
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -518,6 +665,240 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Abas Personalizadas da Oficina */}
+          <div
+            ref={customTabsSectionRef}
+            className={`bg-slate-50 dark:bg-slate-800/60 border rounded-2xl p-4 space-y-3.5 transition ${
+              focusSection === 'custom_tabs'
+                ? 'border-blue-500 ring-2 ring-blue-500/20'
+                : 'border-slate-200 dark:border-slate-700'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center space-x-2 text-slate-800 dark:text-slate-100 font-bold text-xs uppercase">
+                <Layers className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>Abas Personalizadas da Oficina (Criar / Vincular Status)</span>
+              </div>
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Ao mover ou arrastar uma OS para a aba, a OS atualiza automaticamente o status vinculado
+              </span>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
+                    Nome da Aba *
+                  </label>
+                  <input
+                    ref={customTabLabelInputRef}
+                    type="text"
+                    value={tabDraftLabel}
+                    onChange={(e) => setTabDraftLabel(e.target.value)}
+                    placeholder="Ex: Pintura Externa, Ag. Retorno..."
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
+                    Situação / Status Vinculada na OS
+                  </label>
+                  <select
+                    value={tabDraftSituacao}
+                    onChange={(e) => setTabDraftSituacao(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="">Apenas agrupar na aba (sem forçar status)</option>
+                    {(localConfig.situacoes || []).map((sit) => (
+                      <option key={sit} value={sit}>
+                        {sit}
+                      </option>
+                    ))}
+                    <option value="__CUSTOM__">+ Digitar nova Situação / Status...</option>
+                  </select>
+                  {tabDraftSituacao === '__CUSTOM__' && (
+                    <input
+                      type="text"
+                      value={tabDraftCustomSituacao}
+                      onChange={(e) => setTabDraftCustomSituacao(e.target.value)}
+                      placeholder="Ex: EM PINTURA EXTERNA"
+                      className="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-blue-400 dark:border-blue-600 bg-white dark:bg-slate-900 text-xs font-bold uppercase text-slate-800 dark:text-slate-100 focus:outline-none"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
+                    Etapa Operacional (Opcional)
+                  </label>
+                  <select
+                    value={tabDraftEtapa}
+                    onChange={(e) => setTabDraftEtapa(e.target.value as OperationalStage | '')}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="">Manter etapa atual</option>
+                    {OPERATIONAL_STAGES.map((st) => (
+                      <option key={st.value} value={st.value}>
+                        {st.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">
+                    Motivo de Parada (Opcional)
+                  </label>
+                  <select
+                    value={tabDraftMotivoParada}
+                    onChange={(e) => setTabDraftMotivoParada(e.target.value as OrderPauseReason | '')}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                  >
+                    <option value="">Sem parada</option>
+                    {ORDER_PAUSE_REASONS.map((r) => (
+                      <option key={r.value} value={r.value}>
+                        {r.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mr-1">
+                    Cor:
+                  </span>
+                  {CUSTOM_OFICINA_TAB_COLORS.map((c) => {
+                    const selected = tabDraftColor === c.value;
+                    return (
+                      <button
+                        key={c.value}
+                        type="button"
+                        onClick={() => setTabDraftColor(c.value)}
+                        title={c.label}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold transition ${
+                          selected
+                            ? 'border-slate-900 dark:border-white bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white ring-1 ring-slate-900/20'
+                            : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className={`w-2.5 h-2.5 rounded-full ${c.dotClass}`} />
+                        <span>{c.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {editingCustomTabId && (
+                    <button
+                      type="button"
+                      onClick={resetCustomTabDraft}
+                      className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Cancelar Edição
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSaveCustomTab}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition"
+                  >
+                    {editingCustomTabId ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+                    <span>{editingCustomTabId ? 'Atualizar Aba' : 'Criar Aba'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {customTabsList.length === 0 ? (
+              <p className="text-xs text-slate-500 dark:text-slate-400 px-1">
+                Nenhuma aba personalizada criada ainda. As abas padrão da Oficina (Estoque Manut., Não Avaliados, Ag. OS Reprocesso, Ag. Peça, Conferir, Conferidos, Finalizados e Segregados) já ficam ativas automaticamente.
+              </p>
+            ) : (
+              <div className="space-y-1.5">
+                {customTabsList.map((tab, idx) => {
+                  const colorMeta =
+                    CUSTOM_OFICINA_TAB_COLORS.find((c) => c.value === tab.color) ||
+                    CUSTOM_OFICINA_TAB_COLORS[0];
+                  const stageLabel = tab.linkedEtapa
+                    ? OPERATIONAL_STAGES.find((s) => s.value === tab.linkedEtapa)?.label || tab.linkedEtapa
+                    : '';
+                  const pauseLabel = tab.linkedMotivoParada
+                    ? ORDER_PAUSE_REASONS.find((r) => r.value === tab.linkedMotivoParada)?.label || tab.linkedMotivoParada
+                    : '';
+                  return (
+                    <div
+                      key={tab.id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                    >
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${colorMeta.dotClass}`} />
+                        <span className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          {tab.label}
+                        </span>
+                        {tab.linkedSituacao && (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                            Status: {tab.linkedSituacao}
+                          </span>
+                        )}
+                        {stageLabel && (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                            Etapa: {stageLabel}
+                          </span>
+                        )}
+                        {pauseLabel && (
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                            Parada: {pauseLabel}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => handleMoveCustomTabOrder(idx, -1)}
+                          title="Mover para esquerda"
+                          className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                        >
+                          <ArrowUp className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === customTabsList.length - 1}
+                          onClick={() => handleMoveCustomTabOrder(idx, 1)}
+                          title="Mover para direita"
+                          className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-30"
+                        >
+                          <ArrowDown className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleEditCustomTab(tab)}
+                          title="Editar aba"
+                          className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCustomTab(tab.id)}
+                          title="Excluir aba (as OS voltam para a fila padrão)"
+                          className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* Colors Customization */}

@@ -441,7 +441,58 @@ export interface ServiceOrder {
   devolvidoAoAdmResolvidoEm?: string;
   devolvidoAoAdmResolvidoPor?: string;
   devolvidoAoAdmResposta?: string;
+  /** ID de aba personalizada da Oficina (criada pelo ADM nas Configurações) à qual a OS está vinculada */
+  customTabId?: string;
 }
+
+export type CustomOficinaTabColor =
+  | 'blue'
+  | 'amber'
+  | 'orange'
+  | 'purple'
+  | 'emerald'
+  | 'rose'
+  | 'cyan'
+  | 'slate';
+
+export interface CustomOficinaTab {
+  id: string;
+  label: string;
+  color?: CustomOficinaTabColor;
+  /** Situação / Status vinculado: ao mover ou arrastar OS para esta aba, atualiza situacaoAtual e statusOS automaticamente (e OS com essa situação aparecem nesta aba). */
+  linkedSituacao?: string;
+  /** Etapa operacional opcional aplicada automaticamente ao mover a OS para esta aba. */
+  linkedEtapa?: OperationalStage | '';
+  /** Motivo de parada opcional aplicado automaticamente ao mover a OS para esta aba. */
+  linkedMotivoParada?: OrderPauseReason | '';
+}
+
+export const CUSTOM_OFICINA_TAB_COLORS: Array<{
+  value: CustomOficinaTabColor;
+  label: string;
+  dotClass: string;
+  activeBg: string;
+  badgeClass: string;
+}> = [
+  { value: 'blue', label: 'Azul', dotClass: 'bg-blue-500', activeBg: '#2563eb', badgeClass: 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-200 border-blue-300 dark:border-blue-800' },
+  { value: 'amber', label: 'Âmbar', dotClass: 'bg-amber-500', activeBg: '#d97706', badgeClass: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200 border-amber-300 dark:border-amber-800' },
+  { value: 'orange', label: 'Laranja', dotClass: 'bg-orange-500', activeBg: '#ea580c', badgeClass: 'bg-orange-100 text-orange-800 dark:bg-orange-950/60 dark:text-orange-200 border-orange-300 dark:border-orange-800' },
+  { value: 'purple', label: 'Roxo', dotClass: 'bg-purple-500', activeBg: '#7c3aed', badgeClass: 'bg-purple-100 text-purple-800 dark:bg-purple-950/60 dark:text-purple-200 border-purple-300 dark:border-purple-800' },
+  { value: 'emerald', label: 'Verde', dotClass: 'bg-emerald-500', activeBg: '#059669', badgeClass: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-200 border-emerald-300 dark:border-emerald-800' },
+  { value: 'rose', label: 'Vermelho', dotClass: 'bg-rose-500', activeBg: '#e11d48', badgeClass: 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-200 border-rose-300 dark:border-rose-800' },
+  { value: 'cyan', label: 'Ciano', dotClass: 'bg-cyan-500', activeBg: '#0891b2', badgeClass: 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950/60 dark:text-cyan-200 border-cyan-300 dark:border-cyan-800' },
+  { value: 'slate', label: 'Cinza', dotClass: 'bg-slate-500', activeBg: '#475569', badgeClass: 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700' },
+];
+
+export type OficinaMoveTargetTab =
+  | 'not_evaluated'
+  | 'awaiting_os_reprocesso'
+  | 'awaiting_parts'
+  | 'to_check'
+  | 'checked'
+  | 'completed'
+  | 'segregated'
+  | `custom:${string}`;
 
 function normalizeTextSimple(val?: string | null): string {
   return String(val || '')
@@ -618,6 +669,7 @@ export interface AppConfig {
   technicianPermissions?: TechnicianPermissionsConfig;
   oficinaColumns?: OficinaColumnConfig[];
   checklistPdfConfig?: ChecklistPdfConfig;
+  customOficinaTabs?: CustomOficinaTab[];
 }
 
 export type OficinaColumnKey =
@@ -1065,8 +1117,101 @@ export function isOrderCheckedInOficina(order: ServiceOrder): boolean {
   return !isOrderCompleted(order) && !isOrderSegregatedInOficina(order) && Boolean(order.conferido);
 }
 
-export function isOrderPendingAdminReview(order: ServiceOrder): boolean {
-  if (isOrderCompleted(order) || isOrderSegregatedInOficina(order) || isOrderCheckedInOficina(order)) {
+export function getOrderActiveCustomTab(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): CustomOficinaTab | null {
+  if (!customTabs || customTabs.length === 0) return null;
+  if (
+    isOrderCompleted(order) ||
+    isOrderSegregatedInOficina(order) ||
+    isOrderCheckedInOficina(order) ||
+    isOrderUrgentAdminAction(order)
+  ) {
+    return null;
+  }
+  const explicitId = (order.customTabId || '').trim();
+  if (explicitId) {
+    const byId = customTabs.find((t) => t.id === explicitId);
+    if (byId) return byId;
+  }
+  const normSit = normOficinaText(order.situacaoAtual);
+  const normSt = normOficinaText(order.statusOS);
+  if (!normSit && !normSt) return null;
+  for (const tab of customTabs) {
+    const linked = normOficinaText(tab.linkedSituacao);
+    if (!linked) continue;
+    if (normSit === linked || normSt === linked) {
+      return tab;
+    }
+  }
+  return null;
+}
+
+export function isOrderInCustomTab(
+  order: ServiceOrder,
+  tabId: string,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  const matched = getOrderActiveCustomTab(order, customTabs);
+  return Boolean(matched && matched.id === tabId);
+}
+
+export function isOrderInAwaitingPartsTab(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderSegregatedInOficina(order) ||
+    isOrderCheckedInOficina(order) ||
+    isOrderUrgentAdminAction(order) ||
+    Boolean(getOrderActiveCustomTab(order, customTabs))
+  ) {
+    return false;
+  }
+  return isOrderAwaitingParts(order);
+}
+
+export function isOrderInAwaitingOsReprocessoTab(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderSegregatedInOficina(order) ||
+    isOrderCheckedInOficina(order) ||
+    isOrderUrgentAdminAction(order) ||
+    Boolean(getOrderActiveCustomTab(order, customTabs)) ||
+    isOrderInAwaitingPartsTab(order, customTabs)
+  ) {
+    return false;
+  }
+  if (isAwaitingOsReprocessoOrder(order)) return true;
+  const sit = normOficinaText(order.situacaoAtual);
+  const st = normOficinaText(order.statusOS);
+  return (
+    sit.includes('ABRIR OS REPROCESSO') ||
+    sit.includes('AG. OS REPROCESSO') ||
+    sit.includes('AGUARDANDO OS REPROCESSO') ||
+    st.includes('ABRIR OS REPROCESSO') ||
+    st.includes('AG. OS REPROCESSO') ||
+    st.includes('AGUARDANDO OS REPROCESSO')
+  );
+}
+
+export function isOrderPendingAdminReview(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  if (
+    isOrderCompleted(order) ||
+    isOrderSegregatedInOficina(order) ||
+    isOrderCheckedInOficina(order) ||
+    Boolean(getOrderActiveCustomTab(order, customTabs)) ||
+    isOrderInAwaitingPartsTab(order, customTabs) ||
+    isOrderInAwaitingOsReprocessoTab(order, customTabs)
+  ) {
     return false;
   }
   return Boolean(
@@ -1079,13 +1224,340 @@ export function isOrderPendingAdminReview(order: ServiceOrder): boolean {
   );
 }
 
-export function isOrderNotEvaluatedInOficina(order: ServiceOrder): boolean {
+export function isOrderNotEvaluatedInOficina(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
   return (
     !isOrderCompleted(order) &&
     !isOrderSegregatedInOficina(order) &&
     !isOrderCheckedInOficina(order) &&
-    !isOrderPendingAdminReview(order)
+    !getOrderActiveCustomTab(order, customTabs) &&
+    !isOrderInAwaitingPartsTab(order, customTabs) &&
+    !isOrderInAwaitingOsReprocessoTab(order, customTabs) &&
+    !isOrderPendingAdminReview(order, customTabs)
   );
+}
+
+export function getOrderOficinaTabKey(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): OficinaMoveTargetTab {
+  if (isOrderCompleted(order)) return 'completed';
+  if (isOrderSegregatedInOficina(order)) return 'segregated';
+  if (isOrderCheckedInOficina(order)) return 'checked';
+  const custom = getOrderActiveCustomTab(order, customTabs);
+  if (custom) return `custom:${custom.id}`;
+  if (isOrderInAwaitingPartsTab(order, customTabs)) return 'awaiting_parts';
+  if (isOrderInAwaitingOsReprocessoTab(order, customTabs)) return 'awaiting_os_reprocesso';
+  if (isOrderPendingAdminReview(order, customTabs)) return 'to_check';
+  return 'not_evaluated';
+}
+
+/**
+ * Patch canônico ao reabrir qualquer OS concluída: limpa estado terminal/segregado/pausas/aba personalizada
+ * e envia a OS obrigatoriamente para a aba "Conferir" (to_check) em qualquer hipótese.
+ */
+export function buildReopenToCheckPatch(
+  actorName: string,
+  stamp = getNowTimestampPtBr()
+): Partial<ServiceOrder> {
+  const actor = (actorName || '').trim() || 'ADM';
+  return {
+    concluidoManual: false,
+    concluidoEm: '',
+    concluidoPor: '',
+    dataFinalizacao: '',
+    conferido: false,
+    conferidoEm: '',
+    conferidoPor: '',
+    bloqueado: false,
+    bloqueadoMotivo: '',
+    bloqueadoPor: '',
+    bloqueadoEm: '',
+    avaliacaoAntiga: false,
+    avaliacaoAntigaPor: '',
+    avaliacaoAntigaEm: '',
+    avaliacaoAntigaNota: '',
+    customTabId: '',
+    motivoParada: '',
+    motivoParadaDetalhe: '',
+    motivoParadaPecaNome: '',
+    solicitacaoReabertura: false,
+    solicitacaoReaberturaPor: '',
+    solicitacaoReaberturaEm: '',
+    solicitacaoReaberturaMotivo: '',
+    aguardandoConferenciaPor: actor,
+    aguardandoConferenciaEm: stamp,
+    aguardandoConferenciaOrigem: 'ESCRITORIO',
+    situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
+    statusOS: 'AGUARDANDO CONFERÊNCIA',
+  };
+}
+
+export interface OrderTabMoveResult {
+  patch: Partial<ServiceOrder>;
+  targetLabel: string;
+  historyAction: string;
+  historyDetail: string;
+  movedToCompleted: boolean;
+}
+
+/**
+ * Gera automaticamente as alterações reais na OS ao mover ou arrastar a OS para qualquer aba da Oficina
+ * (seja uma aba padrão ou uma aba personalizada criada nas Configurações).
+ */
+export function buildOrderPatchForTargetTab(
+  order: ServiceOrder,
+  targetTabId: OficinaMoveTargetTab,
+  customTabs: readonly CustomOficinaTab[] | null | undefined,
+  actorName: string,
+  stamp = getNowTimestampPtBr(),
+  todayBr = getTodayFormatted()
+): OrderTabMoveResult | null {
+  const actor = (actorName || '').trim() || 'ADM';
+
+  const clearTerminalAndSegregated: Partial<ServiceOrder> = {
+    customTabId: '',
+    concluidoManual: false,
+    concluidoEm: '',
+    concluidoPor: '',
+    dataFinalizacao: '',
+    conferido: false,
+    conferidoEm: '',
+    conferidoPor: '',
+    bloqueado: false,
+    bloqueadoMotivo: '',
+    bloqueadoPor: '',
+    bloqueadoEm: '',
+    avaliacaoAntiga: false,
+    avaliacaoAntigaPor: '',
+    avaliacaoAntigaEm: '',
+  };
+
+  const clearAdminPings: Partial<ServiceOrder> = {
+    aguardandoConferenciaPor: '',
+    aguardandoConferenciaEm: '',
+    aguardandoConferenciaObs: '',
+    aguardandoConferenciaOrigem: '',
+    solicitacaoAbertura: false,
+    devolvidoAoAdm: false,
+    solicitacaoReabertura: false,
+    solicitacaoReaberturaPor: '',
+    solicitacaoReaberturaEm: '',
+    solicitacaoReaberturaMotivo: '',
+    trocaPecaAprovacaoStatus: '',
+  };
+
+  const clearPause: Partial<ServiceOrder> = {
+    motivoParada: '',
+    motivoParadaDetalhe: '',
+    motivoParadaPecaNome: '',
+  };
+
+  if (targetTabId === 'not_evaluated') {
+    return {
+      targetLabel: 'Não Avaliados',
+      historyAction: `Movida para "Não Avaliados" por ${actor}`,
+      historyDetail: 'Situação: AGUARDANDO AVALIAÇÃO · Etapa: Avaliação',
+      movedToCompleted: false,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearAdminPings,
+        ...clearPause,
+        encerradoColdOrcamento: false,
+        avaliado: false,
+        avaliadoPor: '',
+        avaliadoEm: '',
+        avaliadoResumo: '',
+        etapaOperacional: 'AVALIACAO',
+        situacaoAtual: 'AGUARDANDO AVALIAÇÃO',
+        statusOS: 'AGUARDANDO AVALIAÇÃO',
+      },
+    };
+  }
+
+  if (targetTabId === 'awaiting_os_reprocesso') {
+    return {
+      targetLabel: 'Ag. OS Reprocesso',
+      historyAction: `Movida para "Ag. OS Reprocesso" por ${actor}`,
+      historyDetail: 'Situação: ABRIR OS REPROCESSO · Orçamento encerrado no Cold',
+      movedToCompleted: false,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearAdminPings,
+        ...clearPause,
+        encerradoColdOrcamento: true,
+        encerradoColdOrcamentoEm: order.encerradoColdOrcamentoEm || stamp,
+        encerradoColdOrcamentoPor: order.encerradoColdOrcamentoPor || actor,
+        situacaoAtual: 'ABRIR OS REPROCESSO',
+        statusOS: 'ABRIR OS REPROCESSO',
+      },
+    };
+  }
+
+  if (targetTabId === 'awaiting_parts') {
+    return {
+      targetLabel: 'Ag. Peça',
+      historyAction: `Movida para "Ag. Peça" por ${actor}`,
+      historyDetail: 'Situação: AGUARDANDO PEÇA · Motivo de parada: Peça',
+      movedToCompleted: false,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearAdminPings,
+        motivoParada: 'PECA',
+        motivoParadaEm: order.motivoParadaEm || stamp,
+        motivoParadaPor: order.motivoParadaPor || actor,
+        situacaoAtual: 'AGUARDANDO PEÇA',
+        statusOS: 'AGUARDANDO PEÇA',
+      },
+    };
+  }
+
+  if (targetTabId === 'to_check') {
+    return {
+      targetLabel: 'Conferir',
+      historyAction: `Enviada para "Conferir" por ${actor}`,
+      historyDetail: 'Situação: AGUARDANDO CONFERÊNCIA (Escritório)',
+      movedToCompleted: false,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearPause,
+        solicitacaoReabertura: false,
+        aguardandoConferenciaPor: actor,
+        aguardandoConferenciaEm: stamp,
+        aguardandoConferenciaOrigem: 'ESCRITORIO',
+        situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
+        statusOS: 'AGUARDANDO CONFERÊNCIA',
+      },
+    };
+  }
+
+  if (targetTabId === 'checked') {
+    return {
+      targetLabel: 'Conferidos',
+      historyAction: `Marcada como "Conferido" por ${actor}`,
+      historyDetail: 'Situação: CONFERIDO · Pronta para finalizar',
+      movedToCompleted: false,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearAdminPings,
+        ...clearPause,
+        conferido: true,
+        conferidoEm: stamp,
+        conferidoPor: actor,
+        situacaoAtual: 'CONFERIDO',
+        statusOS: 'CONFERIDO',
+      },
+    };
+  }
+
+  if (targetTabId === 'completed') {
+    return {
+      targetLabel: 'Finalizados',
+      historyAction: `Finalizada por ${actor}`,
+      historyDetail: `Situação: CONCLUÍDA · Finalizada em ${order.dataFinalizacao || todayBr}`,
+      movedToCompleted: true,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearAdminPings,
+        ...clearPause,
+        concluidoManual: true,
+        concluidoEm: stamp,
+        concluidoPor: actor,
+        dataFinalizacao: order.dataFinalizacao || todayBr,
+        situacaoAtual: 'CONCLUÍDA',
+        statusOS: 'CONCLUÍDA',
+      },
+    };
+  }
+
+  if (targetTabId === 'segregated') {
+    return {
+      targetLabel: 'Segregados',
+      historyAction: `Movida para "Segregados" por ${actor}`,
+      historyDetail: order.bloqueado
+        ? `Mantida bloqueada (${order.bloqueadoMotivo || 'Segregada'})`
+        : 'Separada da fila ativa (Segregada / Antiga)',
+      movedToCompleted: false,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearAdminPings,
+        ...(order.bloqueado
+          ? {
+              bloqueado: true,
+              bloqueadoMotivo: order.bloqueadoMotivo || 'Segregada',
+              bloqueadoPor: order.bloqueadoPor || actor,
+              bloqueadoEm: order.bloqueadoEm || stamp,
+            }
+          : {
+              avaliacaoAntiga: true,
+              avaliacaoAntigaPor: actor,
+              avaliacaoAntigaEm: stamp,
+              avaliacaoAntigaNota: order.avaliacaoAntigaNota || 'Segregada pelo ADM',
+            }),
+      },
+    };
+  }
+
+  if (targetTabId.startsWith('custom:')) {
+    const customId = targetTabId.slice('custom:'.length);
+    const customTab = (customTabs || []).find((t) => t.id === customId);
+    if (!customTab) return null;
+
+    const linkedSit = (customTab.linkedSituacao || '').trim();
+    const linkedEtapa = customTab.linkedEtapa || '';
+    const linkedPause = customTab.linkedMotivoParada || '';
+    const detailParts: string[] = [];
+
+    const patch: Partial<ServiceOrder> = {
+      ...clearTerminalAndSegregated,
+      ...clearAdminPings,
+      customTabId: customTab.id,
+    };
+
+    if (linkedSit) {
+      patch.situacaoAtual = linkedSit;
+      patch.statusOS = linkedSit;
+      detailParts.push(`Situação: ${linkedSit}`);
+    } else if (
+      isOrderCompleted(order) ||
+      isOrderChecked(order) ||
+      isOrderAwaitingConference(order) ||
+      isOrderSegregatedInOficina(order)
+    ) {
+      patch.situacaoAtual = customTab.label.toUpperCase();
+      patch.statusOS = customTab.label.toUpperCase();
+      detailParts.push(`Situação: ${customTab.label.toUpperCase()}`);
+    }
+
+    if (linkedEtapa) {
+      patch.etapaOperacional = linkedEtapa;
+      const stageMeta = OPERATIONAL_STAGES.find((s) => s.value === linkedEtapa);
+      detailParts.push(`Etapa: ${stageMeta?.label || linkedEtapa}`);
+    }
+
+    if (linkedPause) {
+      patch.motivoParada = linkedPause;
+      patch.motivoParadaEm = stamp;
+      patch.motivoParadaPor = actor;
+      detailParts.push(`Parada: ${getPauseReasonLabel(linkedPause)}`);
+    } else if (!situationRequiresPauseReason(patch.situacaoAtual || order.situacaoAtual)) {
+      patch.motivoParada = '';
+      patch.motivoParadaDetalhe = '';
+      patch.motivoParadaPecaNome = '';
+    }
+
+    return {
+      targetLabel: customTab.label,
+      historyAction: `Movida para aba "${customTab.label}" por ${actor}`,
+      historyDetail: detailParts.join(' · ') || `Vinculada à aba personalizada "${customTab.label}"`,
+      movedToCompleted: false,
+      patch,
+    };
+  }
+
+  return null;
 }
 
 export function isOrderUrgentAdminAction(order: ServiceOrder): boolean {
