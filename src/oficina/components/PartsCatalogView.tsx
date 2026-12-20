@@ -4,7 +4,8 @@ import QRCode from 'qrcode';
 import { jsPDF } from 'jspdf';
 import { apiFetch } from '../../lib/api';
 import { getTodayIsoSp } from '../../lib/brTime';
-import { AppConfig, PartStockInfo, ServiceOrder, getEffectiveFeatures } from '../types';
+import { AppConfig, PartReferenceType, PartStockInfo, ServiceOrder, getEffectiveFeatures } from '../types';
+import { PartsEntryPanel } from './PartsEntryPanel';
 import {
   Search,
   Sparkles,
@@ -34,6 +35,7 @@ import {
   RefreshCw,
   ChevronLeft,
   ChevronRight,
+  FileCode2,
 } from 'lucide-react';
 
 export interface WorkshopPart {
@@ -49,6 +51,11 @@ export interface WorkshopPart {
   address_code: string;
   origin_type: 'NOVA' | 'RETIRADA' | string;
   origin_rg: string;
+  reference_type?: PartReferenceType;
+  invoice_number?: string;
+  entry_date?: string;
+  supplier?: string;
+  unit?: string;
   to_identify: boolean;
   has_photo: boolean;
   photo_url: string;
@@ -71,6 +78,10 @@ export interface WorkshopPartMovement {
   os_id: string;
   os_code: string;
   rg: string;
+  invoice_number?: string;
+  entry_date?: string;
+  reference_type?: PartReferenceType;
+  entry_id?: number | null;
   reason: string;
   actor_name: string;
   created_at: string;
@@ -99,6 +110,8 @@ interface PartsSummary {
   zeroStockCount: number;
   toIdentifyCount: number;
   pendingRequests: number;
+  ambCount?: number;
+  oambCount?: number;
 }
 
 interface PartsCatalogViewProps {
@@ -116,7 +129,7 @@ interface PartsCatalogViewProps {
   onOrderReleased?: (order: ServiceOrder) => void;
 }
 
-type PartsSubTab = 'stock' | 'to_identify' | 'shelf_count' | 'requests' | 'history' | 'checklist';
+type PartsSubTab = 'stock' | 'entries' | 'to_identify' | 'shelf_count' | 'requests' | 'history' | 'checklist';
 
 const PAGE_SIZE = 24;
 
@@ -165,6 +178,7 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [shelfFilter, setShelfFilter] = useState('TODAS');
   const [originFilter, setOriginFilter] = useState('TODAS');
+  const [referenceFilter, setReferenceFilter] = useState<'TODAS' | 'AMB' | 'OAMB' | 'SEM_REF'>('TODAS');
   const [onlyLowStock, setOnlyLowStock] = useState(false);
   const [page, setPage] = useState(1);
 
@@ -190,6 +204,10 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
   const [formBox, setFormBox] = useState('');
   const [formOriginType, setFormOriginType] = useState<'NOVA' | 'RETIRADA'>('NOVA');
   const [formOriginRg, setFormOriginRg] = useState('');
+  const [formReferenceType, setFormReferenceType] = useState<PartReferenceType>('');
+  const [formInvoiceNumber, setFormInvoiceNumber] = useState('');
+  const [formEntryDate, setFormEntryDate] = useState('');
+  const [formSupplier, setFormSupplier] = useState('');
   const [formToIdentify, setFormToIdentify] = useState(false);
   const [formNotes, setFormNotes] = useState('');
   const [formPhotoDataUrl, setFormPhotoDataUrl] = useState<string>('');
@@ -203,6 +221,9 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
   const [moveType, setMoveType] = useState<'ENTRADA' | 'SAIDA' | 'AJUSTE'>('SAIDA');
   const [moveQty, setMoveQty] = useState(1);
   const [moveOsId, setMoveOsId] = useState('');
+  const [moveInvoiceNumber, setMoveInvoiceNumber] = useState('');
+  const [moveEntryDate, setMoveEntryDate] = useState('');
+  const [moveReferenceType, setMoveReferenceType] = useState<PartReferenceType>('');
   const [moveActor, setMoveActor] = useState(currentUserName);
   const [moveReason, setMoveReason] = useState('');
   const [savingMove, setSavingMove] = useState(false);
@@ -315,19 +336,23 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
       }
       if (shelfFilter !== 'TODAS' && p.shelf.toUpperCase() !== shelfFilter.toUpperCase()) return false;
       if (originFilter !== 'TODAS' && p.origin_type.toUpperCase() !== originFilter.toUpperCase()) return false;
+      const partRef = (p.reference_type || '').toUpperCase();
+      if (referenceFilter === 'AMB' && partRef !== 'AMB') return false;
+      if (referenceFilter === 'OAMB' && partRef !== 'OAMB') return false;
+      if (referenceFilter === 'SEM_REF' && partRef !== '') return false;
       if (onlyLowStock && !p.to_identify && p.quantity > p.min_stock) return false;
       if (!q) return true;
-      const haystack = `${p.name} ${p.code} ${p.compatible_models} ${p.origin_rg} ${p.address_code} ${p.notes}`
+      const haystack = `${p.name} ${p.code} ${p.compatible_models} ${p.origin_rg} ${p.address_code} ${p.invoice_number || ''} ${p.supplier || ''} ${p.reference_type || ''} ${p.notes}`
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '');
       return haystack.includes(q);
     });
-  }, [workshopParts, activeSubTab, shelfFilter, originFilter, onlyLowStock, searchTerm]);
+  }, [workshopParts, activeSubTab, shelfFilter, originFilter, referenceFilter, onlyLowStock, searchTerm]);
 
   useEffect(() => {
     setPage(1);
-  }, [searchTerm, shelfFilter, originFilter, onlyLowStock, activeSubTab]);
+  }, [searchTerm, shelfFilter, originFilter, referenceFilter, onlyLowStock, activeSubTab]);
 
   const totalPages = Math.max(1, Math.ceil(filteredWarehouseParts.length / PAGE_SIZE));
   const pagedParts = useMemo(() => {
@@ -364,6 +389,10 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
     setFormBox('');
     setFormOriginType('NOVA');
     setFormOriginRg('');
+    setFormReferenceType('');
+    setFormInvoiceNumber('');
+    setFormEntryDate(getTodayIsoSp());
+    setFormSupplier('');
     setFormToIdentify(asToIdentify);
     setFormNotes('');
     setFormPhotoDataUrl('');
@@ -382,6 +411,12 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
     setFormBox(p.box);
     setFormOriginType(p.origin_type === 'RETIRADA' ? 'RETIRADA' : 'NOVA');
     setFormOriginRg(p.origin_rg);
+    setFormReferenceType(
+      p.reference_type === 'AMB' || p.reference_type === 'OAMB' ? p.reference_type : ''
+    );
+    setFormInvoiceNumber(p.invoice_number || '');
+    setFormEntryDate(p.entry_date || '');
+    setFormSupplier(p.supplier || '');
     setFormToIdentify(forceIdentifyNow ? false : p.to_identify);
     setFormNotes(p.notes);
     setFormPhotoDataUrl('');
@@ -423,6 +458,10 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
         box: formBox.trim(),
         origin_type: formOriginType,
         origin_rg: formOriginType === 'RETIRADA' ? formOriginRg.trim().toUpperCase() : '',
+        reference_type: formReferenceType,
+        invoice_number: formInvoiceNumber.trim(),
+        entry_date: formEntryDate.trim(),
+        supplier: formSupplier.trim(),
         to_identify: formToIdentify,
         notes: formNotes.trim(),
       };
@@ -445,6 +484,9 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
           method: 'POST',
           body: JSON.stringify({ dataUrl: formPhotoDataUrl }),
         });
+      }
+      if (!savedPart?.to_identify && savedPart?.name?.trim()) {
+        onAddPart(savedPart.name.trim());
       }
       setPartModalOpen(false);
       showNotice('ok', editingPart ? 'Peça atualizada com sucesso.' : 'Peça cadastrada com sucesso.');
@@ -481,6 +523,11 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
     setMoveType(defaultType);
     setMoveQty(1);
     setMoveOsId('');
+    setMoveInvoiceNumber(defaultType === 'ENTRADA' ? p.invoice_number || '' : '');
+    setMoveEntryDate(getTodayIsoSp());
+    setMoveReferenceType(
+      p.reference_type === 'AMB' || p.reference_type === 'OAMB' ? p.reference_type : ''
+    );
     setMoveActor(currentUserName);
     setMoveReason('');
   };
@@ -503,6 +550,9 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
           os_id: selectedOrder?.id || '',
           os_code: selectedOrder?.osOrcamento || selectedOrder?.osReprocesso || '',
           rg: selectedOrder?.rg || '',
+          invoice_number: moveType === 'ENTRADA' ? moveInvoiceNumber.trim() : '',
+          entry_date: moveType === 'ENTRADA' ? moveEntryDate.trim() : '',
+          reference_type: moveReferenceType,
           actor_name: moveActor.trim() || currentUserName,
           reason: moveReason.trim(),
         }),
@@ -697,10 +747,14 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
       ? workshopParts.filter((p) => !p.to_identify && p.quantity <= p.min_stock)
       : workshopParts;
     const rows = [
-      ['Código', 'Nome da Peça', 'Modelos Compatíveis', 'Endereço', 'Estante', 'Prateleira', 'Caixa', 'Origem', 'RG Origem', 'Quantidade', 'Mínimo', 'Situação', 'Observações'],
+      ['Código', 'Nome da Peça', 'Ref. AMB/OAMB', 'Nº Nota', 'Data Entrada', 'Fornecedor', 'Modelos Compatíveis', 'Endereço', 'Estante', 'Prateleira', 'Caixa', 'Origem', 'RG Origem', 'Quantidade', 'Mínimo', 'Situação', 'Observações'],
       ...list.map((p) => [
         p.code,
         p.name,
+        p.reference_type || '',
+        p.invoice_number || '',
+        p.entry_date || '',
+        p.supplier || '',
         p.compatible_models,
         p.address_code,
         p.shelf,
@@ -800,15 +854,25 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
               <span>Pedir Peça</span>
             </button>
             {allowCreate && (
-              <button
-                type="button"
-                onClick={() => openCreateModal(activeSubTab === 'to_identify')}
-                style={{ backgroundColor: 'var(--tec-button-bg)' }}
-                className="text-white px-3.5 py-2 rounded-lg font-bold text-xs flex items-center gap-1.5 shadow-sm hover:opacity-95"
-              >
-                <Plus className="w-4 h-4" />
-                <span>{activeSubTab === 'to_identify' ? 'Registrar a Identificar' : 'Nova Peça'}</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab('entries')}
+                  className="border border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/30 hover:bg-blue-100 dark:hover:bg-blue-950/50 text-blue-800 dark:text-blue-200 px-3 py-2 rounded-lg font-bold text-xs flex items-center gap-1.5"
+                >
+                  <FileCode2 className="w-4 h-4" />
+                  <span>Importar XML / Entrada</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openCreateModal(activeSubTab === 'to_identify')}
+                  style={{ backgroundColor: 'var(--tec-button-bg)' }}
+                  className="text-white px-3.5 py-2 rounded-lg font-bold text-xs flex items-center gap-1.5 shadow-sm hover:opacity-95"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>{activeSubTab === 'to_identify' ? 'Registrar a Identificar' : 'Nova Peça'}</span>
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -890,6 +954,7 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
         <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
           {[
             { id: 'stock' as const, label: 'Estoque de Peças', icon: Package },
+            { id: 'entries' as const, label: 'Entradas (XML / Manual)', icon: FileCode2 },
             { id: 'to_identify' as const, label: `A Identificar (${summary.toIdentifyCount})`, icon: HelpCircle },
             { id: 'shelf_count' as const, label: 'Contagem por Estante', icon: ArrowUpDown },
             { id: 'requests' as const, label: `Pedidos (${summary.pendingRequests})`, icon: ClipboardList },
@@ -917,6 +982,21 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
         </div>
       </div>
 
+      {/* TAB: ENTRADAS POR XML / MANUAL */}
+      {activeSubTab === 'entries' && (
+        <PartsEntryPanel
+          workshopParts={workshopParts}
+          allowCreate={allowCreate}
+          onEntrySaved={async (summaryMsg, names) => {
+            for (const nm of names) {
+              if (nm.trim()) onAddPart(nm.trim());
+            }
+            showNotice('ok', summaryMsg);
+            await Promise.all([loadWorkshopParts(), loadRecentMovements()]);
+          }}
+        />
+      )}
+
       {/* TAB 1 & 2: ESTOQUE DE PEÇAS + A IDENTIFICAR */}
       {(activeSubTab === 'stock' || activeSubTab === 'to_identify') && (
         <div className="space-y-4">
@@ -926,7 +1006,7 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
               <Search className="w-4 h-4 text-slate-400 absolute left-3" />
               <input
                 type="text"
-                placeholder="Buscar por nome, código, modelo compatível, RG ou endereço (ex: E01-P02-C03)..."
+                placeholder="Buscar por nome, código, nº nota, fornecedor, AMB/OAMB, RG ou endereço..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 className="w-full pl-9 pr-14 py-2.5 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100"
@@ -943,6 +1023,17 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={referenceFilter}
+                onChange={(e) => setReferenceFilter(e.target.value as 'TODAS' | 'AMB' | 'OAMB' | 'SEM_REF')}
+                className="px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+              >
+                <option value="TODAS">Ref: AMB + OAMB</option>
+                <option value="AMB">Somente AMB ({summary.ambCount ?? 0})</option>
+                <option value="OAMB">Somente OAMB ({summary.oambCount ?? 0})</option>
+                <option value="SEM_REF">Sem referência</option>
+              </select>
+
               <select
                 value={shelfFilter}
                 onChange={(e) => setShelfFilter(e.target.value)}
@@ -1085,6 +1176,17 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                             <MapPin className="w-3 h-3" />
                             {p.address_code || 'Sem endereço'}
                           </span>
+                          {p.reference_type && (
+                            <span
+                              className={`px-2 py-0.5 rounded font-mono font-bold ${
+                                p.reference_type === 'AMB'
+                                  ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-200'
+                                  : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200'
+                              }`}
+                            >
+                              {p.reference_type}
+                            </span>
+                          )}
                           <span
                             className={`px-2 py-0.5 rounded font-semibold ${
                               p.origin_type === 'RETIRADA'
@@ -1097,6 +1199,22 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                               : 'Nova'}
                           </span>
                         </div>
+
+                        {(p.invoice_number || p.entry_date || p.supplier) && (
+                          <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                            {[
+                              p.invoice_number ? `NF ${p.invoice_number}` : '',
+                              p.entry_date
+                                ? /^\d{4}-\d{2}-\d{2}$/.test(p.entry_date.slice(0, 10))
+                                  ? p.entry_date.slice(0, 10).split('-').reverse().join('/')
+                                  : p.entry_date
+                                : '',
+                              p.supplier || '',
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        )}
 
                         {p.compatible_models && (
                           <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
@@ -1528,6 +1646,16 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                       {m.address_code && (
                         <span className="font-mono text-blue-700 dark:text-blue-300">{m.address_code}</span>
                       )}
+                      {m.reference_type && (
+                        <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
+                          {m.reference_type}
+                        </span>
+                      )}
+                      {m.invoice_number && (
+                        <span className="font-mono text-slate-600 dark:text-slate-300">
+                          NF {m.invoice_number}
+                        </span>
+                      )}
                       {m.os_code && (
                         <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-800 dark:text-blue-200 font-mono font-bold">
                           OS {m.os_code}
@@ -1537,6 +1665,7 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                     </div>
                     <div className="text-slate-500 dark:text-slate-400">
                       Quem pegou/registrou: <strong>{m.actor_name}</strong> · Saldo após: <strong>{m.qty_after}</strong>
+                      {m.entry_date ? ` · Data: ${m.entry_date}` : ''}
                       {m.reason ? ` · ${m.reason}` : ''}
                     </div>
                   </div>
@@ -1867,6 +1996,51 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                 </div>
               )}
 
+              {/* Referência AMB / OAMB + Nota Fiscal + Data + Fornecedor */}
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <div>
+                  <label className="block font-bold uppercase text-slate-500 mb-1">Referência</label>
+                  <select
+                    value={formReferenceType}
+                    onChange={(e) => setFormReferenceType(e.target.value as PartReferenceType)}
+                    className="w-full px-2.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                  >
+                    <option value="">Sem ref.</option>
+                    <option value="AMB">AMB</option>
+                    <option value="OAMB">OAMB</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-bold uppercase text-slate-500 mb-1">Nº da Nota</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: 14582"
+                    value={formInvoiceNumber}
+                    onChange={(e) => setFormInvoiceNumber(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold uppercase text-slate-500 mb-1">Data Entrada</label>
+                  <input
+                    type="date"
+                    value={formEntryDate}
+                    onChange={(e) => setFormEntryDate(e.target.value)}
+                    className="w-full px-2.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold uppercase text-slate-500 mb-1">Fornecedor</label>
+                  <input
+                    type="text"
+                    placeholder="Opcional"
+                    value={formSupplier}
+                    onChange={(e) => setFormSupplier(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="block font-bold uppercase text-slate-500 mb-1">Observações</label>
                 <textarea
@@ -1955,6 +2129,42 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                   </p>
                 )}
               </div>
+
+              {moveType === 'ENTRADA' && (
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="block font-bold uppercase text-slate-500 mb-1">Nº da Nota</label>
+                    <input
+                      type="text"
+                      placeholder="Ex: 14582"
+                      value={moveInvoiceNumber}
+                      onChange={(e) => setMoveInvoiceNumber(e.target.value)}
+                      className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold uppercase text-slate-500 mb-1">Data</label>
+                    <input
+                      type="date"
+                      value={moveEntryDate}
+                      onChange={(e) => setMoveEntryDate(e.target.value)}
+                      className="w-full px-2 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold uppercase text-slate-500 mb-1">Ref.</label>
+                    <select
+                      value={moveReferenceType}
+                      onChange={(e) => setMoveReferenceType(e.target.value as PartReferenceType)}
+                      className="w-full px-2 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                    >
+                      <option value="">—</option>
+                      <option value="AMB">AMB</option>
+                      <option value="OAMB">OAMB</option>
+                    </select>
+                  </div>
+                </div>
+              )}
 
               {moveType === 'SAIDA' && (
                 <div>
@@ -2068,6 +2278,8 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                     </div>
                     <div className="text-slate-600 dark:text-slate-300">
                       Por <strong>{m.actor_name}</strong>
+                      {m.reference_type ? ` · ${m.reference_type}` : ''}
+                      {m.invoice_number ? ` · NF ${m.invoice_number}` : ''}
                       {m.os_code ? ` · OS ${m.os_code}` : ''}
                       {m.rg ? ` · RG ${m.rg}` : ''}
                       {m.reason ? ` · ${m.reason}` : ''}

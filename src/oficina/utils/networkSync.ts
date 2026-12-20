@@ -278,7 +278,7 @@ export async function syncStockConditionFromOficina(payload: {
   condicao: string;
   status?: string;
   obs?: string;
-}): Promise<{ ok: boolean; rg: string; condicao: string; status: string } | null> {
+}): Promise<{ ok: boolean; rg?: string; condicao?: string; status?: string; error?: string }> {
   try {
     return await apiFetch<{ ok: boolean; rg: string; condicao: string; status: string }>(
       '/api/oficina/sync-stock-condition',
@@ -287,8 +287,11 @@ export async function syncStockConditionFromOficina(payload: {
         body: JSON.stringify(payload),
       }
     );
-  } catch {
-    return null;
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao atualizar condição no Estoque.',
+    };
   }
 }
 
@@ -513,6 +516,7 @@ export async function syncTechnicianFullUpdate(payload: {
   patch: Partial<ServiceOrder>;
   summary?: string;
   historyEntry?: { at: string; action: string; detail?: string };
+  partRequestUpdate?: boolean;
 }): Promise<{ ok: boolean; updatedAt?: number; order?: ServiceOrder; error?: string }> {
   try {
     return await apiFetch<{ ok: boolean; updatedAt?: number; order?: ServiceOrder }>(
@@ -1241,4 +1245,88 @@ export async function batchUpdateOperationalStageOnServer(
   }
 }
 
+export interface WorkshopPartCatalogItem {
+  id: number;
+  code: string;
+  name: string;
+  compatible_models?: string;
+  quantity: number;
+  min_stock: number;
+  reference_type: 'AMB' | 'OAMB' | '';
+  invoice_number: string;
+  entry_date: string;
+  supplier: string;
+  unit: string;
+  address_code: string;
+  shelf: string;
+  rack_level: string;
+  box: string;
+  to_identify: boolean;
+}
+
+export async function fetchWorkshopPartsCatalog(): Promise<WorkshopPartCatalogItem[]> {
+  try {
+    const res = await apiFetch<{ parts?: WorkshopPartCatalogItem[] }>('/api/oficina/parts');
+    if (!Array.isArray(res?.parts)) return [];
+    return res.parts.filter((p) => !p?.to_identify);
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchWorkshopPartNames(): Promise<string[]> {
+  const catalog = await fetchWorkshopPartsCatalog();
+  const unique = new Set<string>();
+  for (const p of catalog) {
+    const clean = String(p?.name || '').trim();
+    if (clean) unique.add(clean);
+  }
+  return Array.from(unique);
+}
+
+export async function applyOrderWarehousePartsOnServer(
+  orderId: string,
+  payload: {
+    action: 'deduct' | 'reverse';
+    targetItemId?: string;
+    removeItem?: boolean;
+    items?: Array<{
+      id: string;
+      partId?: number | null;
+      code: string;
+      name: string;
+      quantity: number;
+      referenceType?: 'AMB' | 'OAMB' | '';
+      invoiceNumber?: string;
+      stockDeducted?: boolean;
+      stockDeductedAt?: string;
+      stockDeductedBy?: string;
+    }>;
+  }
+): Promise<{
+  ok: boolean;
+  order?: ServiceOrder;
+  deductedCount?: number;
+  reversedCount?: number;
+  updatedAt?: number;
+  error?: string;
+}> {
+  try {
+    return await apiFetch<{
+      ok: boolean;
+      order: ServiceOrder;
+      deductedCount: number;
+      reversedCount: number;
+      updatedAt: number;
+    }>(`/api/oficina/orders/${encodeURIComponent(orderId)}/apply-parts`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  } catch (err: unknown) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao atualizar baixa de peças no servidor.',
+    };
+  }
+}
 

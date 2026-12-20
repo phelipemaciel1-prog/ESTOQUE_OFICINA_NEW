@@ -180,6 +180,27 @@ export function normalizeOrderRecord(
       value('pecasObservacoesMapa') && typeof value('pecasObservacoesMapa') === 'object' && !Array.isArray(value('pecasObservacoesMapa'))
         ? (value('pecasObservacoesMapa') as Record<string, string>)
         : undefined,
+    pecasEstoqueAplicadas: Array.isArray(value('pecasEstoqueAplicadas'))
+      ? array<Record<string, unknown>>('pecasEstoqueAplicadas')
+          .map((item, itemIdx) => {
+            const refRaw = String(item?.referenceType || '').trim().toUpperCase();
+            const referenceType: 'AMB' | 'OAMB' | '' =
+              refRaw === 'AMB' || refRaw === 'AMBEV' ? 'AMB' : refRaw === 'OAMB' ? 'OAMB' : '';
+            return {
+              id: String(item?.id || `ap-${itemIdx}-${Date.now()}`),
+              partId: Number(item?.partId || 0) > 0 ? Number(item.partId) : null,
+              code: String(item?.code || '').trim().toUpperCase(),
+              name: String(item?.name || '').trim(),
+              quantity: Math.max(1, Math.floor(Number(item?.quantity || 1))),
+              referenceType,
+              invoiceNumber: String(item?.invoiceNumber || '').trim(),
+              stockDeducted: Boolean(item?.stockDeducted),
+              stockDeductedAt: String(item?.stockDeductedAt || ''),
+              stockDeductedBy: String(item?.stockDeductedBy || ''),
+            };
+          })
+          .filter((item) => item.name || item.code)
+      : undefined,
     encerradoColdOrcamento: Boolean(value('encerradoColdOrcamento')),
     encerradoColdOrcamentoEm: text('encerradoColdOrcamentoEm'),
     encerradoColdOrcamentoPor: text('encerradoColdOrcamentoPor'),

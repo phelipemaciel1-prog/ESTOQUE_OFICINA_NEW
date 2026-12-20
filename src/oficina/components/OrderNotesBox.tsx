@@ -32,6 +32,7 @@ export const OrderNotesBox: React.FC<OrderNotesBoxProps> = ({
   const quickPhrases = viewerSide === 'TECH' ? QUICK_TECH_NOTES : QUICK_OFFICE_NOTES;
 
   useEffect(() => {
+    if (!canSend) return;
     if (!order.id || order.id.startsWith('stock-virtual-')) return;
     if (unreadCount <= 0) return;
     const markKey = `${order.id}:${notes.length}:${viewerSide}`;
@@ -42,7 +43,7 @@ export const OrderNotesBox: React.FC<OrderNotesBoxProps> = ({
         onOrderUpdated(res.order, res.updatedAt);
       }
     });
-  }, [order.id, unreadCount, notes.length, viewerSide, onOrderUpdated]);
+  }, [canSend, order.id, unreadCount, notes.length, viewerSide, onOrderUpdated]);
 
   const handleSend = async (rawText?: string) => {
     const clean = String(rawText ?? draft).trim();

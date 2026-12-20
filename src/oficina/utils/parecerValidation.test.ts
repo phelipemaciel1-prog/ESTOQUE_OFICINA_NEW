@@ -5,6 +5,7 @@ import {
   buildOrderPatchForTargetTab,
   buildReopenToCheckPatch,
   formatIsoDateBr,
+  getNormalizedScheduledDate,
   getOrderActiveCustomTab,
   getOrderOficinaTabKey,
   getTechPrioritySealMeta,
@@ -18,6 +19,7 @@ import {
   isOrderNotEvaluatedInOficina,
   isOrderOverdueScheduled,
   isOrderPendingAdminReview,
+  isOrderScheduledForDate,
   isOrderSegregatedInOficina,
   isOrderUrgentAdminAction,
   isParecerEmpty,
@@ -491,4 +493,93 @@ test('isOrderAssignedToTechUser matches Agenda do Dia orders without priority se
   assert.equal(isOrderAssignedToTechUser(agendaForAll, techJoao), true);
   assert.equal(isOrderAssignedToTechUser(agendaForAll, techMaria), true);
 });
+
+test('all 5 OS scheduled for tomorrow with Qualquer técnico appear for every technician even if legacy tecnicoResponsavel had another name', () => {
+  const tomorrow = '2026-12-21';
+  const techJoao = { id: 7, username: 'joao', full_name: 'João Silva' };
+  const techMaria = { id: 8, username: 'maria', full_name: 'Maria Souza' };
+
+  const fiveScheduledOrders: ServiceOrder[] = [
+    {
+      id: 'os-1',
+      rg: '10001',
+      prioridadeDiaData: tomorrow,
+      prioridadeTecnicoUserId: null,
+      prioridadeTecnicoUsername: '',
+      prioridadeTecnicoNome: '',
+      tecnicoResponsavel: 'Carlos Antigo',
+      concluidoManual: false,
+      bloqueado: false,
+    } as ServiceOrder,
+    {
+      id: 'os-2',
+      rg: '10002',
+      prioridadeDiaData: `${tomorrow}T09:00:00Z`,
+      prioridadeTecnicoUserId: null,
+      prioridadeTecnicoUsername: '',
+      prioridadeTecnicoNome: '',
+      tecnicoResponsavel: 'Pedro Outro',
+      concluidoManual: false,
+      bloqueado: false,
+    } as ServiceOrder,
+    {
+      id: 'os-3',
+      rg: '10003',
+      prioridadeDiaData: tomorrow,
+      prioridadeTecnicoUserId: null,
+      prioridadeTecnicoUsername: '',
+      prioridadeTecnicoNome: '',
+      tecnicoResponsavel: 'Maria Souza',
+      concluidoManual: false,
+      bloqueado: false,
+    } as ServiceOrder,
+    {
+      id: 'os-4',
+      rg: '10004',
+      prioridadeDiaData: tomorrow,
+      prioridadeTecnicoUserId: null,
+      prioridadeTecnicoUsername: '',
+      prioridadeTecnicoNome: '',
+      tecnicoResponsavel: '',
+      concluidoManual: false,
+      bloqueado: false,
+    } as ServiceOrder,
+    {
+      id: 'os-5',
+      rg: '10005',
+      prioridadeDiaData: ` ${tomorrow} `,
+      prioridadeTecnicoUserId: null,
+      prioridadeTecnicoUsername: '',
+      prioridadeTecnicoNome: '',
+      tecnicoResponsavel: 'João Silva',
+      concluidoManual: false,
+      bloqueado: false,
+    } as ServiceOrder,
+  ];
+
+  for (const ord of fiveScheduledOrders) {
+    assert.equal(getNormalizedScheduledDate(ord), tomorrow);
+    assert.equal(isOrderAssignedToTechUser(ord, techJoao), true, `João should see ${ord.id}`);
+    assert.equal(isOrderAssignedToTechUser(ord, techMaria), true, `Maria should see ${ord.id}`);
+  }
+
+  assert.equal(
+    fiveScheduledOrders.filter((o) => isOrderScheduledForDate(o, tomorrow, techJoao, true)).length,
+    5
+  );
+  assert.equal(
+    fiveScheduledOrders.filter((o) => isOrderScheduledForDate(o, tomorrow, techMaria, true)).length,
+    5
+  );
+  assert.equal(
+    fiveScheduledOrders.filter((o) => isOrderScheduledForDate(o, tomorrow, undefined, false)).length,
+    5
+  );
+  // Different day returns 0
+  assert.equal(
+    fiveScheduledOrders.filter((o) => isOrderScheduledForDate(o, '2026-12-20', techJoao, true)).length,
+    0
+  );
+});
+
 

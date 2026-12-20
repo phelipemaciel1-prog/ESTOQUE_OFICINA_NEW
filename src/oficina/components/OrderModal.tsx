@@ -47,6 +47,7 @@ import {
   hasReopenRequest,
   getOrderConferenceOrigin,
   resolveOrderOperationalStage,
+  shiftIsoDateLocal,
   situationRequiresPauseReason,
   sortOptionsPtBr,
 } from '../types';
@@ -73,10 +74,12 @@ import {
   approvePartSwapOnServer,
   authorizeOrderOnServer,
   dismissOrderReopen,
+  fetchWorkshopPartsCatalog,
   getServerAttachmentRawUrl,
   resolveReturnToAdmOnServer,
   respondOpenRequestOnServer,
   returnOrderToTech,
+  type WorkshopPartCatalogItem,
 } from '../utils/networkSync';
 import {
   canNativeShareFile,
@@ -93,6 +96,11 @@ import {
 } from '../utils/attachmentShare';
 import { DateInput } from './DateInput';
 import { OrderNotesBox } from './OrderNotesBox';
+import { OrderWarehousePartsPanel } from './OrderWarehousePartsPanel';
+import {
+  classifyAdminKanbanColumn,
+  type AdminKanbanColumnKey,
+} from './OficinaKanbanBoard';
 import {
   X,
   Check,
@@ -127,6 +135,8 @@ import {
   Unlock,
   RotateCcw,
   Send,
+  CalendarDays,
+  Columns3,
 } from 'lucide-react';
 
 interface OrderModalProps {
@@ -408,6 +418,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     referenciaAmbev: '',
     pecasSelecionadas: [],
     pecasQuantidades: {},
+    pecasEstoqueAplicadas: [],
     resumoPecas: '',
     observacoes: '',
     situacaoAtual: '',
@@ -445,6 +456,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     !(String(userRole || '').trim().toUpperCase() === 'TECNICO' && Boolean(formData.bloqueado));
   const [modalTab, setModalTab] = useState<'dados' | 'avaliacao' | 'anexos' | 'historico'>('dados');
   const [partSearch, setPartSearch] = useState('');
+  const [warehouseCatalog, setWarehouseCatalog] = useState<WorkshopPartCatalogItem[]>([]);
+  const [loadingWarehouseCatalog, setLoadingWarehouseCatalog] = useState(false);
   const [reopenBannerBusy, setReopenBannerBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [attachNotice, setAttachNotice] = useState('');
@@ -452,6 +465,16 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const [dragOverSlot, setDragOverSlot] = useState<AttachmentSlotKey | 'ZONE' | null>(null);
   const [targetPasteSlot, setTargetPasteSlot] = useState<AttachmentSlotKey>('EQUIP');
   const [linkedFolderName, setLinkedFolderName] = useState<string>('');
+
+  const refreshWarehouseCatalog = async () => {
+    setLoadingWarehouseCatalog(true);
+    try {
+      const items = await fetchWorkshopPartsCatalog();
+      setWarehouseCatalog(items);
+    } finally {
+      setLoadingWarehouseCatalog(false);
+    }
+  };
   const [stockLookupStatus, setStockLookupStatus] = useState<{
     rg: string;
     state: 'idle' | 'loading' | 'found' | 'not-found' | 'error';
@@ -532,6 +555,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     setAttachNotice('');
     setUploadingSlot(null);
     setDragOverSlot(null);
+    void refreshWarehouseCatalog();
     getLinkedLocalFolder()
       .then(h => setLinkedFolderName(h?.name || ''))
       .catch(() => setLinkedFolderName(''));
@@ -563,6 +587,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         ...initialOrder,
         pecasSelecionadas: parsedParts,
         pecasQuantidades: { ...(initialOrder.pecasQuantidades || {}) },
+        pecasEstoqueAplicadas: Array.isArray(initialOrder.pecasEstoqueAplicadas)
+          ? initialOrder.pecasEstoqueAplicadas
+          : [],
         dataFinalizacao: initialOrder.dataFinalizacao || '',
         osReprocesso: initialOrder.osReprocesso || '',
         pecasObservacao: initialOrder.pecasObservacao || '',
@@ -1374,14 +1401,198 @@ export const OrderModal: React.FC<OrderModalProps> = ({
   const headerMetaParts = [formData.cdd, formData.marca, formData.modelo].filter(Boolean);
   const historyCount = (formData.historico || []).length + (formData.integratedSources || []).length;
 
+  const currentKanbanCol: AdminKanbanColumnKey = classifyAdminKanbanColumn(formData);
+  const canSwitchKanbanStage = canEdit && !willMoveToCompleted && userRole !== 'TECNICO';
+
+  const KANBAN_STAGE_OPTIONS: Array<{
+    key: AdminKanbanColumnKey;
+    shortLabel: string;
+    activeClass: string;
+    dotClass: string;
+  }> = [
+    {
+      key: 'ENTRADA',
+      shortLabel: '1. Entrada',
+      activeClass: 'border-b-slate-500 bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white',
+      dotClass: 'bg-slate-400',
+    },
+    {
+      key: 'AVALIADA_OS',
+      shortLabel: '2. Análise / OS',
+      activeClass: 'border-b-amber-500 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200',
+      dotClass: 'bg-amber-500',
+    },
+    {
+      key: 'PARADA_PECA',
+      shortLabel: '3. Parada / Peça',
+      activeClass: 'border-b-orange-500 bg-orange-50 dark:bg-orange-950/50 text-orange-900 dark:text-orange-200',
+      dotClass: 'bg-orange-500',
+    },
+    {
+      key: 'EM_REPARO',
+      shortLabel: '4. Em Execução',
+      activeClass: 'border-b-blue-500 bg-blue-50 dark:bg-blue-950/50 text-blue-900 dark:text-blue-200',
+      dotClass: 'bg-blue-500',
+    },
+    {
+      key: 'CONFERENCIA',
+      shortLabel: '5. Conferência',
+      activeClass: 'border-b-purple-500 bg-purple-50 dark:bg-purple-950/50 text-purple-900 dark:text-purple-200',
+      dotClass: 'bg-purple-500',
+    },
+    {
+      key: 'CONFERIDO',
+      shortLabel: '6. Conferido',
+      activeClass: 'border-b-violet-500 bg-violet-50 dark:bg-violet-950/50 text-violet-900 dark:text-violet-200',
+      dotClass: 'bg-violet-500',
+    },
+    {
+      key: 'BLOQUEADO',
+      shortLabel: '7. Bloqueada',
+      activeClass: 'border-b-rose-500 bg-rose-50 dark:bg-rose-950/50 text-rose-900 dark:text-rose-200',
+      dotClass: 'bg-rose-500',
+    },
+  ];
+
+  const handleSelectKanbanStage = (stage: AdminKanbanColumnKey) => {
+    if (!canSwitchKanbanStage) return;
+    const now = getNowTimestampPtBr();
+    const actor = currentUserName || 'ADM';
+    const clearBlock: Partial<ServiceOrder> = {
+      bloqueado: false,
+      bloqueadoMotivo: '',
+      bloqueadoPor: '',
+      bloqueadoEm: '',
+      avaliacaoAntiga: false,
+      avaliacaoAntigaPor: '',
+      avaliacaoAntigaEm: '',
+      avaliacaoAntigaNota: '',
+    };
+    const clearConference: Partial<ServiceOrder> = {
+      aguardandoConferenciaEm: '',
+      aguardandoConferenciaPor: '',
+      aguardandoConferenciaObs: '',
+      aguardandoConferenciaOrigem: '',
+    };
+    const clearConferido: Partial<ServiceOrder> = {
+      conferido: false,
+      conferidoEm: '',
+      conferidoPor: '',
+    };
+    const clearPause: Partial<ServiceOrder> = {
+      motivoParada: '',
+      motivoParadaDetalhe: '',
+      motivoParadaPecaNome: '',
+    };
+
+    setFormData((prev) => {
+      if (stage === 'ENTRADA') {
+        const hasRealParecer = !isPlaceholderParecer(prev.parecerTecnico);
+        const nextSit = hasRealParecer ? 'AGUARDANDO REAVALIAÇÃO' : 'AGUARDANDO AVALIAÇÃO';
+        return {
+          ...prev,
+          ...clearBlock,
+          ...clearConference,
+          ...clearConferido,
+          ...clearPause,
+          customTabId: '',
+          etapaOperacional: 'AVALIACAO',
+          situacaoAtual: nextSit,
+          statusOS: nextSit,
+        };
+      }
+      if (stage === 'AVALIADA_OS') {
+        return {
+          ...prev,
+          ...clearBlock,
+          ...clearConference,
+          ...clearConferido,
+          ...clearPause,
+          customTabId: '',
+          etapaOperacional: 'AVALIACAO',
+          situacaoAtual: 'AGUARDANDO OS DE REPROCESSO',
+          statusOS: 'AGUARDANDO OS DE REPROCESSO',
+        };
+      }
+      if (stage === 'PARADA_PECA') {
+        return {
+          ...prev,
+          ...clearBlock,
+          ...clearConference,
+          ...clearConferido,
+          customTabId: '',
+          etapaOperacional: 'REPARO',
+          situacaoAtual: 'AGUARDANDO PEÇA',
+          statusOS: 'AGUARDANDO PEÇA',
+          motivoParada: prev.motivoParada || 'PECA',
+          motivoParadaEm: prev.motivoParadaEm || now,
+          motivoParadaPor: prev.motivoParadaPor || actor,
+        };
+      }
+      if (stage === 'EM_REPARO') {
+        return {
+          ...prev,
+          ...clearBlock,
+          ...clearConference,
+          ...clearConferido,
+          ...clearPause,
+          customTabId: '',
+          autorizadoTecnico: true,
+          autorizadoPor: prev.autorizadoPor || actor,
+          autorizadoEm: prev.autorizadoEm || now,
+          etapaOperacional: 'REPARO',
+          situacaoAtual: 'EM CONSERTO',
+          statusOS: 'EM CONSERTO',
+        };
+      }
+      if (stage === 'CONFERENCIA') {
+        return {
+          ...prev,
+          ...clearBlock,
+          ...clearConferido,
+          ...clearPause,
+          customTabId: '',
+          situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
+          statusOS: 'AGUARDANDO CONFERÊNCIA',
+          aguardandoConferenciaOrigem: prev.aguardandoConferenciaOrigem || 'ESCRITORIO',
+          aguardandoConferenciaEm: prev.aguardandoConferenciaEm || now,
+          aguardandoConferenciaPor: prev.aguardandoConferenciaPor || actor,
+          etapaOperacional: 'TESTE',
+        };
+      }
+      if (stage === 'CONFERIDO') {
+        return {
+          ...prev,
+          ...clearBlock,
+          ...clearConference,
+          ...clearPause,
+          customTabId: '',
+          situacaoAtual: 'CONFERIDO',
+          statusOS: 'CONFERIDO',
+          conferido: true,
+          conferidoEm: prev.conferidoEm || now,
+          conferidoPor: prev.conferidoPor || actor,
+          etapaOperacional: 'EMBALAGEM',
+        };
+      }
+      return {
+        ...prev,
+        bloqueado: true,
+        bloqueadoPor: prev.bloqueadoPor || actor,
+        bloqueadoEm: prev.bloqueadoEm || now,
+      };
+    });
+    if (errorMsg) setErrorMsg('');
+  };
+
   return (
     <div
       onPaste={handleModalPaste}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-1.5 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/65 p-1.5 sm:p-3"
     >
-      <div className="w-full max-w-5xl max-h-[96dvh] sm:max-h-[94vh] flex flex-col bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
-        {/* Header — Mesmo layout limpo da Ficha de Produto do Estoque */}
-        <div className="shrink-0 px-3.5 py-3 sm:px-5 sm:py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3">
+      <div className="w-full max-w-6xl max-h-[96dvh] sm:max-h-[94vh] flex flex-col bg-slate-100 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+        {/* Header — Identidade de Ficha no Estilo Kanban */}
+        <div className="shrink-0 px-3.5 py-3 sm:px-5 sm:py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex items-start justify-between gap-2">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
@@ -1475,8 +1686,50 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           </div>
         </div>
 
-        {/* Navigation Tabs — Mesmo padrão do Estoque */}
-        <div className="shrink-0 px-2.5 py-2 sm:px-5 sm:py-0 border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900">
+        {/* Barra de Colunas do Kanban — Clique na etapa para mover esta OS */}
+        <div className="shrink-0 px-3 sm:px-5 py-2 bg-slate-50 dark:bg-slate-900/90 border-b border-slate-200 dark:border-slate-800">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 shrink-0 mr-1">
+              <Columns3 className="w-3.5 h-3.5" />
+              <span>Kanban</span>
+            </span>
+            {willMoveToCompleted ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-emerald-100 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-700 whitespace-nowrap">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Concluída (desmarque Concluído para mover de etapa)
+              </span>
+            ) : (
+              KANBAN_STAGE_OPTIONS.map((stage) => {
+                const isActive = currentKanbanCol === stage.key;
+                return (
+                  <button
+                    key={stage.key}
+                    type="button"
+                    disabled={!canSwitchKanbanStage}
+                    onClick={() => handleSelectKanbanStage(stage.key)}
+                    title={
+                      canSwitchKanbanStage
+                        ? `Mover esta OS para a coluna "${stage.shortLabel}" do Kanban`
+                        : stage.shortLabel
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-t-md border border-b-2 text-[11px] font-bold whitespace-nowrap transition shrink-0 ${
+                      isActive
+                        ? `${stage.activeClass} border-slate-200 dark:border-slate-700 shadow-xs`
+                        : 'border-transparent border-b-transparent bg-white/80 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-white dark:hover:bg-slate-800 disabled:hover:bg-white/80 disabled:cursor-default'
+                    }`}
+                  >
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${stage.dotClass}`} />
+                    <span>{stage.shortLabel}</span>
+                    {isActive && <Check className="w-3 h-3 shrink-0" />}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <div className="shrink-0 px-2.5 py-2 sm:px-5 sm:py-0 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 sm:gap-1">
             {[
               { id: 'dados' as const, label: 'Ficha Técnica', icon: ClipboardList },
@@ -1517,9 +1770,9 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           </div>
         </div>
 
-        {/* Form wrapper with scrollable body + pinned footer */}
+        {/* Form wrapper with scrollable Kanban canvas body + pinned footer */}
         <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
-          <div className="p-3 sm:p-5 overflow-y-auto flex-1 space-y-4 text-slate-700 dark:text-slate-200">
+          <div className="p-3 sm:p-4 overflow-y-auto flex-1 space-y-3 bg-slate-100/90 dark:bg-slate-950 text-slate-700 dark:text-slate-200">
             {errorMsg && (
               <div className="p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1688,893 +1941,863 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">RG (Equipamento) *</label>
-                    <input
-                      type="text"
-                      disabled={!canEdit}
-                      value={formData.rg}
-                      onChange={e => handleRgChange(e.target.value)}
-                      onBlur={handleRgBlur}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
-                      placeholder="Ex: 2210207360091-4"
-                    />
-                    {stockLookupStatus.state !== 'idle' &&
-                      normalizeOrderRg(stockLookupStatus.rg) === normalizeOrderRg(formData.rg) && (
-                        <p
-                          className={`mt-1 text-[11px] ${
-                            stockLookupStatus.state === 'error'
-                              ? 'text-red-600 dark:text-red-400'
-                              : stockLookupStatus.state === 'not-found'
-                                ? 'text-amber-700 dark:text-amber-300'
-                                : stockLookupStatus.state === 'loading'
-                                  ? 'text-blue-700 dark:text-blue-300'
-                                  : 'text-emerald-700 dark:text-emerald-300'
-                          }`}
-                        >
-                          {stockLookupStatus.state === 'loading'
-                            ? 'Buscando dados do estoque pelo RG...'
-                            : stockLookupStatus.message}
-                        </p>
-                      )}
-                    {features.rgHistory && rgHistoryInfo.count > 0 && (
-                      <div
-                        className={`mt-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center justify-between gap-2 ${
-                          rgHistoryInfo.warrantyDaysAgo !== null
-                            ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
-                            : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        <span className="flex items-center gap-1 min-w-0">
-                          {rgHistoryInfo.warrantyDaysAgo !== null ? (
-                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                          ) : (
-                            <History className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                          )}
-                          <span className="truncate">
-                            {rgHistoryInfo.warrantyDaysAgo !== null
-                              ? `Reincidência (${rgHistoryInfo.warrantyDaysAgo}d) · ${rgHistoryInfo.count} OS anterior(es)`
-                              : `Histórico: ${rgHistoryInfo.count} passagem(ns)`}
-                          </span>
+                {/* Quadro Kanban da Ficha Técnica — 3 colunas */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-start">
+                  {/* COLUNA 1: Identificação & Equipamento */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden flex flex-col">
+                    <div className="px-3.5 py-2.5 border-b-2 border-b-slate-400 dark:border-b-slate-600 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                        1. Identificação &amp; Equipamento
+                      </span>
+                      {formData.cdd && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300 truncate max-w-[110px]">
+                          {formData.cdd}
                         </span>
-                        {onOpenRgHistory && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenRgHistory(formData.rg, formData.id)}
-                            className="text-blue-700 dark:text-blue-400 hover:underline shrink-0"
-                          >
-                            Ver Prontuário
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">OS Orçamento *</label>
-                    <input
-                      type="text"
-                      disabled={!canEdit}
-                      value={formData.osOrcamento}
-                      onChange={e => {
-                        setFormData({ ...formData, osOrcamento: e.target.value });
-                        if (errorMsg) setErrorMsg('');
-                      }}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
-                      placeholder="Ex: 13831147"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">OS Reprocesso</label>
-                    <input
-                      type="text"
-                      disabled={!canEdit}
-                      value={formData.osReprocesso}
-                      onChange={e => {
-                        setFormData({ ...formData, osReprocesso: e.target.value });
-                        if (errorMsg) setErrorMsg('');
-                      }}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
-                      placeholder="Ex: 14163926"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">CDD</label>
-                    <select
-                      disabled={!canEdit}
-                      value={formData.cdd}
-                      onChange={e => setFormData({ ...formData, cdd: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                    >
-                      <option value="">Não informado</option>
-                      {cddOptions.map((c, idx) => (
-                        <option key={idx} value={c}>{c}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Logomarca</label>
-                    <select
-                      disabled={!canEdit}
-                      value={formData.marca}
-                      onChange={e => setFormData({ ...formData, marca: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                    >
-                      <option value="">Não informada</option>
-                      {marcaOptions.map((m, idx) => (
-                        <option key={idx} value={m}>{m}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Modelo</label>
-                    <input
-                      type="text"
-                      disabled={!canEdit}
-                      list="modelos-sugestoes"
-                      value={formData.modelo}
-                      onChange={e => setFormData({ ...formData, modelo: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                      placeholder="Ex: VN28RCD064"
-                    />
-                    <datalist id="modelos-sugestoes">
-                      {(config.modelos || []).map((mod, idx) => (
-                        <option key={idx} value={mod} />
-                      ))}
-                    </datalist>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Situação / Status</label>
-                    <select
-                      disabled={!canEdit}
-                      value={formData.situacaoAtual || formData.statusOS}
-                      onChange={e => handleSituacaoChange(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                    >
-                      <option value="">Não informado</option>
-                      {sortOptionsPtBr([
-                        ...CANONICAL_OFICINA_SITUATIONS,
-                        ...situacaoOptions,
-                        ...statusOSOptions,
-                      ]).map((sit, idx) => (
-                        <option key={idx} value={sit}>{sit}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {Array.isArray(config.customOficinaTabs) && config.customOficinaTabs.length > 0 && (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-500 mb-1">
-                        Aba Personalizada (Oficina)
-                      </label>
-                      <select
-                        disabled={!canEdit}
-                        value={formData.customTabId || ''}
-                        onChange={(e) => {
-                          const nextTabId = e.target.value;
-                          const matchedTab = (config.customOficinaTabs || []).find(
-                            (t) => t.id === nextTabId
-                          );
-                          setFormData((prev) => {
-                            if (!matchedTab) {
-                              return { ...prev, customTabId: '' };
-                            }
-                            const nextSit = (matchedTab.linkedSituacao || '').trim();
-                            return {
-                              ...prev,
-                              customTabId: matchedTab.id,
-                              ...(nextSit ? { situacaoAtual: nextSit, statusOS: nextSit } : {}),
-                              ...(matchedTab.linkedEtapa
-                                ? { etapaOperacional: matchedTab.linkedEtapa }
-                                : {}),
-                              ...(matchedTab.linkedMotivoParada
-                                ? {
-                                    motivoParada: matchedTab.linkedMotivoParada,
-                                    motivoParadaEm: prev.motivoParadaEm || getNowTimestampPtBr(),
-                                    motivoParadaPor: prev.motivoParadaPor || currentUserName || '',
-                                  }
-                                : {}),
-                            };
-                          });
-                        }}
-                        className="w-full px-3 py-2 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20 disabled:opacity-70"
-                      >
-                        <option value="">Fluxo padrão (sem vínculo fixo)</option>
-                        {config.customOficinaTabs.map((tab) => (
-                          <option key={tab.id} value={tab.id}>
-                            {tab.label}
-                            {tab.linkedSituacao ? ` (${tab.linkedSituacao})` : ''}
-                          </option>
-                        ))}
-                      </select>
+                      )}
                     </div>
-                  )}
 
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Prioridade da Fila</label>
-                    <select
-                      disabled={!canEdit}
-                      value={formData.prioridade || 'NORMAL'}
-                      onChange={e => setFormData({ ...formData, prioridade: e.target.value as OrderPriority })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                    >
-                      {[...ORDER_PRIORITIES]
-                        .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
-                        .map(p => (
-                          <option key={p.value} value={p.value}>{p.label}</option>
-                        ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="flex items-center justify-between text-xs font-medium text-slate-500 mb-1">
-                      <span>Data Prevista (DD/MM/AAAA)</span>
-                      {getOrderOverdueDays(formData) > 0 && (
-                        <span className="text-[11px] font-bold text-rose-600 dark:text-rose-400">
-                          Atrasada há {getOrderOverdueDays(formData)}d
-                        </span>
-                      )}
-                    </label>
-                    <DateInput
-                      value={formData.dataPrevista || ''}
-                      onChange={val => canEdit && setFormData({ ...formData, dataPrevista: val })}
-                      placeholder="DD/MM/AAAA"
-                      className={`w-full px-3 py-2 pr-9 rounded-lg border text-sm font-mono focus:outline-none ${
-                        getOrderOverdueDays(formData) > 0
-                          ? 'border-rose-500 bg-rose-50/50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200 focus:border-rose-600'
-                          : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:border-blue-500'
-                      }`}
-                    />
-                  </div>
-
-                  {situationRequiresPauseReason(formData.situacaoAtual || formData.statusOS) && (
-                    <div className="sm:col-span-2 lg:col-span-3 p-3.5 rounded-xl bg-orange-50/90 dark:bg-orange-950/30 border border-orange-300 dark:border-orange-800 space-y-2.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs font-bold text-orange-900 dark:text-orange-200 flex items-center gap-1.5">
-                          <AlertCircle className="w-4 h-4 text-orange-600 shrink-0" />
-                          <span>Motivo obrigatório de parada *</span>
-                        </div>
-                        {formData.motivoParada === 'PECA' && onOpenPartsTab && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onClose();
-                              onOpenPartsTab();
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-xs font-semibold"
-                          >
-                            <Wrench className="w-3.5 h-3.5" />
-                            Abrir aba Peças
-                          </button>
-                        )}
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                    <div className="p-2.5 space-y-2.5 text-sm">
+                      {/* Card: Números & Equipamento */}
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
                         <div>
-                          <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
-                            Motivo *
-                          </label>
-                          <select
-                            disabled={!canEdit}
-                            value={formData.motivoParada || ''}
-                            onChange={e =>
-                              setFormData({
-                                ...formData,
-                                motivoParada: e.target.value as OrderPauseReason | '',
-                                motivoParadaEm: formData.motivoParadaEm || getNowTimestampPtBr(),
-                                motivoParadaPor: formData.motivoParadaPor || currentUserName || '',
-                              })
-                            }
-                            className="w-full px-3 py-2 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs font-semibold"
-                          >
-                            <option value="">Selecione o motivo...</option>
-                            {[...ORDER_PAUSE_REASONS]
-                              .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
-                              .map(r => (
-                                <option key={r.value} value={r.value}>{r.label}</option>
-                              ))}
-                          </select>
-                        </div>
-                        {formData.motivoParada === 'PECA' && (
-                          <div>
-                            <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
-                              Peça aguardada (catálogo)
-                            </label>
-                            <input
-                              type="text"
-                              disabled={!canEdit}
-                              list="pecas-parada-sugestoes"
-                              value={formData.motivoParadaPecaNome || ''}
-                              onChange={e =>
-                                setFormData({ ...formData, motivoParadaPecaNome: e.target.value })
-                              }
-                              placeholder="Ex: COMPRESSOR, CONTROLADOR..."
-                              className="w-full px-3 py-2 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs"
-                            />
-                            <datalist id="pecas-parada-sugestoes">
-                              {allModalParts.map(p => (
-                                <option key={p} value={p} />
-                              ))}
-                            </datalist>
-                          </div>
-                        )}
-                        <div className={formData.motivoParada === 'PECA' ? '' : 'sm:col-span-2'}>
-                          <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
-                            Detalhe da parada (opcional)
-                          </label>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">RG (Equipamento) *</label>
                           <input
                             type="text"
                             disabled={!canEdit}
-                            value={formData.motivoParadaDetalhe || ''}
-                            onChange={e =>
-                              setFormData({ ...formData, motivoParadaDetalhe: e.target.value })
-                            }
-                            placeholder="Ex: Aguardando entrega do fornecedor ou aprovação MTF..."
-                            className="w-full px-3 py-2 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs"
+                            value={formData.rg}
+                            onChange={e => handleRgChange(e.target.value)}
+                            onBlur={handleRgBlur}
+                            className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs disabled:opacity-70"
+                            placeholder="Ex: 2210207360091-4"
                           />
+                          {stockLookupStatus.state !== 'idle' &&
+                            normalizeOrderRg(stockLookupStatus.rg) === normalizeOrderRg(formData.rg) && (
+                              <p
+                                className={`mt-1 text-[11px] ${
+                                  stockLookupStatus.state === 'error'
+                                    ? 'text-red-600 dark:text-red-400'
+                                    : stockLookupStatus.state === 'not-found'
+                                      ? 'text-amber-700 dark:text-amber-300'
+                                      : stockLookupStatus.state === 'loading'
+                                        ? 'text-blue-700 dark:text-blue-300'
+                                        : 'text-emerald-700 dark:text-emerald-300'
+                                }`}
+                              >
+                                {stockLookupStatus.state === 'loading'
+                                  ? 'Buscando dados do estoque pelo RG...'
+                                  : stockLookupStatus.message}
+                              </p>
+                            )}
+                          {features.rgHistory && rgHistoryInfo.count > 0 && (
+                            <div
+                              className={`mt-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium flex items-center justify-between gap-2 ${
+                                rgHistoryInfo.warrantyDaysAgo !== null
+                                  ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                                  : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              <span className="flex items-center gap-1 min-w-0">
+                                {rgHistoryInfo.warrantyDaysAgo !== null ? (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                ) : (
+                                  <History className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                )}
+                                <span className="truncate">
+                                  {rgHistoryInfo.warrantyDaysAgo !== null
+                                    ? `Reincidência (${rgHistoryInfo.warrantyDaysAgo}d) · ${rgHistoryInfo.count} OS`
+                                    : `Histórico: ${rgHistoryInfo.count} passagem(ns)`}
+                                </span>
+                              </span>
+                              {onOpenRgHistory && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenRgHistory(formData.rg, formData.id)}
+                                  className="text-blue-700 dark:text-blue-400 hover:underline shrink-0"
+                                >
+                                  Ver Prontuário
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
-                      </div>
-                    </div>
-                  )}
 
-                  {userRole !== 'TECNICO' && !willMoveToCompleted && (
-                    <div
-                      className={`sm:col-span-2 lg:col-span-3 p-3.5 rounded-xl border space-y-2.5 ${
-                        formData.bloqueado
-                          ? 'bg-rose-50/90 dark:bg-rose-950/35 border-rose-300 dark:border-rose-700'
-                          : 'bg-slate-50/80 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700'
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-800 dark:text-slate-100">
-                          <input
-                            type="checkbox"
-                            disabled={!canEdit}
-                            checked={Boolean(formData.bloqueado)}
-                            onChange={(e) => {
-                              const checked = e.target.checked;
-                              setFormData((prev) => ({
-                                ...prev,
-                                bloqueado: checked,
-                                bloqueadoPor: checked ? prev.bloqueadoPor || currentUserName || 'Usuário' : '',
-                                bloqueadoEm: checked ? prev.bloqueadoEm || getNowTimestampPtBr() : '',
-                              }));
-                              if (errorMsg) setErrorMsg('');
-                            }}
-                            className="accent-rose-600 w-4 h-4 cursor-pointer"
-                          />
-                          <Lock className={`w-3.5 h-3.5 ${formData.bloqueado ? 'text-rose-600' : 'text-slate-500'}`} />
-                          <span>Bloquear OS na Oficina (move para aba Bloqueado e trava edição do técnico)</span>
-                        </label>
-                        {formData.bloqueado && canEdit && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setFormData((prev) => ({
-                                ...prev,
-                                bloqueado: false,
-                                bloqueadoMotivo: '',
-                                bloqueadoPor: '',
-                                bloqueadoEm: '',
-                              }))
-                            }
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 text-[11px] font-bold hover:bg-rose-100"
-                          >
-                            <Unlock className="w-3 h-3" />
-                            Desbloquear
-                          </button>
-                        )}
-                      </div>
-                      {formData.bloqueado && (
-                        <div>
-                          <label className="block text-[11px] font-bold text-rose-900 dark:text-rose-200 mb-1">
-                            Motivo do bloqueio * (exibido para o técnico e na aba Bloqueado)
-                          </label>
-                          <textarea
-                            rows={2}
-                            disabled={!canEdit}
-                            value={formData.bloqueadoMotivo || ''}
-                            onChange={(e) => {
-                              setFormData((prev) => ({ ...prev, bloqueadoMotivo: e.target.value }));
-                              if (errorMsg) setErrorMsg('');
-                            }}
-                            placeholder="Descreva o motivo do bloqueio (ex: Aguardando validação comercial / Divergência de RG / Garantia retida...)"
-                            className="w-full px-3 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
-                          />
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Data Avaliação (DD/MM/AAAA)</label>
-                    <DateInput
-                      value={formData.dataAvaliacao}
-                      onChange={val => canEdit && setFormData({ ...formData, dataAvaliacao: val })}
-                      placeholder="DD/MM/AAAA"
-                      className="w-full px-3 py-2 pr-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Data Finalização (DD/MM/AAAA)</label>
-                    <DateInput
-                      value={formData.dataFinalizacao || ''}
-                      onChange={val => canEdit && setFormData({ ...formData, dataFinalizacao: val })}
-                      placeholder="DD/MM/AAAA"
-                      className="w-full px-3 py-2 pr-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
-                    />
-                  </div>
-
-                  {features.technicianAndTimeline && (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-500 mb-1">Técnico Responsável</label>
-                      <select
-                        disabled={!canEdit}
-                        value={formData.tecnicoResponsavel || ''}
-                        onChange={e => setFormData({ ...formData, tecnicoResponsavel: e.target.value })}
-                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                      >
-                        <option value="">Sem técnico atribuído</option>
-                        {technicianOptions.map((tech, idx) => (
-                          <option key={idx} value={tech}>{tech}</option>
-                        ))}
-                      </select>
-                    </div>
-                  )}
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Referência / Código Interno</label>
-                    <input
-                      type="text"
-                      disabled={!canEdit}
-                      value={formData.referenciaAmbev}
-                      onChange={e => setFormData({ ...formData, referenciaAmbev: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono disabled:opacity-70"
-                      placeholder="Código / referência interna..."
-                    />
-                  </div>
-
-                  <div className="sm:col-span-2 lg:col-span-3">
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Observações Gerais</label>
-                    <textarea
-                      rows={2}
-                      disabled={!canEdit}
-                      value={formData.observacoes}
-                      onChange={e => setFormData({ ...formData, observacoes: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                      placeholder="Observações adicionais sobre o equipamento ou atendimento..."
-                    />
-                  </div>
-                </div>
-
-                {/* Controles da Ordem de Serviço — Bloco neutro igual à seção de Marcação do Estoque */}
-                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
-                      <ClipboardCheck className="w-3.5 h-3.5 text-blue-600" />
-                      <span>Status Operacional da Ordem de Serviço</span>
-                    </div>
-                    {hasOrderBeenTouched(formData) && (formData.avaliadoEm || formData.lastTouchedAt) && (
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                        Avaliado em {formData.avaliadoEm || formData.lastTouchedAt}
-                        {(formData.avaliadoResumo || formData.lastTouchedSummary)
-                          ? ` (${formData.avaliadoResumo || formData.lastTouchedSummary})`
-                          : ''}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-xs">
-                    <label
-                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
-                        formData.concluidoManual
-                          ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/40 dark:bg-emerald-950/20'
-                          : 'border-slate-200 dark:border-slate-700'
-                      } ${canEdit && canConclude ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit || !canConclude}
-                        checked={Boolean(formData.concluidoManual)}
-                        onChange={e => {
-                          if (e.target.checked) {
-                            setFormData({
-                              ...formData,
-                              concluidoManual: true,
-                              concluidoEm: formData.concluidoEm || getNowTimestampPtBr(),
-                              concluidoPor: formData.concluidoPor || currentUserName || '',
-                              dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
-                            });
-                          } else {
-                            const wasAlreadyCompleted =
-                              Boolean(initialOrder && isOrderCompleted(initialOrder)) ||
-                              Boolean(formData.concluidoManual);
-                            setFormData({
-                              ...formData,
-                              ...(wasAlreadyCompleted
-                                ? buildReopenToCheckPatch(
-                                    currentUserName || 'Usuário',
-                                    getNowTimestampPtBr()
-                                  )
-                                : {
-                                    concluidoManual: false,
-                                    concluidoEm: '',
-                                    concluidoPor: '',
-                                  }),
-                            });
-                          }
-                        }}
-                        className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          Concluído (Mover p/ Concluídas)
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          {formData.concluidoManual
-                            ? 'Desmarcar reabre a OS direto para a aba Conferir.'
-                            : 'Só sai da fila aberta quando marcado.'}
-                        </div>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
-                        formData.enviadoMetalfrio
-                          ? 'border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20'
-                          : 'border-slate-200 dark:border-slate-700'
-                      } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={Boolean(formData.enviadoMetalfrio)}
-                        onChange={e =>
-                          setFormData({
-                            ...formData,
-                            enviadoMetalfrio: e.target.checked,
-                            enviadoMetalfrioEm: e.target.checked
-                              ? formData.enviadoMetalfrioEm || getNowTimestampPtBr()
-                              : '',
-                            enviadoMetalfrioPor: e.target.checked
-                              ? formData.enviadoMetalfrioPor || currentUserName || ''
-                              : '',
-                          })
-                        }
-                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          Enviado para Metalfrio
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          {formData.enviadoMetalfrio
-                            ? `Enviado${formData.enviadoMetalfrioEm ? ` em ${formData.enviadoMetalfrioEm}` : ''}`
-                            : 'Marque após enviar os dados à Metalfrio.'}
-                        </div>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
-                        formData.avaliado
-                          ? 'border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20'
-                          : 'border-slate-200 dark:border-slate-700'
-                      } ${evaluatorAllowed && canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit || !evaluatorAllowed}
-                        checked={Boolean(formData.avaliado)}
-                        onChange={e =>
-                          setFormData({
-                            ...formData,
-                            avaliado: e.target.checked,
-                            avaliadoPor: e.target.checked
-                              ? formData.avaliadoPor || formData.tecnicoResponsavel || currentUserName || ''
-                              : '',
-                            avaliadoEm: e.target.checked ? formData.avaliadoEm || getNowTimestampPtBr() : '',
-                            avaliadoPorPerfil: e.target.checked ? userRole || formData.avaliadoPorPerfil : '',
-                          })
-                        }
-                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          Avaliado (Somente Técnico)
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          {evaluatorAllowed
-                            ? formData.avaliado
-                              ? `Avaliado por ${getOrderEvaluatorName(formData) || currentUserName || 'Técnico'}`
-                              : 'Marque após avaliação técnica.'
-                            : 'Somente Técnico avalia. Suas alterações registram Auditoria.'}
-                        </div>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
-                        formData.encerradoColdOrcamento
-                          ? 'border-slate-400 dark:border-slate-600'
-                          : 'border-slate-200 dark:border-slate-700'
-                      } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={Boolean(formData.encerradoColdOrcamento)}
-                        onChange={e =>
-                          setFormData({
-                            ...formData,
-                            encerradoColdOrcamento: e.target.checked,
-                            encerradoColdOrcamentoEm: e.target.checked
-                              ? formData.encerradoColdOrcamentoEm || getNowTimestampPtBr()
-                              : '',
-                          })
-                        }
-                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          Encerrado Cold (Orçamento)
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          Move para Orçamentos Encerrados.
-                        </div>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex items-start gap-2.5 p-2.5 rounded-lg border bg-white dark:bg-slate-900 transition-colors ${
-                        formData.encerradoColdReprocesso
-                          ? 'border-slate-400 dark:border-slate-600'
-                          : 'border-slate-200 dark:border-slate-700'
-                      } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={Boolean(formData.encerradoColdReprocesso)}
-                        onChange={e =>
-                          setFormData({
-                            ...formData,
-                            encerradoColdReprocesso: e.target.checked,
-                            encerradoColdReprocessoEm: e.target.checked
-                              ? formData.encerradoColdReprocessoEm || getNowTimestampPtBr()
-                              : '',
-                          })
-                        }
-                        className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-800 dark:text-slate-100">
-                          Encerrado Cold (Reprocesso)
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          Reprocesso baixado no Cold.
-                        </div>
-                      </div>
-                    </label>
-
-                    <div
-                      className={`p-2.5 rounded-lg border transition-colors ${
-                        formData.avaliacaoAntiga
-                          ? 'border-amber-500 dark:border-amber-600 bg-amber-50/70 dark:bg-amber-950/30'
-                          : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
-                      } ${!canEdit ? 'opacity-70' : ''}`}
-                    >
-                      <label className={`flex items-start gap-2.5 ${canEdit ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
-                        <input
-                          type="checkbox"
-                          disabled={!canEdit}
-                          checked={Boolean(formData.avaliacaoAntiga)}
-                          onChange={e =>
-                            setFormData({
-                              ...formData,
-                              avaliacaoAntiga: e.target.checked,
-                              avaliacaoAntigaPor: e.target.checked
-                                ? formData.avaliacaoAntigaPor || currentUserName || ''
-                                : '',
-                              avaliacaoAntigaEm: e.target.checked
-                                ? formData.avaliacaoAntigaEm || getNowTimestampPtBr()
-                                : '',
-                              avaliacaoAntigaNota: e.target.checked
-                                ? formData.avaliacaoAntigaNota || ''
-                                : '',
-                            })
-                          }
-                          className="mt-0.5 accent-amber-700 w-4 h-4 shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-semibold text-amber-950 dark:text-amber-200">
-                            Avaliação Antiga / Outro Téc.
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">OS Orçamento *</label>
+                            <input
+                              type="text"
+                              disabled={!canEdit}
+                              value={formData.osOrcamento}
+                              onChange={e => {
+                                setFormData({ ...formData, osOrcamento: e.target.value });
+                                if (errorMsg) setErrorMsg('');
+                              }}
+                              className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs disabled:opacity-70"
+                              placeholder="Ex: 13831147"
+                            />
                           </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                            Muda a cor e move para a aba Antigas / Outro Téc.
+
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">OS Reprocesso</label>
+                            <input
+                              type="text"
+                              disabled={!canEdit}
+                              value={formData.osReprocesso}
+                              onChange={e => {
+                                setFormData({ ...formData, osReprocesso: e.target.value });
+                                if (errorMsg) setErrorMsg('');
+                              }}
+                              className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs disabled:opacity-70"
+                              placeholder="Ex: 14163926"
+                            />
                           </div>
                         </div>
-                      </label>
-                      {formData.avaliacaoAntiga && (
-                        <input
-                          type="text"
-                          disabled={!canEdit}
-                          value={formData.avaliacaoAntigaNota || ''}
-                          onChange={e =>
-                            setFormData({ ...formData, avaliacaoAntigaNota: e.target.value })
-                          }
-                          placeholder="Etiqueta opcional (ex: Outro técnico)"
-                          className="mt-2 w-full px-2.5 py-1.5 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 text-[11px] text-amber-950 dark:text-amber-100 focus:outline-none"
-                        />
-                      )}
-                    </div>
-                  </div>
 
-                  {/* Prioridade dedicada para um Usuário Técnico específico (aparece na aba Prioridades do painel dele) */}
-                  <div
-                    className={`p-3 rounded-xl border transition-colors ${
-                      formData.prioridadeTecnico
-                        ? 'border-rose-400 dark:border-rose-700 bg-rose-50/70 dark:bg-rose-950/30'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900'
-                    } ${!canEdit ? 'opacity-70' : ''}`}
-                  >
-                    <label className={`flex items-start gap-2.5 ${canEdit ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={Boolean(formData.prioridadeTecnico)}
-                        onChange={e => {
-                          const checked = e.target.checked;
-                          const defaultTech =
-                            (formData.prioridadeTecnicoUserId
-                              ? technicianUsers.find(u => u.id === formData.prioridadeTecnicoUserId)
-                              : undefined) ||
-                            (technicianUsers.length === 1 ? technicianUsers[0] : undefined);
-                          const defaultSeal =
-                            formData.prioridadeTecnicoSelo ||
-                            (formData.avaliacaoAntiga ? 'ANALISE_ANTIGOS' : 'PRIORIDADE');
-                          const defaultSealMeta = getTechPrioritySealMeta({
-                            prioridadeTecnicoSelo: defaultSeal,
-                            prioridade: formData.prioridade,
-                          });
-                          setFormData({
-                            ...formData,
-                            prioridadeTecnico: checked,
-                            prioridadeTecnicoSelo: checked ? defaultSealMeta.value : '',
-                            prioridade: checked
-                              ? defaultSealMeta.defaultOrderPriority
-                              : formData.prioridade,
-                            prioridadeTecnicoUserId: checked ? defaultTech?.id ?? formData.prioridadeTecnicoUserId ?? null : null,
-                            prioridadeTecnicoUsername: checked ? defaultTech?.username ?? formData.prioridadeTecnicoUsername ?? '' : '',
-                            prioridadeTecnicoNome: checked ? defaultTech?.full_name ?? formData.prioridadeTecnicoNome ?? '' : '',
-                            prioridadeTecnicoPor: checked ? formData.prioridadeTecnicoPor || currentUserName || '' : '',
-                            prioridadeTecnicoEm: checked ? formData.prioridadeTecnicoEm || getNowTimestampPtBr() : '',
-                            ...(checked && defaultTech ? { tecnicoResponsavel: defaultTech.full_name } : {}),
-                            ...(!checked ? { prioridadeTecnicoObs: '' } : {}),
-                          });
-                        }}
-                        className="mt-0.5 accent-rose-600 w-4 h-4 shrink-0"
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5 font-semibold text-xs text-rose-900 dark:text-rose-200">
-                          <Flame className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-                          <span>Enviar para aba Prioridades do Técnico</span>
-                          {formData.prioridadeTecnico && formData.prioridadeTecnicoPor && (
-                            <span className="text-[10px] font-normal text-rose-700 dark:text-rose-300">
-                              (por {formData.prioridadeTecnicoPor}
-                              {formData.prioridadeTecnicoEm ? ` · ${formData.prioridadeTecnicoEm}` : ''})
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">CDD</label>
+                            <select
+                              disabled={!canEdit}
+                              value={formData.cdd}
+                              onChange={e => setFormData({ ...formData, cdd: e.target.value })}
+                              className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                            >
+                              <option value="">Não informado</option>
+                              {cddOptions.map((c, idx) => (
+                                <option key={idx} value={c}>{c}</option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Logomarca</label>
+                            <select
+                              disabled={!canEdit}
+                              value={formData.marca}
+                              onChange={e => setFormData({ ...formData, marca: e.target.value })}
+                              className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                            >
+                              <option value="">Não informada</option>
+                              {marcaOptions.map((m, idx) => (
+                                <option key={idx} value={m}>{m}</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Modelo</label>
+                            <input
+                              type="text"
+                              disabled={!canEdit}
+                              list="modelos-sugestoes"
+                              value={formData.modelo}
+                              onChange={e => setFormData({ ...formData, modelo: e.target.value })}
+                              className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                              placeholder="Ex: VN28RCD064"
+                            />
+                            <datalist id="modelos-sugestoes">
+                              {(config.modelos || []).map((mod, idx) => (
+                                <option key={idx} value={mod} />
+                              ))}
+                            </datalist>
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Ref. / Código Interno</label>
+                            <input
+                              type="text"
+                              disabled={!canEdit}
+                              value={formData.referenciaAmbev}
+                              onChange={e => setFormData({ ...formData, referenciaAmbev: e.target.value })}
+                              className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono text-xs disabled:opacity-70"
+                              placeholder="Código interno..."
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Card: Datas & Prazos */}
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                            Datas &amp; Prazos
+                          </span>
+                          {getOrderOverdueDays(formData) > 0 && (
+                            <span className="text-[10px] font-bold text-rose-600 dark:text-rose-400 tabular-nums">
+                              Atrasada há {getOrderOverdueDays(formData)}d
                             </span>
                           )}
                         </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          Destaca esta OS (inclusive BOs antigos) na aba separada de Prioridades do técnico escolhido, com selo e recado.
-                        </div>
-                      </div>
-                    </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Data Avaliação</label>
+                            <DateInput
+                              value={formData.dataAvaliacao}
+                              onChange={val => canEdit && setFormData({ ...formData, dataAvaliacao: val })}
+                              placeholder="DD/MM/AAAA"
+                              className="w-full px-2.5 py-2 pr-8 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                            />
+                          </div>
 
-                    {formData.prioridadeTecnico && (
-                      <div className="mt-3 space-y-2.5">
-                        <div>
-                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
-                            Selo de Destaque *
-                          </label>
-                          <div className="grid grid-cols-3 gap-1.5">
-                            {TECH_PRIORITY_SEALS.map((seal) => {
-                              const active = getTechPrioritySealMeta(formData).value === seal.value;
-                              return (
-                                <button
-                                  key={seal.value}
-                                  type="button"
-                                  disabled={!canEdit}
-                                  onClick={() =>
-                                    setFormData({
-                                      ...formData,
-                                      prioridadeTecnicoSelo: seal.value,
-                                      prioridade: seal.defaultOrderPriority,
-                                    })
-                                  }
-                                  className={`px-2 py-2 rounded-lg border text-[10px] font-black uppercase tracking-wide transition text-center disabled:opacity-60 ${
-                                    active ? seal.buttonActiveClass : seal.buttonIdleClass
-                                  }`}
-                                >
-                                  {seal.label}
-                                </button>
-                              );
-                            })}
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Data Prevista</label>
+                            <DateInput
+                              value={formData.dataPrevista || ''}
+                              onChange={val => canEdit && setFormData({ ...formData, dataPrevista: val })}
+                              placeholder="DD/MM/AAAA"
+                              className={`w-full px-2.5 py-2 pr-8 rounded-lg border text-xs font-mono focus:outline-none ${
+                                getOrderOverdueDays(formData) > 0
+                                  ? 'border-rose-500 bg-rose-50/50 dark:bg-rose-950/30 text-rose-800 dark:text-rose-200 focus:border-rose-600'
+                                  : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:border-blue-500'
+                              }`}
+                            />
                           </div>
                         </div>
 
                         <div>
-                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
-                            Usuário Técnico *
-                          </label>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Data Finalização</label>
+                          <DateInput
+                            value={formData.dataFinalizacao || ''}
+                            onChange={val => canEdit && setFormData({ ...formData, dataFinalizacao: val })}
+                            placeholder="DD/MM/AAAA"
+                            className="w-full px-2.5 py-2 pr-8 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Card: Observações Gerais */}
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          Observações Gerais
+                        </label>
+                        <textarea
+                          rows={3}
+                          disabled={!canEdit}
+                          value={formData.observacoes}
+                          onChange={e => setFormData({ ...formData, observacoes: e.target.value })}
+                          className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                          placeholder="Observações adicionais sobre o equipamento ou atendimento..."
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* COLUNA 2: Fluxo, Status & Operação */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden flex flex-col">
+                    <div className="px-3.5 py-2.5 border-b-2 border-b-blue-500 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                        2. Fluxo, Status &amp; Operação
+                      </span>
+                      {(formData.situacaoAtual || formData.statusOS) && (
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-[10px] font-bold text-blue-700 dark:text-blue-300 truncate max-w-[130px]">
+                          {formData.situacaoAtual || formData.statusOS}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="p-2.5 space-y-2.5 text-sm">
+                      {/* Card: Situação, Técnico e Prioridade */}
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Situação / Status</label>
                           <select
                             disabled={!canEdit}
-                            value={formData.prioridadeTecnicoUserId ? String(formData.prioridadeTecnicoUserId) : ''}
-                            onChange={e => {
-                              const picked = technicianUsers.find(u => String(u.id) === e.target.value);
-                              setFormData({
-                                ...formData,
-                                prioridadeTecnicoUserId: picked ? picked.id : null,
-                                prioridadeTecnicoUsername: picked ? picked.username : '',
-                                prioridadeTecnicoNome: picked ? picked.full_name : '',
-                                ...(picked ? { tecnicoResponsavel: picked.full_name } : {}),
-                              });
-                            }}
-                            className="w-full px-2.5 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+                            value={formData.situacaoAtual || formData.statusOS}
+                            onChange={e => handleSituacaoChange(e.target.value)}
+                            className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium disabled:opacity-70"
                           >
-                            <option value="">Selecione o usuário técnico...</option>
-                            {[...technicianUsers]
-                              .sort((a, b) =>
-                                (a.full_name || a.username).localeCompare(
-                                  b.full_name || b.username,
-                                  'pt-BR',
-                                  { sensitivity: 'base' }
-                                )
-                              )
-                              .map(t => (
-                                <option key={t.id} value={String(t.id)}>
-                                  {t.full_name} (@{t.username})
-                                </option>
-                              ))}
-                            {formData.prioridadeTecnicoUserId &&
-                              !technicianUsers.some(t => t.id === formData.prioridadeTecnicoUserId) && (
-                                <option value={String(formData.prioridadeTecnicoUserId)}>
-                                  {formData.prioridadeTecnicoNome || formData.prioridadeTecnicoUsername || 'Técnico selecionado'}
-                                </option>
-                              )}
+                            <option value="">Não informado</option>
+                            {sortOptionsPtBr([
+                              ...CANONICAL_OFICINA_SITUATIONS,
+                              ...situacaoOptions,
+                              ...statusOSOptions,
+                            ]).map((sit, idx) => (
+                              <option key={idx} value={sit}>{sit}</option>
+                            ))}
                           </select>
                         </div>
 
-                        <div>
-                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
-                            Data da Prioridade do Dia (separa prioridades de hoje das gerais)
+                        {Array.isArray(config.customOficinaTabs) && config.customOficinaTabs.length > 0 && (
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                              Aba Personalizada (Oficina)
+                            </label>
+                            <select
+                              disabled={!canEdit}
+                              value={formData.customTabId || ''}
+                              onChange={(e) => {
+                                const nextTabId = e.target.value;
+                                const matchedTab = (config.customOficinaTabs || []).find(
+                                  (t) => t.id === nextTabId
+                                );
+                                setFormData((prev) => {
+                                  if (!matchedTab) {
+                                    return { ...prev, customTabId: '' };
+                                  }
+                                  const nextSit = (matchedTab.linkedSituacao || '').trim();
+                                  return {
+                                    ...prev,
+                                    customTabId: matchedTab.id,
+                                    ...(nextSit ? { situacaoAtual: nextSit, statusOS: nextSit } : {}),
+                                    ...(matchedTab.linkedEtapa
+                                      ? { etapaOperacional: matchedTab.linkedEtapa }
+                                      : {}),
+                                    ...(matchedTab.linkedMotivoParada
+                                      ? {
+                                          motivoParada: matchedTab.linkedMotivoParada,
+                                          motivoParadaEm: prev.motivoParadaEm || getNowTimestampPtBr(),
+                                          motivoParadaPor: prev.motivoParadaPor || currentUserName || '',
+                                        }
+                                      : {}),
+                                  };
+                                });
+                              }}
+                              className="w-full px-2.5 py-2 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20 text-xs disabled:opacity-70"
+                            >
+                              <option value="">Fluxo padrão (sem vínculo fixo)</option>
+                              {config.customOficinaTabs.map((tab) => (
+                                <option key={tab.id} value={tab.id}>
+                                  {tab.label}
+                                  {tab.linkedSituacao ? ` (${tab.linkedSituacao})` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">Prioridade da Fila</label>
+                            <select
+                              disabled={!canEdit}
+                              value={formData.prioridade || 'NORMAL'}
+                              onChange={e => setFormData({ ...formData, prioridade: e.target.value as OrderPriority })}
+                              className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                            >
+                              {[...ORDER_PRIORITIES]
+                                .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
+                                .map(p => (
+                                  <option key={p.value} value={p.value}>{p.label}</option>
+                                ))}
+                            </select>
+                          </div>
+
+                          {features.technicianAndTimeline && (
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-500 mb-1">Técnico Responsável</label>
+                              <select
+                                disabled={!canEdit}
+                                value={formData.tecnicoResponsavel || ''}
+                                onChange={e => setFormData({ ...formData, tecnicoResponsavel: e.target.value })}
+                                className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                              >
+                                <option value="">Sem técnico</option>
+                                {technicianOptions.map((tech, idx) => (
+                                  <option key={idx} value={tech}>{tech}</option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Card condicional: Motivo de Parada */}
+                      {situationRequiresPauseReason(formData.situacaoAtual || formData.statusOS) && (
+                        <div className="p-3 rounded-lg bg-orange-50/90 dark:bg-orange-950/30 border border-orange-300 dark:border-orange-800 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div className="text-xs font-bold text-orange-900 dark:text-orange-200 flex items-center gap-1.5">
+                              <AlertCircle className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                              <span>Motivo obrigatório de parada *</span>
+                            </div>
+                            {formData.motivoParada === 'PECA' && onOpenPartsTab && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onClose();
+                                  onOpenPartsTab();
+                                }}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-orange-600 hover:bg-orange-700 text-white text-[11px] font-semibold"
+                              >
+                                <Wrench className="w-3 h-3" />
+                                Peças
+                              </button>
+                            )}
+                          </div>
+                          <div className="space-y-2">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
+                                Motivo *
+                              </label>
+                              <select
+                                disabled={!canEdit}
+                                value={formData.motivoParada || ''}
+                                onChange={e =>
+                                  setFormData({
+                                    ...formData,
+                                    motivoParada: e.target.value as OrderPauseReason | '',
+                                    motivoParadaEm: formData.motivoParadaEm || getNowTimestampPtBr(),
+                                    motivoParadaPor: formData.motivoParadaPor || currentUserName || '',
+                                  })
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                              >
+                                <option value="">Selecione o motivo...</option>
+                                {[...ORDER_PAUSE_REASONS]
+                                  .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'))
+                                  .map(r => (
+                                    <option key={r.value} value={r.value}>{r.label}</option>
+                                  ))}
+                              </select>
+                            </div>
+                            {formData.motivoParada === 'PECA' && (
+                              <div>
+                                <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
+                                  Peça aguardada (catálogo)
+                                </label>
+                                <input
+                                  type="text"
+                                  disabled={!canEdit}
+                                  list="pecas-parada-sugestoes"
+                                  value={formData.motivoParadaPecaNome || ''}
+                                  onChange={e =>
+                                    setFormData({ ...formData, motivoParadaPecaNome: e.target.value })
+                                  }
+                                  placeholder="Ex: COMPRESSOR, CONTROLADOR..."
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs"
+                                />
+                                <datalist id="pecas-parada-sugestoes">
+                                  {allModalParts.map(p => (
+                                    <option key={p} value={p} />
+                                  ))}
+                                </datalist>
+                              </div>
+                            )}
+                            <div>
+                              <label className="block text-[11px] font-semibold text-orange-900 dark:text-orange-200 mb-1">
+                                Detalhe da parada (opcional)
+                              </label>
+                              <input
+                                type="text"
+                                disabled={!canEdit}
+                                value={formData.motivoParadaDetalhe || ''}
+                                onChange={e =>
+                                  setFormData({ ...formData, motivoParadaDetalhe: e.target.value })
+                                }
+                                placeholder="Ex: Aguardando entrega do fornecedor ou aprovação MTF..."
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-orange-300 dark:border-orange-700 bg-white dark:bg-slate-900 text-xs"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Card condicional: Bloqueio ADM */}
+                      {userRole !== 'TECNICO' && !willMoveToCompleted && (
+                        <div
+                          className={`p-3 rounded-lg border space-y-2 ${
+                            formData.bloqueado
+                              ? 'bg-rose-50/90 dark:bg-rose-950/35 border-rose-300 dark:border-rose-700'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="inline-flex items-center gap-2 cursor-pointer text-xs font-bold text-slate-800 dark:text-slate-100">
+                              <input
+                                type="checkbox"
+                                disabled={!canEdit}
+                                checked={Boolean(formData.bloqueado)}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    bloqueado: checked,
+                                    bloqueadoPor: checked ? prev.bloqueadoPor || currentUserName || 'Usuário' : '',
+                                    bloqueadoEm: checked ? prev.bloqueadoEm || getNowTimestampPtBr() : '',
+                                  }));
+                                  if (errorMsg) setErrorMsg('');
+                                }}
+                                className="accent-rose-600 w-4 h-4 cursor-pointer shrink-0"
+                              />
+                              <Lock className={`w-3.5 h-3.5 shrink-0 ${formData.bloqueado ? 'text-rose-600' : 'text-slate-500'}`} />
+                              <span>Bloquear OS na Oficina</span>
+                            </label>
+                            {formData.bloqueado && canEdit && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    bloqueado: false,
+                                    bloqueadoMotivo: '',
+                                    bloqueadoPor: '',
+                                    bloqueadoEm: '',
+                                  }))
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 text-[11px] font-bold hover:bg-rose-100"
+                              >
+                                <Unlock className="w-3 h-3" />
+                                Desbloquear
+                              </button>
+                            )}
+                          </div>
+                          {formData.bloqueado && (
+                            <div>
+                              <label className="block text-[11px] font-bold text-rose-900 dark:text-rose-200 mb-1">
+                                Motivo do bloqueio *
+                              </label>
+                              <textarea
+                                rows={2}
+                                disabled={!canEdit}
+                                value={formData.bloqueadoMotivo || ''}
+                                onChange={(e) => {
+                                  setFormData((prev) => ({ ...prev, bloqueadoMotivo: e.target.value }));
+                                  if (errorMsg) setErrorMsg('');
+                                }}
+                                placeholder="Descreva o motivo do bloqueio..."
+                                className="w-full px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Card: Status Operacional (Checkboxes) */}
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                            <ClipboardCheck className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Status Operacional</span>
+                          </div>
+                          {hasOrderBeenTouched(formData) && (formData.avaliadoEm || formData.lastTouchedAt) && (
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              {formData.avaliadoEm || formData.lastTouchedAt}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2 text-xs">
+                          <label
+                            className={`flex items-start gap-2 p-2 rounded-lg border transition-colors ${
+                              formData.concluidoManual
+                                ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50/50 dark:bg-emerald-950/25'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
+                            } ${canEdit && canConclude ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={!canEdit || !canConclude}
+                              checked={Boolean(formData.concluidoManual)}
+                              onChange={e => {
+                                if (e.target.checked) {
+                                  setFormData({
+                                    ...formData,
+                                    concluidoManual: true,
+                                    concluidoEm: formData.concluidoEm || getNowTimestampPtBr(),
+                                    concluidoPor: formData.concluidoPor || currentUserName || '',
+                                    dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
+                                  });
+                                } else {
+                                  const wasAlreadyCompleted =
+                                    Boolean(initialOrder && isOrderCompleted(initialOrder)) ||
+                                    Boolean(formData.concluidoManual);
+                                  setFormData({
+                                    ...formData,
+                                    ...(wasAlreadyCompleted
+                                      ? buildReopenToCheckPatch(
+                                          currentUserName || 'Usuário',
+                                          getNowTimestampPtBr()
+                                        )
+                                      : {
+                                          concluidoManual: false,
+                                          concluidoEm: '',
+                                          concluidoPor: '',
+                                        }),
+                                  });
+                                }
+                              }}
+                              className="mt-0.5 accent-emerald-600 w-4 h-4 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-800 dark:text-slate-100">
+                                Concluído (Mover p/ Concluídas)
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                {formData.concluidoManual
+                                  ? 'Desmarcar reabre direto para a aba Conferir.'
+                                  : 'Só sai da fila aberta quando marcado.'}
+                              </div>
+                            </div>
                           </label>
-                          <div className="flex items-center gap-2">
+
+                          <label
+                            className={`flex items-start gap-2 p-2 rounded-lg border transition-colors ${
+                              formData.enviadoMetalfrio
+                                ? 'border-blue-300 dark:border-blue-700 bg-blue-50/50 dark:bg-blue-950/25'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
+                            } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={!canEdit}
+                              checked={Boolean(formData.enviadoMetalfrio)}
+                              onChange={e =>
+                                setFormData({
+                                  ...formData,
+                                  enviadoMetalfrio: e.target.checked,
+                                  enviadoMetalfrioEm: e.target.checked
+                                    ? formData.enviadoMetalfrioEm || getNowTimestampPtBr()
+                                    : '',
+                                  enviadoMetalfrioPor: e.target.checked
+                                    ? formData.enviadoMetalfrioPor || currentUserName || ''
+                                    : '',
+                                })
+                              }
+                              className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-800 dark:text-slate-100">
+                                Enviado para Metalfrio
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                {formData.enviadoMetalfrio
+                                  ? `Enviado${formData.enviadoMetalfrioEm ? ` em ${formData.enviadoMetalfrioEm}` : ''}`
+                                  : 'Marque após enviar os dados à Metalfrio.'}
+                              </div>
+                            </div>
+                          </label>
+
+                          <label
+                            className={`flex items-start gap-2 p-2 rounded-lg border transition-colors ${
+                              formData.avaliado
+                                ? 'border-blue-300 dark:border-blue-700 bg-blue-50/50 dark:bg-blue-950/25'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
+                            } ${evaluatorAllowed && canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                          >
+                            <input
+                              type="checkbox"
+                              disabled={!canEdit || !evaluatorAllowed}
+                              checked={Boolean(formData.avaliado)}
+                              onChange={e =>
+                                setFormData({
+                                  ...formData,
+                                  avaliado: e.target.checked,
+                                  avaliadoPor: e.target.checked
+                                    ? formData.avaliadoPor || formData.tecnicoResponsavel || currentUserName || ''
+                                    : '',
+                                  avaliadoEm: e.target.checked ? formData.avaliadoEm || getNowTimestampPtBr() : '',
+                                  avaliadoPorPerfil: e.target.checked ? userRole || formData.avaliadoPorPerfil : '',
+                                })
+                              }
+                              className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-800 dark:text-slate-100">
+                                Avaliado (Somente Técnico)
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                {evaluatorAllowed
+                                  ? formData.avaliado
+                                    ? `Por ${getOrderEvaluatorName(formData) || currentUserName || 'Técnico'}`
+                                    : 'Marque após avaliação técnica.'
+                                  : 'Somente Técnico avalia. Suas edições auditam.'}
+                              </div>
+                            </div>
+                          </label>
+
+                          <div className="grid grid-cols-2 gap-2">
+                            <label
+                              className={`flex items-start gap-2 p-2 rounded-lg border transition-colors ${
+                                formData.encerradoColdOrcamento
+                                  ? 'border-slate-400 dark:border-slate-500 bg-slate-100/70 dark:bg-slate-800'
+                                  : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
+                              } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={!canEdit}
+                                checked={Boolean(formData.encerradoColdOrcamento)}
+                                onChange={e =>
+                                  setFormData({
+                                    ...formData,
+                                    encerradoColdOrcamento: e.target.checked,
+                                    encerradoColdOrcamentoEm: e.target.checked
+                                      ? formData.encerradoColdOrcamentoEm || getNowTimestampPtBr()
+                                      : '',
+                                  })
+                                }
+                                className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="font-semibold text-[11px] text-slate-800 dark:text-slate-100 leading-tight">
+                                  Cold (Orç.)
+                                </div>
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Orç. encerrado
+                                </div>
+                              </div>
+                            </label>
+
+                            <label
+                              className={`flex items-start gap-2 p-2 rounded-lg border transition-colors ${
+                                formData.encerradoColdReprocesso
+                                  ? 'border-slate-400 dark:border-slate-500 bg-slate-100/70 dark:bg-slate-800'
+                                  : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
+                              } ${canEdit ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
+                            >
+                              <input
+                                type="checkbox"
+                                disabled={!canEdit}
+                                checked={Boolean(formData.encerradoColdReprocesso)}
+                                onChange={e =>
+                                  setFormData({
+                                    ...formData,
+                                    encerradoColdReprocesso: e.target.checked,
+                                    encerradoColdReprocessoEm: e.target.checked
+                                      ? formData.encerradoColdReprocessoEm || getNowTimestampPtBr()
+                                      : '',
+                                  })
+                                }
+                                className="mt-0.5 accent-blue-600 w-4 h-4 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="font-semibold text-[11px] text-slate-800 dark:text-slate-100 leading-tight">
+                                  Cold (Repr.)
+                                </div>
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Repr. baixado
+                                </div>
+                              </div>
+                            </label>
+                          </div>
+
+                          <div
+                            className={`p-2 rounded-lg border transition-colors ${
+                              formData.avaliacaoAntiga
+                                ? 'border-amber-500 dark:border-amber-600 bg-amber-50/70 dark:bg-amber-950/30'
+                                : 'border-slate-200 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-800/40'
+                            } ${!canEdit ? 'opacity-70' : ''}`}
+                          >
+                            <label className={`flex items-start gap-2 ${canEdit ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
+                              <input
+                                type="checkbox"
+                                disabled={!canEdit}
+                                checked={Boolean(formData.avaliacaoAntiga)}
+                                onChange={e =>
+                                  setFormData({
+                                    ...formData,
+                                    avaliacaoAntiga: e.target.checked,
+                                    avaliacaoAntigaPor: e.target.checked
+                                      ? formData.avaliacaoAntigaPor || currentUserName || ''
+                                      : '',
+                                    avaliacaoAntigaEm: e.target.checked
+                                      ? formData.avaliacaoAntigaEm || getNowTimestampPtBr()
+                                      : '',
+                                    avaliacaoAntigaNota: e.target.checked
+                                      ? formData.avaliacaoAntigaNota || ''
+                                      : '',
+                                  })
+                                }
+                                className="mt-0.5 accent-amber-700 w-4 h-4 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="font-semibold text-amber-950 dark:text-amber-200">
+                                  Avaliação Antiga / Outro Téc.
+                                </div>
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Move para aba Antigas / Outro Téc.
+                                </div>
+                              </div>
+                            </label>
+                            {formData.avaliacaoAntiga && (
+                              <input
+                                type="text"
+                                disabled={!canEdit}
+                                value={formData.avaliacaoAntigaNota || ''}
+                                onChange={e =>
+                                  setFormData({ ...formData, avaliacaoAntigaNota: e.target.value })
+                                }
+                                placeholder="Etiqueta opcional (ex: Outro técnico)"
+                                className="mt-1.5 w-full px-2 py-1 rounded-md border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-950 text-[11px] text-amber-950 dark:text-amber-100 focus:outline-none"
+                              />
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* COLUNA 3: Agenda, Autorização & Recados */}
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden flex flex-col">
+                    <div className="px-3.5 py-2.5 border-b-2 border-b-amber-500 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                        3. Agenda, Autorização &amp; Recados
+                      </span>
+                      {formData.prioridadeDiaData && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-[10px] font-bold text-blue-700 dark:text-blue-300 font-mono tabular-nums">
+                          <CalendarDays className="w-3 h-3" />
+                          {formData.prioridadeDiaData.split('-').reverse().join('/')}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="p-2.5 space-y-2.5 text-xs">
+                      {/* Card: Agenda do Dia & Prioridade do Técnico */}
+                      <div
+                        className={`p-3 rounded-lg border transition-colors space-y-2.5 ${
+                          formData.prioridadeTecnico
+                            ? 'border-rose-300 dark:border-rose-700 bg-rose-50/60 dark:bg-rose-950/25'
+                            : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
+                        } ${!canEdit ? 'opacity-70' : ''}`}
+                      >
+                        <div className="space-y-2">
+                          <label className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                            <CalendarDays className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Agenda do Dia (Demanda do Técnico)</span>
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <input
                               type="date"
                               disabled={!canEdit}
                               value={formData.prioridadeDiaData || ''}
-                              onChange={e =>
-                                setFormData({ ...formData, prioridadeDiaData: e.target.value })
-                              }
-                              className="px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-slate-100"
+                              onChange={e => {
+                                const nextDate = e.target.value;
+                                setFormData({
+                                  ...formData,
+                                  prioridadeDiaData: nextDate,
+                                  ...(nextDate ? { autorizadoTecnico: true } : {}),
+                                });
+                              }}
+                              className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-slate-100"
                             />
                             <button
                               type="button"
                               disabled={!canEdit}
                               onClick={() =>
-                                setFormData({ ...formData, prioridadeDiaData: getTodayIsoLocal() })
+                                setFormData({
+                                  ...formData,
+                                  prioridadeDiaData: getTodayIsoLocal(),
+                                  autorizadoTecnico: true,
+                                })
                               }
-                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold disabled:opacity-50"
+                              className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold disabled:opacity-50"
                             >
                               Hoje
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!canEdit}
+                              onClick={() =>
+                                setFormData({
+                                  ...formData,
+                                  prioridadeDiaData: shiftIsoDateLocal(getTodayIsoLocal(), 1),
+                                  autorizadoTecnico: true,
+                                })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 hover:bg-blue-100 text-[11px] font-bold disabled:opacity-50"
+                            >
+                              Amanhã
                             </button>
                             {formData.prioridadeDiaData && (
                               <button
@@ -2589,54 +2812,173 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           </div>
                         </div>
 
-                        <div>
-                          <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
-                            Observação / Recado para o Técnico
+                        <div className="pt-2.5 border-t border-slate-200/80 dark:border-slate-800">
+                          <label className={`flex items-start gap-2 ${canEdit ? 'cursor-pointer' : 'cursor-not-allowed'}`}>
+                            <input
+                              type="checkbox"
+                              disabled={!canEdit}
+                              checked={Boolean(formData.prioridadeTecnico)}
+                              onChange={e => {
+                                const checked = e.target.checked;
+                                const defaultTech =
+                                  (formData.prioridadeTecnicoUserId
+                                    ? technicianUsers.find(u => u.id === formData.prioridadeTecnicoUserId)
+                                    : undefined) ||
+                                  (technicianUsers.length === 1 ? technicianUsers[0] : undefined);
+                                const defaultSeal =
+                                  formData.prioridadeTecnicoSelo ||
+                                  (formData.avaliacaoAntiga ? 'ANALISE_ANTIGOS' : 'PRIORIDADE');
+                                const defaultSealMeta = getTechPrioritySealMeta({
+                                  prioridadeTecnicoSelo: defaultSeal,
+                                  prioridade: formData.prioridade,
+                                });
+                                setFormData({
+                                  ...formData,
+                                  prioridadeTecnico: checked,
+                                  prioridadeTecnicoSelo: checked ? defaultSealMeta.value : '',
+                                  prioridade: checked
+                                    ? defaultSealMeta.defaultOrderPriority
+                                    : formData.prioridade,
+                                  prioridadeTecnicoUserId: checked ? defaultTech?.id ?? formData.prioridadeTecnicoUserId ?? null : null,
+                                  prioridadeTecnicoUsername: checked ? defaultTech?.username ?? formData.prioridadeTecnicoUsername ?? '' : '',
+                                  prioridadeTecnicoNome: checked ? defaultTech?.full_name ?? formData.prioridadeTecnicoNome ?? '' : '',
+                                  prioridadeTecnicoPor: checked ? formData.prioridadeTecnicoPor || currentUserName || '' : '',
+                                  prioridadeTecnicoEm: checked ? formData.prioridadeTecnicoEm || getNowTimestampPtBr() : '',
+                                  ...(checked && defaultTech ? { tecnicoResponsavel: defaultTech.full_name } : {}),
+                                  ...(!checked ? { prioridadeTecnicoObs: '' } : {}),
+                                });
+                              }}
+                              className="mt-0.5 accent-rose-600 w-4 h-4 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1 font-semibold text-xs text-rose-900 dark:text-rose-200">
+                                <Flame className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                                <span>Destacar em Prioridades do Técnico</span>
+                              </div>
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                Envia com selo e recado para a aba Prioridades do técnico.
+                              </div>
+                            </div>
                           </label>
-                          <textarea
-                            rows={2}
-                            disabled={!canEdit}
-                            value={formData.prioridadeTecnicoObs || ''}
-                            onChange={e =>
-                              setFormData({ ...formData, prioridadeTecnicoObs: e.target.value })
-                            }
-                            placeholder="Ex.: BO antigo — cliente cobrando, priorizar avaliação e troca hoje..."
-                            className="w-full px-2.5 py-2 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
-                          />
+
+                          {formData.prioridadeTecnico && (
+                            <div className="mt-2.5 space-y-2">
+                              <div>
+                                <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
+                                  Selo de Destaque *
+                                </label>
+                                <div className="grid grid-cols-3 gap-1">
+                                  {TECH_PRIORITY_SEALS.map((seal) => {
+                                    const active = getTechPrioritySealMeta(formData).value === seal.value;
+                                    return (
+                                      <button
+                                        key={seal.value}
+                                        type="button"
+                                        disabled={!canEdit}
+                                        onClick={() =>
+                                          setFormData({
+                                            ...formData,
+                                            prioridadeTecnicoSelo: seal.value,
+                                            prioridade: seal.defaultOrderPriority,
+                                          })
+                                        }
+                                        className={`px-1.5 py-1.5 rounded-lg border text-[10px] font-black uppercase tracking-wide transition text-center disabled:opacity-60 ${
+                                          active ? seal.buttonActiveClass : seal.buttonIdleClass
+                                        }`}
+                                      >
+                                        {seal.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+
+                              <div>
+                                <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
+                                  Usuário Técnico
+                                </label>
+                                <select
+                                  disabled={!canEdit}
+                                  value={formData.prioridadeTecnicoUserId ? String(formData.prioridadeTecnicoUserId) : ''}
+                                  onChange={e => {
+                                    const picked = technicianUsers.find(u => String(u.id) === e.target.value);
+                                    setFormData({
+                                      ...formData,
+                                      prioridadeTecnicoUserId: picked ? picked.id : null,
+                                      prioridadeTecnicoUsername: picked ? picked.username : '',
+                                      prioridadeTecnicoNome: picked ? picked.full_name : '',
+                                      ...(picked ? { tecnicoResponsavel: picked.full_name } : {}),
+                                    });
+                                  }}
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+                                >
+                                  <option value="">Qualquer técnico (todos veem)</option>
+                                  {[...technicianUsers]
+                                    .sort((a, b) =>
+                                      (a.full_name || a.username).localeCompare(
+                                        b.full_name || b.username,
+                                        'pt-BR',
+                                        { sensitivity: 'base' }
+                                      )
+                                    )
+                                    .map(t => (
+                                      <option key={t.id} value={String(t.id)}>
+                                        {t.full_name} (@{t.username})
+                                      </option>
+                                    ))}
+                                  {formData.prioridadeTecnicoUserId &&
+                                    !technicianUsers.some(t => t.id === formData.prioridadeTecnicoUserId) && (
+                                      <option value={String(formData.prioridadeTecnicoUserId)}>
+                                        {formData.prioridadeTecnicoNome || formData.prioridadeTecnicoUsername || 'Técnico selecionado'}
+                                      </option>
+                                    )}
+                                </select>
+                              </div>
+
+                              <div>
+                                <label className="block text-[11px] font-semibold text-rose-900 dark:text-rose-200 mb-1">
+                                  Recado de Prioridade
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  disabled={!canEdit}
+                                  value={formData.prioridadeTecnicoObs || ''}
+                                  onChange={e =>
+                                    setFormData({ ...formData, prioridadeTecnicoObs: e.target.value })
+                                  }
+                                  placeholder="Ex.: BO antigo — priorizar avaliação hoje..."
+                                  className="w-full px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </div>
-                    )}
-                  </div>
 
-                  {/* Controle de Autorização Técnica, Etapa Operacional e Aprovações ADM */}
-                  {userRole !== 'TECNICO' && (
-                    <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/60 space-y-1.5">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
-                              Autorização para o Técnico
-                            </span>
-                            <span
-                              className={`text-[10px] font-bold uppercase ${
-                                isOrderAuthorizedForTechnician(formData)
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : 'text-slate-500 dark:text-slate-400'
-                              }`}
-                            >
-                              {isOrderAuthorizedForTechnician(formData) ? 'Autorizada' : 'Somente Consulta'}
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Independente de prioridade. Autoriza o técnico a iniciar e editar o serviço nesta OS.
-                          </p>
-                          {formData.autorizadoPor && isOrderAuthorizedForTechnician(formData) && (
-                            <p className="text-[10px] text-emerald-700 dark:text-emerald-400 font-medium">
-                              Autorizada por {formData.autorizadoPor}
-                              {formData.autorizadoEm ? ` em ${formData.autorizadoEm}` : ''}
-                            </p>
-                          )}
-                          <div className="flex items-center gap-2 pt-0.5">
+                      {/* Card: Autorização Técnica, Etapa Operacional e Aprovações ADM */}
+                      {userRole !== 'TECNICO' && (
+                        <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                                Autorização para o Técnico
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold uppercase ${
+                                  isOrderAuthorizedForTechnician(formData)
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {isOrderAuthorizedForTechnician(formData) ? 'Autorizada' : 'Somente Consulta'}
+                              </span>
+                            </div>
+                            {formData.autorizadoPor && isOrderAuthorizedForTechnician(formData) && (
+                              <p className="text-[10px] text-emerald-700 dark:text-emerald-400 font-medium">
+                                Por {formData.autorizadoPor}
+                                {formData.autorizadoEm ? ` em ${formData.autorizadoEm}` : ''}
+                              </p>
+                            )}
                             <button
                               type="button"
                               disabled={!canManageTechRequests || workflowActionBusy}
@@ -2669,7 +3011,7 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                   autorizadoEm: nextAuth ? getNowTimestampPtBr() : '',
                                 }));
                               }}
-                              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition disabled:opacity-50 ${
+                              className={`w-full px-3 py-1.5 rounded-lg text-xs font-bold transition disabled:opacity-50 ${
                                 isOrderAuthorizedForTechnician(formData)
                                   ? 'border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
                                   : 'bg-emerald-600 hover:bg-emerald-700 text-white'
@@ -2680,559 +3022,611 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                 : 'Liberar Execução Técnica'}
                             </button>
                           </div>
-                        </div>
 
-                        <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/60 space-y-1.5">
-                          <label className="block text-xs font-bold text-slate-800 dark:text-slate-100">
-                            Etapa Operacional Atual
-                          </label>
-                          <select
-                            disabled={!canEdit}
-                            value={resolveOrderOperationalStage(formData)}
-                            onChange={(e) =>
-                              setFormData({
-                                ...formData,
-                                etapaOperacional: e.target.value as OperationalStage,
-                              })
-                            }
-                            className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-slate-100"
-                          >
-                            {OPERATIONAL_STAGES.map((st) => (
-                              <option key={st.value} value={st.value}>
-                                {st.label}
-                              </option>
-                            ))}
-                          </select>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            Alimenta os indicadores de Higienização, Teste e Embalagem da oficina.
-                          </p>
-                        </div>
-                      </div>
-
-                      {isOrderWaitingTrocaPecaApproval(formData) && (
-                        <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 space-y-2 text-xs">
-                          <div className="text-amber-950 dark:text-amber-100">
-                            <strong>Aguardando aprovação ADM — Troca de Peça:</strong> O técnico registrou parecer TROCA DE PEÇA e a OS está travada aguardando decisão administrativa.
+                          <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                            <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                              Etapa Operacional Atual
+                            </label>
+                            <select
+                              disabled={!canEdit}
+                              value={resolveOrderOperationalStage(formData)}
+                              onChange={(e) =>
+                                setFormData({
+                                  ...formData,
+                                  etapaOperacional: e.target.value as OperationalStage,
+                                })
+                              }
+                              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-semibold text-slate-900 dark:text-slate-100"
+                            >
+                              {OPERATIONAL_STAGES.map((st) => (
+                                <option key={st.value} value={st.value}>
+                                  {st.label}
+                                </option>
+                              ))}
+                            </select>
                           </div>
-                          {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
-                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                              <input
-                                type="text"
-                                value={partSwapNote}
-                                onChange={(e) => setPartSwapNote(e.target.value)}
-                                placeholder="Observação ao aprovar ou motivo caso recuse a troca de peça..."
-                                className="flex-1 px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
-                              />
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={workflowActionBusy}
-                                  onClick={async () => {
-                                    setWorkflowActionBusy(true);
-                                    try {
-                                      const res = await approvePartSwapOnServer(formData.id, {
-                                        approve: true,
-                                        note: partSwapNote.trim() || 'Troca de peça aprovada pelo ADM',
-                                        orderSnapshot: formData,
-                                      });
-                                      if (res.ok && res.order) {
-                                        setPartSwapNote('');
-                                        setErrorMsg('');
-                                        setFormData((prev) => ({ ...prev, ...res.order }));
-                                        onOrderUpdated?.(res.order, res.updatedAt);
-                                      } else {
-                                        setErrorMsg(res.error || 'Falha ao aprovar Troca de Peça.');
-                                      }
-                                    } finally {
-                                      setWorkflowActionBusy(false);
-                                    }
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0 disabled:opacity-50"
-                                >
-                                  Aprovar Troca de Peça
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={workflowActionBusy}
-                                  onClick={async () => {
-                                    setWorkflowActionBusy(true);
-                                    try {
-                                      const res = await approvePartSwapOnServer(formData.id, {
-                                        approve: false,
-                                        motivo:
-                                          partSwapNote.trim() ||
-                                          'Troca de peça não autorizada pelo ADM. Revisar parecer e peças.',
-                                        orderSnapshot: formData,
-                                      });
-                                      if (res.ok && res.order) {
-                                        setPartSwapNote('');
-                                        setErrorMsg('');
-                                        setFormData((prev) => ({ ...prev, ...res.order }));
-                                        onOrderUpdated?.(res.order, res.updatedAt);
-                                      } else {
-                                        setErrorMsg(res.error || 'Falha ao recusar Troca de Peça.');
-                                      }
-                                    } finally {
-                                      setWorkflowActionBusy(false);
-                                    }
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-bold shrink-0 disabled:opacity-50"
-                                >
-                                  Recusar Troca
-                                </button>
+
+                          {isOrderWaitingTrocaPecaApproval(formData) && (
+                            <div className="p-2.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 space-y-2 text-xs">
+                              <div className="text-amber-950 dark:text-amber-100">
+                                <strong>Aprovação ADM — Troca de Peça:</strong> O técnico registrou TROCA DE PEÇA e aguarda decisão.
                               </div>
+                              {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                                <div className="space-y-1.5">
+                                  <input
+                                    type="text"
+                                    value={partSwapNote}
+                                    onChange={(e) => setPartSwapNote(e.target.value)}
+                                    placeholder="Observação ou motivo caso recuse..."
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                                  />
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={workflowActionBusy}
+                                      onClick={async () => {
+                                        setWorkflowActionBusy(true);
+                                        try {
+                                          const res = await approvePartSwapOnServer(formData.id, {
+                                            approve: true,
+                                            note: partSwapNote.trim() || 'Troca de peça aprovada pelo ADM',
+                                            orderSnapshot: formData,
+                                          });
+                                          if (res.ok && res.order) {
+                                            setPartSwapNote('');
+                                            setErrorMsg('');
+                                            setFormData((prev) => ({ ...prev, ...res.order }));
+                                            onOrderUpdated?.(res.order, res.updatedAt);
+                                          } else {
+                                            setErrorMsg(res.error || 'Falha ao aprovar Troca de Peça.');
+                                          }
+                                        } finally {
+                                          setWorkflowActionBusy(false);
+                                        }
+                                      }}
+                                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50"
+                                    >
+                                      Aprovar Troca
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={workflowActionBusy}
+                                      onClick={async () => {
+                                        setWorkflowActionBusy(true);
+                                        try {
+                                          const res = await approvePartSwapOnServer(formData.id, {
+                                            approve: false,
+                                            motivo:
+                                              partSwapNote.trim() ||
+                                              'Troca de peça não autorizada pelo ADM. Revisar parecer e peças.',
+                                            orderSnapshot: formData,
+                                          });
+                                          if (res.ok && res.order) {
+                                            setPartSwapNote('');
+                                            setErrorMsg('');
+                                            setFormData((prev) => ({ ...prev, ...res.order }));
+                                            onOrderUpdated?.(res.order, res.updatedAt);
+                                          } else {
+                                            setErrorMsg(res.error || 'Falha ao recusar Troca de Peça.');
+                                          }
+                                        } finally {
+                                          setWorkflowActionBusy(false);
+                                        }
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-bold disabled:opacity-50"
+                                    >
+                                      Recusar
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {formData.devolvidoAoAdm && (
+                            <div className="p-2.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 space-y-2 text-xs">
+                              <div className="text-rose-950 dark:text-rose-100">
+                                <strong>Devolvida ao ADM ({formData.devolvidoAoAdmPor || 'Técnico'}):</strong>{' '}
+                                {formData.devolvidoAoAdmMotivo || 'Sem motivo detalhado'}
+                              </div>
+                              {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                                <div className="space-y-1.5">
+                                  <input
+                                    type="text"
+                                    value={admReturnReply}
+                                    onChange={(e) => setAdmReturnReply(e.target.value)}
+                                    placeholder="Resposta ou orientação para o técnico..."
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={workflowActionBusy}
+                                    onClick={async () => {
+                                      setWorkflowActionBusy(true);
+                                      try {
+                                        const res = await resolveReturnToAdmOnServer(
+                                          formData.id,
+                                          admReturnReply.trim() || 'Pendência analisada e liberada pelo administrativo.',
+                                          formData
+                                        );
+                                        if (res.ok && res.order) {
+                                          setAdmReturnReply('');
+                                          setErrorMsg('');
+                                          setFormData((prev) => ({ ...prev, ...res.order }));
+                                          onOrderUpdated?.(res.order, res.updatedAt);
+                                        } else {
+                                          setErrorMsg(res.error || 'Falha ao enviar retorno ao técnico.');
+                                        }
+                                      } finally {
+                                        setWorkflowActionBusy(false);
+                                      }
+                                    }}
+                                    className="w-full px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold disabled:opacity-50"
+                                  >
+                                    Responder e Liberar
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {formData.solicitacaoAbertura && (
+                            <div className="p-2.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 space-y-2 text-xs">
+                              <div className="text-indigo-950 dark:text-indigo-100">
+                                <strong>Pedido de liberação ({formData.solicitacaoAberturaPor || 'Técnico'}):</strong>{' '}
+                                {formData.solicitacaoAberturaMotivo || 'Técnico pediu liberação para iniciar'}
+                              </div>
+                              {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                                <div className="space-y-1.5">
+                                  <input
+                                    type="text"
+                                    value={openRefuseReason}
+                                    onChange={(e) => setOpenRefuseReason(e.target.value)}
+                                    placeholder="Observação ou motivo caso recuse..."
+                                    className="w-full px-2.5 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                                  />
+                                  <div className="flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      disabled={workflowActionBusy}
+                                      onClick={async () => {
+                                        setWorkflowActionBusy(true);
+                                        try {
+                                          const res = await respondOpenRequestOnServer(formData.id, {
+                                            approve: true,
+                                            assignRequester: true,
+                                            motivo: openRefuseReason.trim() || 'Liberada pelo administrativo',
+                                            orderSnapshot: formData,
+                                          });
+                                          if (res.ok && res.order) {
+                                            setOpenRefuseReason('');
+                                            setErrorMsg('');
+                                            setFormData((prev) => ({ ...prev, ...res.order }));
+                                            onOrderUpdated?.(res.order, res.updatedAt);
+                                          } else {
+                                            setErrorMsg(res.error || 'Falha ao liberar OS para o técnico.');
+                                          }
+                                        } finally {
+                                          setWorkflowActionBusy(false);
+                                        }
+                                      }}
+                                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50"
+                                    >
+                                      Liberar OS
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={workflowActionBusy}
+                                      onClick={async () => {
+                                        setWorkflowActionBusy(true);
+                                        try {
+                                          const res = await respondOpenRequestOnServer(formData.id, {
+                                            approve: false,
+                                            motivo:
+                                              openRefuseReason.trim() ||
+                                              'Aguarde orientação administrativa antes de iniciar esta OS.',
+                                            orderSnapshot: formData,
+                                          });
+                                          if (res.ok && res.order) {
+                                            setOpenRefuseReason('');
+                                            setErrorMsg('');
+                                            setFormData((prev) => ({ ...prev, ...res.order }));
+                                            onOrderUpdated?.(res.order, res.updatedAt);
+                                          } else {
+                                            setErrorMsg(res.error || 'Falha ao recusar pedido de liberação.');
+                                          }
+                                        } finally {
+                                          setWorkflowActionBusy(false);
+                                        }
+                                      }}
+                                      className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold disabled:opacity-50"
+                                    >
+                                      Recusar
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           )}
                         </div>
                       )}
 
-                      {formData.devolvidoAoAdm && (
-                        <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/40 space-y-2 text-xs">
-                          <div className="text-rose-950 dark:text-rose-100">
-                            <strong>Devolvida ao ADM por {formData.devolvidoAoAdmPor || 'Técnico'}:</strong>{' '}
-                            {formData.devolvidoAoAdmMotivo || 'Sem motivo detalhado'}
-                          </div>
-                          {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
-                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                              <input
-                                type="text"
-                                value={admReturnReply}
-                                onChange={(e) => setAdmReturnReply(e.target.value)}
-                                placeholder="Escreva a resposta ou orientação para o técnico..."
-                                className="flex-1 px-2.5 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
-                              />
-                              <button
-                                type="button"
-                                disabled={workflowActionBusy}
-                                onClick={async () => {
-                                  setWorkflowActionBusy(true);
-                                  try {
-                                    const res = await resolveReturnToAdmOnServer(
-                                      formData.id,
-                                      admReturnReply.trim() || 'Pendência analisada e liberada pelo administrativo.',
-                                      formData
-                                    );
-                                    if (res.ok && res.order) {
-                                      setAdmReturnReply('');
-                                      setErrorMsg('');
-                                      setFormData((prev) => ({ ...prev, ...res.order }));
-                                      onOrderUpdated?.(res.order, res.updatedAt);
-                                    } else {
-                                      setErrorMsg(res.error || 'Falha ao enviar retorno ao técnico.');
-                                    }
-                                  } finally {
-                                    setWorkflowActionBusy(false);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold shrink-0 disabled:opacity-50"
-                              >
-                                Responder e Liberar
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {formData.solicitacaoAbertura && (
-                        <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/40 space-y-2 text-xs">
-                          <div className="text-indigo-950 dark:text-indigo-100">
-                            <strong>Pedido de liberação por {formData.solicitacaoAberturaPor || 'Técnico'}:</strong>{' '}
-                            {formData.solicitacaoAberturaMotivo || 'Técnico pediu liberação para iniciar'}
-                          </div>
-                          {canManageTechRequests && initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
-                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                              <input
-                                type="text"
-                                value={openRefuseReason}
-                                onChange={(e) => setOpenRefuseReason(e.target.value)}
-                                placeholder="Observação ou motivo caso recuse a liberação..."
-                                className="flex-1 px-2.5 py-1.5 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
-                              />
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  disabled={workflowActionBusy}
-                                  onClick={async () => {
-                                    setWorkflowActionBusy(true);
-                                    try {
-                                      const res = await respondOpenRequestOnServer(formData.id, {
-                                        approve: true,
-                                        assignRequester: true,
-                                        motivo: openRefuseReason.trim() || 'Liberada pelo administrativo',
-                                        orderSnapshot: formData,
-                                      });
-                                      if (res.ok && res.order) {
-                                        setOpenRefuseReason('');
-                                        setErrorMsg('');
-                                        setFormData((prev) => ({ ...prev, ...res.order }));
-                                        onOrderUpdated?.(res.order, res.updatedAt);
-                                      } else {
-                                        setErrorMsg(res.error || 'Falha ao liberar OS para o técnico.');
-                                      }
-                                    } finally {
-                                      setWorkflowActionBusy(false);
-                                    }
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-50"
-                                >
-                                  Liberar OS
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={workflowActionBusy}
-                                  onClick={async () => {
-                                    setWorkflowActionBusy(true);
-                                    try {
-                                      const res = await respondOpenRequestOnServer(formData.id, {
-                                        approve: false,
-                                        motivo:
-                                          openRefuseReason.trim() ||
-                                          'Aguarde orientação administrativa antes de iniciar esta OS.',
-                                        orderSnapshot: formData,
-                                      });
-                                      if (res.ok && res.order) {
-                                        setOpenRefuseReason('');
-                                        setErrorMsg('');
-                                        setFormData((prev) => ({ ...prev, ...res.order }));
-                                        onOrderUpdated?.(res.order, res.updatedAt);
-                                      } else {
-                                        setErrorMsg(res.error || 'Falha ao recusar pedido de liberação.');
-                                      }
-                                    } finally {
-                                      setWorkflowActionBusy(false);
-                                    }
-                                  }}
-                                  className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold disabled:opacity-50"
-                                >
-                                  Recusar Pedido
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
+                      {/* Card: Recados diretos da OS (Escritório <-> Técnico) */}
+                      {initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
+                        <OrderNotesBox
+                          order={formData}
+                          viewerSide={userRole === 'TECNICO' ? 'TECH' : 'OFFICE'}
+                          onOrderUpdated={(updated, updatedAt) => {
+                            setFormData((prev) => ({
+                              ...prev,
+                              recados: updated.recados,
+                              recadosLidosEscritorioEm: updated.recadosLidosEscritorioEm,
+                              recadosLidosTecnicoEm: updated.recadosLidosTecnicoEm,
+                              version: updated.version ?? prev.version,
+                            }));
+                            onOrderUpdated?.(updated, updatedAt);
+                          }}
+                        />
                       )}
                     </div>
-                  )}
+                  </div>
                 </div>
-
-                {/* Recados diretos da OS (Escritório <-> Técnico) para ordens já salvas */}
-                {initialOrder && !initialOrder.id.startsWith('stock-virtual-') && (
-                  <OrderNotesBox
-                    order={formData}
-                    viewerSide={userRole === 'TECNICO' ? 'TECH' : 'OFFICE'}
-                    onOrderUpdated={(updated, updatedAt) => {
-                      setFormData((prev) => ({
-                        ...prev,
-                        recados: updated.recados,
-                        recadosLidosEscritorioEm: updated.recadosLidosEscritorioEm,
-                        recadosLidosTecnicoEm: updated.recadosLidosTecnicoEm,
-                        version: updated.version ?? prev.version,
-                      }));
-                      onOrderUpdated?.(updated, updatedAt);
-                    }}
-                  />
-                )}
               </div>
             )}
 
             {modalTab === 'avaliacao' && (
-              <div className="space-y-4">
-                {/* Parecer, Checklist & Dados do Gabinete */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-sm">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Parecer Técnico</label>
-                    <select
-                      disabled={!canEdit}
-                      value={formData.parecerTecnico}
-                      onChange={e => {
-                        const val = e.target.value;
-                        const nextDraft = { ...formData, parecerTecnico: val };
-                        setFormData(!isPlaceholderParecer(val) ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
-                      }}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                    >
-                      <option value="">Selecione o parecer...</option>
-                      {parecerOptions.map((p, idx) => (
-                        <option key={idx} value={p}>{p}</option>
-                      ))}
-                    </select>
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+                {/* COLUNA ESQUERDA: Diagnóstico, Parecer & Gabinete */}
+                <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden flex flex-col">
+                  <div className="px-3.5 py-2.5 border-b-2 border-b-blue-500 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                      Diagnóstico &amp; Gabinete
+                    </span>
+                    {formData.parecerTecnico && (
+                      <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-[10px] font-bold text-blue-700 dark:text-blue-300 truncate max-w-[140px]">
+                        {formData.parecerTecnico}
+                      </span>
+                    )}
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Status Checklist</label>
-                    <select
-                      disabled={!canEdit}
-                      value={formData.statusChecklist}
-                      onChange={e => setFormData({ ...formData, statusChecklist: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
-                    >
-                      <option value="">Selecione o checklist...</option>
-                      {checklistOptions.map((sc, idx) => (
-                        <option key={idx} value={sc}>{sc}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-500 mb-1">Fabricante (Checklist PDF)</label>
-                    <input
-                      type="text"
-                      disabled={!canEdit}
-                      value={formData.checklistPdfData?.fabricante || ''}
-                      onChange={e =>
-                        setFormData(prev => ({
-                          ...prev,
-                          checklistPdfData: {
-                            ...(prev.checklistPdfData || {}),
-                            fabricante: e.target.value.toUpperCase(),
-                          },
-                        }))
-                      }
-                      placeholder="Ex: METALFRIO, IMBERA, GELOPAR..."
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 uppercase disabled:opacity-70"
-                    />
-                  </div>
-                </div>
-
-                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30">
-                  <label className="block text-xs font-medium text-slate-500 mb-2">
-                    Tipo de Porta (preenche no Checklist PDF)
-                  </label>
-                  <div className="flex flex-wrap gap-1.5">
-                    {DOOR_TYPES.map(tipo => {
-                      const active = (formData.checklistPdfData?.tipoPorta || '').trim().toUpperCase() === tipo;
-                      return (
-                        <button
-                          key={tipo}
-                          type="button"
+                  <div className="p-2.5 space-y-2.5 text-sm">
+                    <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-500 mb-1">Parecer Técnico</label>
+                        <select
                           disabled={!canEdit}
-                          onClick={() =>
+                          value={formData.parecerTecnico}
+                          onChange={e => {
+                            const val = e.target.value;
+                            const nextDraft = { ...formData, parecerTecnico: val };
+                            setFormData(!isPlaceholderParecer(val) ? markEvaluatedIfPermitted(nextDraft) : nextDraft);
+                          }}
+                          className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                        >
+                          <option value="">Selecione o parecer...</option>
+                          {parecerOptions.map((p, idx) => (
+                            <option key={idx} value={p}>{p}</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-500 mb-1">Status Checklist</label>
+                        <select
+                          disabled={!canEdit}
+                          value={formData.statusChecklist}
+                          onChange={e => setFormData({ ...formData, statusChecklist: e.target.value })}
+                          className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                        >
+                          <option value="">Selecione o checklist...</option>
+                          {checklistOptions.map((sc, idx) => (
+                            <option key={idx} value={sc}>{sc}</option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-500 mb-1">Fabricante (Checklist PDF)</label>
+                        <input
+                          type="text"
+                          disabled={!canEdit}
+                          value={formData.checklistPdfData?.fabricante || ''}
+                          onChange={e =>
                             setFormData(prev => ({
                               ...prev,
                               checklistPdfData: {
                                 ...(prev.checklistPdfData || {}),
-                                tipoPorta: active ? '' : tipo,
+                                fabricante: e.target.value.toUpperCase(),
                               },
                             }))
                           }
-                          className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
-                            active
-                              ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-blue-400'
-                          }`}
-                        >
-                          {tipo}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Multi-Select Parts Selection */}
-                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                        Peças Aplicadas (Seleção Múltipla)
-                      </h4>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Selecione os itens do checklist aplicados nesta ordem de serviço
-                      </p>
-                    </div>
-                    <span className="font-mono tabular-nums text-xs font-semibold px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
-                      {formData.pecasSelecionadas.length} selecionada(s)
-                    </span>
-                  </div>
-
-                  <div className="relative">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      placeholder="Filtrar peças do catálogo..."
-                      value={partSearch}
-                      onChange={e => setPartSearch(e.target.value)}
-                      className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
-                    />
-                  </div>
-
-                  <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                    {filteredPartsForModal.map((part, idx) => {
-                      const selected = formData.pecasSelecionadas.includes(part);
-                      const qty = Math.max(1, formData.pecasQuantidades?.[part] || 1);
-                      return (
-                        <div
-                          key={idx}
-                          className={`flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-left text-xs font-medium transition border ${
-                            selected
-                              ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            disabled={!canEdit}
-                            onClick={() => handlePartToggle(part)}
-                            className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
-                          >
-                            {selected && <Check className="w-3.5 h-3.5 shrink-0 text-white" />}
-                            <span className="truncate">{part}</span>
-                          </button>
-                          {selected && canEdit && (
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => handlePartQtyDelta(part, -1)}
-                                className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
-                                title="Diminuir"
-                              >
-                                <Minus className="w-3 h-3" />
-                              </button>
-                              <span className="font-mono text-[11px] px-1 tabular-nums">{qty}</span>
-                              <button
-                                type="button"
-                                onClick={() => handlePartQtyDelta(part, 1)}
-                                className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
-                                title="Aumentar"
-                              >
-                                <Plus className="w-3 h-3" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  <div className="pt-3 border-t border-slate-200 dark:border-slate-700">
-                    <div className="text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">
-                      Critério de Sucata no Checklist PDF (Opcional)
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(['ESTRUTURA', 'CARENAGEM', 'MODELO OBSOLETO'] as SucataMotivo[]).map((motivo) => {
-                        const checked = (formData.checklistPdfData?.sucataMotivos || []).includes(motivo);
-                        return (
-                          <button
-                            key={motivo}
-                            type="button"
-                            disabled={!canEdit}
-                            onClick={() => {
-                              const curPdf = formData.checklistPdfData || {};
-                              const curList = Array.isArray(curPdf.sucataMotivos) ? curPdf.sucataMotivos : [];
-                              const nextList = checked
-                                ? curList.filter((m) => m !== motivo)
-                                : [...curList, motivo];
-                              setFormData({
-                                ...formData,
-                                checklistPdfData: {
-                                  ...curPdf,
-                                  sucataMotivos: nextList,
-                                },
-                              });
-                            }}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
-                              checked
-                                ? 'bg-red-600 text-white border-red-600'
-                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
-                            }`}
-                          >
-                            {checked ? `[X] ${motivo}` : motivo}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-slate-200 dark:border-slate-700 text-sm">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-500 mb-1">Resumo das Peças</label>
-                      <input
-                        type="text"
-                        disabled={!canEdit}
-                        value={formData.resumoPecas}
-                        onChange={e => setFormData({ ...formData, resumoPecas: e.target.value })}
-                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
-                        placeholder="Gerado automaticamente ao marcar peças..."
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-500 mb-1">
-                        Peças / Detalhamento (Obs.)
-                      </label>
-                      <input
-                        type="text"
-                        disabled={!canEdit}
-                        value={formData.pecasObservacao}
-                        onChange={e => setFormData({ ...formData, pecasObservacao: e.target.value })}
-                        className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
-                        placeholder="Ex: 2 dobradiças, 1 gaxeta..."
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Refrigeration Technical Checklist & Final Temp */}
-                {features.refrigerationChecklistAndQr && (
-                  <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                        <Thermometer className="w-4 h-4 text-blue-600" />
-                        <span>Checklist Técnico de Refrigeração &amp; Teste Final</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <label className="text-xs font-medium text-slate-500">Temp. Final:</label>
-                        <input
-                          type="text"
-                          disabled={!canEdit}
-                          value={formData.temperaturaFinal || ''}
-                          onChange={e => setFormData({ ...formData, temperaturaFinal: e.target.value })}
-                          placeholder="Ex: -5,2°C"
-                          className="w-32 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                          placeholder="Ex: METALFRIO, IMBERA, GELOPAR..."
+                          className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs uppercase disabled:opacity-70"
                         />
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                      {(config.refrigerationChecklistItems || DEFAULT_REFRIGERATION_CHECKLIST).map((item, idx) => {
-                        const currentList = formData.checklistTecnico || [];
-                        const checked = currentList.includes(item);
-                        return (
-                          <button
-                            key={idx}
-                            type="button"
+                    <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
+                        Tipo de Porta (Checklist PDF)
+                      </label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {DOOR_TYPES.map(tipo => {
+                          const active = (formData.checklistPdfData?.tipoPorta || '').trim().toUpperCase() === tipo;
+                          return (
+                            <button
+                              key={tipo}
+                              type="button"
+                              disabled={!canEdit}
+                              onClick={() =>
+                                setFormData(prev => ({
+                                  ...prev,
+                                  checklistPdfData: {
+                                    ...(prev.checklistPdfData || {}),
+                                    tipoPorta: active ? '' : tipo,
+                                  },
+                                }))
+                              }
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border transition ${
+                                active
+                                  ? 'bg-blue-600 text-white border-blue-600'
+                                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-blue-400'
+                              }`}
+                            >
+                              {tipo}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                      <div>
+                        <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+                          Critério de Sucata (Checklist PDF)
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(['ESTRUTURA', 'CARENAGEM', 'MODELO OBSOLETO'] as SucataMotivo[]).map((motivo) => {
+                            const checked = (formData.checklistPdfData?.sucataMotivos || []).includes(motivo);
+                            return (
+                              <button
+                                key={motivo}
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() => {
+                                  const curPdf = formData.checklistPdfData || {};
+                                  const curList = Array.isArray(curPdf.sucataMotivos) ? curPdf.sucataMotivos : [];
+                                  const nextList = checked
+                                    ? curList.filter((m) => m !== motivo)
+                                    : [...curList, motivo];
+                                  setFormData({
+                                    ...formData,
+                                    checklistPdfData: {
+                                      ...curPdf,
+                                      sucataMotivos: nextList,
+                                    },
+                                  });
+                                }}
+                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                                  checked
+                                    ? 'bg-red-600 text-white border-red-600'
+                                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                {checked ? `[X] ${motivo}` : motivo}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="pt-2.5 border-t border-slate-200 dark:border-slate-800 space-y-2">
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">Resumo das Peças</label>
+                          <input
+                            type="text"
                             disabled={!canEdit}
-                            onClick={() => {
-                              const next = checked
-                                ? currentList.filter(x => x !== item)
-                                : [...currentList, item];
-                              setFormData({ ...formData, checklistTecnico: next });
-                            }}
-                            className={`flex items-center justify-between px-2.5 py-2 rounded-lg text-left text-xs font-medium border transition ${
-                              checked
-                                ? 'bg-blue-600 text-white border-blue-600'
-                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-blue-400'
-                            }`}
-                          >
-                            <span className="pr-2">{item}</span>
-                            {checked && <Check className="w-3.5 h-3.5 shrink-0 text-white" />}
-                          </button>
-                        );
-                      })}
+                            value={formData.resumoPecas}
+                            onChange={e => setFormData({ ...formData, resumoPecas: e.target.value })}
+                            className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                            placeholder="Gerado automaticamente ao marcar peças..."
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                            Peças / Detalhamento (Obs.)
+                          </label>
+                          <input
+                            type="text"
+                            disabled={!canEdit}
+                            value={formData.pecasObservacao}
+                            onChange={e => setFormData({ ...formData, pecasObservacao: e.target.value })}
+                            className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs disabled:opacity-70"
+                            placeholder="Ex: 2 dobradiças, 1 gaxeta..."
+                          />
+                        </div>
+                      </div>
                     </div>
                   </div>
-                )}
+                </div>
+
+                {/* COLUNA DIREITA: Peças Aplicadas & Checklist Técnico */}
+                <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden flex flex-col">
+                  <div className="px-3.5 py-2.5 border-b-2 border-b-emerald-500 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                    <span className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                      Peças Aplicadas &amp; Checklist Técnico
+                    </span>
+                    <div className="flex items-center gap-2 font-mono tabular-nums text-[11px] font-bold">
+                      {(formData.pecasEstoqueAplicadas?.length || 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300">
+                          {formData.pecasEstoqueAplicadas?.length} estoque
+                        </span>
+                      )}
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300">
+                        {formData.pecasSelecionadas.length} checklist
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 space-y-2.5">
+                    {/* Card: Peças do Estoque Físico (Admin vincula código, nome, qtd, AMB/OAMB e dá baixa) */}
+                    <OrderWarehousePartsPanel
+                      orderId={formData.id}
+                      isPersistedOrder={Boolean(
+                        initialOrder && existingOrders.some((o) => o.id === initialOrder.id)
+                      )}
+                      canEdit={canEdit}
+                      isAdminMode={String(userRole || '').trim().toUpperCase() !== 'TECNICO'}
+                      appliedParts={formData.pecasEstoqueAplicadas || []}
+                      techSelectedParts={formData.pecasSelecionadas || []}
+                      techPartsQuantities={formData.pecasQuantidades || {}}
+                      techPartsNotes={formData.pecasObservacao || ''}
+                      techChecklist={formData.checklistTecnico || []}
+                      catalogParts={warehouseCatalog}
+                      loadingCatalog={loadingWarehouseCatalog}
+                      onRefreshCatalog={refreshWarehouseCatalog}
+                      onChangeAppliedParts={(nextApplied) =>
+                        setFormData((prev) => ({ ...prev, pecasEstoqueAplicadas: nextApplied }))
+                      }
+                      onServerOrderSynced={(updatedOrder, updatedAt) => {
+                        setFormData((prev) => ({
+                          ...prev,
+                          pecasEstoqueAplicadas: updatedOrder.pecasEstoqueAplicadas || [],
+                          historico: updatedOrder.historico || prev.historico,
+                        }));
+                        onOrderUpdated?.(updatedOrder, updatedAt);
+                      }}
+                    />
+
+                    {/* Card: Catálogo de Peças (Checklist) */}
+                    <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        Checklist de Peças (Seleção Rápida)
+                      </div>
+                      <div className="relative">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          placeholder="Filtrar peças do checklist..."
+                          value={partSearch}
+                          onChange={e => setPartSearch(e.target.value)}
+                          className="w-full pl-9 pr-3 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                        />
+                      </div>
+
+                      <div className="max-h-56 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {filteredPartsForModal.map((part, idx) => {
+                          const selected = formData.pecasSelecionadas.includes(part);
+                          const qty = Math.max(1, formData.pecasQuantidades?.[part] || 1);
+                          return (
+                            <div
+                              key={idx}
+                              className={`flex items-center justify-between gap-1 px-2.5 py-2 rounded-lg text-left text-xs font-medium transition border ${
+                                selected
+                                  ? 'bg-blue-600 text-white border-blue-600'
+                                  : 'bg-slate-50/70 dark:bg-slate-800/50 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-slate-300 dark:hover:border-slate-600'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() => handlePartToggle(part)}
+                                className="flex items-center gap-1.5 flex-1 min-w-0 text-left"
+                              >
+                                {selected && <Check className="w-3.5 h-3.5 shrink-0 text-white" />}
+                                <span className="truncate">{part}</span>
+                              </button>
+                              {selected && canEdit && (
+                                <div className="flex items-center gap-1 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePartQtyDelta(part, -1)}
+                                    className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
+                                    title="Diminuir"
+                                  >
+                                    <Minus className="w-3 h-3" />
+                                  </button>
+                                  <span className="font-mono text-[11px] px-1 tabular-nums">{qty}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePartQtyDelta(part, 1)}
+                                    className="p-0.5 rounded bg-black/20 hover:bg-black/30 text-white"
+                                    title="Aumentar"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Card: Checklist Técnico de Refrigeração & Teste Final */}
+                    {features.refrigerationChecklistAndQr && (
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100">
+                            <Thermometer className="w-4 h-4 text-blue-600" />
+                            <span>Checklist de Refrigeração &amp; Teste Final</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <label className="text-[11px] font-semibold text-slate-500">Temp. Final:</label>
+                            <input
+                              type="text"
+                              disabled={!canEdit}
+                              value={formData.temperaturaFinal || ''}
+                              onChange={e => setFormData({ ...formData, temperaturaFinal: e.target.value })}
+                              placeholder="Ex: -5,2°C"
+                              className="w-28 px-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 disabled:opacity-70"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                          {(config.refrigerationChecklistItems || DEFAULT_REFRIGERATION_CHECKLIST).map((item, idx) => {
+                            const currentList = formData.checklistTecnico || [];
+                            const checked = currentList.includes(item);
+                            return (
+                              <button
+                                key={idx}
+                                type="button"
+                                disabled={!canEdit}
+                                onClick={() => {
+                                  const next = checked
+                                    ? currentList.filter(x => x !== item)
+                                    : [...currentList, item];
+                                  setFormData({ ...formData, checklistTecnico: next });
+                                }}
+                                className={`flex items-center justify-between px-2.5 py-2 rounded-lg text-left text-xs font-medium border transition ${
+                                  checked
+                                    ? 'bg-blue-600 text-white border-blue-600'
+                                    : 'bg-slate-50/70 dark:bg-slate-800/50 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-blue-400'
+                                }`}
+                              >
+                                <span className="pr-2">{item}</span>
+                                {checked && <Check className="w-3.5 h-3.5 shrink-0 text-white" />}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 
             {modalTab === 'anexos' && (
-              <div className="space-y-4">
-                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-                        <Paperclip className="w-3.5 h-3.5 text-blue-600" />
-                        <span>Anexos da OS (7 Slots — Arrastar, Colar Ctrl+V ou Procurar)</span>
-                      </h4>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden">
+                <div className="px-3.5 py-2.5 border-b-2 border-b-indigo-500 bg-white dark:bg-slate-900 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                      <Paperclip className="w-3.5 h-3.5 text-indigo-600" />
+                      <span>Fotos &amp; Anexos da OS (7 Slots — Arrastar, Colar Ctrl+V ou Procurar)</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                         Salvos com o número da OS (ex: <code className="font-mono">{(formData.osOrcamento || 'OS')}_EQUIP.jpg</code>)
                         {linkedFolderName ? (
                           <span className="ml-1.5 text-emerald-700 dark:text-emerald-400 font-medium">
@@ -3301,11 +3695,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           <span>{linkedFolderName ? `Pasta: ${linkedFolderName}` : 'Vincular / Abrir Pasta'}</span>
                         </button>
                       )}
-                      <span className="font-mono tabular-nums text-xs font-semibold px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                      <span className="font-mono tabular-nums text-xs font-semibold px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">
                         {(formData.anexos || []).length} / 7
                       </span>
                     </div>
                   </div>
+                <div className="p-3 space-y-3">
 
                   {attachNotice && (
                     <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 text-xs flex items-center justify-between gap-2">
@@ -3574,33 +3969,47 @@ export const OrderModal: React.FC<OrderModalProps> = ({
             )}
 
             {modalTab === 'historico' && (
-              <div className="space-y-4">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
                 {(hasOrderBeenTouched(formData) || Boolean(formData.auditadoPor)) && (
-                  <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-                    <div>
-                      <div className="text-[11px] font-medium text-slate-500">Avaliação Técnica</div>
-                      <div className="font-semibold text-slate-800 dark:text-slate-100 mt-0.5">
-                        {hasOrderBeenTouched(formData)
-                          ? `${getOrderEvaluatorName(formData) || 'Técnico'}${formData.avaliadoEm || formData.lastTouchedAt ? ` · ${formData.avaliadoEm || formData.lastTouchedAt}` : ''}`
-                          : 'Ainda não avaliado por Técnico'}
-                      </div>
+                  <div className="lg:col-span-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden">
+                    <div className="px-3.5 py-2.5 border-b-2 border-b-slate-400 dark:border-b-slate-600 bg-white dark:bg-slate-900">
+                      <span className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                        Resumo de Auditoria
+                      </span>
                     </div>
-                    <div>
-                      <div className="text-[11px] font-medium text-slate-500">Última Auditoria</div>
-                      <div className="font-semibold text-slate-800 dark:text-slate-100 mt-0.5">
-                        {formData.auditadoPor
-                          ? `${formData.auditadoPor}${formData.auditadoEm ? ` · ${formData.auditadoEm}` : ''}`
-                          : 'Sem registro de auditoria'}
+                    <div className="p-2.5 space-y-2 text-xs">
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                        <div className="text-[11px] font-medium text-slate-500">Avaliação Técnica</div>
+                        <div className="font-semibold text-slate-800 dark:text-slate-100 mt-0.5">
+                          {hasOrderBeenTouched(formData)
+                            ? `${getOrderEvaluatorName(formData) || 'Técnico'}${formData.avaliadoEm || formData.lastTouchedAt ? ` · ${formData.avaliadoEm || formData.lastTouchedAt}` : ''}`
+                            : 'Ainda não avaliado por Técnico'}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                        <div className="text-[11px] font-medium text-slate-500">Última Auditoria</div>
+                        <div className="font-semibold text-slate-800 dark:text-slate-100 mt-0.5">
+                          {formData.auditadoPor
+                            ? `${formData.auditadoPor}${formData.auditadoEm ? ` · ${formData.auditadoEm}` : ''}`
+                            : 'Sem registro de auditoria'}
+                        </div>
                       </div>
                     </div>
                   </div>
                 )}
 
-                <div className="space-y-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    <Clock className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Linha do Tempo da OS ({(formData.historico || []).length})</span>
-                  </div>
+                <div className={`${hasOrderBeenTouched(formData) || Boolean(formData.auditadoPor) ? 'lg:col-span-8' : 'lg:col-span-12'} space-y-3`}>
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden">
+                    <div className="px-3.5 py-2.5 border-b-2 border-b-blue-500 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                        <Clock className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Linha do Tempo da OS</span>
+                      </div>
+                      <span className="font-mono tabular-nums text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                        {(formData.historico || []).length}
+                      </span>
+                    </div>
+                    <div className="p-2.5">
                   {(formData.historico || []).length === 0 ? (
                     <div className="py-8 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
                       Nenhuma movimentação registrada ainda nesta OS.
@@ -3623,13 +4032,17 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                       ))}
                     </div>
                   )}
+                  </div>
                 </div>
 
                 {(formData.integratedSources || []).length > 0 && (
-                  <section className="space-y-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/30 p-3.5">
-                    <h4 className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-                      Registros de origem integrados ({formData.integratedSources?.length})
-                    </h4>
+                  <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/70 overflow-hidden">
+                    <div className="px-3.5 py-2.5 border-b-2 border-b-purple-500 bg-white dark:bg-slate-900">
+                      <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+                        Registros de origem integrados ({formData.integratedSources?.length})
+                      </h4>
+                    </div>
+                    <div className="p-2.5 space-y-2">
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
                       Os dados originais continuam guardados. Anexos permanecem associados ao ID da OS de origem.
                     </p>
@@ -3665,8 +4078,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                         </div>
                       </details>
                     ))}
+                    </div>
                   </section>
                 )}
+                </div>
               </div>
             )}
           </div>

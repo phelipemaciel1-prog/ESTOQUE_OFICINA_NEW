@@ -45,6 +45,7 @@ import {
   buildReopenToCheckPatch,
   canRoleEvaluateOrder,
   formatIsoDateBr,
+  getNormalizedScheduledDate,
   getNowTimestampPtBr,
   ATTACHMENT_SLOTS,
   getOrderActiveCustomTab,
@@ -103,6 +104,7 @@ import {
   fetchPendingPartRequestsCount,
   fetchServerAttachmentList,
   fetchServerSyncStateWithError,
+  fetchWorkshopPartNames,
   mergeOficinaOrdersOnServer,
   type OrderVersionConflict,
   pushServerSyncState,
@@ -307,6 +309,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [draggingOrderIds, setDraggingOrderIds] = useState<string[]>([]);
   const [dragOverTabId, setDragOverTabId] = useState<OficinaSubTab | null>(null);
   const [filterByPcAgendaDate, setFilterByPcAgendaDate] = useState(false);
+  const [tableFilterResetKey, setTableFilterResetKey] = useState(0);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [syncStatus, setSyncStatus] = useState<'checking' | 'connected' | 'local-only'>('checking');
@@ -327,10 +330,42 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [priorityDispatchMode, setPriorityDispatchMode] = useState<'AGENDA' | TechPrioritySeal>('AGENDA');
   const [priorityDispatchObs, setPriorityDispatchObs] = useState<string>('');
   const [priorityDispatchDayDate, setPriorityDispatchDayDate] = useState<string>('');
-  const [stockConcludePrompt, setStockConcludePrompt] = useState<{
-    rg: string;
-    isScrap: boolean;
-  } | null>(null);
+  const [stockConcludeQueue, setStockConcludeQueue] = useState<
+    Array<{ rg: string; isScrap: boolean }>
+  >([]);
+  const stockConcludePrompt = stockConcludeQueue[0] || null;
+  const enqueueStockConcludePrompts = useCallback(
+    (items: Array<{ rg: string; isScrap: boolean }>) => {
+      if (items.length === 0) return;
+      setStockConcludeQueue((prev) => {
+        const seen = new Set(prev.map((x) => normalizeRgKey(x.rg)));
+        const next = [...prev];
+        for (const item of items) {
+          const key = normalizeRgKey(item.rg);
+          if (key && !seen.has(key)) {
+            seen.add(key);
+            next.push(item);
+          }
+        }
+        return next;
+      });
+    },
+    []
+  );
+  const dismissCurrentStockConcludePrompt = useCallback(() => {
+    setStockConcludeQueue((prev) => prev.slice(1));
+  }, []);
+  const [warehousePartNames, setWarehousePartNames] = useState<string[]>([]);
+  const unifiedPartsList = useMemo(() => {
+    const byUpper = new Map<string, string>();
+    for (const raw of [...parts, ...warehousePartNames]) {
+      const clean = String(raw || '').trim();
+      if (!clean) continue;
+      const key = clean.toUpperCase();
+      if (!byUpper.has(key)) byUpper.set(key, clean);
+    }
+    return Array.from(byUpper.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [parts, warehousePartNames]);
 
   useEffect(() => {
     let active = true;
@@ -339,6 +374,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     });
     void fetchPendingPartRequestsCount().then((count) => {
       if (active) setPendingPartRequestsCount(count);
+    });
+    void fetchWorkshopPartNames().then((names) => {
+      if (active) setWarehousePartNames(names);
     });
     return () => {
       active = false;
@@ -356,6 +394,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
   })());
   const pushTimerRef = useRef<number | null>(null);
+  const inFlightPushCountRef = useRef(0);
   const latestStateRef = useRef({ orders, parts, config });
   latestStateRef.current = { orders, parts, config };
 
@@ -448,6 +487,33 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [config.customOficinaTabs]
   );
 
+  const activeCustomTab = useMemo<CustomOficinaTab | null>(() => {
+    if (!subTab.startsWith('custom:')) return null;
+    const id = subTab.slice('custom:'.length);
+    return customOficinaTabs.find((t) => t.id === id) || null;
+  }, [subTab, customOficinaTabs]);
+
+  const kanbanMoveTabTargets = useMemo<
+    Array<{ id: OficinaMoveTargetTab; label: string; isCustom?: boolean }>
+  >(
+    () => [
+      { id: 'to_check', label: 'A Conferir' },
+      { id: 'not_evaluated', label: 'Não Avaliados' },
+      { id: 'awaiting_parts', label: 'Aguardando Peça' },
+      { id: 'awaiting_os_reprocesso', label: 'Aguard. OS Reprocesso' },
+      { id: 'checked', label: 'Conferidos' },
+      ...customOficinaTabs.map((ct) => ({
+        id: `custom:${ct.id}` as OficinaMoveTargetTab,
+        label: ct.label,
+        isCustom: true,
+      })),
+      ...(canConcludeOs
+        ? [{ id: 'completed' as OficinaMoveTargetTab, label: 'Finalizados' }]
+        : []),
+    ],
+    [customOficinaTabs, canConcludeOs]
+  );
+
   // Se uma aba personalizada ativa for excluída nas Configurações, volta com segurança para "Conferir"
   useEffect(() => {
     if (subTab.startsWith('custom:')) {
@@ -476,7 +542,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const syncFromServer = useCallback(
     async (allowInitialSnapshot = false) => {
-      if (pushTimerRef.current !== null) return;
+      if (pushTimerRef.current !== null || inFlightPushCountRef.current > 0) return;
       setIsSyncing(true);
       try {
         const res = await fetchServerSyncStateWithError();
@@ -699,14 +765,19 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
     pushTimerRef.current = window.setTimeout(async () => {
       pushTimerRef.current = null;
-      const pushed = await pushServerSyncState(latestStateRef.current);
-      if (pushed?.ok) {
-        lastServerUpdatedAtRef.current = pushed.updatedAt;
-        try {
-          localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
-        } catch {
-          // ignore
+      inFlightPushCountRef.current += 1;
+      try {
+        const pushed = await pushServerSyncState(latestStateRef.current);
+        if (pushed?.ok) {
+          lastServerUpdatedAtRef.current = pushed.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+          } catch {
+            // ignore
+          }
         }
+      } finally {
+        inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
       }
     }, 500);
   }, [orders, parts, config, canEdit]);
@@ -1204,6 +1275,23 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     };
   }, [hydratedOrders, pcAgendaDate]);
 
+  const pcScheduledDatesSummary = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const o of hydratedOrders) {
+      if (isOrderBlocked(o) || isOrderCompleted(o)) continue;
+      const d = getNormalizedScheduledDate(o);
+      if (!d) continue;
+      counts.set(d, (counts.get(d) || 0) + 1);
+    }
+    return Array.from(counts.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([dateIso, count]) => ({
+        dateIso,
+        shortLabel: formatIsoDateBr(dateIso).slice(0, 5),
+        count,
+      }));
+  }, [hydratedOrders]);
+
   const overdueScheduledOrders = useMemo(
     () => hydratedOrders.filter((o) => isOrderOverdueScheduled(o)),
     [hydratedOrders]
@@ -1303,9 +1391,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       selected.forEach((partName) => {
         if (!alreadyDeducted.has(partName) && nextStock[partName]) {
           const curQty = Number(nextStock[partName].quantity || 0);
+          const requestedQty = Math.max(1, Math.floor(Number(o.pecasQuantidades?.[partName] || 1)));
           nextStock[partName] = {
             ...nextStock[partName],
-            quantity: Math.max(0, curQty - 1),
+            quantity: Math.max(0, curQty - requestedQty),
           };
           newlyDeducted.push(partName);
           stockTouched = true;
@@ -1361,7 +1450,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const handleSaveOrder = (
     order: ServiceOrder,
     opts?: { alreadySavedOnServer?: boolean; updatedAt?: number }
-  ) => {
+  ): boolean => {
     if (opts?.alreadySavedOnServer) {
       isApplyingRemoteRef.current = true;
       setOrders((prev) => {
@@ -1376,7 +1465,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           // ignore
         }
       }
-      return;
+      return true;
     }
 
     // Garante que uma linha virtual do Estoque Manut. nunca seja gravada com ID "stock-virtual-..."
@@ -1398,8 +1487,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
 
     const exists = orders.some((o) => o.id === order.id);
-    if (exists && !canEditOs) return;
-    if (!exists && !canCreateOs && !(user.role === 'TECNICO' && order.stockOrigin)) return;
+    if (exists && !canEditOs) return false;
+    if (!exists && !canCreateOs && !(user.role === 'TECNICO' && order.stockOrigin)) return false;
 
     if (config.bloquearOsDuplicada) {
       const dupCheck = findOrderDuplicateCandidates(orders, order);
@@ -1409,7 +1498,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           candidates: dupCheck.candidates,
           reason: dupCheck.reason,
         });
-        return;
+        return false;
       }
     }
 
@@ -1530,66 +1619,72 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     if (updatedConfig !== config) setConfig(updatedConfig);
 
     // Save this single OS individually with optimistic version tracking
+    inFlightPushCountRef.current += 1;
     void saveSingleOficinaOrder(savedTarget, {
       isNew: !exists,
       expectedVersion: existing?.version,
-    }).then((res) => {
-      if ('conflict' in res && res.conflict) {
-        setOrderConflict({ draftOrder: savedTarget, conflict: res });
-        setToastMsg(res.error);
-        return;
-      }
-      if ('duplicateConflict' in res && res.duplicateConflict) {
-        if (pushTimerRef.current !== null) {
-          window.clearTimeout(pushTimerRef.current);
-          pushTimerRef.current = null;
+    })
+      .then((res) => {
+        if ('conflict' in res && res.conflict) {
+          setOrderConflict({ draftOrder: savedTarget, conflict: res });
+          setToastMsg(res.error);
+          return;
         }
-        isApplyingRemoteRef.current = true;
-        setOrders((prev) =>
-          exists && existing
-            ? prev.map((o) => (o.id === existing.id ? existing : o))
-            : prev.filter((o) => o.id !== savedTarget.id)
-        );
-        const mappedReason: PendingOrderMerge['reason'] =
-          res.code === 'DUPLICATE_OS_ORCAMENTO'
-            ? 'os_orcamento'
-            : res.code === 'DUPLICATE_OS_REPROCESSO'
-              ? 'os_reprocesso'
-              : 'open_rg';
-        setPendingOrderMerge({
-          sourceOrder: savedTarget,
-          candidates: [res.conflictOrder],
-          reason: mappedReason,
-        });
-        setToastMsg(res.error);
-        return;
-      }
-      if ('ok' in res && res.ok) {
-        if (pushTimerRef.current !== null && updatedConfig === config) {
-          window.clearTimeout(pushTimerRef.current);
-          pushTimerRef.current = null;
+        if ('duplicateConflict' in res && res.duplicateConflict) {
+          if (pushTimerRef.current !== null) {
+            window.clearTimeout(pushTimerRef.current);
+            pushTimerRef.current = null;
+          }
+          isApplyingRemoteRef.current = true;
+          setOrders((prev) =>
+            exists && existing
+              ? prev.map((o) => (o.id === existing.id ? existing : o))
+              : prev.filter((o) => o.id !== savedTarget.id)
+          );
+          const mappedReason: PendingOrderMerge['reason'] =
+            res.code === 'DUPLICATE_OS_ORCAMENTO'
+              ? 'os_orcamento'
+              : res.code === 'DUPLICATE_OS_REPROCESSO'
+                ? 'os_reprocesso'
+                : 'open_rg';
+          setPendingOrderMerge({
+            sourceOrder: savedTarget,
+            candidates: [res.conflictOrder],
+            reason: mappedReason,
+          });
+          setToastMsg(res.error);
+          return;
         }
-        lastServerUpdatedAtRef.current = res.updatedAt;
-        try {
-          localStorage.setItem(SYNC_TS_KEY, String(res.updatedAt));
-        } catch {
-          // ignore
+        if ('ok' in res && res.ok) {
+          if (pushTimerRef.current !== null && updatedConfig === config) {
+            window.clearTimeout(pushTimerRef.current);
+            pushTimerRef.current = null;
+          }
+          lastServerUpdatedAtRef.current = res.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(res.updatedAt));
+          } catch {
+            // ignore
+          }
+          isApplyingRemoteRef.current = true;
+          setOrders((prev) =>
+            prev.map((o) => (o.id === res.order.id ? { ...o, version: res.version } : o))
+          );
+        } else if ('error' in res && res.error) {
+          setToastMsg(res.error);
         }
-        isApplyingRemoteRef.current = true;
-        setOrders((prev) =>
-          prev.map((o) => (o.id === res.order.id ? { ...o, version: res.version } : o))
-        );
-      } else if ('error' in res && res.error) {
-        setToastMsg(res.error);
-      }
-    });
+      })
+      .finally(() => {
+        inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+      });
 
     if (isOrderCompleted(withHistory) && stockMaintenanceRgs.has(normalizeRgKey(withHistory.rg))) {
       const isScrap =
         (withHistory.parecerTecnico || '').toUpperCase().includes('SUCATA') ||
         (withHistory.situacaoAtual || '').toUpperCase().includes('SUCATA');
-      setStockConcludePrompt({ rg: withHistory.rg, isScrap });
+      enqueueStockConcludePrompts([{ rg: withHistory.rg, isScrap }]);
     }
+    return true;
   };
 
   const handleConfirmOrderMerge = async (
@@ -1940,7 +2035,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       const isScrap =
         (ord.parecerTecnico || '').toUpperCase().includes('SUCATA') ||
         (ord.situacaoAtual || '').toUpperCase().includes('SUCATA');
-      setStockConcludePrompt({ rg: ord.rg, isScrap });
+      enqueueStockConcludePrompts([{ rg: ord.rg, isScrap }]);
     }
     return null;
   };
@@ -2207,12 +2302,19 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : o
     );
     const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
+    const localConcluded = updatedOrders.find((o) => o.id === order.id);
     setOrders(updatedOrders);
     if (updatedConfig !== config) setConfig(updatedConfig);
 
-    void concludeOficinaOrder(order.id, order).then((res) => {
+    void concludeOficinaOrder(order.id, localConcluded || order).then((res) => {
       if (res.ok && res.order) {
-        applySingleServerOrder(res.order, res.updatedAt);
+        const mergedServerOrder: ServiceOrder =
+          localConcluded?.estoqueBaixado &&
+          localConcluded.estoqueBaixado.length > 0 &&
+          (!res.order.estoqueBaixado || res.order.estoqueBaixado.length === 0)
+            ? { ...res.order, estoqueBaixado: localConcluded.estoqueBaixado }
+            : res.order;
+        applySingleServerOrder(mergedServerOrder, res.updatedAt);
       } else {
         setToastMsg(res.error || 'Falha ao concluir OS no servidor.');
       }
@@ -2220,7 +2322,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
     if (stockMaintenanceRgs.has(normalizeRgKey(order.rg))) {
       const isScrap = (order.parecerTecnico || '').toUpperCase().includes('SUCATA');
-      setStockConcludePrompt({ rg: order.rg, isScrap });
+      enqueueStockConcludePrompts([{ rg: order.rg, isScrap }]);
     }
   };
 
@@ -2329,8 +2431,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const handleToggleConcludeManual = (order: ServiceOrder) => {
     const currentlyCompleted = isOrderCompleted(order);
-    if (!currentlyCompleted && !canConcludeOs) return;
-    if (currentlyCompleted && !canReopenOs && !canEditOs) return;
+    if (!currentlyCompleted && !canConcludeOs) {
+      setToastMsg('Sem permissão administrativa para concluir esta OS.');
+      return;
+    }
+    if (currentlyCompleted && !canReopenOs) {
+      setToastMsg('Sem permissão para reabrir OS concluída.');
+      return;
+    }
 
     if (currentlyCompleted) {
       handleReopenOrder(order);
@@ -2381,22 +2489,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       setConfig(nextConfigOverride);
     }
     if (toastMessage) setToastMsg(toastMessage);
+    inFlightPushCountRef.current += 1;
     void pushServerSyncState({
       orders: nextOrders,
       parts,
       config: nextConfigOverride ?? config,
-    }).then((pushed) => {
-      if (pushed?.ok) {
-        lastServerUpdatedAtRef.current = pushed.updatedAt;
-        try {
-          localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
-        } catch {
-          // ignore
+    })
+      .then((pushed) => {
+        if (pushed?.ok) {
+          lastServerUpdatedAtRef.current = pushed.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+          } catch {
+            // ignore
+          }
+        } else {
+          setToastMsg('Atenção: alteração salva só neste navegador — falha ao sincronizar com o servidor.');
         }
-      } else {
-        setToastMsg('Atenção: alteração salva só neste navegador — falha ao sincronizar com o servidor.');
-      }
-    });
+      })
+      .finally(() => {
+        inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+      });
   };
 
   const handleMoveOrdersToTab = (
@@ -2423,13 +2536,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const stamp = getNowTimestampPtBr();
     const todayBr = getTodayFormatted();
     let movedCount = 0;
+    let skippedCompletedWithoutPerm = 0;
     let targetLabel = '';
     let lastDetail = '';
     let movedToCompleted = false;
 
     const nextList = orders.map((order) => {
       if (!idSet.has(order.id)) return order;
-      if (isOrderCompleted(order) && targetTabId !== 'completed' && !canReopenOs && !canEditOs) {
+      if (isOrderCompleted(order) && targetTabId !== 'completed' && !canReopenOs) {
+        skippedCompletedWithoutPerm += 1;
         return order;
       }
       const res = buildOrderPatchForTargetTab(
@@ -2459,7 +2574,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       };
     });
 
-    if (movedCount === 0) return;
+    if (movedCount === 0) {
+      if (skippedCompletedWithoutPerm > 0) {
+        setToastMsg('Sem permissão para reabrir OS concluída.');
+      }
+      return;
+    }
 
     let finalOrders = nextList;
     let nextConfigAfterDeduct: AppConfig | undefined;
@@ -2480,14 +2600,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
     pushOrdersImmediately(finalOrders, toast, nextConfigAfterDeduct);
 
-    if (
-      movedToCompleted &&
-      movedCount === 1 &&
-      singleOrder &&
-      stockMaintenanceRgs.has(normalizeRgKey(singleOrder.rg))
-    ) {
-      const isScrap = (singleOrder.parecerTecnico || '').toUpperCase().includes('SUCATA');
-      setStockConcludePrompt({ rg: singleOrder.rg, isScrap });
+    if (movedToCompleted) {
+      const matchedStockOrders = orders.filter(
+        (o) => idSet.has(o.id) && stockMaintenanceRgs.has(normalizeRgKey(o.rg))
+      );
+      if (matchedStockOrders.length > 0) {
+        enqueueStockConcludePrompts(
+          matchedStockOrders.map((o) => ({
+            rg: o.rg,
+            isScrap: (o.parecerTecnico || '').toUpperCase().includes('SUCATA'),
+          }))
+        );
+      }
     }
   };
 
@@ -2725,21 +2849,26 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         isApplyingRemoteRef.current = true;
         setOrders((prev) => prev.filter((o) => o.id !== id));
         void deleteAllOrderAttachments(id);
-        void deleteSingleOficinaOrder(id).then((res) => {
-          if (res?.ok) {
-            if (res.updatedAt && res.updatedAt > lastServerUpdatedAtRef.current) {
-              lastServerUpdatedAtRef.current = res.updatedAt;
-              try {
-                localStorage.setItem(SYNC_TS_KEY, String(res.updatedAt));
-              } catch {
-                // ignore
+        inFlightPushCountRef.current += 1;
+        void deleteSingleOficinaOrder(id)
+          .then((res) => {
+            if (res?.ok) {
+              if (res.updatedAt && res.updatedAt > lastServerUpdatedAtRef.current) {
+                lastServerUpdatedAtRef.current = res.updatedAt;
+                try {
+                  localStorage.setItem(SYNC_TS_KEY, String(res.updatedAt));
+                } catch {
+                  // ignore
+                }
               }
+              setToastMsg('OS excluída permanentemente da Oficina.');
+            } else {
+              setToastMsg(res?.error || 'Falha ao excluir OS no servidor. Sincronize para conferir.');
             }
-            setToastMsg('OS excluída permanentemente da Oficina.');
-          } else {
-            setToastMsg(res?.error || 'Falha ao excluir OS no servidor. Sincronize para conferir.');
-          }
-        });
+          })
+          .finally(() => {
+            inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+          });
       },
     });
   };
@@ -2864,22 +2993,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     }
 
     // Grava imediatamente no servidor (sem depender do debounce de 500ms) para chegar na hora ao Painel do Técnico
+    inFlightPushCountRef.current += 1;
     void pushServerSyncState({
       orders: updatedOrders,
       parts,
       config: updatedConfig,
-    }).then((pushed) => {
-      if (pushed?.ok) {
-        lastServerUpdatedAtRef.current = pushed.updatedAt;
-        try {
-          localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
-        } catch {
-          // ignore
+    })
+      .then((pushed) => {
+        if (pushed?.ok) {
+          lastServerUpdatedAtRef.current = pushed.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+          } catch {
+            // ignore
+          }
+        } else {
+          setToastMsg('Atenção: alteração salva só neste navegador — falha ao sincronizar com o servidor. Clique em Sincronizar.');
         }
-      } else {
-        setToastMsg('Atenção: alteração salva só neste navegador — falha ao sincronizar com o servidor. Clique em Sincronizar.');
-      }
-    });
+      })
+      .finally(() => {
+        inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+      });
   };
 
   const handleOpenPriorityDispatch = (selected: ServiceOrder[]) => {
@@ -2888,11 +3022,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       return;
     }
     const first = selected[0];
+    const allShareSameTechId =
+      selected.length === 1 ||
+      (Boolean(first.prioridadeTecnicoUserId) &&
+        selected.every((o) => o.prioridadeTecnicoUserId === first.prioridadeTecnicoUserId));
     const matchedTech =
-      (first.prioridadeTecnicoUserId
+      (allShareSameTechId && first.prioridadeTecnicoUserId
         ? technicianUsers.find((u) => u.id === first.prioridadeTecnicoUserId)
         : undefined) ||
-      (first.prioridadeTecnicoUsername
+      (selected.length === 1 && first.prioridadeTecnicoUsername
         ? technicianUsers.find(
             (u) => u.username.toLowerCase() === first.prioridadeTecnicoUsername!.toLowerCase()
           )
@@ -2906,10 +3044,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : 'AGENDA'
     );
     setPriorityDispatchObs(selected.length === 1 ? first.prioridadeTecnicoObs || '' : '');
+    const firstDay = getNormalizedScheduledDate(first);
     setPriorityDispatchDayDate(
-      selected.length === 1 && first.prioridadeDiaData
-        ? first.prioridadeDiaData
-        : getTodayIsoLocal()
+      selected.length === 1 && firstDay ? firstDay : pcAgendaDate || getTodayIsoLocal()
     );
     setPriorityDispatchOrders(selected);
   };
@@ -2939,7 +3076,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       return;
     }
 
-    const dayIso = priorityDispatchDayDate.trim();
+    const dayIso = priorityDispatchDayDate.trim().slice(0, 10);
     const chosenUser = technicianUsers.find((u) => String(u.id) === priorityDispatchUserId);
     const isPrioritySeal = priorityDispatchMode !== 'AGENDA';
     if (!dayIso && !chosenUser && !isPrioritySeal) {
@@ -2961,7 +3098,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       autorizadoTecnico: true,
       autorizadoPor: user.full_name,
       autorizadoEm: stamp,
-      // Destrava a OS caso estivesse bloqueada, segregada, conferida ou aguardando conferência para que o técnico consiga ver e trabalhar nela
+      // Garante que a OS fique aberta, destravada e visível na agenda do técnico
+      concluidoManual: false,
+      customTabId: '',
       bloqueado: false,
       bloqueadoMotivo: '',
       bloqueadoPor: '',
@@ -2976,6 +3115,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       aguardandoConferenciaEm: '',
       aguardandoConferenciaObs: '',
       aguardandoConferenciaOrigem: '',
+      solicitacaoAbertura: false,
+      solicitacaoAberturaPor: '',
+      solicitacaoAberturaEm: '',
+      solicitacaoAberturaMotivo: '',
+      solicitacaoReabertura: false,
+      solicitacaoReaberturaPor: '',
+      solicitacaoReaberturaEm: '',
+      solicitacaoReaberturaMotivo: '',
       ...(chosenUser
         ? {
             prioridadeTecnicoUserId: chosenUser.id,
@@ -3013,12 +3160,33 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const baseTs = Date.now();
     virtualOrders.forEach((virt, idx) => {
       const virtRg = virt.id.replace('stock-virtual-', '');
-      const stockEq = stockMaintenance.find((e) => e.rg === virtRg);
-      if (!stockEq) return;
+      const normVirtRg = normalizeRgKey(virt.rg || virtRg);
+      const existingOpenForRg = normVirtRg
+        ? orders.find((o) => !isOrderCompleted(o) && normalizeRgKey(o.rg) === normVirtRg)
+        : undefined;
+      if (existingOpenForRg) {
+        realIdSet.add(existingOpenForRg.id);
+        return;
+      }
+      const stockEq = stockMaintenance.find(
+        (e) => normalizeRgKey(e.rg) === normVirtRg || e.rg === virtRg
+      );
+      const baseFields = stockEq
+        ? getStockOrderFields(stockEq)
+        : {
+            cdd: virt.cdd || '',
+            rg: virt.rg || virtRg,
+            marca: virt.marca || '',
+            modelo: virt.modelo || '',
+            referenciaAmbev: virt.referenciaAmbev || '',
+            observacoes: virt.observacoes || '',
+            stockOrigin: true,
+            stockCondicao: virt.stockCondicao || 'Em manutenção',
+          };
       const newOrd: ServiceOrder = {
-        ...getStockOrderFields(stockEq),
+        ...baseFields,
         id: `os-${baseTs}-${idx}`,
-        dataAvaliacao: stockEq.data_estoque || getTodayFormatted(),
+        dataAvaliacao: stockEq?.data_estoque || virt.dataAvaliacao || getTodayFormatted(),
         dataFinalizacao: '',
         osOrcamento: '',
         parecerTecnico: 'AGUARDANDO AVALIAÇÃO',
@@ -3048,19 +3216,39 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       createdFromStock.push(newOrd);
     });
 
+    const isLockedOrFinishedStatus = (val?: string | null) => {
+      const n = String(val || '')
+        .trim()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toUpperCase();
+      return (
+        n.includes('CONCLU') ||
+        n.includes('ENCERRAD') ||
+        n.includes('FINALIZ') ||
+        n.includes('CONFERENCIA') ||
+        n === 'CONFERIDO' ||
+        n === 'CONFERIDA'
+      );
+    };
+
     const nextList = [
       ...createdFromStock,
       ...orders.map((o) => {
         if (!realIdSet.has(o.id)) return o;
+        const resetSit = isOrderCompleted(o) || isLockedOrFinishedStatus(o.situacaoAtual);
+        const resetStatusOs = isOrderCompleted(o) || isLockedOrFinishedStatus(o.statusOS);
         return {
           ...o,
           ...schedulePatch,
+          ...(resetSit ? { situacaoAtual: 'PENDENTE' } : {}),
+          ...(resetStatusOs ? { statusOS: 'PENDENTE' } : {}),
           historico: [...(o.historico || []), { at: stamp, action: `${actionLabel} por ${user.full_name}` }],
         };
       }),
     ];
 
-    const totalScheduled = realIds.length + createdFromStock.length;
+    const totalScheduled = realIdSet.size + createdFromStock.length;
     if (totalScheduled === 0) {
       setPriorityDispatchOrders(null);
       return;
@@ -3074,6 +3262,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     isApplyingRemoteRef.current = true;
     setOrders(updatedOrders);
     if (updatedConfig !== config) setConfig(updatedConfig);
+    if (dayIso) {
+      setPcAgendaDate(dayIso);
+    }
 
     const toastSummary =
       `${totalScheduled} OS agendada(s)` +
@@ -3084,24 +3275,29 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     setToastMsg(toastSummary);
     setPriorityDispatchOrders(null);
 
+    inFlightPushCountRef.current += 1;
     void pushServerSyncState({
       orders: updatedOrders,
       parts,
       config: updatedConfig,
-    }).then((pushed) => {
-      if (pushed?.ok) {
-        lastServerUpdatedAtRef.current = pushed.updatedAt;
-        try {
-          localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
-        } catch {
-          // ignore
+    })
+      .then((pushed) => {
+        if (pushed?.ok) {
+          lastServerUpdatedAtRef.current = pushed.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+          } catch {
+            // ignore
+          }
+        } else {
+          setToastMsg(
+            'Atenção: agendamento salvo localmente — falha ao sincronizar com o servidor. Clique em Sincronizar.'
+          );
         }
-      } else {
-        setToastMsg(
-          'Atenção: agendamento salvo localmente — falha ao sincronizar com o servidor. Clique em Sincronizar.'
-        );
-      }
-    });
+      })
+      .finally(() => {
+        inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+      });
   };
 
   const handleRescheduleOverdue = useCallback(
@@ -3141,24 +3337,29 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       setPcAgendaDate(targetIso);
       setToastMsg(`${overdueIds.size} OS pendente(s) de dias anteriores reagendada(s) para ${targetBr}.`);
 
+      inFlightPushCountRef.current += 1;
       void pushServerSyncState({
         orders: nextList,
         parts,
         config,
-      }).then((pushed) => {
-        if (pushed?.ok) {
-          lastServerUpdatedAtRef.current = pushed.updatedAt;
-          try {
-            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
-          } catch {
-            // ignore
+      })
+        .then((pushed) => {
+          if (pushed?.ok) {
+            lastServerUpdatedAtRef.current = pushed.updatedAt;
+            try {
+              localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+            } catch {
+              // ignore
+            }
+          } else {
+            setToastMsg(
+              'Atenção: reagendamento salvo localmente — falha ao sincronizar com o servidor. Clique em Sincronizar.'
+            );
           }
-        } else {
-          setToastMsg(
-            'Atenção: reagendamento salvo localmente — falha ao sincronizar com o servidor. Clique em Sincronizar.'
-          );
-        }
-      });
+        })
+        .finally(() => {
+          inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+        });
     },
     [canManageTechRequests, overdueScheduledOrders, orders, user.full_name, parts, config]
   );
@@ -3204,11 +3405,24 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : `${realIds.length} OS concluídas e movidas para Finalizados!`,
       updatedConfig !== config ? updatedConfig : undefined
     );
-    if (realIds.length === 1) {
-      const single = orders.find((o) => o.id === realIds[0]);
-      if (single && stockMaintenanceRgs.has(normalizeRgKey(single.rg))) {
-        const isScrap = (single.parecerTecnico || '').toUpperCase().includes('SUCATA');
-        setStockConcludePrompt({ rg: single.rg, isScrap });
+    const matchedStockOrders = orders.filter(
+      (o) => idSet.has(o.id) && stockMaintenanceRgs.has(normalizeRgKey(o.rg))
+    );
+    if (matchedStockOrders.length > 0) {
+      enqueueStockConcludePrompts(
+        matchedStockOrders.map((o) => ({
+          rg: o.rg,
+          isScrap: (o.parecerTecnico || '').toUpperCase().includes('SUCATA'),
+        }))
+      );
+      if (matchedStockOrders.length > 1) {
+        const rgList = matchedStockOrders
+          .map((o) => o.rg)
+          .filter(Boolean)
+          .join(', ');
+        setToastMsg(
+          `${realIds.length} OS concluídas! ${matchedStockOrders.length} equipamentos aguardam atualização no Estoque (${rgList}).`
+        );
       }
     }
   };
@@ -3265,32 +3479,37 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         const idSet = new Set(realIds);
         setOrders((prev) => prev.filter((o) => !idSet.has(o.id)));
         realIds.forEach((id) => void deleteAllOrderAttachments(id));
-        void Promise.all(realIds.map((id) => deleteSingleOficinaOrder(id))).then((results) => {
-          const failed = results.filter((r) => !r?.ok).length;
-          const maxUpdatedAt = results.reduce(
-            (acc, r) => (r?.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
-            lastServerUpdatedAtRef.current
-          );
-          if (maxUpdatedAt > lastServerUpdatedAtRef.current) {
-            lastServerUpdatedAtRef.current = maxUpdatedAt;
-            try {
-              localStorage.setItem(SYNC_TS_KEY, String(maxUpdatedAt));
-            } catch {
-              // ignore
+        inFlightPushCountRef.current += 1;
+        void Promise.all(realIds.map((id) => deleteSingleOficinaOrder(id)))
+          .then((results) => {
+            const failed = results.filter((r) => !r?.ok).length;
+            const maxUpdatedAt = results.reduce(
+              (acc, r) => (r?.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
+              lastServerUpdatedAtRef.current
+            );
+            if (maxUpdatedAt > lastServerUpdatedAtRef.current) {
+              lastServerUpdatedAtRef.current = maxUpdatedAt;
+              try {
+                localStorage.setItem(SYNC_TS_KEY, String(maxUpdatedAt));
+              } catch {
+                // ignore
+              }
             }
-          }
-          if (failed > 0) {
-            setToastMsg(
-              `Atenção: ${failed} de ${realIds.length} OS não puderam ser excluídas no servidor. Sincronize para conferir.`
-            );
-          } else {
-            setToastMsg(
-              realIds.length === 1
-                ? '1 OS excluída permanentemente da Oficina.'
-                : `${realIds.length} OS excluídas permanentemente da Oficina.`
-            );
-          }
-        });
+            if (failed > 0) {
+              setToastMsg(
+                `Atenção: ${failed} de ${realIds.length} OS não puderam ser excluídas no servidor. Sincronize para conferir.`
+              );
+            } else {
+              setToastMsg(
+                realIds.length === 1
+                  ? '1 OS excluída permanentemente da Oficina.'
+                  : `${realIds.length} OS excluídas permanentemente da Oficina.`
+              );
+            }
+          })
+          .finally(() => {
+            inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+          });
       },
     });
   };
@@ -3304,11 +3523,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       obs: `OS concluída na Oficina por ${user.full_name}`,
     });
     if (res?.ok) {
-      setToastMsg(`RG ${res.rg} atualizado no Estoque para "${res.condicao}" (${res.status}).`);
+      setToastMsg(`RG ${res.rg || stockConcludePrompt.rg} atualizado no Estoque para "${res.condicao || condicaoTarget}" (${res.status || ''}).`);
       onStockUpdated();
       await syncFromServer();
+      dismissCurrentStockConcludePrompt();
+    } else {
+      setToastMsg(res?.error || `Falha ao atualizar RG ${stockConcludePrompt.rg} no Estoque.`);
     }
-    setStockConcludePrompt(null);
   };
 
   const handleOpenOrCreateOrderForStockEq = (eq: StockMaintenanceEquipment) => {
@@ -4331,8 +4552,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                       onClick={() => {
                         setFilterByPcAgendaDate((prev) => {
                           const next = !prev;
-                          if (next && subTab === 'stock_maint') {
-                            setSubTab('not_evaluated');
+                          if (next) {
+                            setKpiQuickFilter(null);
+                            setOnlyWithoutOs(false);
+                            setTableFilterResetKey((k) => k + 1);
+                            if (subTab === 'stock_maint') {
+                              setSubTab('not_evaluated');
+                            }
                           }
                           return next;
                         });
@@ -4348,6 +4574,46 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   )}
                 </div>
               </div>
+
+              {pcScheduledDatesSummary.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-slate-500 dark:text-slate-400 font-semibold whitespace-nowrap">
+                    Dias agendados:
+                  </span>
+                  {pcScheduledDatesSummary.map((entry) => {
+                    const isSelected = entry.dateIso === pcAgendaDate && filterByPcAgendaDate;
+                    const chipLabel =
+                      entry.dateIso === todayIso
+                        ? `Hoje (${entry.count})`
+                        : entry.dateIso === tomorrowIso
+                        ? `Amanhã ${entry.shortLabel} (${entry.count})`
+                        : `${entry.shortLabel} (${entry.count})`;
+                    return (
+                      <button
+                        key={entry.dateIso}
+                        type="button"
+                        onClick={() => {
+                          setPcAgendaDate(entry.dateIso);
+                          setKpiQuickFilter(null);
+                          setOnlyWithoutOs(false);
+                          setTableFilterResetKey((k) => k + 1);
+                          if (subTab === 'stock_maint') {
+                            setSubTab('not_evaluated');
+                          }
+                          setFilterByPcAgendaDate(true);
+                        }}
+                        className={`px-2 py-0.5 rounded-md border font-semibold tabular-nums transition whitespace-nowrap ${
+                          isSelected
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-blue-50/70 dark:bg-blue-950/35 text-blue-800 dark:text-blue-200 border-blue-200 dark:border-blue-800 hover:bg-blue-100 dark:hover:bg-blue-900/50'
+                        }`}
+                      >
+                        {chipLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {overdueScheduledOrders.length > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-100">
@@ -5004,7 +5270,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       {!isTechnicianRole && stockConcludePrompt && (
         <div className="no-print p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <strong>Equipamento RG {stockConcludePrompt.rg}</strong> está como <em>Em manutenção</em> no Estoque. Deseja atualizar a condição dele agora?
+            <strong>Equipamento RG {stockConcludePrompt.rg}</strong>
+            {stockConcludeQueue.length > 1 && (
+              <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-200 dark:bg-amber-900/70 font-bold text-[10px]">
+                1 de {stockConcludeQueue.length}
+              </span>
+            )}{' '}
+            está como <em>Em manutenção</em> no Estoque. Deseja atualizar a condição dele agora?
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -5023,7 +5295,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setStockConcludePrompt(null)}
+              onClick={dismissCurrentStockConcludePrompt}
               className="px-3 py-1.5 rounded-lg border border-amber-400 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40 font-medium"
             >
               Manter como está
@@ -5073,11 +5345,35 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           {/* Conteúdo principal: Modo Kanban unificado OU Tabela limpa da aba ativa */}
           {viewLayout === 'kanban' && isOficinaQueueTableSubTab(subTab) && (
               <OficinaKanbanBoard
-                orders={kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders}
+                orders={
+                  activeCustomTab
+                    ? (kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders).filter(
+                        (o) => getOrderActiveCustomTab(o, customOficinaTabs)?.id === activeCustomTab.id
+                      )
+                    : kpiQuickFilter || filterByPcAgendaDate
+                    ? openTableOrders
+                    : hydratedOrders
+                }
+                config={config}
                 slaLimitDays={slaLimitDays}
                 canEdit={canEditOs}
+                canCreate={canCreateOs}
                 canConclude={canConcludeOs}
+                canDelete={canDeleteOs}
                 canReturnToTech={canReturnOsToTech}
+                customTabs={customOficinaTabs}
+                activeCustomTab={activeCustomTab}
+                onClearActiveCustomTab={() => setSubTab('to_check')}
+                onSelectCustomTab={(tabId) =>
+                  setSubTab(tabId ? (`custom:${tabId}` as OficinaSubTab) : 'to_check')
+                }
+                moveTabTargets={kanbanMoveTabTargets}
+                onMoveOrdersToTab={handleMoveOrdersToTab}
+                onOrderDragStart={(ids) => setDraggingOrderIds(ids)}
+                onOrderDragEnd={() => {
+                  setDraggingOrderIds([]);
+                  setDragOverTabId(null);
+                }}
                 technicianOptions={Array.from(
                   new Set([
                     ...(config.technicians || []),
@@ -5089,6 +5385,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   setEditingOrder(order);
                   setIsOrderModalOpen(true);
                 }}
+                onOpenNewOrderModal={() => {
+                  setEditingOrder(null);
+                  setIsOrderModalOpen(true);
+                }}
+                onQuickCreateOrder={(newOrder) => {
+                  const created = handleSaveOrder(newOrder);
+                  if (created) {
+                    setToastMsg(
+                      `OS ${newOrder.osOrcamento || newOrder.rg} criada diretamente no Kanban!`
+                    );
+                  }
+                }}
                 onOpenQuickConference={(order) => {
                   setQuickConferenceSource('conference');
                   setQuickConferenceOrderId(order.id);
@@ -5096,8 +5404,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 }}
                 onOpenQuickView={handleOpenQuickViewForSelected}
                 onMarkConferido={handleMarkAsConferido}
+                onBulkMarkConferido={handleBulkMarkAsConferido}
                 onUnmarkConferido={handleUnmarkConferido}
+                onSendToOfficeConference={handleSendToOfficeConference}
                 onConclude={handleConcludeOrder}
+                onBulkConclude={handleBulkConclude}
+                onBulkUpdate={handleBulkUpdate}
+                onDeleteOrder={handleDeleteOrder}
+                onBulkDelete={handleBulkDelete}
+                onPrintOrders={(selected) => openPrintSelected(selected, 'table')}
+                onOpenRgHistory={(rg, currentOrderId) =>
+                  setRgHistoryState({ isOpen: true, rg, currentOrderId })
+                }
                 onBlockOrders={handleOpenBlockModal}
                 onUnblockOrders={handleUnblockOrders}
                 onReturnToTech={(order) => {
@@ -5128,6 +5446,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   : 'to_check'
               }
               kpiScopeAllOpen={Boolean(kpiQuickFilter) || filterByPcAgendaDate}
+              filterResetKey={tableFilterResetKey}
               showReopenRequests={kpiQuickFilter === 'reopen_requests'}
               focusedRg={focusedRg}
               stockMaintenanceEquipments={subTab === 'stock_maint' ? stockMaintWithoutOs : []}
@@ -5291,10 +5610,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           canEditParts={canEditParts}
           canDeleteParts={canDeleteParts}
           onAddPart={(partName) => {
-            if (!canManageParts) return;
+            if (!canManageParts && !canCreateParts && !canEditParts) return;
             const clean = partName.trim();
-            if (!clean || parts.includes(clean)) return;
-            setParts((prev) => [...prev, clean]);
+            if (!clean) return;
+            setWarehousePartNames((prev) =>
+              prev.some((p) => p.toUpperCase() === clean.toUpperCase()) ? prev : [...prev, clean]
+            );
+            setParts((prev) =>
+              prev.some((p) => p.toUpperCase() === clean.toUpperCase()) ? prev : [...prev, clean]
+            );
           }}
           onRemovePart={(partName) => {
             if (!canManageParts) return;
@@ -5338,7 +5662,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         }}
         initialOrder={resolvedEditingOrder}
         existingOrders={hydratedOrders}
-        partsList={parts}
+        partsList={unifiedPartsList}
         config={config}
         canEdit={editingOrder ? canEditOs : canCreateOs}
         canConclude={canConcludeOs}
@@ -5483,7 +5807,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         onImport={handleImportOrders}
         existingOrders={orders}
         config={config}
-        partsList={parts}
+        partsList={unifiedPartsList}
       />
 
       {pendingOrderMerge && (

@@ -310,6 +310,21 @@ export const OPERATIONAL_STAGES: Array<{
 
 export type TrocaPecaAprovacaoStatus = '' | 'AGUARDANDO_ADM' | 'APROVADO' | 'RECUSADO';
 
+export type PartReferenceType = 'AMB' | 'OAMB' | '';
+
+export interface AppliedWarehousePart {
+  id: string;
+  partId?: number | null;
+  code: string;
+  name: string;
+  quantity: number;
+  referenceType?: PartReferenceType;
+  invoiceNumber?: string;
+  stockDeducted?: boolean;
+  stockDeductedAt?: string;
+  stockDeductedBy?: string;
+}
+
 export interface ServiceOrder {
   id: string;
   version?: number;
@@ -331,6 +346,7 @@ export interface ServiceOrder {
   pecasSelecionadas: string[];
   pecasQuantidades?: Record<string, number>;
   pecasObservacoesMapa?: Record<string, string>;
+  pecasEstoqueAplicadas?: AppliedWarehousePart[];
   resumoPecas: string;
   observacoes: string;
   situacaoAtual: string;
@@ -585,10 +601,16 @@ export function formatIsoDateBr(isoDate?: string | null): string {
   return `${m[3]}/${m[2]}/${m[1]}`;
 }
 
+export function getNormalizedScheduledDate(order?: Partial<ServiceOrder> | null): string {
+  if (!order) return '';
+  const clean = String(order.prioridadeDiaData || '').trim().slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(clean) ? clean : '';
+}
+
 export function isPriorityOfToday(order?: Partial<ServiceOrder> | null, todayIso?: string): boolean {
   if (!order) return false;
-  const ref = (todayIso || getTodayIsoLocal()).slice(0, 10);
-  const explicitDate = String(order.prioridadeDiaData || '').trim().slice(0, 10);
+  const ref = String(todayIso || getTodayIsoLocal()).trim().slice(0, 10);
+  const explicitDate = getNormalizedScheduledDate(order);
   if (explicitDate) return explicitDate === ref;
   return false;
 }
@@ -801,9 +823,18 @@ export function isOrderAssignedToTechUser(
   if (isOrderCompleted(order)) return false;
   const targetId = order.prioridadeTecnicoUserId;
   const targetUser = normOficinaText(order.prioridadeTecnicoUsername);
-  const targetName = normOficinaText(order.prioridadeTecnicoNome || order.tecnicoResponsavel);
+  const explicitTargetName = normOficinaText(order.prioridadeTecnicoNome);
+  const hasExplicitScheduleOrPriority = Boolean(
+    getNormalizedScheduledDate(order) || order.prioridadeTecnico
+  );
 
-  // Se foi agendada/direcionada sem usuário específico ("Qualquer técnico"), todos os técnicos veem
+  // Se foi agendada ou priorizada explicitamente sem usuário específico ("Qualquer técnico"),
+  // TODOS os técnicos devem ver a OS — mesmo que tecnicoResponsavel antigo tenha outro nome.
+  if (hasExplicitScheduleOrPriority && !targetId && !targetUser && !explicitTargetName) {
+    return true;
+  }
+
+  const targetName = explicitTargetName || normOficinaText(order.tecnicoResponsavel);
   if (!targetId && !targetUser && !targetName) return true;
 
   if (targetId && user.id && Number(targetId) === Number(user.id)) return true;
@@ -817,6 +848,26 @@ export function isOrderAssignedToTechUser(
   }
   if (targetName && meUser && targetName === meUser) return true;
   return false;
+}
+
+/**
+ * Regra única e unificada para verificar se uma OS pertence à Agenda de um dia específico
+ * (usada no Painel do Técnico e no PC para evitar divergência de contagem ou filtros).
+ */
+export function isOrderScheduledForDate(
+  order: ServiceOrder | null | undefined,
+  dateIso: string,
+  user?: { id?: number | null; username?: string | null; full_name?: string | null },
+  isRestrictedTech = false
+): boolean {
+  if (!order || isOrderBlocked(order) || isOrderCompleted(order)) return false;
+  const scheduledDate = getNormalizedScheduledDate(order);
+  const targetDate = String(dateIso || '').trim().slice(0, 10);
+  if (!scheduledDate || !targetDate || scheduledDate !== targetDate) return false;
+  if (isRestrictedTech && user) {
+    return isOrderAssignedToTechUser(order, user);
+  }
+  return true;
 }
 
 export function isTechPriorityAssignedToUser(
@@ -1600,9 +1651,9 @@ export function isOrderOverdueScheduled(order: ServiceOrder, todayIso?: string):
   ) {
     return false;
   }
-  const ref = (todayIso || getTodayIsoLocal()).slice(0, 10);
-  const sched = String(order.prioridadeDiaData || '').trim().slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(sched)) return false;
+  const ref = String(todayIso || getTodayIsoLocal()).trim().slice(0, 10);
+  const sched = getNormalizedScheduledDate(order);
+  if (!sched) return false;
   return sched < ref;
 }
 

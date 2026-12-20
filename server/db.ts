@@ -610,6 +610,49 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
     );
     CREATE INDEX IF NOT EXISTS idx_part_req_status ON workshop_part_requests(status, id DESC);
 
+    CREATE TABLE IF NOT EXISTS workshop_part_entries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entry_type TEXT NOT NULL DEFAULT 'MANUAL',
+      invoice_number TEXT NOT NULL DEFAULT '',
+      invoice_series TEXT NOT NULL DEFAULT '',
+      nfe_key TEXT NOT NULL DEFAULT '',
+      entry_date TEXT NOT NULL DEFAULT '',
+      supplier TEXT NOT NULL DEFAULT '',
+      supplier_doc TEXT NOT NULL DEFAULT '',
+      reference_type TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      total_items INTEGER NOT NULL DEFAULT 0,
+      total_qty INTEGER NOT NULL DEFAULT 0,
+      created_by TEXT NOT NULL DEFAULT '',
+      user_id INTEGER,
+      created_at TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_part_entries_date ON workshop_part_entries(entry_date DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_part_entries_nf ON workshop_part_entries(invoice_number);
+    CREATE INDEX IF NOT EXISTS idx_part_entries_nfe_key ON workshop_part_entries(nfe_key);
+    CREATE INDEX IF NOT EXISTS idx_part_entries_ref ON workshop_part_entries(reference_type);
+
+    CREATE TABLE IF NOT EXISTS workshop_part_entry_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      entry_id INTEGER NOT NULL,
+      part_id INTEGER,
+      code TEXT NOT NULL DEFAULT '',
+      name TEXT NOT NULL,
+      unit TEXT NOT NULL DEFAULT 'UN',
+      quantity INTEGER NOT NULL DEFAULT 1,
+      unit_price REAL NOT NULL DEFAULT 0,
+      reference_type TEXT NOT NULL DEFAULT '',
+      shelf TEXT NOT NULL DEFAULT '',
+      rack_level TEXT NOT NULL DEFAULT '',
+      box TEXT NOT NULL DEFAULT '',
+      address_code TEXT NOT NULL DEFAULT '',
+      matched_existing INTEGER NOT NULL DEFAULT 0,
+      FOREIGN KEY (entry_id) REFERENCES workshop_part_entries(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_part_entry_items_entry ON workshop_part_entry_items(entry_id);
+    CREATE INDEX IF NOT EXISTS idx_part_entry_items_part ON workshop_part_entry_items(part_id);
+    CREATE INDEX IF NOT EXISTS idx_part_entry_items_code ON workshop_part_entry_items(code);
+
     CREATE TABLE IF NOT EXISTS oficina_attachments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       order_id TEXT NOT NULL,
@@ -944,6 +987,45 @@ export function initializeSchema(db: Database.Database, hadExistingDb = false): 
   }
   if (!ofAttCols.has('created_at')) {
     db.exec(`ALTER TABLE oficina_attachments ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`);
+  }
+
+  // Additive migrations on workshop_parts (NF, data entrada, fornecedor, unidade, referencia AMB/OAMB)
+  const wpCols = new Set(
+    (db.prepare('PRAGMA table_info(workshop_parts)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!wpCols.has('reference_type')) {
+    db.exec(`ALTER TABLE workshop_parts ADD COLUMN reference_type TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wpCols.has('invoice_number')) {
+    db.exec(`ALTER TABLE workshop_parts ADD COLUMN invoice_number TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wpCols.has('entry_date')) {
+    db.exec(`ALTER TABLE workshop_parts ADD COLUMN entry_date TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wpCols.has('supplier')) {
+    db.exec(`ALTER TABLE workshop_parts ADD COLUMN supplier TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wpCols.has('unit')) {
+    db.exec(`ALTER TABLE workshop_parts ADD COLUMN unit TEXT NOT NULL DEFAULT 'UN'`);
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_workshop_parts_ref ON workshop_parts(reference_type)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_workshop_parts_nf ON workshop_parts(invoice_number)');
+
+  // Additive migrations on workshop_part_movements (NF, data entrada, referencia AMB/OAMB, entry_id)
+  const wpmCols = new Set(
+    (db.prepare('PRAGMA table_info(workshop_part_movements)').all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  if (!wpmCols.has('invoice_number')) {
+    db.exec(`ALTER TABLE workshop_part_movements ADD COLUMN invoice_number TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wpmCols.has('entry_date')) {
+    db.exec(`ALTER TABLE workshop_part_movements ADD COLUMN entry_date TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wpmCols.has('reference_type')) {
+    db.exec(`ALTER TABLE workshop_part_movements ADD COLUMN reference_type TEXT NOT NULL DEFAULT ''`);
+  }
+  if (!wpmCols.has('entry_id')) {
+    db.exec(`ALTER TABLE workshop_part_movements ADD COLUMN entry_id INTEGER`);
   }
 
   // Additive migrations on inventories (brand_filter, status_filter, condition_filter)

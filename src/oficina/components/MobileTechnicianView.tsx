@@ -90,6 +90,7 @@ import {
   compareOrdersByPriorityAndAge,
   formatIsoDateBr,
   formatPartsSummaryWithQuantities,
+  getNormalizedScheduledDate,
   getNowTimestampPtBr,
   getOperationalStageLabel,
   getOrderEvaluatorName,
@@ -113,6 +114,7 @@ import {
   isOrderCompleted,
   isOrderLockedForTechnician,
   isOrderPaused,
+  isOrderScheduledForDate,
   isOrderWaitingTrocaPecaApproval,
   isParecerEmpty,
   isParecerTrocaDePeca,
@@ -306,6 +308,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
     setFilterMode(mode);
   }, []);
+
+  const selectAgendaDate = useCallback(
+    (nextDateIso: string) => {
+      const normalized = String(nextDateIso || getTodayIsoLocal()).trim().slice(0, 10);
+      setSelectedDemandDate(normalized);
+      setSearch('');
+      selectFilterMode('PRIORIDADES_DIA');
+    },
+    [selectFilterMode]
+  );
 
   const loadMuralNotices = useCallback(async () => {
     try {
@@ -631,7 +643,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
             !isLegacyEvaluationOrder(o) ||
             isOrderAwaitingConference(o) ||
             isTechPriorityOrder(o) ||
-            Boolean(String(o.prioridadeDiaData || '').trim()))
+            Boolean(getNormalizedScheduledDate(o)))
       ),
     [orders]
   );
@@ -771,8 +783,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (adminRgFilterSet.has(item.rg.trim().toUpperCase())) return true;
       if (!item.order) return false;
       if (isTechPriorityAssignedToUser(item.order, user)) return true;
-      const hasScheduledDate = Boolean(String(item.order.prioridadeDiaData || '').trim());
-      if (hasScheduledDate && isOrderAssignedToTechUser(item.order, user)) {
+      const scheduledDate = getNormalizedScheduledDate(item.order);
+      if (scheduledDate && isOrderAssignedToTechUser(item.order, user)) {
         return true;
       }
       return false;
@@ -968,17 +980,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         !isOrderLockedForTechnician(item.order) &&
         Boolean(item.order.devolvidoAoTecnicoMotivo);
       if (returnedForAdjustment) return true;
-      if (!isPriorityOfToday(item.order, selectedDemandDate)) return false;
-      if (
-        isRestrictedTech &&
-        (item.order.prioridadeTecnicoUserId ||
-          item.order.prioridadeTecnicoUsername ||
-          item.order.prioridadeTecnicoNome) &&
-        !isOrderAssignedToTechUser(item.order, user)
-      ) {
-        return false;
-      }
-      return true;
+      return isOrderScheduledForDate(item.order, selectedDemandDate, user, isRestrictedTech);
     },
     [selectedDemandDate, isRestrictedTech, user]
   );
@@ -987,18 +989,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     const counts = new Map<string, number>();
     for (const item of baseItems) {
       const o = item.order;
-      if (!o || isOrderBlocked(o) || isOrderCompleted(o)) continue;
-      const d = String(o.prioridadeDiaData || '').trim();
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
-      if (
-        isRestrictedTech &&
-        (o.prioridadeTecnicoUserId ||
-          o.prioridadeTecnicoUsername ||
-          o.prioridadeTecnicoNome) &&
-        !isOrderAssignedToTechUser(o, user)
-      ) {
-        continue;
-      }
+      if (!o) continue;
+      const d = getNormalizedScheduledDate(o);
+      if (!d || !isOrderScheduledForDate(o, d, user, isRestrictedTech)) continue;
       counts.set(d, (counts.get(d) || 0) + 1);
     }
     return Array.from(counts.entries())
@@ -1163,17 +1156,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   useEffect(() => {
     const isScheduledForMe = (item: UnifiedTechItem) => {
       const o = item.order;
-      if (!o || isOrderBlocked(o) || isOrderCompleted(o)) return false;
-      const d = String(o.prioridadeDiaData || '').trim();
-      if (!d) return false;
-      if (
-        isRestrictedTech &&
-        (o.prioridadeTecnicoUserId || o.prioridadeTecnicoUsername || o.prioridadeTecnicoNome) &&
-        !isOrderAssignedToTechUser(o, user)
-      ) {
-        return false;
-      }
-      return true;
+      if (!o) return false;
+      const d = getNormalizedScheduledDate(o);
+      return Boolean(d && isOrderScheduledForDate(o, d, user, isRestrictedTech));
     };
     const currentPriorityItems = baseItems.filter(
       (item) => isPriorityForCurrentView(item) || isScheduledForMe(item)
@@ -1235,9 +1220,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           requireInteraction: true,
           notifyWhenVisible: browserNotifPrefs.notifyWhenVisible,
           onClick: () => {
-            if (!hasSeal && first.order?.prioridadeDiaData) {
-              setSelectedDemandDate(first.order.prioridadeDiaData);
-              selectFilterMode('PRIORIDADES_DIA');
+            const scheduledDate = getNormalizedScheduledDate(first.order);
+            if (!hasSeal && scheduledDate) {
+              selectAgendaDate(scheduledDate);
             } else {
               selectFilterMode('URGENTES');
             }
@@ -1245,7 +1230,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         });
       }
     }
-  }, [baseItems, isPriorityForCurrentView, isRestrictedTech, user, browserNotifPrefs, selectFilterMode]);
+  }, [baseItems, isPriorityForCurrentView, isRestrictedTech, user, browserNotifPrefs, selectFilterMode, selectAgendaDate]);
 
   useEffect(() => {
     if (!newPriorityAlert) return;
@@ -2298,8 +2283,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setToastMsg(
         isOrderWaitingTrocaPecaApproval(finalSaved)
           ? 'Parecer TROCA DE PEÇA salvo! OS encaminhada para Aguardando aprovação ADM.'
+          : wasReturned && isOrderAwaitingConference(finalSaved)
+          ? 'Tratativa salva e enviada para Conferência do escritório!'
           : wasReturned
-          ? 'Tratativa salva e sincronizada! A OS não consta mais como devolvida.'
+          ? 'Tratativa salva e sincronizada!'
           : 'Parecer, peças e fotos salvos e sincronizados!'
       );
       setTimeout(() => {
@@ -2559,53 +2546,81 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     if (formData && !ensureOrderEditable()) return;
     setPartRequestSending(clean);
     try {
-      // Try server parts request endpoint (live in Etapa 7)
-      try {
-        await apiFetch('/api/oficina/parts/requests', {
-          method: 'POST',
-          body: JSON.stringify({
-            part_id: partId ?? null,
-            part_name: clean,
-            quantity: 1,
-            os_id: formData?.id || '',
-            os_code: formData?.osOrcamento || '',
-            rg: formData?.rg || '',
-            notes: `Solicitado pelo técnico ${user.full_name}`,
-          }),
-        });
-      } catch {
-        // Fallback when request endpoint is not yet active
-      }
+      await apiFetch('/api/oficina/parts/requests', {
+        method: 'POST',
+        body: JSON.stringify({
+          part_id: partId ?? null,
+          part_name: clean,
+          quantity: 1,
+          os_id: formData?.id || '',
+          os_code: formData?.osOrcamento || '',
+          rg: formData?.rg || '',
+          notes: `Solicitado pelo técnico ${user.full_name}`,
+        }),
+      });
 
       if (formData) {
         const selected = formData.pecasSelecionadas || [];
         const qtyMap = { ...(formData.pecasQuantidades || {}) };
         const nextSelected = selected.includes(clean) ? selected : [...selected, clean];
         qtyMap[clean] = (qtyMap[clean] || 0) + 1;
+        const nextSummary = formatPartsSummaryWithQuantities(nextSelected, qtyMap);
         const nowStamp = getNowTimestampPtBr();
+        const partHistoryEntry = {
+          at: nowStamp,
+          action: `Peça solicitada por ${user.full_name}`,
+          detail: clean,
+        };
         const nextOrder: ServiceOrder = {
           ...formData,
           pecasSelecionadas: nextSelected,
           pecasQuantidades: qtyMap,
-          resumoPecas: formatPartsSummaryWithQuantities(nextSelected, qtyMap),
-          historico: [
-            ...(formData.historico || []),
-            {
-              at: nowStamp,
-              action: `Peça solicitada por ${user.full_name}`,
-              detail: clean,
-            },
-          ],
+          resumoPecas: nextSummary,
+          historico: [...(formData.historico || []), partHistoryEntry],
         };
         setFormData(nextOrder);
+
+        const syncRes = await syncTechnicianFullUpdate({
+          orderId: nextOrder.id,
+          rg: nextOrder.rg,
+          patch: {
+            pecasSelecionadas: nextSelected,
+            pecasQuantidades: qtyMap,
+            resumoPecas: nextSummary,
+          },
+          summary: `RG ${nextOrder.rg}: Peça solicitada (${clean})`,
+          historyEntry: partHistoryEntry,
+          partRequestUpdate: true,
+        });
+
+        if (syncRes.ok) {
+          const saved = syncRes.order ? { ...nextOrder, ...syncRes.order } : nextOrder;
+          setFormData(saved);
+          if (selectedItem?.stockEq) {
+            setSelectedItem({ order: saved });
+          }
+          onSaveOrder(saved, { alreadySavedOnServer: true, updatedAt: syncRes.updatedAt });
+          playScannerTone('valid');
+          setToastMsg(`Peça "${clean}" solicitada e salva na OS RG ${formData.rg}!`);
+        } else {
+          playScannerTone('valid');
+          setToastMsg(
+            `Pedido de peça "${clean}" enviado ao escritório. Clique em Salvar para gravar na OS.`
+          );
+        }
+      } else {
+        playScannerTone('valid');
+        setToastMsg(`Pedido de peça "${clean}" registrado!`);
       }
-      playScannerTone('valid');
+      setTimeout(() => setToastMsg(''), 3500);
+    } catch (err) {
+      playScannerTone('not_found');
       setToastMsg(
-        formData
-          ? `Peça "${clean}" pedida e adicionada à OS RG ${formData.rg}!`
-          : `Pedido de peça "${clean}" registrado!`
+        err instanceof Error && err.message
+          ? err.message
+          : `Não foi possível enviar o pedido da peça "${clean}". Tente novamente.`
       );
-      setTimeout(() => setToastMsg(''), 3000);
+      setTimeout(() => setToastMsg(''), 4000);
     } finally {
       setPartRequestSending(null);
     }
@@ -3009,7 +3024,16 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       <span className="font-mono text-base font-black tabular-nums">{dailyPriorityCount}</span>
                     </div>
                     <div className={`text-[10px] font-semibold tabular-nums ${filterMode === 'PRIORIDADES_DIA' ? 'text-amber-100' : 'text-amber-700 dark:text-amber-300'}`}>
-                      {selectedDateLabel}
+                      {dailyPriorityCount === 0 && scheduledDatesSummary.length > 0
+                        ? (() => {
+                            const nextDay =
+                              scheduledDatesSummary.find((e) => e.dateIso === tomorrowIso) ||
+                              scheduledDatesSummary.find((e) => e.dateIso > selectedDemandDate) ||
+                              scheduledDatesSummary[0];
+                            const lbl = nextDay.dateIso === tomorrowIso ? 'Amanhã' : nextDay.shortLabel;
+                            return `${selectedDateLabel} · ${lbl}: ${nextDay.count} OS`;
+                          })()
+                        : selectedDateLabel}
                     </div>
                   </button>
 
@@ -3043,10 +3067,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedDemandDate((prev) => shiftIsoDateLocal(prev, -1));
-                        selectFilterMode('PRIORIDADES_DIA');
-                      }}
+                      onClick={() => selectAgendaDate(shiftIsoDateLocal(selectedDemandDate, -1))}
                       className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
                       title="Dia anterior"
                       aria-label="Dia anterior"
@@ -3056,20 +3077,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     <input
                       type="date"
                       value={selectedDemandDate}
-                      onChange={(e) => {
-                        const next = e.target.value || getTodayIsoLocal();
-                        setSelectedDemandDate(next);
-                        selectFilterMode('PRIORIDADES_DIA');
-                      }}
+                      onChange={(e) => selectAgendaDate(e.target.value || getTodayIsoLocal())}
                       aria-label="Escolher data da demanda"
                       className="flex-1 min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold text-slate-800 dark:text-slate-100 tabular-nums"
                     />
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedDemandDate((prev) => shiftIsoDateLocal(prev, 1));
-                        selectFilterMode('PRIORIDADES_DIA');
-                      }}
+                      onClick={() => selectAgendaDate(shiftIsoDateLocal(selectedDemandDate, 1))}
                       className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
                       title="Próximo dia"
                       aria-label="Próximo dia"
@@ -3078,10 +3092,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedDemandDate(todayIso);
-                        selectFilterMode('PRIORIDADES_DIA');
-                      }}
+                      onClick={() => selectAgendaDate(todayIso)}
                       className={`min-h-[40px] px-2.5 rounded-xl border text-[11px] font-bold whitespace-nowrap transition ${
                         selectedDemandDate === todayIso && filterMode === 'PRIORIDADES_DIA'
                           ? 'bg-amber-600 text-white border-amber-700'
@@ -3092,10 +3103,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedDemandDate(tomorrowIso);
-                        selectFilterMode('PRIORIDADES_DIA');
-                      }}
+                      onClick={() => selectAgendaDate(tomorrowIso)}
                       className={`min-h-[40px] px-2.5 rounded-xl border text-[11px] font-bold whitespace-nowrap transition ${
                         selectedDemandDate === tomorrowIso && filterMode === 'PRIORIDADES_DIA'
                           ? 'bg-amber-600 text-white border-amber-700'
@@ -3113,21 +3121,24 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       </span>
                       {scheduledDatesSummary.map((entry) => {
                         const isSelected = entry.dateIso === selectedDemandDate && filterMode === 'PRIORIDADES_DIA';
+                        const chipLabel =
+                          entry.dateIso === todayIso
+                            ? `Hoje (${entry.count})`
+                            : entry.dateIso === tomorrowIso
+                            ? `Amanhã ${entry.shortLabel} (${entry.count})`
+                            : `${entry.shortLabel} (${entry.count})`;
                         return (
                           <button
                             key={entry.dateIso}
                             type="button"
-                            onClick={() => {
-                              setSelectedDemandDate(entry.dateIso);
-                              selectFilterMode('PRIORIDADES_DIA');
-                            }}
+                            onClick={() => selectAgendaDate(entry.dateIso)}
                             className={`px-2 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
                               isSelected
                                 ? 'bg-amber-600 text-white border-amber-700'
                                 : 'bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 border-amber-200 dark:border-amber-800'
                             }`}
                           >
-                            {entry.shortLabel} ({entry.count})
+                            {chipLabel}
                           </button>
                         );
                       })}

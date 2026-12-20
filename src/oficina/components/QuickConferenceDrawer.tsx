@@ -30,7 +30,11 @@ import {
   isOrderCompleted,
 } from '../types';
 import { getAttachmentFile } from '../utils/attachmentsDb';
-import { getServerAttachmentRawUrl } from '../utils/networkSync';
+import {
+  fetchWorkshopPartsCatalog,
+  getServerAttachmentRawUrl,
+  type WorkshopPartCatalogItem,
+} from '../utils/networkSync';
 import {
   downloadBlobFile,
   isDesktopNativeDragAvailable,
@@ -42,6 +46,7 @@ import {
   tryStartDesktopNativeAttachmentDrag,
 } from '../utils/attachmentShare';
 import { OrderNotesBox } from './OrderNotesBox';
+import { OrderWarehousePartsPanel } from './OrderWarehousePartsPanel';
 import { CopyRgButton } from '../../components/ui/CopyRgButton';
 import {
   OPERATIONAL_STAGES,
@@ -271,6 +276,18 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
   const [returnReason, setReturnReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [sidebarFilter, setSidebarFilter] = useState('');
+  const [warehouseCatalog, setWarehouseCatalog] = useState<WorkshopPartCatalogItem[]>([]);
+  const [loadingWarehouseCatalog, setLoadingWarehouseCatalog] = useState(false);
+
+  const refreshWarehouseCatalog = async () => {
+    setLoadingWarehouseCatalog(true);
+    try {
+      const items = await fetchWorkshopPartsCatalog();
+      setWarehouseCatalog(items);
+    } finally {
+      setLoadingWarehouseCatalog(false);
+    }
+  };
 
   const isSelectionMode = mode === 'selection';
   const isDesktopNativeDrag = isDesktopNativeDragAvailable();
@@ -280,6 +297,7 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
     setReturningMode(false);
     setReturnReason('');
     setSidebarFilter('');
+    void refreshWarehouseCatalog();
     if (initialOrderId) {
       const idx = orders.findIndex((o) => o.id === initialOrderId);
       if (idx >= 0) {
@@ -1100,6 +1118,28 @@ export const QuickConferenceDrawer: React.FC<QuickConferenceDrawerProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Peças do Estoque Físico vinculadas à OS (Código · Nome · Qtd · AMB/OAMB) */}
+              <OrderWarehousePartsPanel
+                orderId={currentOrder.id}
+                isPersistedOrder={true}
+                canEdit={canEdit}
+                isAdminMode={true}
+                appliedParts={currentOrder.pecasEstoqueAplicadas || []}
+                techSelectedParts={currentOrder.pecasSelecionadas || []}
+                techPartsQuantities={currentOrder.pecasQuantidades || {}}
+                techPartsNotes={currentOrder.pecasObservacao || ''}
+                techChecklist={currentOrder.checklistTecnico || []}
+                catalogParts={warehouseCatalog}
+                loadingCatalog={loadingWarehouseCatalog}
+                onRefreshCatalog={refreshWarehouseCatalog}
+                onChangeAppliedParts={(nextApplied) =>
+                  onInlineUpdate?.(currentOrder.id, { pecasEstoqueAplicadas: nextApplied })
+                }
+                onServerOrderSynced={(updatedOrder, updatedAt) => {
+                  onOrderUpdated(updatedOrder, updatedAt);
+                }}
+              />
 
               {/* Recados da OS */}
               <OrderNotesBox

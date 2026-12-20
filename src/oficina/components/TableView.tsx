@@ -192,6 +192,7 @@ interface TableViewProps {
   onRefusePartSwap?: (order: ServiceOrder) => void;
   onRespondOpenRequest?: (order: ServiceOrder, approve: boolean) => void;
   onResolveReturnToAdm?: (order: ServiceOrder) => void;
+  filterResetKey?: number;
 }
 
 type EditableField =
@@ -345,6 +346,7 @@ export const TableView: React.FC<TableViewProps> = ({
   onRefusePartSwap,
   onRespondOpenRequest,
   onResolveReturnToAdm,
+  filterResetKey = 0,
 }) => {
   const canManageWorkflow = canManageTechRequests ?? canEdit;
   const [searchQuery, setSearchQuery] = useState(focusedRg || '');
@@ -785,6 +787,13 @@ export const TableView: React.FC<TableViewProps> = ({
     setColumnItemFilters({});
     setCurrentPage(1);
   };
+
+  useEffect(() => {
+    if (filterResetKey > 0) {
+      clearAllFilters();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterResetKey]);
 
   const handleSort = (field: keyof ServiceOrder) => {
     if (sortField === field) {

@@ -8606,6 +8606,10 @@ app.post(
   authenticateMiddleware,
   requireAnyPermission(['edit_os', 'delete_os']),
   (req: AuthenticatedRequest, res) => {
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      res.status(403).json({ error: 'Apenas o administrativo pode unificar Ordens de Serviço.' });
+      return;
+    }
     const body = (req.body || {}) as {
       targetId?: string;
       sourceId?: string;
@@ -9247,6 +9251,7 @@ const handleConcludeOrder = (req: AuthenticatedRequest, res: express.Response) =
       dataFinalizacao: String(current.dataFinalizacao || '').trim() || todayBr,
       situacaoAtual: 'CONCLUÍDA',
       statusOS: 'CONCLUÍDA',
+      customTabId: '',
       historico: [
         ...prevHist,
         {
@@ -9448,7 +9453,7 @@ app.post(
 app.post(
   '/api/oficina/orders/:id/request-reopen',
   authenticateMiddleware,
-  requireAnyPermission(['edit_os', 'create_os', 'view_oficina']),
+  requireAnyPermission(['edit_os', 'create_os', 'reopen_os']),
   (req: AuthenticatedRequest, res) => {
     const oid = String(req.params.id || '').trim();
     const motivo = String(((req.body || {}) as { motivo?: string }).motivo || '').trim().slice(0, 500);
@@ -9633,7 +9638,7 @@ app.post(
 app.post(
   '/api/oficina/orders/:id/notes',
   authenticateMiddleware,
-  requireAnyPermission(['view_oficina', 'edit_os', 'create_os', 'conclude_os', 'return_os_to_tech']),
+  requireAnyPermission(['edit_os', 'create_os', 'conclude_os', 'return_os_to_tech']),
   (req: AuthenticatedRequest, res) => {
     try {
       const oid = String(req.params.id || '').trim();
@@ -9737,7 +9742,7 @@ app.post(
 app.post(
   '/api/oficina/orders/:id/notes/read',
   authenticateMiddleware,
-  requireAnyPermission(['view_oficina', 'edit_os']),
+  requireAnyPermission(['edit_os', 'create_os', 'conclude_os', 'return_os_to_tech']),
   (req: AuthenticatedRequest, res) => {
     try {
       const oid = String(req.params.id || '').trim();
@@ -10036,14 +10041,14 @@ const handleRequestOpenOrder = (req: AuthenticatedRequest, res: express.Response
 app.post(
   '/api/oficina/request-open',
   authenticateMiddleware,
-  requireAnyPermission(['view_oficina', 'edit_os']),
+  requireAnyPermission(['edit_os', 'create_os']),
   handleRequestOpenOrder
 );
 
 app.post(
   '/api/oficina/orders/:id/request-open',
   authenticateMiddleware,
-  requireAnyPermission(['view_oficina', 'edit_os']),
+  requireAnyPermission(['edit_os', 'create_os']),
   handleRequestOpenOrder
 );
 
@@ -10336,14 +10341,14 @@ const handleReturnToAdmOrder = (req: AuthenticatedRequest, res: express.Response
 app.post(
   '/api/oficina/return-to-adm',
   authenticateMiddleware,
-  requireAnyPermission(['view_oficina', 'edit_os']),
+  requireAnyPermission(['edit_os', 'create_os']),
   handleReturnToAdmOrder
 );
 
 app.post(
   '/api/oficina/orders/:id/return-to-adm',
   authenticateMiddleware,
-  requireAnyPermission(['view_oficina', 'edit_os']),
+  requireAnyPermission(['edit_os', 'create_os']),
   handleReturnToAdmOrder
 );
 
@@ -10776,6 +10781,10 @@ app.post(
   authenticateMiddleware,
   requireAnyPermission(['edit_os', 'edit_parts', 'manage_parts']),
   (req: AuthenticatedRequest, res) => {
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      res.status(403).json({ error: 'Apenas o administrativo pode liberar peças separadas para o reparo.' });
+      return;
+    }
     const oid = String(req.params.id || '').trim();
     const body = (req.body || {}) as { partName?: string; resolvePartRequests?: boolean; note?: string };
     const db = getDb();
@@ -10813,6 +10822,7 @@ app.post(
       concluidoManual: false,
       situacaoAtual: 'EM CONSERTO',
       statusOS: 'EM CONSERTO',
+      customTabId: '',
       motivoParada: '',
       motivoParadaDetalhe: '',
       motivoParadaPecaNome: '',
@@ -10837,12 +10847,16 @@ app.post(
         UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
       `).run(nextVersion, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, oid);
       if (body.resolvePartRequests !== false) {
-        const rgClean = String(updatedOrder.rg || '').trim();
+        const rgNorm = normalizeOrderRgForLookup(String(updatedOrder.rg || ''));
         const updReq = db.prepare(`
           UPDATE workshop_part_requests
           SET status = 'ATENDIDO', resolved_by = ?, resolved_at = ?
-          WHERE status = 'PENDENTE' AND (os_id = ? OR (? <> '' AND UPPER(TRIM(rg)) = UPPER(?)))
-        `).run(req.user!.full_name, stamp, oid, rgClean, rgClean);
+          WHERE status = 'PENDENTE' AND (
+            os_id = ? OR (
+              ? <> '' AND REPLACE(REPLACE(REPLACE(REPLACE(UPPER(TRIM(rg)), '-', ''), '.', ''), ' ', ''), '/', '') = ?
+            )
+          )
+        `).run(req.user!.full_name, stamp, oid, rgNorm, rgNorm);
         resolvedRequestsCount = Number(updReq.changes || 0);
       }
       nextUpdatedAt = syncWorkshopOrdersMirror(db).updatedAt;
@@ -10905,6 +10919,13 @@ function buildPartAddress(shelfRaw: unknown, rackRaw: unknown, boxRaw: unknown, 
   return { shelf, rack_level: rack, box, address_code: addressCode };
 }
 
+function normalizePartReferenceType(val: unknown): 'AMB' | 'OAMB' | '' {
+  const clean = String(val || '').trim().toUpperCase();
+  if (clean === 'AMB' || clean === 'AMBEV') return 'AMB';
+  if (clean === 'OAMB') return 'OAMB';
+  return '';
+}
+
 function mapWorkshopPartRow(r: Record<string, unknown>) {
   const photoPath = String(r.photo_path || '');
   return {
@@ -10920,6 +10941,11 @@ function mapWorkshopPartRow(r: Record<string, unknown>) {
     address_code: String(r.address_code || ''),
     origin_type: String(r.origin_type || 'NOVA'),
     origin_rg: String(r.origin_rg || ''),
+    reference_type: normalizePartReferenceType(r.reference_type),
+    invoice_number: String(r.invoice_number || ''),
+    entry_date: String(r.entry_date || ''),
+    supplier: String(r.supplier || ''),
+    unit: String(r.unit || 'UN') || 'UN',
     to_identify: Boolean(r.to_identify),
     has_photo: Boolean(photoPath),
     photo_url: photoPath ? `/api/oficina/parts/${Number(r.id)}/photo?v=${encodeURIComponent(String(r.updated_at || '1'))}` : '',
@@ -10940,6 +10966,7 @@ app.get(
     const search = String(req.query.search || '').trim();
     const shelfFilter = String(req.query.shelf || '').trim().toUpperCase();
     const originFilter = String(req.query.origin_type || '').trim().toUpperCase();
+    const referenceFilter = String(req.query.reference_type || '').trim().toUpperCase();
     const toIdentifyParam = String(req.query.to_identify || '').trim();
     const lowStockOnly = String(req.query.low_stock || '').trim() === '1' || String(req.query.low_stock || '').trim() === 'true';
 
@@ -10954,8 +10981,11 @@ app.get(
         OR NORM_PT(compatible_models) LIKE NORM_PT(?)
         OR NORM_PT(origin_rg) LIKE NORM_PT(?)
         OR NORM_PT(address_code) LIKE NORM_PT(?)
+        OR NORM_PT(invoice_number) LIKE NORM_PT(?)
+        OR NORM_PT(supplier) LIKE NORM_PT(?)
+        OR NORM_PT(reference_type) LIKE NORM_PT(?)
       )`);
-      params.push(q, q, q, q, q);
+      params.push(q, q, q, q, q, q, q, q);
     }
     if (shelfFilter && shelfFilter !== 'TODAS') {
       where.push('UPPER(shelf) = ?');
@@ -10964,6 +10994,12 @@ app.get(
     if (originFilter && originFilter !== 'TODAS') {
       where.push('UPPER(origin_type) = ?');
       params.push(originFilter);
+    }
+    if (referenceFilter === 'AMB' || referenceFilter === 'OAMB') {
+      where.push('UPPER(reference_type) = ?');
+      params.push(referenceFilter);
+    } else if (referenceFilter === 'SEM_REF') {
+      where.push("TRIM(COALESCE(reference_type, '')) = ''");
     }
     if (toIdentifyParam === '1' || toIdentifyParam === 'true') {
       where.push('to_identify = 1');
@@ -10980,17 +11016,22 @@ app.get(
       .all(...params) as Array<Record<string, unknown>>;
 
     const allRows = db
-      .prepare('SELECT shelf, quantity, min_stock, to_identify FROM workshop_parts')
-      .all() as Array<{ shelf: string; quantity: number; min_stock: number; to_identify: number }>;
+      .prepare('SELECT shelf, quantity, min_stock, to_identify, reference_type FROM workshop_parts')
+      .all() as Array<{ shelf: string; quantity: number; min_stock: number; to_identify: number; reference_type?: string }>;
 
     const shelvesSet = new Set<string>();
     let totalUnits = 0;
     let lowStockCount = 0;
     let zeroStockCount = 0;
     let toIdentifyCount = 0;
+    let ambCount = 0;
+    let oambCount = 0;
     for (const r of allRows) {
       if (r.shelf) shelvesSet.add(r.shelf.toUpperCase());
       totalUnits += Number(r.quantity || 0);
+      const refType = normalizePartReferenceType(r.reference_type);
+      if (refType === 'AMB') ambCount += 1;
+      else if (refType === 'OAMB') oambCount += 1;
       if (r.to_identify) {
         toIdentifyCount += 1;
       } else {
@@ -11013,6 +11054,8 @@ app.get(
         zeroStockCount,
         toIdentifyCount,
         pendingRequests,
+        ambCount,
+        oambCount,
       },
     });
   }
@@ -11039,6 +11082,11 @@ app.post(
     }
     const originType = String(b.origin_type || 'NOVA').trim().toUpperCase() === 'RETIRADA' ? 'RETIRADA' : 'NOVA';
     const originRg = originType === 'RETIRADA' ? String(b.origin_rg || '').trim().toUpperCase() : '';
+    const referenceType = normalizePartReferenceType(b.reference_type);
+    const invoiceNumber = String(b.invoice_number || '').trim().slice(0, 60);
+    const entryDate = String(b.entry_date || '').trim().slice(0, 20);
+    const supplier = String(b.supplier || '').trim().slice(0, 140);
+    const unit = String(b.unit || 'UN').trim().toUpperCase().slice(0, 12) || 'UN';
     const addr = buildPartAddress(b.shelf, b.rack_level, b.box, b.address_code);
     const code = String(b.code || '').trim().toUpperCase();
     const compatibleModels = String(b.compatible_models || '').trim();
@@ -11051,9 +11099,10 @@ app.post(
         INSERT INTO workshop_parts (
           code, name, compatible_models, quantity, min_stock,
           shelf, rack_level, box, address_code,
-          origin_type, origin_rg, to_identify, photo_path, notes,
+          origin_type, origin_rg, reference_type, invoice_number, entry_date, supplier, unit,
+          to_identify, photo_path, notes,
           created_by, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
       `)
       .run(
         code,
@@ -11067,6 +11116,11 @@ app.post(
         addr.address_code,
         originType,
         originRg,
+        referenceType,
+        invoiceNumber,
+        entryDate,
+        supplier,
+        unit,
         toIdentify ? 1 : 0,
         notes,
         req.user!.full_name,
@@ -11079,9 +11133,23 @@ app.post(
     if (quantity > 0) {
       db.prepare(`
         INSERT INTO workshop_part_movements (
-          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
-        ) VALUES (?, 'ENTRADA', ?, ?, '', '', ?, 'Saldo inicial no cadastro', ?, ?, ?)
-      `).run(newId, quantity, quantity, originRg, req.user!.full_name, req.user!.id, stamp);
+          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+          invoice_number, entry_date, reference_type,
+          reason, actor_name, user_id, created_at
+        ) VALUES (?, 'ENTRADA', ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        newId,
+        quantity,
+        quantity,
+        originRg,
+        invoiceNumber,
+        entryDate,
+        referenceType,
+        invoiceNumber ? `Saldo inicial · NF ${invoiceNumber}` : 'Saldo inicial no cadastro',
+        req.user!.full_name,
+        req.user!.id,
+        stamp
+      );
     }
 
     recordAuditLog(db, {
@@ -11089,7 +11157,7 @@ app.post(
       action: 'PECA_CRIADA',
       entityRg: originRg,
       entityId: String(newId),
-      summary: `Peça cadastrada: ${name}${addr.address_code ? ` (${addr.address_code})` : ''} · Qtd ${quantity}`,
+      summary: `Peça cadastrada: ${code ? `[${code}] ` : ''}${name}${referenceType ? ` · ${referenceType}` : ''}${invoiceNumber ? ` · NF ${invoiceNumber}` : ''} · Qtd ${quantity}`,
       userId: req.user!.id,
       userName: req.user!.full_name,
     });
@@ -11148,7 +11216,7 @@ app.post(
       if (orderRow?.data_json) {
         try {
           const ordObj = JSON.parse(orderRow.data_json) as Record<string, unknown>;
-          if (Boolean(ordObj.bloqueado)) {
+          if (isOrderLockedForTechnicianState(ordObj)) {
             res.status(403).json({ error: getTechnicianLockReasonMessage(ordObj) });
             return;
           }
@@ -11206,6 +11274,10 @@ app.put(
   authenticateMiddleware,
   requireAnyPermission(['edit_parts', 'manage_parts', 'edit_os']),
   (req: AuthenticatedRequest, res) => {
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      res.status(403).json({ error: 'Apenas o administrativo pode atender ou cancelar pedidos de peça.' });
+      return;
+    }
     const db = getDb();
     const reqId = Number(req.params.reqId);
     const existing = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(reqId) as Record<string, unknown> | undefined;
@@ -11220,51 +11292,10 @@ app.put(
       return;
     }
     const deductStock = Boolean(b.deduct_stock);
+    const wasAlreadyAttended = String(existing.status || '').trim().toUpperCase() === 'ATENDIDO';
     const stamp = getNowBrSp();
     const nowIso = new Date().toISOString();
 
-    if (status === 'ATENDIDO' && deductStock && existing.part_id) {
-      const part = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(Number(existing.part_id)) as Record<string, unknown> | undefined;
-      if (part) {
-        const currentQty = Number(part.quantity || 0);
-        const reqQty = Math.max(1, Number(existing.quantity || 1));
-        if (currentQty - reqQty < 0) {
-          res.status(400).json({ error: `Saldo insuficiente em estoque (${currentQty} un. disponível para pedido de ${reqQty} un.).` });
-          return;
-        }
-        const nextQty = currentQty - reqQty;
-        db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
-          nextQty,
-          req.user!.full_name,
-          nowIso,
-          Number(part.id)
-        );
-        db.prepare(`
-          INSERT INTO workshop_part_movements (
-            part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
-          ) VALUES (?, 'SAIDA', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          Number(part.id),
-          -reqQty,
-          nextQty,
-          String(existing.os_id || ''),
-          String(existing.os_code || ''),
-          String(existing.rg || ''),
-          `Atendimento pedido #${reqId} (${String(existing.requested_by || '')})`,
-          req.user!.full_name,
-          req.user!.id,
-          stamp
-        );
-      }
-    }
-
-    db.prepare(`
-      UPDATE workshop_part_requests
-      SET status = ?, resolved_by = ?, resolved_at = ?, notes = COALESCE(?, notes)
-      WHERE id = ?
-    `).run(status, req.user!.full_name, stamp, b.notes !== undefined ? String(b.notes) : null, reqId);
-
-    const updated = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(reqId);
     const reqPartName = String(existing.part_name || 'peça');
     const reqQtyNum = Math.max(1, Number(existing.quantity || 1));
     const reqRg = String(existing.rg || '').trim();
@@ -11272,76 +11303,156 @@ app.put(
     const reqOsCode = String(existing.os_code || '').trim();
     const reqBy = String(existing.requested_by || '').trim();
 
-    let releasedOrder: Record<string, unknown> | null = null;
-    if (status === 'ATENDIDO' && b.release_order !== false && (reqOsId || reqRg)) {
-      let targetRow = reqOsId
-        ? (db.prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?').get(reqOsId) as
-            | { id: string; version: number; data_json: string }
-            | undefined)
-        : undefined;
-      if (!targetRow && reqRg) {
-        const cleanRgNorm = reqRg.replace(/[^a-z0-9]/gi, '').toUpperCase();
-        const allRows = db.prepare('SELECT id, version, data_json FROM workshop_orders').all() as Array<{
-          id: string;
-          version: number;
-          data_json: string;
-        }>;
-        targetRow = allRows.find((r) => {
-          try {
-            const parsed = JSON.parse(r.data_json) as Record<string, unknown>;
-            const rRg = String(parsed.rg || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
-            return rRg === cleanRgNorm && !isOrderConcludedState(parsed);
-          } catch {
-            return false;
+    const tx = db.transaction((): {
+      releasedOrder: Record<string, unknown> | null;
+      insufficientStockError: string | null;
+    } => {
+      let releasedOrder: Record<string, unknown> | null = null;
+      if (status === 'ATENDIDO' && deductStock && !wasAlreadyAttended && existing.part_id) {
+        const part = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(Number(existing.part_id)) as Record<string, unknown> | undefined;
+        if (part) {
+          const currentQty = Number(part.quantity || 0);
+          const reqQty = Math.max(1, Number(existing.quantity || 1));
+          if (currentQty - reqQty < 0) {
+            return {
+              releasedOrder: null,
+              insufficientStockError: `Saldo insuficiente em estoque (${currentQty} un. disponível para pedido de ${reqQty} un.).`,
+            };
           }
-        });
-      }
-      if (targetRow) {
-        const cur = JSON.parse(targetRow.data_json) as Record<string, unknown>;
-        if (!isOrderConcludedState(cur)) {
-          const nextVer = Number(targetRow.version) + 1;
-          const prevNotes = Array.isArray(cur.recados) ? cur.recados : [];
-          const prevHist = Array.isArray(cur.historico) ? cur.historico : [];
-          const noteObj = {
-            id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            at: stamp,
-            createdAtIso: nowIso,
-            authorName: req.user!.full_name,
-            authorRole: req.user!.role,
-            side: 'OFFICE',
-            text: `Peça atendida e separada: ${reqQtyNum}x ${reqPartName}. Liberada para reparo!`,
-          };
-          releasedOrder = {
-            ...cur,
-            id: targetRow.id,
-            version: nextVer,
-            concluidoManual: false,
-            situacaoAtual: 'EM CONSERTO',
-            statusOS: 'EM CONSERTO',
-            motivoParada: '',
-            motivoParadaDetalhe: '',
-            motivoParadaPecaNome: '',
-            pecaLiberadaEm: stamp,
-            pecaLiberadaPor: req.user!.full_name,
-            pecaLiberadaNome: reqPartName,
-            recados: [...prevNotes, noteObj],
-            recadosLidosEscritorioEm: nowIso,
-            historico: [
-              ...prevHist,
-              {
-                at: stamp,
-                action: `Peça atendida (${req.user!.full_name})`,
-                detail: `${reqQtyNum}x ${reqPartName} · OS destravada automaticamente`,
-              },
-            ],
-          };
+          const nextQty = currentQty - reqQty;
+          db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+            nextQty,
+            req.user!.full_name,
+            nowIso,
+            Number(part.id)
+          );
           db.prepare(`
-            UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
-          `).run(nextVer, JSON.stringify(releasedOrder), req.user!.full_name, nowIso, targetRow.id);
-          syncWorkshopOrdersMirror(db);
+            INSERT INTO workshop_part_movements (
+              part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
+            ) VALUES (?, 'SAIDA', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            Number(part.id),
+            -reqQty,
+            nextQty,
+            String(existing.os_id || ''),
+            String(existing.os_code || ''),
+            String(existing.rg || ''),
+            `Atendimento pedido #${reqId} (${String(existing.requested_by || '')})`,
+            req.user!.full_name,
+            req.user!.id,
+            stamp
+          );
         }
       }
+
+      db.prepare(`
+        UPDATE workshop_part_requests
+        SET status = ?, resolved_by = ?, resolved_at = ?, notes = COALESCE(?, notes)
+        WHERE id = ?
+      `).run(status, req.user!.full_name, stamp, b.notes !== undefined ? String(b.notes) : null, reqId);
+
+      if (status === 'ATENDIDO' && !wasAlreadyAttended && b.release_order !== false && (reqOsId || reqRg)) {
+        let targetRow = reqOsId
+          ? (db.prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?').get(reqOsId) as
+              | { id: string; version: number; data_json: string }
+              | undefined)
+          : undefined;
+        if (!targetRow && reqRg) {
+          const cleanRgNorm = reqRg.replace(/[^a-z0-9]/gi, '').toUpperCase();
+          const allRows = db.prepare('SELECT id, version, data_json FROM workshop_orders').all() as Array<{
+            id: string;
+            version: number;
+            data_json: string;
+          }>;
+          targetRow = allRows.find((r) => {
+            try {
+              const parsed = JSON.parse(r.data_json) as Record<string, unknown>;
+              const rRg = String(parsed.rg || '').replace(/[^a-z0-9]/gi, '').toUpperCase();
+              return rRg === cleanRgNorm && !isOrderConcludedState(parsed);
+            } catch {
+              return false;
+            }
+          });
+        }
+        if (targetRow) {
+          const cur = JSON.parse(targetRow.data_json) as Record<string, unknown>;
+          if (!isOrderConcludedState(cur)) {
+            const isAdminBlocked = Boolean(cur.bloqueado);
+            const nextVer = Number(targetRow.version) + 1;
+            const prevNotes = Array.isArray(cur.recados) ? cur.recados : [];
+            const prevHist = Array.isArray(cur.historico) ? cur.historico : [];
+            const noteObj = {
+              id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              at: stamp,
+              createdAtIso: nowIso,
+              authorName: req.user!.full_name,
+              authorRole: req.user!.role,
+              side: 'OFFICE',
+              text: isAdminBlocked
+                ? `Peça atendida e separada: ${reqQtyNum}x ${reqPartName}. (OS mantida bloqueada administrativamente.)`
+                : `Peça atendida e separada: ${reqQtyNum}x ${reqPartName}. Liberada para reparo!`,
+            };
+            releasedOrder = isAdminBlocked
+              ? {
+                  ...cur,
+                  id: targetRow.id,
+                  version: nextVer,
+                  pecaLiberadaEm: stamp,
+                  pecaLiberadaPor: req.user!.full_name,
+                  pecaLiberadaNome: reqPartName,
+                  recados: [...prevNotes, noteObj],
+                  recadosLidosEscritorioEm: nowIso,
+                  historico: [
+                    ...prevHist,
+                    {
+                      at: stamp,
+                      action: `Peça atendida (${req.user!.full_name})`,
+                      detail: `${reqQtyNum}x ${reqPartName} · OS mantida bloqueada`,
+                    },
+                  ],
+                }
+              : {
+                  ...cur,
+                  id: targetRow.id,
+                  version: nextVer,
+                  concluidoManual: false,
+                  situacaoAtual: 'EM CONSERTO',
+                  statusOS: 'EM CONSERTO',
+                  customTabId: '',
+                  motivoParada: '',
+                  motivoParadaDetalhe: '',
+                  motivoParadaPecaNome: '',
+                  pecaLiberadaEm: stamp,
+                  pecaLiberadaPor: req.user!.full_name,
+                  pecaLiberadaNome: reqPartName,
+                  recados: [...prevNotes, noteObj],
+                  recadosLidosEscritorioEm: nowIso,
+                  historico: [
+                    ...prevHist,
+                    {
+                      at: stamp,
+                      action: `Peça atendida (${req.user!.full_name})`,
+                      detail: `${reqQtyNum}x ${reqPartName} · OS destravada automaticamente`,
+                    },
+                  ],
+                };
+            db.prepare(`
+              UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+            `).run(nextVer, JSON.stringify(releasedOrder), req.user!.full_name, nowIso, targetRow.id);
+            syncWorkshopOrdersMirror(db);
+          }
+        }
+      }
+      return { releasedOrder, insufficientStockError: null };
+    });
+    const { releasedOrder, insufficientStockError } = tx();
+
+    if (insufficientStockError) {
+      res.status(400).json({ error: insufficientStockError });
+      return;
     }
+
+    const updated = db.prepare('SELECT * FROM workshop_part_requests WHERE id = ?').get(reqId);
 
     broadcastSync('oficina_parts', 'request_updated', reqId, req.user!.full_name, {
       summary: `Pedido de ${reqQtyNum}x ${reqPartName}${reqRg ? ` (RG ${reqRg})` : ''} marcado como ${status} por ${req.user!.full_name}`,
@@ -11377,7 +11488,7 @@ app.get(
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 80)));
     const rows = db
       .prepare(`
-        SELECT m.*, p.name as part_name, p.code as part_code, p.address_code
+        SELECT m.*, p.name as part_name, p.code as part_code, p.address_code, p.reference_type as part_reference_type
         FROM workshop_part_movements m
         LEFT JOIN workshop_parts p ON p.id = m.part_id
         ORDER BY m.id DESC
@@ -11385,6 +11496,714 @@ app.get(
       `)
       .all(limit);
     res.json({ movements: rows });
+  }
+);
+
+app.get(
+  '/api/oficina/parts/entries',
+  authenticateMiddleware,
+  requireAnyPermission(['view_parts', 'view_oficina', 'manage_parts']),
+  (req, res) => {
+    const db = getDb();
+    const search = String(req.query.search || '').trim();
+    const refFilter = String(req.query.reference_type || '').trim().toUpperCase();
+    const typeFilter = String(req.query.entry_type || '').trim().toUpperCase();
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 80)));
+
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (search) {
+      const q = `%${search}%`;
+      where.push(`(
+        NORM_PT(e.invoice_number) LIKE NORM_PT(?)
+        OR NORM_PT(e.supplier) LIKE NORM_PT(?)
+        OR NORM_PT(e.notes) LIKE NORM_PT(?)
+        OR NORM_PT(e.nfe_key) LIKE NORM_PT(?)
+        OR EXISTS (
+          SELECT 1 FROM workshop_part_entry_items i
+          WHERE i.entry_id = e.id AND (NORM_PT(i.code) LIKE NORM_PT(?) OR NORM_PT(i.name) LIKE NORM_PT(?))
+        )
+      )`);
+      params.push(q, q, q, q, q, q);
+    }
+    if (refFilter === 'AMB' || refFilter === 'OAMB') {
+      where.push(`(
+        UPPER(e.reference_type) = ?
+        OR EXISTS (SELECT 1 FROM workshop_part_entry_items i WHERE i.entry_id = e.id AND UPPER(i.reference_type) = ?)
+      )`);
+      params.push(refFilter, refFilter);
+    }
+    if (typeFilter === 'XML' || typeFilter === 'MANUAL') {
+      where.push('UPPER(e.entry_type) = ?');
+      params.push(typeFilter);
+    }
+
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const entries = db
+      .prepare(`SELECT * FROM workshop_part_entries e ${whereSql} ORDER BY e.entry_date DESC, e.id DESC LIMIT ?`)
+      .all(...params, limit) as Array<Record<string, unknown>>;
+
+    const entryIds = entries.map((e) => Number(e.id));
+    const itemsByEntry = new Map<number, Array<Record<string, unknown>>>();
+    if (entryIds.length > 0) {
+      const placeholders = entryIds.map(() => '?').join(',');
+      const allItems = db
+        .prepare(`SELECT * FROM workshop_part_entry_items WHERE entry_id IN (${placeholders}) ORDER BY id ASC`)
+        .all(...entryIds) as Array<Record<string, unknown>>;
+      for (const item of allItems) {
+        const eid = Number(item.entry_id);
+        const list = itemsByEntry.get(eid) || [];
+        list.push(item);
+        itemsByEntry.set(eid, list);
+      }
+    }
+
+    res.json({
+      entries: entries.map((e) => ({
+        ...e,
+        id: Number(e.id),
+        total_items: Number(e.total_items || 0),
+        total_qty: Number(e.total_qty || 0),
+        items: itemsByEntry.get(Number(e.id)) || [],
+      })),
+    });
+  }
+);
+
+app.post(
+  '/api/oficina/parts/entries',
+  authenticateMiddleware,
+  requireAnyPermission(['create_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      res.status(403).json({ error: 'Apenas o administrativo pode lançar entradas de estoque físico.' });
+      return;
+    }
+    const db = getDb();
+    const b = (req.body || {}) as Record<string, unknown>;
+    const entryType = String(b.entry_type || 'MANUAL').trim().toUpperCase() === 'XML' ? 'XML' : 'MANUAL';
+    const invoiceNumber = String(b.invoice_number || '').trim().slice(0, 60);
+    const invoiceSeries = String(b.invoice_series || '').trim().slice(0, 20);
+    const nfeKey = String(b.nfe_key || '').replace(/\D/g, '').slice(0, 44);
+    const entryDate = String(b.entry_date || '').trim().slice(0, 20) || new Date().toISOString().slice(0, 10);
+    const supplier = String(b.supplier || '').trim().slice(0, 140);
+    const supplierDoc = String(b.supplier_doc || '').trim().slice(0, 32);
+    const headerRef = normalizePartReferenceType(b.reference_type);
+    const notes = String(b.notes || '').trim().slice(0, 500);
+    const rawItems = Array.isArray(b.items) ? (b.items as Array<Record<string, unknown>>) : [];
+
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Adicione ao menos uma peça para registrar a entrada.' });
+      return;
+    }
+    if (rawItems.length > 300) {
+      res.status(400).json({ error: 'Limite de 300 itens por entrada.' });
+      return;
+    }
+
+    const sanitizedItems: Array<{
+      partId: number | null;
+      code: string;
+      name: string;
+      unit: string;
+      quantity: number;
+      unitPrice: number;
+      referenceType: 'AMB' | 'OAMB' | '';
+      shelf: string;
+      rackLevel: string;
+      box: string;
+      addressCode: string;
+      minStock: number;
+    }> = [];
+
+    for (let idx = 0; idx < rawItems.length; idx++) {
+      const it = rawItems[idx] || {};
+      const code = String(it.code || '').trim().toUpperCase().slice(0, 80);
+      const name = String(it.name || '').trim().slice(0, 200);
+      const quantity = Math.floor(Number(it.quantity ?? 0));
+      if (!name) {
+        res.status(400).json({ error: `Item #${idx + 1}: informe a descrição/nome da peça.` });
+        return;
+      }
+      if (!Number.isFinite(quantity) || quantity <= 0) {
+        res.status(400).json({ error: `Item "${name}": informe uma quantidade maior que zero.` });
+        return;
+      }
+      const unit = String(it.unit || 'UN').trim().toUpperCase().slice(0, 12) || 'UN';
+      const unitPrice = Number.isFinite(Number(it.unit_price)) ? Math.max(0, Number(it.unit_price)) : 0;
+      const itemRef = normalizePartReferenceType(it.reference_type) || headerRef;
+      const partIdNum = Number(it.part_id || 0);
+      const addr = buildPartAddress(it.shelf, it.rack_level, it.box, it.address_code);
+      const minStock = Math.max(0, Math.floor(Number(it.min_stock ?? 1)));
+      sanitizedItems.push({
+        partId: Number.isFinite(partIdNum) && partIdNum > 0 ? partIdNum : null,
+        code,
+        name,
+        unit,
+        quantity,
+        unitPrice,
+        referenceType: itemRef,
+        shelf: addr.shelf,
+        rackLevel: addr.rack_level,
+        box: addr.box,
+        addressCode: addr.address_code,
+        minStock,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const stamp = getNowBrSp();
+
+    const tx = db.transaction((): {
+      duplicateError?: string;
+      entryId?: number;
+      createdCount: number;
+      updatedCount: number;
+      totalQty: number;
+    } => {
+      if (nfeKey && nfeKey.length >= 20) {
+        const dup = db
+          .prepare('SELECT id, invoice_number, entry_date FROM workshop_part_entries WHERE nfe_key = ? LIMIT 1')
+          .get(nfeKey) as { id: number; invoice_number: string; entry_date: string } | undefined;
+        if (dup) {
+          return {
+            duplicateError: `Este XML (NF ${dup.invoice_number || 'S/N'} · entrada #${dup.id} em ${dup.entry_date}) já foi importado anteriormente. Para evitar duplicidade no estoque físico, a importação foi bloqueada.`,
+            createdCount: 0,
+            updatedCount: 0,
+            totalQty: 0,
+          };
+        }
+      }
+
+      const totalQty = sanitizedItems.reduce((acc, i) => acc + i.quantity, 0);
+      const headerInfo = db
+        .prepare(`
+          INSERT INTO workshop_part_entries (
+            entry_type, invoice_number, invoice_series, nfe_key, entry_date,
+            supplier, supplier_doc, reference_type, notes, total_items, total_qty,
+            created_by, user_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          entryType,
+          invoiceNumber,
+          invoiceSeries,
+          nfeKey,
+          entryDate,
+          supplier,
+          supplierDoc,
+          headerRef,
+          notes,
+          sanitizedItems.length,
+          totalQty,
+          req.user!.full_name,
+          req.user!.id,
+          stamp
+        );
+      const entryId = Number(headerInfo.lastInsertRowid);
+      let createdCount = 0;
+      let updatedCount = 0;
+
+      for (const item of sanitizedItems) {
+        let existingPart: Record<string, unknown> | undefined;
+        if (item.partId) {
+          existingPart = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(item.partId) as
+            | Record<string, unknown>
+            | undefined;
+        }
+        if (!existingPart && item.code) {
+          existingPart = db
+            .prepare('SELECT * FROM workshop_parts WHERE UPPER(TRIM(code)) = ? LIMIT 1')
+            .get(item.code) as Record<string, unknown> | undefined;
+        }
+        if (!existingPart) {
+          existingPart = db
+            .prepare('SELECT * FROM workshop_parts WHERE UPPER(TRIM(name)) = UPPER(TRIM(?)) LIMIT 1')
+            .get(item.name) as Record<string, unknown> | undefined;
+        }
+
+        let targetPartId: number;
+        let nextQty: number;
+        let matchedExisting = 0;
+
+        if (existingPart) {
+          matchedExisting = 1;
+          targetPartId = Number(existingPart.id);
+          nextQty = Number(existingPart.quantity || 0) + item.quantity;
+          const nextCode = String(existingPart.code || '').trim() || item.code;
+          const nextRef = item.referenceType || normalizePartReferenceType(existingPart.reference_type);
+          const nextNf = invoiceNumber || String(existingPart.invoice_number || '');
+          const nextDate = entryDate || String(existingPart.entry_date || '');
+          const nextSupplier = supplier || String(existingPart.supplier || '');
+          const nextShelf = String(existingPart.shelf || '') || item.shelf;
+          const nextRack = String(existingPart.rack_level || '') || item.rackLevel;
+          const nextBox = String(existingPart.box || '') || item.box;
+          const nextAddr = String(existingPart.address_code || '') || item.addressCode;
+          db.prepare(`
+            UPDATE workshop_parts
+            SET code = ?, quantity = ?, reference_type = ?, invoice_number = ?, entry_date = ?,
+                supplier = ?, unit = ?, shelf = ?, rack_level = ?, box = ?, address_code = ?,
+                updated_by = ?, updated_at = ?
+            WHERE id = ?
+          `).run(
+            nextCode,
+            nextQty,
+            nextRef,
+            nextNf,
+            nextDate,
+            nextSupplier,
+            item.unit || String(existingPart.unit || 'UN'),
+            nextShelf,
+            nextRack,
+            nextBox,
+            nextAddr,
+            req.user!.full_name,
+            nowIso,
+            targetPartId
+          );
+          updatedCount += 1;
+        } else {
+          nextQty = item.quantity;
+          const partIns = db
+            .prepare(`
+              INSERT INTO workshop_parts (
+                code, name, compatible_models, quantity, min_stock,
+                shelf, rack_level, box, address_code,
+                origin_type, origin_rg, reference_type, invoice_number, entry_date, supplier, unit,
+                to_identify, photo_path, notes,
+                created_by, updated_by, created_at, updated_at
+              ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, 'NOVA', '', ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?, ?)
+            `)
+            .run(
+              item.code,
+              item.name,
+              nextQty,
+              item.minStock,
+              item.shelf,
+              item.rackLevel,
+              item.box,
+              item.addressCode,
+              item.referenceType,
+              invoiceNumber,
+              entryDate,
+              supplier,
+              item.unit,
+              notes,
+              req.user!.full_name,
+              req.user!.full_name,
+              nowIso,
+              nowIso
+            );
+          targetPartId = Number(partIns.lastInsertRowid);
+          createdCount += 1;
+        }
+
+        db.prepare(`
+          INSERT INTO workshop_part_entry_items (
+            entry_id, part_id, code, name, unit, quantity, unit_price,
+            reference_type, shelf, rack_level, box, address_code, matched_existing
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          entryId,
+          targetPartId,
+          item.code,
+          item.name,
+          item.unit,
+          item.quantity,
+          item.unitPrice,
+          item.referenceType,
+          item.shelf,
+          item.rackLevel,
+          item.box,
+          item.addressCode,
+          matchedExisting
+        );
+
+        const moveReason = [
+          entryType === 'XML' ? 'Entrada XML NF-e' : 'Entrada Manual',
+          invoiceNumber ? `NF ${invoiceNumber}` : '',
+          item.referenceType ? `Ref. ${item.referenceType}` : '',
+          supplier ? supplier : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
+
+        db.prepare(`
+          INSERT INTO workshop_part_movements (
+            part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+            invoice_number, entry_date, reference_type, entry_id,
+            reason, actor_name, user_id, created_at
+          ) VALUES (?, 'ENTRADA', ?, ?, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          targetPartId,
+          item.quantity,
+          nextQty,
+          invoiceNumber,
+          entryDate,
+          item.referenceType,
+          entryId,
+          moveReason,
+          req.user!.full_name,
+          req.user!.id,
+          stamp
+        );
+      }
+
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: entryType === 'XML' ? 'PECA_ENTRADA_XML' : 'PECA_ENTRADA_MANUAL',
+        entityId: String(entryId),
+        summary: `Entrada ${entryType}${invoiceNumber ? ` NF ${invoiceNumber}` : ''}${headerRef ? ` (${headerRef})` : ''} · ${sanitizedItems.length} item(ns), +${totalQty} un.`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+
+      return { entryId, createdCount, updatedCount, totalQty };
+    });
+
+    const result = tx();
+    if (result.duplicateError) {
+      res.status(409).json({ error: result.duplicateError });
+      return;
+    }
+
+    const entryRow = db.prepare('SELECT * FROM workshop_part_entries WHERE id = ?').get(result.entryId);
+    const entryItems = db
+      .prepare('SELECT * FROM workshop_part_entry_items WHERE entry_id = ? ORDER BY id ASC')
+      .all(result.entryId);
+
+    broadcastSync('oficina_parts', 'entry_created', result.entryId, req.user!.full_name);
+    res.status(201).json({
+      ok: true,
+      entry: { ...(entryRow as Record<string, unknown>), items: entryItems },
+      createdCount: result.createdCount,
+      updatedCount: result.updatedCount,
+      totalQty: result.totalQty,
+    });
+  }
+);
+
+app.post(
+  '/api/oficina/orders/:id/apply-parts',
+  authenticateMiddleware,
+  requireAnyPermission(['edit_os', 'edit_parts', 'manage_parts']),
+  (req: AuthenticatedRequest, res) => {
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      res.status(403).json({ error: 'Apenas o administrativo pode baixar ou estornar peças do estoque físico na OS.' });
+      return;
+    }
+    const db = getDb();
+    const orderId = String(req.params.id || '').trim();
+    const b = (req.body || {}) as {
+      action?: 'deduct' | 'reverse';
+      targetItemId?: string;
+      removeItem?: boolean;
+      items?: Array<{
+        id?: string;
+        partId?: number | null;
+        code?: string;
+        name?: string;
+        quantity?: number;
+        referenceType?: string;
+        invoiceNumber?: string;
+        stockDeducted?: boolean;
+        stockDeductedAt?: string;
+        stockDeductedBy?: string;
+      }>;
+    };
+    const action = b.action === 'reverse' ? 'reverse' : 'deduct';
+    const targetItemId = String(b.targetItemId || '').trim();
+    const removeItem = Boolean(b.removeItem);
+    const nowIso = new Date().toISOString();
+    const stamp = getNowBrSp();
+
+    const row = db
+      .prepare('SELECT id, version, data_json FROM workshop_orders WHERE id = ?')
+      .get(orderId) as { id: string; version: number; data_json: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Salve a OS primeiro antes de baixar peças do estoque físico.' });
+      return;
+    }
+
+    const tx = db.transaction((): {
+      errorStatus?: number;
+      error?: string;
+      updatedOrder?: Record<string, unknown>;
+      deductedCount: number;
+      reversedCount: number;
+    } => {
+      const curOrder = JSON.parse(row.data_json) as Record<string, unknown>;
+      const existingApplied = Array.isArray(curOrder.pecasEstoqueAplicadas)
+        ? (curOrder.pecasEstoqueAplicadas as Array<Record<string, unknown>>)
+        : [];
+      const incomingList = Array.isArray(b.items) ? b.items : existingApplied;
+
+      const normalizedList = incomingList
+        .map((it, idx) => ({
+          id: String(it.id || `ap-${Date.now()}-${idx}`),
+          partId: Number(it.partId || 0) > 0 ? Number(it.partId) : null,
+          code: String(it.code || '').trim().toUpperCase(),
+          name: String(it.name || '').trim(),
+          quantity: Math.max(1, Math.floor(Number(it.quantity || 1))),
+          referenceType: normalizePartReferenceType(it.referenceType),
+          invoiceNumber: String(it.invoiceNumber || '').trim(),
+          stockDeducted: Boolean(it.stockDeducted),
+          stockDeductedAt: String(it.stockDeductedAt || ''),
+          stockDeductedBy: String(it.stockDeductedBy || ''),
+        }))
+        .filter((it) => it.name || it.code);
+
+      // Preserve server truth for stockDeducted on items already recorded on the OS
+      const existingById = new Map<string, Record<string, unknown>>();
+      for (const ex of existingApplied) {
+        if (ex && typeof ex.id === 'string') existingById.set(ex.id, ex);
+      }
+      for (const it of normalizedList) {
+        const srvEx = existingById.get(it.id);
+        if (srvEx) {
+          it.stockDeducted = Boolean(srvEx.stockDeducted);
+          it.stockDeductedAt = String(srvEx.stockDeductedAt || '');
+          it.stockDeductedBy = String(srvEx.stockDeductedBy || '');
+          if (!it.partId && Number(srvEx.partId || 0) > 0) {
+            it.partId = Number(srvEx.partId);
+          }
+        }
+      }
+
+      const osCode = String(curOrder.osOrcamento || curOrder.osReprocesso || '');
+      const rg = String(curOrder.rg || '').trim().toUpperCase();
+      let deductedCount = 0;
+      let reversedCount = 0;
+      const historyDetails: string[] = [];
+
+      if (action === 'deduct') {
+        const candidates = normalizedList.filter((it) => {
+          if (it.stockDeducted) return false;
+          if (targetItemId && it.id !== targetItemId) return false;
+          return Boolean(it.partId || it.code);
+        });
+
+        // Resolve matching warehouse parts & validate stock upfront
+        const resolvedPlan: Array<{
+          item: (typeof normalizedList)[number];
+          partRow: Record<string, unknown>;
+        }> = [];
+        const plannedDeductionByPartId = new Map<number, number>();
+
+        for (const item of candidates) {
+          let partRow: Record<string, unknown> | undefined;
+          if (item.partId) {
+            partRow = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(item.partId) as
+              | Record<string, unknown>
+              | undefined;
+          }
+          if (!partRow && item.code) {
+            partRow = db
+              .prepare('SELECT * FROM workshop_parts WHERE UPPER(TRIM(code)) = ? LIMIT 1')
+              .get(item.code) as Record<string, unknown> | undefined;
+          }
+          if (!partRow) {
+            if (targetItemId) {
+              return {
+                errorStatus: 404,
+                error: `Peça "${item.code || item.name}" não encontrada no estoque físico.`,
+                deductedCount: 0,
+                reversedCount: 0,
+              };
+            }
+            continue;
+          }
+          const pid = Number(partRow.id);
+          const alreadyPlanned = plannedDeductionByPartId.get(pid) || 0;
+          const avail = Number(partRow.quantity || 0);
+          if (avail - (alreadyPlanned + item.quantity) < 0) {
+            return {
+              errorStatus: 400,
+              error: `Saldo insuficiente para ${item.code ? `[${item.code}] ` : ''}${String(partRow.name)} (disponível: ${avail} un., necessário: ${alreadyPlanned + item.quantity} un.).`,
+              deductedCount: 0,
+              reversedCount: 0,
+            };
+          }
+          plannedDeductionByPartId.set(pid, alreadyPlanned + item.quantity);
+          resolvedPlan.push({ item, partRow });
+        }
+
+        if (resolvedPlan.length === 0) {
+          return {
+            errorStatus: 400,
+            error: 'Nenhuma peça vinculada ao estoque físico pendente de baixa nesta OS.',
+            deductedCount: 0,
+            reversedCount: 0,
+          };
+        }
+
+        for (const { item, partRow } of resolvedPlan) {
+          const pid = Number(partRow.id);
+          const freshPart = db.prepare('SELECT quantity, invoice_number, reference_type, code, name FROM workshop_parts WHERE id = ?').get(pid) as {
+            quantity: number;
+            invoice_number: string;
+            reference_type: string;
+            code: string;
+            name: string;
+          };
+          const nextQty = Math.max(0, Number(freshPart.quantity || 0) - item.quantity);
+          db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+            nextQty,
+            req.user!.full_name,
+            nowIso,
+            pid
+          );
+          const refType = item.referenceType || normalizePartReferenceType(freshPart.reference_type);
+          const invNum = item.invoiceNumber || String(freshPart.invoice_number || '');
+          db.prepare(`
+            INSERT INTO workshop_part_movements (
+              part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+              invoice_number, entry_date, reference_type,
+              reason, actor_name, user_id, created_at
+            ) VALUES (?, 'SAIDA', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            pid,
+            -item.quantity,
+            nextQty,
+            orderId,
+            osCode,
+            rg,
+            invNum,
+            nowIso.slice(0, 10),
+            refType,
+            `Aplicação na OS ${osCode || rg}${refType ? ` (${refType})` : ''}`,
+            req.user!.full_name,
+            req.user!.id,
+            stamp
+          );
+          item.partId = pid;
+          if (!item.code && freshPart.code) item.code = freshPart.code;
+          if (!item.referenceType && refType) item.referenceType = refType;
+          if (!item.invoiceNumber && invNum) item.invoiceNumber = invNum;
+          item.stockDeducted = true;
+          item.stockDeductedAt = stamp;
+          item.stockDeductedBy = req.user!.full_name;
+          deductedCount += 1;
+          historyDetails.push(`-${item.quantity}x ${item.code ? `[${item.code}] ` : ''}${item.name}`);
+        }
+      } else {
+        // action === 'reverse'
+        const target = normalizedList.find((it) => it.id === targetItemId);
+        if (!target || !target.stockDeducted) {
+          return {
+            errorStatus: 400,
+            error: 'Esta peça não possui baixa ativa para estornar.',
+            deductedCount: 0,
+            reversedCount: 0,
+          };
+        }
+        let partRow: Record<string, unknown> | undefined;
+        if (target.partId) {
+          partRow = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(target.partId) as
+            | Record<string, unknown>
+            | undefined;
+        }
+        if (!partRow && target.code) {
+          partRow = db
+            .prepare('SELECT * FROM workshop_parts WHERE UPPER(TRIM(code)) = ? LIMIT 1')
+            .get(target.code) as Record<string, unknown> | undefined;
+        }
+        if (partRow) {
+          const pid = Number(partRow.id);
+          const nextQty = Number(partRow.quantity || 0) + target.quantity;
+          db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+            nextQty,
+            req.user!.full_name,
+            nowIso,
+            pid
+          );
+          db.prepare(`
+            INSERT INTO workshop_part_movements (
+              part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+              invoice_number, entry_date, reference_type,
+              reason, actor_name, user_id, created_at
+            ) VALUES (?, 'ENTRADA', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `).run(
+            pid,
+            target.quantity,
+            nextQty,
+            orderId,
+            osCode,
+            rg,
+            target.invoiceNumber || String(partRow.invoice_number || ''),
+            nowIso.slice(0, 10),
+            target.referenceType || normalizePartReferenceType(partRow.reference_type),
+            `Estorno de baixa da OS ${osCode || rg}`,
+            req.user!.full_name,
+            req.user!.id,
+            stamp
+          );
+        }
+        target.stockDeducted = false;
+        target.stockDeductedAt = '';
+        target.stockDeductedBy = '';
+        reversedCount = 1;
+        historyDetails.push(`+${target.quantity}x ${target.code ? `[${target.code}] ` : ''}${target.name} (estorno)`);
+      }
+
+      const finalApplied =
+        action === 'reverse' && removeItem
+          ? normalizedList.filter((it) => it.id !== targetItemId)
+          : normalizedList;
+
+      // Keep resumoPecas synchronized cleanly while preserving technician checklist selections
+      const prevHist = Array.isArray(curOrder.historico) ? curOrder.historico : [];
+      const nextVer = Number(row.version || 1) + 1;
+      const updatedOrder: Record<string, unknown> = {
+        ...curOrder,
+        version: nextVer,
+        pecasEstoqueAplicadas: finalApplied,
+        historico: [
+          ...prevHist,
+          {
+            at: stamp,
+            action:
+              action === 'deduct'
+                ? `Baixa de peças do estoque (${req.user!.full_name})`
+                : `Estorno de peça ao estoque (${req.user!.full_name})`,
+            detail: historyDetails.join(' · '),
+          },
+        ],
+      };
+
+      db.prepare(`
+        UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?
+      `).run(nextVer, JSON.stringify(updatedOrder), req.user!.full_name, nowIso, orderId);
+      syncWorkshopOrdersMirror(db);
+
+      recordAuditLog(db, {
+        module: 'OFICINA',
+        action: action === 'deduct' ? 'PECA_BAIXA_OS' : 'PECA_ESTORNO_OS',
+        entityRg: rg,
+        entityId: orderId,
+        summary: `${action === 'deduct' ? 'Baixa' : 'Estorno'} na OS ${osCode || rg}: ${historyDetails.join(', ')}`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+
+      return { updatedOrder, deductedCount, reversedCount };
+    });
+
+    const result = tx();
+    if (result.error) {
+      res.status(result.errorStatus || 400).json({ error: result.error });
+      return;
+    }
+
+    broadcastSync('oficina_parts', 'order_parts_applied', orderId, req.user!.full_name);
+    broadcastSync('oficina', 'order_updated', orderId, req.user!.full_name);
+    res.json({
+      ok: true,
+      order: result.updatedOrder,
+      deductedCount: result.deductedCount,
+      reversedCount: result.reversedCount,
+      updatedAt: Date.now(),
+    });
   }
 );
 
@@ -11501,6 +12320,26 @@ app.put(
             .trim()
             .toUpperCase()
         : '';
+    const referenceType =
+      b.reference_type !== undefined
+        ? normalizePartReferenceType(b.reference_type)
+        : normalizePartReferenceType(existing.reference_type);
+    const invoiceNumber =
+      b.invoice_number !== undefined
+        ? String(b.invoice_number).trim().slice(0, 60)
+        : String(existing.invoice_number || '');
+    const entryDate =
+      b.entry_date !== undefined
+        ? String(b.entry_date).trim().slice(0, 20)
+        : String(existing.entry_date || '');
+    const supplier =
+      b.supplier !== undefined
+        ? String(b.supplier).trim().slice(0, 140)
+        : String(existing.supplier || '');
+    const unit =
+      b.unit !== undefined
+        ? String(b.unit).trim().toUpperCase().slice(0, 12) || 'UN'
+        : String(existing.unit || 'UN') || 'UN';
     const addr = buildPartAddress(
       b.shelf !== undefined ? b.shelf : existing.shelf,
       b.rack_level !== undefined ? b.rack_level : existing.rack_level,
@@ -11515,7 +12354,8 @@ app.put(
       UPDATE workshop_parts
       SET code = ?, name = ?, compatible_models = ?, quantity = ?, min_stock = ?,
           shelf = ?, rack_level = ?, box = ?, address_code = ?,
-          origin_type = ?, origin_rg = ?, to_identify = ?, notes = ?,
+          origin_type = ?, origin_rg = ?, reference_type = ?, invoice_number = ?, entry_date = ?, supplier = ?, unit = ?,
+          to_identify = ?, notes = ?,
           updated_by = ?, updated_at = ?
       WHERE id = ?
     `).run(
@@ -11530,6 +12370,11 @@ app.put(
       addr.address_code,
       originType,
       originRg,
+      referenceType,
+      invoiceNumber,
+      entryDate,
+      supplier,
+      unit,
       toIdentify ? 1 : 0,
       b.notes !== undefined ? String(b.notes).trim() : String(existing.notes || ''),
       req.user!.full_name,
@@ -11540,9 +12385,22 @@ app.put(
     if (nextQty !== prevQty) {
       db.prepare(`
         INSERT INTO workshop_part_movements (
-          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
-        ) VALUES (?, 'AJUSTE', ?, ?, '', '', ?, 'Ajuste manual na ficha da peça', ?, ?, ?)
-      `).run(partId, nextQty - prevQty, nextQty, originRg, req.user!.full_name, req.user!.id, stamp);
+          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+          invoice_number, entry_date, reference_type,
+          reason, actor_name, user_id, created_at
+        ) VALUES (?, 'AJUSTE', ?, ?, '', '', ?, ?, ?, ?, 'Ajuste manual na ficha da peça', ?, ?, ?)
+      `).run(
+        partId,
+        nextQty - prevQty,
+        nextQty,
+        originRg,
+        invoiceNumber,
+        entryDate,
+        referenceType,
+        req.user!.full_name,
+        req.user!.id,
+        stamp
+      );
     }
 
     const updated = db.prepare('SELECT * FROM workshop_parts WHERE id = ?').get(partId) as Record<string, unknown>;
@@ -11679,6 +12537,9 @@ app.post(
     const osId = String(b.os_id || '').trim();
     const osCode = String(b.os_code || '').trim();
     const rg = String(b.rg || '').trim().toUpperCase();
+    const invoiceNumber = String(b.invoice_number || '').trim().slice(0, 60);
+    const entryDate = String(b.entry_date || '').trim().slice(0, 20);
+    const referenceType = normalizePartReferenceType(b.reference_type);
     const reason = String(b.reason || '').trim();
     const actorName = String(b.actor_name || '').trim() || req.user!.full_name;
     const stamp = getNowBrSp();
@@ -11710,25 +12571,54 @@ app.post(
       return;
     }
 
+    const effectiveNf = invoiceNumber || String(existing.invoice_number || '');
+    const effectiveDate = entryDate || (moveType === 'ENTRADA' ? nowIso.slice(0, 10) : String(existing.entry_date || ''));
+    const effectiveRef = referenceType || normalizePartReferenceType(existing.reference_type);
+
     const tx = db.transaction(() => {
-      db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
-        nextQty,
-        req.user!.full_name,
-        nowIso,
-        partId
-      );
+      if (moveType === 'ENTRADA') {
+        db.prepare(`
+          UPDATE workshop_parts
+          SET quantity = ?, invoice_number = ?, entry_date = ?, reference_type = ?, updated_by = ?, updated_at = ?
+          WHERE id = ?
+        `).run(nextQty, effectiveNf, effectiveDate, effectiveRef, req.user!.full_name, nowIso, partId);
+      } else {
+        db.prepare('UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?').run(
+          nextQty,
+          req.user!.full_name,
+          nowIso,
+          partId
+        );
+      }
       db.prepare(`
         INSERT INTO workshop_part_movements (
-          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(partId, moveType, delta, nextQty, osId, osCode, rg, reason, actorName, req.user!.id, stamp);
+          part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+          invoice_number, entry_date, reference_type,
+          reason, actor_name, user_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        partId,
+        moveType,
+        delta,
+        nextQty,
+        osId,
+        osCode,
+        rg,
+        invoiceNumber || (moveType === 'ENTRADA' ? effectiveNf : ''),
+        entryDate || nowIso.slice(0, 10),
+        effectiveRef,
+        reason,
+        actorName,
+        req.user!.id,
+        stamp
+      );
 
       recordAuditLog(db, {
         module: 'OFICINA',
         action: `PECA_${moveType}`,
         entityRg: rg,
         entityId: String(partId),
-        summary: `${moveType} de ${Math.abs(delta)}x ${String(existing.name)} (saldo ${nextQty})${osCode ? ` · OS ${osCode}` : ''} · ${actorName}`,
+        summary: `${moveType} de ${Math.abs(delta)}x ${String(existing.name)} (saldo ${nextQty})${invoiceNumber ? ` · NF ${invoiceNumber}` : ''}${effectiveRef ? ` · ${effectiveRef}` : ''}${osCode ? ` · OS ${osCode}` : ''} · ${actorName}`,
         userId: req.user!.id,
         userName: req.user!.full_name,
       });
@@ -11983,14 +12873,25 @@ app.post(
     }
 
     const db = getDb();
-    const eq = db.prepare('SELECT rg, condicao, status FROM equipments WHERE rg = ? AND is_active = 1').get(cleanRg) as
+    let eq = db.prepare('SELECT rg, condicao, status FROM equipments WHERE rg = ? AND is_active = 1').get(cleanRg) as
       | { rg: string; condicao: string; status: string }
       | undefined;
+    if (!eq) {
+      const normRg = normalizeOrderRgForLookup(cleanRg);
+      if (normRg) {
+        eq = db
+          .prepare(
+            "SELECT rg, condicao, status FROM equipments WHERE is_active = 1 AND REPLACE(REPLACE(REPLACE(REPLACE(UPPER(TRIM(rg)), '-', ''), '.', ''), ' ', ''), '/', '') = ? LIMIT 1"
+          )
+          .get(normRg) as { rg: string; condicao: string; status: string } | undefined;
+      }
+    }
     if (!eq) {
       res.status(404).json({ error: `Equipamento RG ${cleanRg} não encontrado no estoque ativo.` });
       return;
     }
 
+    const canonicalRg = eq.rg;
     const now = new Date().toISOString();
     const nextStatus = status?.trim() || eq.status;
     db.prepare('UPDATE equipments SET condicao = ?, status = ?, updated_at = ?, updated_by = ? WHERE rg = ?').run(
@@ -11998,7 +12899,7 @@ app.post(
       nextStatus,
       now,
       req.user!.full_name,
-      cleanRg
+      canonicalRg
     );
     syncEquipmentCatalogs(db);
 
@@ -12006,7 +12907,7 @@ app.post(
       INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_name, created_at)
       VALUES (?, 'OFICINA_RETORNO', ?, ?, ?, ?)
     `).run(
-      cleanRg,
+      canonicalRg,
       `Oficina atualizou condição para "${condicao.trim()}"${obs ? ` · ${obs}` : ''}`,
       JSON.stringify({ previousCondicao: eq.condicao, condicao: condicao.trim(), previousStatus: eq.status, status: nextStatus }),
       req.user!.full_name,
@@ -12016,14 +12917,14 @@ app.post(
     recordAuditLog(db, {
       module: 'OFICINA',
       action: 'SINCRONIZAR_ESTOQUE',
-      entityRg: cleanRg,
+      entityRg: canonicalRg,
       summary: `Condição atualizada no Estoque para "${condicao.trim()}" via Oficina`,
       userId: req.user!.id,
       userName: req.user!.full_name,
     });
 
-    broadcastSync('equipments', 'update', cleanRg, req.user!.full_name);
-    res.json({ ok: true, rg: cleanRg, condicao: condicao.trim(), status: nextStatus });
+    broadcastSync('equipments', 'update', canonicalRg, req.user!.full_name);
+    res.json({ ok: true, rg: canonicalRg, condicao: condicao.trim(), status: nextStatus });
   }
 );
 
@@ -12032,6 +12933,10 @@ app.post(
   authenticateMiddleware,
   requireAnyPermission(['edit_os', 'create_os']),
   (req: AuthenticatedRequest, res) => {
+    if (String(req.user!.role || '').trim().toUpperCase() === 'TECNICO') {
+      res.status(403).json({ error: 'Apenas o administrativo pode alterar o número de OS.' });
+      return;
+    }
     const { orderId, oldOs, newOs, rg } = req.body as {
       orderId?: string;
       oldOs?: string;
@@ -12224,7 +13129,7 @@ app.post(
 app.post(
   '/api/oficina/technician-presence',
   authenticateMiddleware,
-  requireAnyPermission(['view_oficina', 'edit_os', 'create_os']),
+  requireAnyPermission(['edit_os', 'create_os']),
   (req: AuthenticatedRequest, res) => {
     const db = getDb();
     const now = new Date().toISOString();
@@ -12441,7 +13346,8 @@ app.post(
     }
 
     const isPauseUpdate = Boolean(String(patch.motivoParada || '').trim());
-    if (canEvaluate && !isPauseUpdate && !String(updatedOrder.parecerTecnico || '').trim()) {
+    const isPartRequestUpdate = Boolean(body.partRequestUpdate);
+    if (canEvaluate && !isPauseUpdate && !isPartRequestUpdate && !String(updatedOrder.parecerTecnico || '').trim()) {
       res.status(400).json({
         error: 'Obrigatório: marque ou digite o Parecer Técnico (pode ser "EM ANÁLISE") antes de salvar.',
       });
@@ -12454,7 +13360,7 @@ app.post(
         String(updatedOrder.devolvidoAoTecnicoPor || '').trim()
     );
     const stampBr = getNowBrSp();
-    if (canEvaluate && patch.avaliado !== false) {
+    if (canEvaluate && patch.avaliado !== false && (!isPartRequestUpdate || Boolean(String(updatedOrder.parecerTecnico || '').trim()))) {
       updatedOrder.avaliado = true;
       updatedOrder.avaliadoPor = String(patch.avaliadoPor || req.user!.full_name);
       updatedOrder.avaliadoEm = String(patch.avaliadoEm || now);
@@ -12473,15 +13379,32 @@ app.post(
       if (summaryText) {
         updatedOrder.lastTouchedSummary = summaryText;
       }
-      if (wasReturned) {
+      if (wasReturned && !isPauseUpdate && !isPartRequestUpdate) {
         updatedOrder.devolvidoAoTecnicoPor = '';
         updatedOrder.devolvidoAoTecnicoEm = '';
         updatedOrder.devolvidoAoTecnicoMotivo = '';
+        updatedOrder.situacaoAtual = 'AGUARDANDO CONFERÊNCIA';
+        updatedOrder.statusOS = 'AGUARDANDO CONFERÊNCIA';
+        updatedOrder.aguardandoConferenciaOrigem = 'TECNICO';
+        updatedOrder.aguardandoConferenciaPor = req.user!.full_name;
+        updatedOrder.aguardandoConferenciaEm = stampBr;
+        updatedOrder.aguardandoConferenciaObs = prevReturnMotivo
+          ? `Tratativa enviada pelo técnico (Devolução: ${prevReturnMotivo})`
+          : 'Tratativa de devolução enviada pelo técnico';
+        updatedOrder.conferido = false;
+        updatedOrder.conferidoEm = '';
+        updatedOrder.conferidoPor = '';
       }
       updatedOrder.solicitacaoReabertura = false;
       updatedOrder.solicitacaoReaberturaPor = '';
       updatedOrder.solicitacaoReaberturaEm = '';
       updatedOrder.solicitacaoReaberturaMotivo = '';
+    } else if (canEvaluate && isPartRequestUpdate) {
+      updatedOrder.lastTouchedBy = String(patch.lastTouchedBy || req.user!.full_name);
+      updatedOrder.lastTouchedAt = String(patch.lastTouchedAt || now);
+      if (summaryText) {
+        updatedOrder.lastTouchedSummary = summaryText;
+      }
     } else if (!canEvaluate) {
       const existing = idx >= 0 ? orders[idx] : undefined;
       updatedOrder.avaliado = Boolean(existing?.avaliado);
