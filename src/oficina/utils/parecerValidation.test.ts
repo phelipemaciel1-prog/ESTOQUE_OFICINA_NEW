@@ -9,6 +9,7 @@ import {
   getOrderOficinaTabKey,
   getTechPrioritySealMeta,
   getWorkshopActionOwner,
+  isOrderAssignedToTechUser,
   isOrderCheckedInOficina,
   isOrderCompleted,
   isOrderCorrectedByTechnician,
@@ -454,5 +455,40 @@ test('reopening any concluded OS always routes straight to Conferir regardless o
     assert.equal(isOrderCompleted(reopened), false);
     assert.equal(getOrderOficinaTabKey(reopened, customTabs), 'to_check');
   }
+});
+
+test('isOrderAssignedToTechUser matches Agenda do Dia orders without priority seal for the target technician', () => {
+  const techJoao = { id: 7, username: 'joao', full_name: 'João Silva' };
+  const techMaria = { id: 8, username: 'maria', full_name: 'Maria Souza' };
+
+  const agendaForJoao = {
+    id: 'os-ag-1',
+    rg: '5551',
+    concluidoManual: false,
+    prioridadeDiaData: '2026-12-20',
+    prioridadeTecnico: false,
+    prioridadeTecnicoSelo: '',
+    prioridadeTecnicoUserId: 7,
+    prioridadeTecnicoUsername: 'joao',
+    prioridadeTecnicoNome: 'João Silva',
+    tecnicoResponsavel: 'João Silva',
+  } as ServiceOrder;
+
+  const agendaForAll = {
+    id: 'os-ag-2',
+    rg: '5552',
+    concluidoManual: false,
+    prioridadeDiaData: '2026-12-20',
+    prioridadeTecnico: false,
+    prioridadeTecnicoUserId: null,
+    prioridadeTecnicoUsername: '',
+    prioridadeTecnicoNome: '',
+    tecnicoResponsavel: '',
+  } as ServiceOrder;
+
+  assert.equal(isOrderAssignedToTechUser(agendaForJoao, techJoao), true);
+  assert.equal(isOrderAssignedToTechUser(agendaForJoao, techMaria), false);
+  assert.equal(isOrderAssignedToTechUser(agendaForAll, techJoao), true);
+  assert.equal(isOrderAssignedToTechUser(agendaForAll, techMaria), true);
 });
 

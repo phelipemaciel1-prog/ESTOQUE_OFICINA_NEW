@@ -105,6 +105,7 @@ import {
   hasReopenRequest,
   isChecklistDone,
   isLegacyEvaluationOrder,
+  isOrderAssignedToTechUser,
   isOrderAuthorizedForTechnician,
   isOrderAwaitingConference,
   isOrderBlocked,
@@ -300,6 +301,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const userChangedFilterRef = useRef(false);
   const selectFilterMode = useCallback((mode: TechFilterMode) => {
     userChangedFilterRef.current = true;
+    if (mode === 'PRIORIDADES_DIA') {
+      setStageFilter('ALL');
+    }
     setFilterMode(mode);
   }, []);
 
@@ -768,7 +772,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (!item.order) return false;
       if (isTechPriorityAssignedToUser(item.order, user)) return true;
       const hasScheduledDate = Boolean(String(item.order.prioridadeDiaData || '').trim());
-      if (hasScheduledDate && !item.order.prioridadeTecnicoUserId && !item.order.prioridadeTecnicoUsername) {
+      if (hasScheduledDate && isOrderAssignedToTechUser(item.order, user)) {
         return true;
       }
       return false;
@@ -967,8 +971,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (!isPriorityOfToday(item.order, selectedDemandDate)) return false;
       if (
         isRestrictedTech &&
-        (item.order.prioridadeTecnicoUserId || item.order.prioridadeTecnicoUsername) &&
-        !isTechPriorityAssignedToUser(item.order, user)
+        (item.order.prioridadeTecnicoUserId ||
+          item.order.prioridadeTecnicoUsername ||
+          item.order.prioridadeTecnicoNome) &&
+        !isOrderAssignedToTechUser(item.order, user)
       ) {
         return false;
       }
@@ -986,8 +992,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) continue;
       if (
         isRestrictedTech &&
-        (o.prioridadeTecnicoUserId || o.prioridadeTecnicoUsername) &&
-        !isTechPriorityAssignedToUser(o, user)
+        (o.prioridadeTecnicoUserId ||
+          o.prioridadeTecnicoUsername ||
+          o.prioridadeTecnicoNome) &&
+        !isOrderAssignedToTechUser(o, user)
       ) {
         continue;
       }
@@ -1151,17 +1159,42 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
   }, [baseItems.length, dailyPriorityCount, serviceQueueCount]);
 
-  // Real-time visual + audio alert whenever a new Priority OS is assigned to this technician
+  // Real-time visual + audio alert whenever a new Priority OR Scheduled Agenda OS is assigned to this technician
   useEffect(() => {
-    const currentPriorityItems = baseItems.filter((item) => isPriorityForCurrentView(item));
-    const currentKeys = new Set(currentPriorityItems.map((i) => i.key));
+    const isScheduledForMe = (item: UnifiedTechItem) => {
+      const o = item.order;
+      if (!o || isOrderBlocked(o) || isOrderCompleted(o)) return false;
+      const d = String(o.prioridadeDiaData || '').trim();
+      if (!d) return false;
+      if (
+        isRestrictedTech &&
+        (o.prioridadeTecnicoUserId || o.prioridadeTecnicoUsername || o.prioridadeTecnicoNome) &&
+        !isOrderAssignedToTechUser(o, user)
+      ) {
+        return false;
+      }
+      return true;
+    };
+    const currentPriorityItems = baseItems.filter(
+      (item) => isPriorityForCurrentView(item) || isScheduledForMe(item)
+    );
+    const currentKeys = new Set(
+      currentPriorityItems.map(
+        (i) => `${i.key}|${i.order?.prioridadeTecnicoSelo || ''}|${i.order?.prioridadeDiaData || ''}`
+      )
+    );
     if (knownPriorityKeysRef.current === null) {
       if (baseItems.length > 0) {
         knownPriorityKeysRef.current = currentKeys;
       }
       return;
     }
-    const arrived = currentPriorityItems.filter((item) => !knownPriorityKeysRef.current!.has(item.key));
+    const arrived = currentPriorityItems.filter(
+      (item) =>
+        !knownPriorityKeysRef.current!.has(
+          `${item.key}|${item.order?.prioridadeTecnicoSelo || ''}|${item.order?.prioridadeDiaData || ''}`
+        )
+    );
     knownPriorityKeysRef.current = currentKeys;
     if (arrived.length > 0) {
       playScannerTone('valid');
@@ -1173,28 +1206,46 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         // ignore vibration error
       }
       const first = arrived[0];
-      const sealLabel = first.order ? getTechPrioritySealMeta(first.order).label : 'PRIORIDADE';
+      const hasSeal = Boolean(first.order && isTechPriorityOrder(first.order));
+      const schedBr = first.order?.prioridadeDiaData
+        ? formatIsoDateBr(first.order.prioridadeDiaData)
+        : '';
+      const badgeLabel = hasSeal && first.order
+        ? getTechPrioritySealMeta(first.order).label
+        : schedBr
+        ? `AGENDA ${schedBr.slice(0, 5)}`
+        : 'AGENDA DO DIA';
       const label =
         arrived.length === 1
-          ? `Nova prioridade (${sealLabel}): RG ${first.rg}${first.osNumber ? ` · OS ${first.osNumber}` : ''}`
-          : `${arrived.length} novas OS prioritárias chegaram para você!`;
+          ? `${hasSeal ? 'Nova prioridade' : 'Nova OS agendada'} (${badgeLabel}): RG ${first.rg}${first.osNumber ? ` · OS ${first.osNumber}` : ''}`
+          : `${arrived.length} novas OS agendadas/prioritárias chegaram para você!`;
       setNewPriorityAlert({ count: arrived.length, label });
       if (browserNotifPrefs?.enabled && browserNotifPrefs?.events?.admin_priority_sent) {
         const orderIdTag = first.order?.id || first.rg || first.key;
         void dispatchNativeBrowserNotification({
-          title: arrived.length === 1 ? `Nova Prioridade (${sealLabel})` : `${arrived.length} Novas OS Prioritárias`,
+          title:
+            arrived.length === 1
+              ? `${hasSeal ? 'Nova Prioridade' : 'Nova OS Agendada'} (${badgeLabel})`
+              : `${arrived.length} Novas OS para Você`,
           body:
             arrived.length === 1
               ? `RG ${first.rg}${first.osNumber ? ` · OS ${first.osNumber}` : ''}${first.order?.prioridadeTecnicoObs ? ` — ${first.order.prioridadeTecnicoObs}` : ''}`
-              : `RG ${first.rg} e mais ${arrived.length - 1} equipamento(s) marcados como prioridade.`,
+              : `RG ${first.rg} e mais ${arrived.length - 1} equipamento(s) enviados pelo ADM.`,
           tag: `priority-${orderIdTag}`,
           requireInteraction: true,
           notifyWhenVisible: browserNotifPrefs.notifyWhenVisible,
-          onClick: () => selectFilterMode('URGENTES'),
+          onClick: () => {
+            if (!hasSeal && first.order?.prioridadeDiaData) {
+              setSelectedDemandDate(first.order.prioridadeDiaData);
+              selectFilterMode('PRIORIDADES_DIA');
+            } else {
+              selectFilterMode('URGENTES');
+            }
+          },
         });
       }
     }
-  }, [baseItems, isPriorityForCurrentView, browserNotifPrefs, selectFilterMode]);
+  }, [baseItems, isPriorityForCurrentView, isRestrictedTech, user, browserNotifPrefs, selectFilterMode]);
 
   useEffect(() => {
     if (!newPriorityAlert) return;

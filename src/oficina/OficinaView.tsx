@@ -850,7 +850,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const awaitingConferenceOrders = useMemo(
     () =>
       hydratedOrders.filter(
-        (o) => !isOrderCompleted(o) && !isOrderBlocked(o) && isOrderAwaitingConference(o)
+        (o) => !isOrderCompleted(o) && !isOrderSegregatedInOficina(o) && isOrderAwaitingConference(o)
       ),
     [hydratedOrders]
   );
@@ -1190,11 +1190,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const scheduled = hydratedOrders.filter(
       (o) => !isOrderBlocked(o) && isPriorityOfToday(o, pcAgendaDate)
     );
+    const completedCount = scheduled.filter((o) => isOrderCompleted(o)).length;
+    const openTotal = scheduled.length - completedCount;
     const done = scheduled.filter(
       (o) => isOrderCompleted(o) || isOrderCheckedInOficina(o) || isOrderAwaitingConference(o)
     ).length;
     return {
       total: scheduled.length,
+      openTotal,
+      completedCount,
       done,
       pending: Math.max(0, scheduled.length - done),
     };
@@ -2475,6 +2479,16 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : `${movedCount} OS movidas para "${targetLabel}" com atualização automática na ficha.`;
 
     pushOrdersImmediately(finalOrders, toast, nextConfigAfterDeduct);
+
+    if (
+      movedToCompleted &&
+      movedCount === 1 &&
+      singleOrder &&
+      stockMaintenanceRgs.has(normalizeRgKey(singleOrder.rg))
+    ) {
+      const isScrap = (singleOrder.parecerTecnico || '').toUpperCase().includes('SUCATA');
+      setStockConcludePrompt({ rg: singleOrder.rg, isScrap });
+    }
   };
 
   const handleBulkMarkAsConferido = (ids: string[]) => {
@@ -2674,11 +2688,15 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         bloqueadoMotivo: '',
         bloqueadoPor: '',
         bloqueadoEm: '',
+        avaliacaoAntiga: false,
+        avaliacaoAntigaPor: '',
+        avaliacaoAntigaEm: '',
+        avaliacaoAntigaNota: '',
         historico: [
           ...(o.historico || []),
           {
             at: stamp,
-            action: `OS Desbloqueada por ${user.full_name}`,
+            action: `OS Desbloqueada / Restaurada por ${user.full_name}`,
             detail: 'Liberada novamente para a fila da Oficina e do técnico',
           },
         ],
@@ -2693,16 +2711,35 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   };
 
   const handleDeleteOrder = (id: string) => {
-    if (!canDeleteOs) return;
+    if (!canDeleteOs || id.startsWith('stock-virtual-')) return;
     setConfirmDialog({
       title: 'Excluir Ordem de Serviço',
       message: 'Deseja realmente excluir esta OS e seus anexos da Oficina?',
       confirmLabel: 'Excluir OS',
       onConfirm: () => {
         setConfirmDialog(null);
+        if (pushTimerRef.current !== null) {
+          window.clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = null;
+        }
+        isApplyingRemoteRef.current = true;
         setOrders((prev) => prev.filter((o) => o.id !== id));
-        void deleteSingleOficinaOrder(id);
         void deleteAllOrderAttachments(id);
+        void deleteSingleOficinaOrder(id).then((res) => {
+          if (res?.ok) {
+            if (res.updatedAt && res.updatedAt > lastServerUpdatedAtRef.current) {
+              lastServerUpdatedAtRef.current = res.updatedAt;
+              try {
+                localStorage.setItem(SYNC_TS_KEY, String(res.updatedAt));
+              } catch {
+                // ignore
+              }
+            }
+            setToastMsg('OS excluída permanentemente da Oficina.');
+          } else {
+            setToastMsg(res?.error || 'Falha ao excluir OS no servidor. Sincronize para conferir.');
+          }
+        });
       },
     });
   };
@@ -2924,6 +2961,21 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       autorizadoTecnico: true,
       autorizadoPor: user.full_name,
       autorizadoEm: stamp,
+      // Destrava a OS caso estivesse bloqueada, segregada, conferida ou aguardando conferência para que o técnico consiga ver e trabalhar nela
+      bloqueado: false,
+      bloqueadoMotivo: '',
+      bloqueadoPor: '',
+      bloqueadoEm: '',
+      avaliacaoAntiga: false,
+      avaliacaoAntigaPor: '',
+      avaliacaoAntigaEm: '',
+      conferido: false,
+      conferidoEm: '',
+      conferidoPor: '',
+      aguardandoConferenciaPor: '',
+      aguardandoConferenciaEm: '',
+      aguardandoConferenciaObs: '',
+      aguardandoConferenciaOrigem: '',
       ...(chosenUser
         ? {
             prioridadeTecnicoUserId: chosenUser.id,
@@ -3113,7 +3165,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const handleBulkConclude = (ids: string[]) => {
     if (!canConcludeOs) return;
-    const idSet = new Set(ids);
+    const realIds = ids.filter((id) => id && !id.startsWith('stock-virtual-'));
+    if (realIds.length === 0) {
+      setToastMsg('Selecione ao menos uma OS cadastrada para concluir.');
+      return;
+    }
+    const idSet = new Set(realIds);
     const today = getTodayFormatted();
     const stamp = getNowTimestampPtBr();
     const nextList = orders.map((o) =>
@@ -3140,13 +3197,27 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         : o
     );
     const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextList, config);
-    setOrders(updatedOrders);
-    if (updatedConfig !== config) setConfig(updatedConfig);
+    pushOrdersImmediately(
+      updatedOrders,
+      realIds.length === 1
+        ? 'OS concluída e movida para Finalizados!'
+        : `${realIds.length} OS concluídas e movidas para Finalizados!`,
+      updatedConfig !== config ? updatedConfig : undefined
+    );
+    if (realIds.length === 1) {
+      const single = orders.find((o) => o.id === realIds[0]);
+      if (single && stockMaintenanceRgs.has(normalizeRgKey(single.rg))) {
+        const isScrap = (single.parecerTecnico || '').toUpperCase().includes('SUCATA');
+        setStockConcludePrompt({ rg: single.rg, isScrap });
+      }
+    }
   };
 
   const handleBulkReopen = (ids: string[]) => {
     if (!canReopenOs || ids.length === 0) return;
-    const idSet = new Set(ids);
+    const realIds = ids.filter((id) => id && !id.startsWith('stock-virtual-'));
+    if (realIds.length === 0) return;
+    const idSet = new Set(realIds);
     const stamp = getNowTimestampPtBr();
     const reopenPatch = buildReopenToCheckPatch(user.full_name, stamp);
     const nextList = orders.map((o) =>
@@ -3167,23 +3238,59 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     );
     pushOrdersImmediately(
       nextList,
-      ids.length === 1
+      realIds.length === 1
         ? 'OS reaberta e enviada para a aba Conferir!'
-        : `${ids.length} OS reabertas e enviadas para a aba Conferir!`
+        : `${realIds.length} OS reabertas e enviadas para a aba Conferir!`
     );
   };
 
   const handleBulkDelete = (ids: string[]) => {
     if (!canDeleteOs) return;
+    const realIds = Array.from(new Set(ids.filter((id) => id && !id.startsWith('stock-virtual-'))));
+    if (realIds.length === 0) {
+      setToastMsg('Nenhuma OS cadastrada selecionada para exclusão.');
+      return;
+    }
     setConfirmDialog({
       title: 'Excluir OS Selecionadas',
-      message: `Deseja excluir ${ids.length} OS selecionada(s) permanentemente da Oficina?`,
-      confirmLabel: `Excluir ${ids.length} OS`,
+      message: `Deseja excluir ${realIds.length} OS selecionada(s) permanentemente da Oficina?`,
+      confirmLabel: `Excluir ${realIds.length} OS`,
       onConfirm: () => {
         setConfirmDialog(null);
-        const idSet = new Set(ids);
+        if (pushTimerRef.current !== null) {
+          window.clearTimeout(pushTimerRef.current);
+          pushTimerRef.current = null;
+        }
+        isApplyingRemoteRef.current = true;
+        const idSet = new Set(realIds);
         setOrders((prev) => prev.filter((o) => !idSet.has(o.id)));
-        ids.forEach((id) => void deleteAllOrderAttachments(id));
+        realIds.forEach((id) => void deleteAllOrderAttachments(id));
+        void Promise.all(realIds.map((id) => deleteSingleOficinaOrder(id))).then((results) => {
+          const failed = results.filter((r) => !r?.ok).length;
+          const maxUpdatedAt = results.reduce(
+            (acc, r) => (r?.updatedAt && r.updatedAt > acc ? r.updatedAt : acc),
+            lastServerUpdatedAtRef.current
+          );
+          if (maxUpdatedAt > lastServerUpdatedAtRef.current) {
+            lastServerUpdatedAtRef.current = maxUpdatedAt;
+            try {
+              localStorage.setItem(SYNC_TS_KEY, String(maxUpdatedAt));
+            } catch {
+              // ignore
+            }
+          }
+          if (failed > 0) {
+            setToastMsg(
+              `Atenção: ${failed} de ${realIds.length} OS não puderam ser excluídas no servidor. Sincronize para conferir.`
+            );
+          } else {
+            setToastMsg(
+              realIds.length === 1
+                ? '1 OS excluída permanentemente da Oficina.'
+                : `${realIds.length} OS excluídas permanentemente da Oficina.`
+            );
+          }
+        });
       },
     });
   };
@@ -3266,6 +3373,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       [field]: nextVal,
       [dateField]: nextVal ? stamp : '',
       [byField]: nextVal ? user.full_name : '',
+      ...(isOrc && nextVal ? { customTabId: '' } : {}),
       historico: [
         ...(order.historico || []),
         {
@@ -3276,29 +3384,29 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       ],
     };
 
-    setOrders((prev) => prev.map((o) => (o.id === order.id ? updated : o)));
+    const nextList = orders.map((o) => (o.id === order.id ? updated : o));
     if (editingOrder?.id === order.id) {
       setEditingOrder(updated);
     }
+    let toast = `${actionLabel}.`;
     if (isOrc && nextVal && !isOrderCompleted(updated)) {
       if ((updated.osReprocesso || '').trim()) {
         if (isHigienizacaoOrder(updated)) {
-          setToastMsg(`RG ${order.rg} atualizado: orçamento encerrado no Cold (Ag. Higienização com OS de Reprocesso).`);
+          toast = `RG ${order.rg} atualizado: orçamento encerrado no Cold (Ag. Higienização com OS de Reprocesso).`;
         } else {
-          setToastMsg(`RG ${order.rg} atualizado: orçamento encerrado no Cold (Ag. Reprocesso).`);
+          toast = `RG ${order.rg} atualizado: orçamento encerrado no Cold (Ag. Reprocesso).`;
         }
       } else {
-        setToastMsg(`RG ${order.rg} atualizado: orçamento encerrado no Cold (aguardando nº OS de Reprocesso).`);
+        toast = `RG ${order.rg} atualizado: orçamento encerrado no Cold (aguardando nº OS de Reprocesso).`;
       }
     } else if (isOrc && !nextVal) {
       if ((updated.osReprocesso || '').trim()) {
-        setToastMsg(`RG ${order.rg}: encerramento no Cold desmarcado (possui OS de Reprocesso).`);
+        toast = `RG ${order.rg}: encerramento no Cold desmarcado (possui OS de Reprocesso).`;
       } else {
-        setToastMsg(`RG ${order.rg}: encerramento no Cold desmarcado e mantido na fila ativa.`);
+        toast = `RG ${order.rg}: encerramento no Cold desmarcado e mantido na fila ativa.`;
       }
-    } else {
-      setToastMsg(`${actionLabel}.`);
     }
+    pushOrdersImmediately(nextList, toast);
   };
 
   const handleBulkSetLabelPrinted = (ids: string[], printed: boolean) => {
@@ -3364,11 +3472,12 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       ],
     };
 
-    setOrders((prev) => prev.map((o) => (o.id === order.id ? updated : o)));
+    const nextList = orders.map((o) => (o.id === order.id ? updated : o));
     if (editingOrder?.id === order.id) {
       setEditingOrder(updated);
     }
-    setToastMsg(
+    pushOrdersImmediately(
+      nextList,
       nextVal
         ? `RG ${order.rg} marcado como Enviado para Metalfrio.`
         : `RG ${order.rg} marcado como Pendente de envio à Metalfrio.`
@@ -3377,29 +3486,29 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const handleBatchMarkMetalfrio = (orderIds: string[]) => {
     if (!canEditOs || orderIds.length === 0) return;
-    const idSet = new Set(orderIds);
+    const realIds = orderIds.filter((id) => id && !id.startsWith('stock-virtual-'));
+    if (realIds.length === 0) return;
+    const idSet = new Set(realIds);
     const stamp = getNowTimestampPtBr();
-    setOrders((prev) =>
-      prev.map((o) =>
-        idSet.has(o.id)
-          ? {
-              ...o,
-              enviadoMetalfrio: true,
-              enviadoMetalfrioEm: stamp,
-              enviadoMetalfrioPor: user.full_name,
-              historico: [
-                ...(o.historico || []),
-                {
-                  at: stamp,
-                  action: `Enviado em lote para Metalfrio (${user.full_name})`,
-                  detail: o.osOrcamento || o.rg || '',
-                },
-              ],
-            }
-          : o
-      )
+    const nextList = orders.map((o) =>
+      idSet.has(o.id)
+        ? {
+            ...o,
+            enviadoMetalfrio: true,
+            enviadoMetalfrioEm: stamp,
+            enviadoMetalfrioPor: user.full_name,
+            historico: [
+              ...(o.historico || []),
+              {
+                at: stamp,
+                action: `Enviado em lote para Metalfrio (${user.full_name})`,
+                detail: o.osOrcamento || o.rg || '',
+              },
+            ],
+          }
+        : o
     );
-    setToastMsg(`${orderIds.length} OS marcada(s) como Enviada para Metalfrio.`);
+    pushOrdersImmediately(nextList, `${realIds.length} OS marcada(s) como Enviada para Metalfrio.`);
   };
 
   const handleApplyColdReconciliation = (patches: ColdReconcilePatch[]) => {
@@ -3407,38 +3516,43 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const patchMap = new Map(patches.map((p) => [p.orderId, p]));
     const stamp = getNowTimestampPtBr();
 
-    setOrders((prev) =>
-      prev.map((o) => {
-        const patch = patchMap.get(o.id);
-        if (!patch) return o;
-        const changes = patch.changes;
-        return {
-          ...o,
-          ...changes,
-          ...(changes.encerradoColdOrcamento
-            ? {
-                encerradoColdOrcamentoEm: o.encerradoColdOrcamentoEm || stamp,
-                encerradoColdOrcamentoPor: o.encerradoColdOrcamentoPor || user.full_name,
-              }
-            : {}),
-          ...(changes.encerradoColdReprocesso
-            ? {
-                encerradoColdReprocessoEm: o.encerradoColdReprocessoEm || stamp,
-                encerradoColdReprocessoPor: o.encerradoColdReprocessoPor || user.full_name,
-              }
-            : {}),
-          historico: [
-            ...(o.historico || []),
-            {
-              at: stamp,
-              action: `Conciliação Cold (${user.full_name})`,
-              detail: patch.summaryLabels.join(' · '),
-            },
-          ],
-        };
-      })
-    );
-    setToastMsg(`Conciliação Cold aplicada em ${patches.length} OS.`);
+    const nextList = orders.map((o) => {
+      const patch = patchMap.get(o.id);
+      if (!patch) return o;
+      const changes = patch.changes;
+      const shouldClearCustomTab = Boolean(
+        changes.encerradoColdOrcamento ||
+          changes.situacaoAtual !== undefined ||
+          changes.statusOS !== undefined ||
+          changes.osReprocesso
+      );
+      return {
+        ...o,
+        ...changes,
+        ...(shouldClearCustomTab ? { customTabId: '' } : {}),
+        ...(changes.encerradoColdOrcamento
+          ? {
+              encerradoColdOrcamentoEm: o.encerradoColdOrcamentoEm || stamp,
+              encerradoColdOrcamentoPor: o.encerradoColdOrcamentoPor || user.full_name,
+            }
+          : {}),
+        ...(changes.encerradoColdReprocesso
+          ? {
+              encerradoColdReprocessoEm: o.encerradoColdReprocessoEm || stamp,
+              encerradoColdReprocessoPor: o.encerradoColdReprocessoPor || user.full_name,
+            }
+          : {}),
+        historico: [
+          ...(o.historico || []),
+          {
+            at: stamp,
+            action: `Conciliação Cold (${user.full_name})`,
+            detail: patch.summaryLabels.join(' · '),
+          },
+        ],
+      };
+    });
+    pushOrdersImmediately(nextList, `Conciliação Cold aplicada em ${patches.length} OS.`);
   };
 
   const handleAttachChecklistPdf = async (
@@ -4808,7 +4922,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span>Filtro rápido ativo:</span>
               {filterByPcAgendaDate && (
-                <strong>Agenda do dia {formatIsoDateBr(pcAgendaDate)} ({pcAgendaStats.total} OS)</strong>
+                <strong>
+                  Agenda do dia {formatIsoDateBr(pcAgendaDate)} ({pcAgendaStats.openTotal} em aberto
+                  {pcAgendaStats.completedCount > 0
+                    ? ` · ${pcAgendaStats.completedCount} finalizada(s)`
+                    : ''}
+                  )
+                </strong>
               )}
               {filterByPcAgendaDate && kpiQuickFilter && <span>·</span>}
               {kpiQuickFilter && (

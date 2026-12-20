@@ -39,12 +39,14 @@ import {
   isAwaitingOsReprocessoOrder,
   isAwaitingReprocessoOrder,
   isBudgetClosedInCold,
+  isLegacyEvaluationOrder,
   isOrderAuthorizedForTechnician,
   isOrderAwaitingConference,
   isOrderAwaitingParts,
   isOrderBlocked,
   isOrderChecked,
   isOrderCompleted,
+  isOrderSegregatedInOficina,
   isOrderWaitingTrocaPecaApproval,
   isPlaceholderParecer,
   isPriorityOfToday,
@@ -157,7 +159,7 @@ const COLUMNS: Array<{
 ];
 
 function classifyAdminKanbanColumn(order: ServiceOrder): AdminKanbanColumnKey {
-  if (isOrderBlocked(order)) return 'BLOQUEADO';
+  if (isOrderSegregatedInOficina(order)) return 'BLOQUEADO';
   if (isOrderChecked(order)) return 'CONFERIDO';
   if (isOrderAwaitingConference(order)) return 'CONFERENCIA';
   if (
@@ -263,7 +265,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
       ) {
         alerts += 1;
       }
-      if (!isOrderAuthorizedForTechnician(o) && !isOrderBlocked(o)) {
+      if (!isOrderAuthorizedForTechnician(o) && !isOrderSegregatedInOficina(o)) {
         unauthorized += 1;
       }
       if (getUnreadNotesCountForSide(o, 'OFFICE') > 0) unread += 1;
@@ -285,7 +287,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
       ) {
         return false;
       }
-      if (quickFilter === 'UNAUTHORIZED' && (isOrderAuthorizedForTechnician(o) || isOrderBlocked(o))) {
+      if (quickFilter === 'UNAUTHORIZED' && (isOrderAuthorizedForTechnician(o) || isOrderSegregatedInOficina(o))) {
         return false;
       }
       if (quickFilter === 'UNREAD' && getUnreadNotesCountForSide(o, 'OFFICE') === 0) return false;
@@ -352,6 +354,14 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
           bloqueadoMotivo: '',
           bloqueadoPor: '',
           bloqueadoEm: '',
+          avaliacaoAntiga: false,
+          avaliacaoAntigaPor: '',
+          avaliacaoAntigaEm: '',
+          avaliacaoAntigaNota: '',
+          motivoParada: '',
+          motivoParadaDetalhe: '',
+          motivoParadaPecaNome: '',
+          customTabId: '',
           conferido: true,
           situacaoAtual: 'CONFERIDO',
           statusOS: 'CONFERIDO',
@@ -372,12 +382,17 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
     }
 
     const baseReset: Partial<ServiceOrder> = {
+      customTabId: '',
       ...(currentCol === 'BLOQUEADO'
         ? {
             bloqueado: false,
             bloqueadoMotivo: '',
             bloqueadoPor: '',
             bloqueadoEm: '',
+            avaliacaoAntiga: false,
+            avaliacaoAntigaPor: '',
+            avaliacaoAntigaEm: '',
+            avaliacaoAntigaNota: '',
           }
         : {}),
       ...(currentCol === 'CONFERIDO'
@@ -389,9 +404,16 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
         : {}),
     };
 
+    const clearPausePatch: Partial<ServiceOrder> = {
+      motivoParada: '',
+      motivoParadaDetalhe: '',
+      motivoParadaPecaNome: '',
+    };
+
     if (targetCol === 'ENTRADA') {
       onInlineUpdate(order.id, {
         ...baseReset,
+        ...clearPausePatch,
         situacaoAtual: 'AGUARDANDO AVALIAÇÃO',
         statusOS: 'AGUARDANDO AVALIAÇÃO',
         conferido: false,
@@ -408,6 +430,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
         ...baseReset,
         situacaoAtual: 'AGUARDANDO PEÇA',
         statusOS: 'AGUARDANDO PEÇA',
+        motivoParada: 'PECA',
         conferido: false,
         conferidoEm: '',
         conferidoPor: '',
@@ -419,6 +442,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
     } else if (targetCol === 'EM_REPARO') {
       onInlineUpdate(order.id, {
         ...baseReset,
+        ...clearPausePatch,
         situacaoAtual: 'EM CONSERTO',
         statusOS: 'EM CONSERTO',
         conferido: false,
@@ -433,6 +457,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
     } else if (targetCol === 'CONFERENCIA') {
       onInlineUpdate(order.id, {
         ...baseReset,
+        ...clearPausePatch,
         situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
         statusOS: 'AGUARDANDO CONFERÊNCIA',
         conferido: false,
@@ -442,6 +467,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
     } else if (targetCol === 'AVALIADA_OS') {
       onInlineUpdate(order.id, {
         ...baseReset,
+        ...clearPausePatch,
         situacaoAtual: 'EM ANÁLISE',
         statusOS: 'EM ANÁLISE',
         conferido: false,
@@ -773,7 +799,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                         </div>
 
                         {/* Alertas operacionais críticos (sem poluição visual) */}
-                        {(sealMeta || todayPriority || isWaitingTroca || order.devolvidoAoAdm || order.solicitacaoAbertura || isOrderBlocked(order) || hasReopenRequest(order)) && (
+                        {(sealMeta || todayPriority || isWaitingTroca || order.devolvidoAoAdm || order.solicitacaoAbertura || isOrderSegregatedInOficina(order) || hasReopenRequest(order)) && (
                           <div className="space-y-1 text-[10px]">
                             {(sealMeta || todayPriority) && (
                               <div className="px-2 py-1 rounded bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 font-semibold">
@@ -878,6 +904,12 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                                 <strong>Bloqueada:</strong> {order.bloqueadoMotivo || 'Motivo não informado'}
                               </div>
                             )}
+                            {!isOrderBlocked(order) && isLegacyEvaluationOrder(order) && (
+                              <div className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200">
+                                <strong>Avaliação Antiga / Outro Téc.:</strong>{' '}
+                                {order.avaliacaoAntigaNota || 'Segregada da fila ativa'}
+                              </div>
+                            )}
                             {hasReopenRequest(order) && (
                               <div className="px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 flex items-center justify-between gap-1">
                                 <span>Pediu reabertura</span>
@@ -963,7 +995,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                               Editar OS
                             </button>
 
-                            {canEdit && onAuthorizeOrder && !isOrderBlocked(order) && (
+                            {canEdit && onAuthorizeOrder && !isOrderSegregatedInOficina(order) && (
                               <button
                                 type="button"
                                 onClick={() => onAuthorizeOrder(order, !isAuthorized)}

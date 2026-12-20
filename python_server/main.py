@@ -6686,10 +6686,14 @@ def _build_priority_assigned_payload(
     next_order: Dict[str, Any],
     actor: Dict[str, Any],
 ) -> Optional[Tuple[str, Dict[str, Any]]]:
-    next_active = bool(next_order.get("prioridadeTecnico")) and not bool(next_order.get("concluidoManual"))
+    next_day = str(next_order.get("prioridadeDiaData") or "").strip()[:10]
+    prev_day = str((prev_order or {}).get("prioridadeDiaData") or "").strip()[:10]
+    next_has_seal = bool(next_order.get("prioridadeTecnico"))
+    prev_has_seal = bool(prev_order and prev_order.get("prioridadeTecnico"))
+    next_active = (next_has_seal or bool(next_day)) and not bool(next_order.get("concluidoManual"))
     if not next_active:
         return None
-    prev_active = bool(prev_order and prev_order.get("prioridadeTecnico")) and not bool(prev_order and prev_order.get("concluidoManual"))
+    prev_active = (prev_has_seal or bool(prev_day)) and not bool(prev_order and prev_order.get("concluidoManual"))
     next_seal = str(next_order.get("prioridadeTecnicoSelo") or "").strip().upper()
     prev_seal = str((prev_order or {}).get("prioridadeTecnicoSelo") or "").strip().upper()
     next_target_id = next_order.get("prioridadeTecnicoUserId")
@@ -6703,7 +6707,9 @@ def _build_priority_assigned_payload(
 
     changed = (
         (not prev_active)
+        or next_has_seal != prev_has_seal
         or next_seal != prev_seal
+        or next_day != prev_day
         or str(next_target_id or "") != str(prev_target_id or "")
         or next_target_user != prev_target_user
         or next_target_name != prev_target_name
@@ -6715,17 +6721,24 @@ def _build_priority_assigned_payload(
     oid = str(next_order.get("id") or "").strip()
     rg = str(next_order.get("rg") or "").strip()
     os_code = str(next_order.get("osOrcamento") or "").strip()
-    seal_label = _format_priority_seal_label(next_seal)
+    if next_has_seal:
+        seal_label = _format_priority_seal_label(next_seal)
+        action_prefix = f"Prioridade ({seal_label}) enviada por {actor['full_name']}"
+    else:
+        day_br = f"{next_day[8:10]}/{next_day[5:7]}" if len(next_day) == 10 else ""
+        seal_label = f"AGENDA {day_br}" if day_br else "AGENDA DO DIA"
+        action_prefix = f"Agendada para {day_br or 'o dia'} por {actor['full_name']}"
     ref_parts = " · ".join([p for p in [f"RG {rg}" if rg else "", f"OS {os_code}" if os_code else ""] if p])
-    summary = f"{ref_parts + ' — ' if ref_parts else ''}Prioridade ({seal_label}) enviada por {actor['full_name']}" + (f": {next_obs}" if next_obs else "")
+    summary = f"{ref_parts + ' — ' if ref_parts else ''}{action_prefix}" + (f": {next_obs}" if next_obs else "")
     return (
         summary,
         {
             "orderId": oid,
             "rg": rg,
             "osOrcamento": os_code,
-            "seal": next_seal or "PRIORIDADE",
+            "seal": next_seal if next_has_seal else "AGENDA",
             "sealLabel": seal_label,
+            "scheduledDate": next_day,
             "obs": next_obs,
             "targetUserId": next_target_id,
             "targetUsername": next_target_user,
@@ -8963,6 +8976,14 @@ async def start_oficina_order_bench(
         "motivoParada": "",
         "motivoParadaDetalhe": "",
         "motivoParadaPecaNome": "",
+        "customTabId": "",
+        "conferido": False,
+        "conferidoEm": "",
+        "conferidoPor": "",
+        "aguardandoConferenciaPor": "",
+        "aguardandoConferenciaEm": "",
+        "aguardandoConferenciaObs": "",
+        "aguardandoConferenciaOrigem": "",
         "bancadaIniciadaEm": stamp,
         "bancadaIniciadaPor": user["full_name"],
         "tecnicoResponsavel": user["full_name"],
@@ -9373,6 +9394,7 @@ async def update_workshop_part_request(
                     "motivoParada": "",
                     "motivoParadaDetalhe": "",
                     "motivoParadaPecaNome": "",
+                    "customTabId": "",
                     "pecaLiberadaEm": stamp,
                     "pecaLiberadaPor": user["full_name"],
                     "pecaLiberadaNome": req_part_name,
@@ -10289,6 +10311,8 @@ async def technician_update_order(
         updated_order["anexos"] = []
 
     is_pause_update = bool(str(patch.get("motivoParada") or "").strip())
+    if is_pause_update and str(updated_order.get("motivoParada") or "").strip().upper() == "PECA":
+        updated_order["customTabId"] = ""
     if can_evaluate and not is_pause_update and not str(updated_order.get("parecerTecnico") or "").strip():
         conn.close()
         raise HTTPException(
@@ -10414,7 +10438,7 @@ async def technician_update_order(
     final_rg = str(updated_order.get("rg") or clean_rg).strip()
     clean_parecer = str(updated_order.get("parecerTecnico") or "").strip()
     clean_obs = str(updated_order.get("observacoes") or "").strip()
-    clean_situacao = str(updated_order.get("situacao") or "").strip()
+    clean_situacao = str(updated_order.get("situacaoAtual") or updated_order.get("statusOS") or "").strip()
     clean_parts = str(updated_order.get("resumoPecas") or "").strip()
     checklist_status = str(updated_order.get("statusChecklist") or "").upper()
     checklist_done = checklist_status in ("CHECKLIST FEITO", "OK")

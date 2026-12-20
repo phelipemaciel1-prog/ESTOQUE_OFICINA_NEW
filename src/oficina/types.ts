@@ -790,16 +790,20 @@ export function isTechPriorityOrder(order: ServiceOrder): boolean {
   return Boolean(order.prioridadeTecnico) && !isOrderCompleted(order);
 }
 
-export function isTechPriorityAssignedToUser(
+/**
+ * Verifica se uma OS agendada ou atribuída pelo ADM pertence ao técnico logado
+ * (funciona tanto para Agenda do Dia sem selo quanto para OS com selo de prioridade).
+ */
+export function isOrderAssignedToTechUser(
   order: ServiceOrder,
   user: { id?: number | null; username?: string | null; full_name?: string | null }
 ): boolean {
-  if (!isTechPriorityOrder(order)) return false;
+  if (isOrderCompleted(order)) return false;
   const targetId = order.prioridadeTecnicoUserId;
   const targetUser = normOficinaText(order.prioridadeTecnicoUsername);
   const targetName = normOficinaText(order.prioridadeTecnicoNome || order.tecnicoResponsavel);
 
-  // Se foi marcada como prioridade sem usuário específico, aparece para o técnico não perder
+  // Se foi agendada/direcionada sem usuário específico ("Qualquer técnico"), todos os técnicos veem
   if (!targetId && !targetUser && !targetName) return true;
 
   if (targetId && user.id && Number(targetId) === Number(user.id)) return true;
@@ -813,6 +817,14 @@ export function isTechPriorityAssignedToUser(
   }
   if (targetName && meUser && targetName === meUser) return true;
   return false;
+}
+
+export function isTechPriorityAssignedToUser(
+  order: ServiceOrder,
+  user: { id?: number | null; username?: string | null; full_name?: string | null }
+): boolean {
+  if (!isTechPriorityOrder(order)) return false;
+  return isOrderAssignedToTechUser(order, user);
 }
 
 export function getOrderUnifiedStatus(
