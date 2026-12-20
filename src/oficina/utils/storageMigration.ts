@@ -183,9 +183,8 @@ export function normalizeOrderRecord(
     pecasEstoqueAplicadas: Array.isArray(value('pecasEstoqueAplicadas'))
       ? array<Record<string, unknown>>('pecasEstoqueAplicadas')
           .map((item, itemIdx) => {
-            const refRaw = String(item?.referenceType || '').trim().toUpperCase();
-            const referenceType: 'AMB' | 'OAMB' | '' =
-              refRaw === 'AMB' || refRaw === 'AMBEV' ? 'AMB' : refRaw === 'OAMB' ? 'OAMB' : '';
+            const refRaw = String(item?.referenceType || '').trim().replace(/\s+/g, ' ').toUpperCase().slice(0, 60);
+            const referenceType = refRaw === 'AMBEV' ? 'AMB' : refRaw;
             return {
               id: String(item?.id || `ap-${itemIdx}-${Date.now()}`),
               partId: Number(item?.partId || 0) > 0 ? Number(item.partId) : null,

@@ -310,7 +310,7 @@ export const OPERATIONAL_STAGES: Array<{
 
 export type TrocaPecaAprovacaoStatus = '' | 'AGUARDANDO_ADM' | 'APROVADO' | 'RECUSADO';
 
-export type PartReferenceType = 'AMB' | 'OAMB' | '';
+export type PartReferenceType = string;
 
 export interface AppliedWarehousePart {
   id: string;

@@ -10919,10 +10919,22 @@ function buildPartAddress(shelfRaw: unknown, rackRaw: unknown, boxRaw: unknown, 
   return { shelf, rack_level: rack, box, address_code: addressCode };
 }
 
-function normalizePartReferenceType(val: unknown): 'AMB' | 'OAMB' | '' {
-  const clean = String(val || '').trim().toUpperCase();
-  if (clean === 'AMB' || clean === 'AMBEV') return 'AMB';
-  if (clean === 'OAMB') return 'OAMB';
+function normalizePartReferenceType(val: unknown): string {
+  const clean = String(val || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toUpperCase()
+    .slice(0, 60);
+  if (!clean) return '';
+  if (clean === 'AMBEV') return 'AMB';
+  return clean;
+}
+
+function getPartReferenceGroup(val: unknown): 'AMB' | 'OAMB' | '' {
+  const clean = normalizePartReferenceType(val);
+  if (!clean) return '';
+  if (clean.startsWith('OAMB') || /\bOAMB/.test(clean)) return 'OAMB';
+  if (clean.startsWith('AMB') || /\bAMB/.test(clean)) return 'AMB';
   return '';
 }
 
@@ -10995,9 +11007,10 @@ app.get(
       where.push('UPPER(origin_type) = ?');
       params.push(originFilter);
     }
-    if (referenceFilter === 'AMB' || referenceFilter === 'OAMB') {
-      where.push('UPPER(reference_type) = ?');
-      params.push(referenceFilter);
+    if (referenceFilter === 'OAMB') {
+      where.push("UPPER(TRIM(COALESCE(reference_type, ''))) LIKE 'OAMB%'");
+    } else if (referenceFilter === 'AMB') {
+      where.push("UPPER(TRIM(COALESCE(reference_type, ''))) LIKE 'AMB%' AND UPPER(TRIM(COALESCE(reference_type, ''))) NOT LIKE 'OAMB%'");
     } else if (referenceFilter === 'SEM_REF') {
       where.push("TRIM(COALESCE(reference_type, '')) = ''");
     }
@@ -11029,9 +11042,9 @@ app.get(
     for (const r of allRows) {
       if (r.shelf) shelvesSet.add(r.shelf.toUpperCase());
       totalUnits += Number(r.quantity || 0);
-      const refType = normalizePartReferenceType(r.reference_type);
-      if (refType === 'AMB') ambCount += 1;
-      else if (refType === 'OAMB') oambCount += 1;
+      const refGroup = getPartReferenceGroup(r.reference_type);
+      if (refGroup === 'AMB') ambCount += 1;
+      else if (refGroup === 'OAMB') oambCount += 1;
       if (r.to_identify) {
         toIdentifyCount += 1;
       } else {
@@ -11526,12 +11539,16 @@ app.get(
       )`);
       params.push(q, q, q, q, q, q);
     }
-    if (refFilter === 'AMB' || refFilter === 'OAMB') {
+    if (refFilter === 'OAMB') {
       where.push(`(
-        UPPER(e.reference_type) = ?
-        OR EXISTS (SELECT 1 FROM workshop_part_entry_items i WHERE i.entry_id = e.id AND UPPER(i.reference_type) = ?)
+        UPPER(TRIM(COALESCE(e.reference_type, ''))) LIKE 'OAMB%'
+        OR EXISTS (SELECT 1 FROM workshop_part_entry_items i WHERE i.entry_id = e.id AND UPPER(TRIM(COALESCE(i.reference_type, ''))) LIKE 'OAMB%')
       )`);
-      params.push(refFilter, refFilter);
+    } else if (refFilter === 'AMB') {
+      where.push(`(
+        (UPPER(TRIM(COALESCE(e.reference_type, ''))) LIKE 'AMB%' AND UPPER(TRIM(COALESCE(e.reference_type, ''))) NOT LIKE 'OAMB%')
+        OR EXISTS (SELECT 1 FROM workshop_part_entry_items i WHERE i.entry_id = e.id AND UPPER(TRIM(COALESCE(i.reference_type, ''))) LIKE 'AMB%' AND UPPER(TRIM(COALESCE(i.reference_type, ''))) NOT LIKE 'OAMB%')
+      )`);
     }
     if (typeFilter === 'XML' || typeFilter === 'MANUAL') {
       where.push('UPPER(e.entry_type) = ?');
@@ -11608,7 +11625,7 @@ app.post(
       unit: string;
       quantity: number;
       unitPrice: number;
-      referenceType: 'AMB' | 'OAMB' | '';
+      referenceType: string;
       shelf: string;
       rackLevel: string;
       box: string;

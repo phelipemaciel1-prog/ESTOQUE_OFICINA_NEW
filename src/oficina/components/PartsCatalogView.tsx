@@ -336,9 +336,9 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
       }
       if (shelfFilter !== 'TODAS' && p.shelf.toUpperCase() !== shelfFilter.toUpperCase()) return false;
       if (originFilter !== 'TODAS' && p.origin_type.toUpperCase() !== originFilter.toUpperCase()) return false;
-      const partRef = (p.reference_type || '').toUpperCase();
-      if (referenceFilter === 'AMB' && partRef !== 'AMB') return false;
-      if (referenceFilter === 'OAMB' && partRef !== 'OAMB') return false;
+      const partRef = (p.reference_type || '').trim().toUpperCase();
+      if (referenceFilter === 'AMB' && !(partRef.startsWith('AMB') && !partRef.startsWith('OAMB'))) return false;
+      if (referenceFilter === 'OAMB' && !partRef.startsWith('OAMB')) return false;
       if (referenceFilter === 'SEM_REF' && partRef !== '') return false;
       if (onlyLowStock && !p.to_identify && p.quantity > p.min_stock) return false;
       if (!q) return true;
@@ -411,9 +411,7 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
     setFormBox(p.box);
     setFormOriginType(p.origin_type === 'RETIRADA' ? 'RETIRADA' : 'NOVA');
     setFormOriginRg(p.origin_rg);
-    setFormReferenceType(
-      p.reference_type === 'AMB' || p.reference_type === 'OAMB' ? p.reference_type : ''
-    );
+    setFormReferenceType((p.reference_type || '').trim().toUpperCase());
     setFormInvoiceNumber(p.invoice_number || '');
     setFormEntryDate(p.entry_date || '');
     setFormSupplier(p.supplier || '');
@@ -525,9 +523,7 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
     setMoveOsId('');
     setMoveInvoiceNumber(defaultType === 'ENTRADA' ? p.invoice_number || '' : '');
     setMoveEntryDate(getTodayIsoSp());
-    setMoveReferenceType(
-      p.reference_type === 'AMB' || p.reference_type === 'OAMB' ? p.reference_type : ''
-    );
+    setMoveReferenceType((p.reference_type || '').trim().toUpperCase());
     setMoveActor(currentUserName);
     setMoveReason('');
   };
@@ -1179,9 +1175,11 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                           {p.reference_type && (
                             <span
                               className={`px-2 py-0.5 rounded font-mono font-bold ${
-                                p.reference_type === 'AMB'
+                                p.reference_type.toUpperCase().startsWith('OAMB')
+                                  ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200'
+                                  : p.reference_type.toUpperCase().startsWith('AMB')
                                   ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-200'
-                                  : 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200'
+                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
                               }`}
                             >
                               {p.reference_type}
@@ -1999,16 +1997,30 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
               {/* Referência AMB / OAMB + Nota Fiscal + Data + Fornecedor */}
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-1 border-t border-slate-100 dark:border-slate-800">
                 <div>
-                  <label className="block font-bold uppercase text-slate-500 mb-1">Referência</label>
-                  <select
-                    value={formReferenceType}
-                    onChange={(e) => setFormReferenceType(e.target.value as PartReferenceType)}
-                    className="w-full px-2.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
-                  >
-                    <option value="">Sem ref.</option>
-                    <option value="AMB">AMB</option>
-                    <option value="OAMB">OAMB</option>
-                  </select>
+                  <label className="block font-bold uppercase text-slate-500 mb-1">Ref. AMB / OAMB</label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      placeholder="Ex: AMB12345"
+                      value={formReferenceType}
+                      onChange={(e) => setFormReferenceType(e.target.value.toUpperCase().slice(0, 60))}
+                      className="flex-1 min-w-0 px-2.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono font-bold uppercase"
+                    />
+                    {(['AMB', 'OAMB'] as const).map((prefix) => (
+                      <button
+                        key={prefix}
+                        type="button"
+                        onClick={() => {
+                          const cur = (formReferenceType || '').trim().toUpperCase();
+                          const rest = cur.startsWith('OAMB') ? cur.slice(4) : cur.startsWith('AMB') ? cur.slice(3) : cur;
+                          setFormReferenceType(`${prefix}${rest}`.slice(0, 60));
+                        }}
+                        className="px-1.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[10px] font-mono font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 shrink-0"
+                      >
+                        {prefix}
+                      </button>
+                    ))}
+                  </div>
                 </div>
                 <div>
                   <label className="block font-bold uppercase text-slate-500 mb-1">Nº da Nota</label>
@@ -2152,16 +2164,14 @@ export const PartsCatalogView: React.FC<PartsCatalogViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="block font-bold uppercase text-slate-500 mb-1">Ref.</label>
-                    <select
+                    <label className="block font-bold uppercase text-slate-500 mb-1">Ref. AMB/OAMB</label>
+                    <input
+                      type="text"
+                      placeholder="Ex: AMB12345"
                       value={moveReferenceType}
-                      onChange={(e) => setMoveReferenceType(e.target.value as PartReferenceType)}
-                      className="w-full px-2 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
-                    >
-                      <option value="">—</option>
-                      <option value="AMB">AMB</option>
-                      <option value="OAMB">OAMB</option>
-                    </select>
+                      onChange={(e) => setMoveReferenceType(e.target.value.toUpperCase().slice(0, 60))}
+                      className="w-full px-2 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono font-bold uppercase"
+                    />
                   </div>
                 </div>
               )}

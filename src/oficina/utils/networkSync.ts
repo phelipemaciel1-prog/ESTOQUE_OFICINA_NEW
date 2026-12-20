@@ -1252,7 +1252,7 @@ export interface WorkshopPartCatalogItem {
   compatible_models?: string;
   quantity: number;
   min_stock: number;
-  reference_type: 'AMB' | 'OAMB' | '';
+  reference_type: string;
   invoice_number: string;
   entry_date: string;
   supplier: string;
@@ -1296,7 +1296,7 @@ export async function applyOrderWarehousePartsOnServer(
       code: string;
       name: string;
       quantity: number;
-      referenceType?: 'AMB' | 'OAMB' | '';
+      referenceType?: string;
       invoiceNumber?: string;
       stockDeducted?: boolean;
       stockDeductedAt?: string;

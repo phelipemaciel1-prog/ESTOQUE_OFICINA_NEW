@@ -108,8 +108,38 @@ function parseBrNumeric(raw: string, fallback = 0): number {
 
 function detectReferenceHint(text: string): PartReferenceType {
   const up = String(text || '').toUpperCase();
-  if (/\bOAMB\b|O\.?A\.?M\.?B/.test(up)) return 'OAMB';
-  if (/\bAMB\b|AMBEV/.test(up)) return 'AMB';
+  if (!up.trim()) return '';
+  // 1. Prioritize full OAMB code with trailing numbers (e.g., OAMB12345, OAMB-00987, OAMB 55412)
+  const oambNum = up.match(/\bO\.?A\.?M\.?B([\s\-/.:#]*)(\d[A-Z0-9\-/.]*)\b/);
+  if (oambNum) {
+    const sep = oambNum[1].includes('-') ? '-' : oambNum[1].includes('/') ? '/' : '';
+    return `OAMB${sep}${oambNum[2]}`.slice(0, 60);
+  }
+  // 2. Prioritize full AMB code with trailing numbers (e.g., AMB12345, AMB-00412, AMB 9981)
+  const ambNum = up.match(/\bAMB([\s\-/.:#]*)(\d[A-Z0-9\-/.]*)\b/);
+  if (ambNum) {
+    const sep = ambNum[1].includes('-') ? '-' : ambNum[1].includes('/') ? '/' : '';
+    return `AMB${sep}${ambNum[2]}`.slice(0, 60);
+  }
+  // 3. Bare OAMB / AMB fallback
+  if (/\bOAMB\b|O\.A\.M\.B/.test(up)) return 'OAMB';
+  if (/\bAMB\b|\bAMBEV\b/.test(up)) return 'AMB';
+  return '';
+}
+
+function applyRefPrefix(current: string, prefix: 'AMB' | 'OAMB'): string {
+  const clean = String(current || '').trim().toUpperCase();
+  if (!clean) return prefix;
+  if (/^OAMB/i.test(clean)) return `${prefix}${clean.slice(4)}`.slice(0, 60);
+  if (/^AMB/i.test(clean)) return `${prefix}${clean.slice(3)}`.slice(0, 60);
+  return `${prefix}${clean}`.slice(0, 60);
+}
+
+function getRefGroup(val: string): 'OAMB' | 'AMB' | '' {
+  const up = String(val || '').trim().toUpperCase();
+  if (!up) return '';
+  if (up.startsWith('OAMB')) return 'OAMB';
+  if (up.startsWith('AMB')) return 'AMB';
   return '';
 }
 
@@ -158,9 +188,9 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
   const [manualDate, setManualDate] = useState<string>(() => getTodayIsoSp());
   const [manualInvoice, setManualInvoice] = useState('');
   const [manualSupplier, setManualSupplier] = useState('');
-  const [manualRef, setManualRef] = useState<PartReferenceType>('AMB');
+  const [manualRef, setManualRef] = useState<PartReferenceType>('');
   const [manualNotes, setManualNotes] = useState('');
-  const [manualLines, setManualLines] = useState<DraftEntryLine[]>(() => [createEmptyManualLine('AMB')]);
+  const [manualLines, setManualLines] = useState<DraftEntryLine[]>(() => [createEmptyManualLine('')]);
 
   // History state
   const [entries, setEntries] = useState<EntryHistoryRow[]>([]);
@@ -252,12 +282,13 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
           const text = await file.text();
           const parsed = parseNFeXml(text);
           const refHint = detectReferenceHint(
-            `${parsed.infCpl} ${parsed.natOp} ${parsed.emitente.nome} ${parsed.destinatario.nome}`
+            `${parsed.xPed || ''} ${parsed.infCpl} ${parsed.infAdFisco || ''} ${parsed.natOp} ${parsed.emitente.nome} ${parsed.destinatario.nome}`
           );
           const items: DraftEntryLine[] = (parsed.itens || []).map((it) => {
             const qty = Math.max(1, Math.round(parseBrNumeric(it.quantidade, 1)));
             const unitPrice = Math.max(0, parseBrNumeric(it.valorUnitario, 0));
-            const itemHint = detectReferenceHint(`${it.codigo} ${it.descricao}`) || refHint;
+            const itemHint =
+              detectReferenceHint(`${it.xPed || ''} ${it.infAdProd || ''} ${it.codigo} ${it.descricao}`) || refHint;
             const matched = resolveMatchedPart({
               part_id: null,
               code: it.codigo,
@@ -272,7 +303,7 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
               quantity: qty,
               unit: (it.unidade || 'UN').trim().toUpperCase().slice(0, 12) || 'UN',
               unit_price: unitPrice,
-              reference_type: itemHint || (matched?.reference_type === 'AMB' || matched?.reference_type === 'OAMB' ? matched.reference_type : ''),
+              reference_type: itemHint || matched?.reference_type || '',
               shelf: matched?.shelf || '',
               rack_level: matched?.rack_level || '',
               box: matched?.box || '',
@@ -330,12 +361,20 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
     setXmlBatches((prev) => prev.map((b) => (b.uid === activeBatch.uid ? updater(b) : b)));
   };
 
-  const applyBatchReferenceToAll = (ref: PartReferenceType) => {
-    updateActiveBatch((b) => ({
-      ...b,
-      reference_type: ref,
-      items: b.items.map((it) => ({ ...it, reference_type: ref })),
-    }));
+  const updateBatchReference = (nextRefRaw: string, forceAll = false) => {
+    const nextRef = nextRefRaw.toUpperCase().slice(0, 60);
+    updateActiveBatch((b) => {
+      const prevBatchRef = b.reference_type || '';
+      return {
+        ...b,
+        reference_type: nextRef,
+        items: b.items.map((it) =>
+          forceAll || !it.reference_type || it.reference_type === prevBatchRef
+            ? { ...it, reference_type: nextRef }
+            : it
+        ),
+      };
+    });
   };
 
   const handleConfirmXmlBatch = async () => {
@@ -401,10 +440,16 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
   };
 
   // --- Manual Entry Handlers ---
-  const handleManualDefaultRefChange = (nextRef: PartReferenceType) => {
+  const handleManualDefaultRefChange = (nextRefRaw: PartReferenceType, forceAll = false) => {
+    const nextRef = nextRefRaw.toUpperCase().slice(0, 60);
+    const prevRef = manualRef;
     setManualRef(nextRef);
     setManualLines((prev) =>
-      prev.map((line) => (!line.name.trim() && !line.code.trim() ? { ...line, reference_type: nextRef } : line))
+      prev.map((line) =>
+        forceAll || !line.reference_type || line.reference_type === prevRef
+          ? { ...line, reference_type: nextRef }
+          : line
+      )
     );
   };
 
@@ -422,10 +467,7 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
           code: picked.code || line.code,
           name: picked.name,
           unit: picked.unit || 'UN',
-          reference_type:
-            picked.reference_type === 'AMB' || picked.reference_type === 'OAMB'
-              ? picked.reference_type
-              : line.reference_type || manualRef,
+          reference_type: picked.reference_type || line.reference_type || manualRef,
           shelf: picked.shelf || line.shelf,
           rack_level: picked.rack_level || line.rack_level,
           box: picked.box || line.box,
@@ -711,26 +753,39 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
                         />
                       </div>
                       <div>
-                        <label className="block font-semibold text-slate-500 mb-1">Referência da Nota</label>
-                        <div className="grid grid-cols-3 gap-1">
-                          {(['AMB', 'OAMB', ''] as const).map((refOpt) => (
-                            <button
-                              key={refOpt || 'NONE'}
-                              type="button"
-                              onClick={() => applyBatchReferenceToAll(refOpt)}
-                              className={`py-2 rounded-lg border font-bold text-xs transition ${
-                                activeBatch.reference_type === refOpt
-                                  ? refOpt === 'AMB'
-                                    ? 'bg-blue-600 text-white border-blue-600'
-                                    : refOpt === 'OAMB'
-                                    ? 'bg-amber-600 text-white border-amber-600'
-                                    : 'bg-slate-700 text-white border-slate-700'
-                                  : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                              }`}
-                            >
-                              {refOpt || '—'}
-                            </button>
-                          ))}
+                        <label className="block font-semibold text-slate-500 mb-1">
+                          Referência (AMB / OAMB + Nº)
+                        </label>
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="text"
+                            placeholder="Ex: AMB12345 / OAMB9876"
+                            value={activeBatch.reference_type}
+                            onChange={(e) => updateBatchReference(e.target.value)}
+                            className="flex-1 min-w-0 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold uppercase text-slate-900 dark:text-slate-100"
+                          />
+                          {(['AMB', 'OAMB'] as const).map((prefix) => {
+                            const active = getRefGroup(activeBatch.reference_type) === prefix;
+                            return (
+                              <button
+                                key={prefix}
+                                type="button"
+                                title={`Aplicar prefixo ${prefix} em toda a nota`}
+                                onClick={() =>
+                                  updateBatchReference(applyRefPrefix(activeBatch.reference_type, prefix), true)
+                                }
+                                className={`px-2 py-2 rounded-lg border font-mono font-bold text-[11px] transition shrink-0 ${
+                                  active
+                                    ? prefix === 'AMB'
+                                      ? 'bg-blue-600 text-white border-blue-600'
+                                      : 'bg-amber-600 text-white border-amber-600'
+                                    : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                                }`}
+                              >
+                                {prefix}
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
                     </div>
@@ -758,7 +813,7 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
                           <th className="py-2.5 px-2 font-semibold">Código</th>
                           <th className="py-2.5 px-2 font-semibold">Descrição da Peça</th>
                           <th className="py-2.5 px-2 font-semibold w-20 text-right">Qtd</th>
-                          <th className="py-2.5 px-2 font-semibold w-24">Ref.</th>
+                          <th className="py-2.5 px-2 font-semibold w-36">Ref. (AMB/OAMB)</th>
                           <th className="py-2.5 px-2 font-semibold w-44">Destino no Estoque</th>
                           <th className="py-2.5 px-2 font-semibold w-36">Endereço (Opcional)</th>
                         </tr>
@@ -837,24 +892,22 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
                                 />
                               </td>
                               <td className="py-2 px-2 align-middle">
-                                <select
+                                <input
+                                  type="text"
+                                  placeholder="AMB... / OAMB..."
                                   value={item.reference_type}
                                   onChange={(e) =>
                                     updateActiveBatch((b) => ({
                                       ...b,
                                       items: b.items.map((x) =>
                                         x.uid === item.uid
-                                          ? { ...x, reference_type: e.target.value as PartReferenceType }
+                                          ? { ...x, reference_type: e.target.value.toUpperCase().slice(0, 60) }
                                           : x
                                       ),
                                     }))
                                   }
-                                  className="w-24 px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-slate-800 dark:text-slate-100"
-                                >
-                                  <option value="">Sem ref.</option>
-                                  <option value="AMB">AMB</option>
-                                  <option value="OAMB">OAMB</option>
-                                </select>
+                                  className="w-36 px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold uppercase text-slate-800 dark:text-slate-100"
+                                />
                               </td>
                               <td className="py-2 px-2 align-middle">
                                 {matched ? (
@@ -987,26 +1040,35 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
                 />
               </div>
               <div>
-                <label className="block font-semibold text-slate-500 mb-1">Referência (AMB / OAMB)</label>
-                <div className="grid grid-cols-3 gap-1">
-                  {(['AMB', 'OAMB', ''] as const).map((refOpt) => (
-                    <button
-                      key={refOpt || 'NONE'}
-                      type="button"
-                      onClick={() => handleManualDefaultRefChange(refOpt)}
-                      className={`py-2 rounded-lg border font-bold text-xs transition ${
-                        manualRef === refOpt
-                          ? refOpt === 'AMB'
-                            ? 'bg-blue-600 text-white border-blue-600'
-                            : refOpt === 'OAMB'
-                            ? 'bg-amber-600 text-white border-amber-600'
-                            : 'bg-slate-700 text-white border-slate-700'
-                          : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      {refOpt || '—'}
-                    </button>
-                  ))}
+                <label className="block font-semibold text-slate-500 mb-1">Referência (AMB / OAMB + Nº)</label>
+                <div className="flex items-center gap-1">
+                  <input
+                    type="text"
+                    placeholder="Ex: AMB12345 / OAMB9876"
+                    value={manualRef}
+                    onChange={(e) => handleManualDefaultRefChange(e.target.value)}
+                    className="flex-1 min-w-0 px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold uppercase text-slate-900 dark:text-slate-100"
+                  />
+                  {(['AMB', 'OAMB'] as const).map((prefix) => {
+                    const active = getRefGroup(manualRef) === prefix;
+                    return (
+                      <button
+                        key={prefix}
+                        type="button"
+                        title={`Usar prefixo ${prefix}`}
+                        onClick={() => handleManualDefaultRefChange(applyRefPrefix(manualRef, prefix), true)}
+                        className={`px-2 py-2 rounded-lg border font-mono font-bold text-[11px] transition shrink-0 ${
+                          active
+                            ? prefix === 'AMB'
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-slate-50 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        {prefix}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
               <div>
@@ -1152,24 +1214,22 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
                         />
                       </div>
                       <div className="col-span-1 sm:col-span-2">
-                        <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">Referência</label>
-                        <select
+                        <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">Referência (AMB/OAMB)</label>
+                        <input
+                          type="text"
+                          placeholder="Ex: AMB12345"
                           value={line.reference_type}
                           onChange={(e) =>
                             setManualLines((prev) =>
                               prev.map((x) =>
                                 x.uid === line.uid
-                                  ? { ...x, reference_type: e.target.value as PartReferenceType }
+                                  ? { ...x, reference_type: e.target.value.toUpperCase().slice(0, 60) }
                                   : x
                               )
                             )
                           }
-                          className="w-full px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold text-slate-800 dark:text-slate-100"
-                        >
-                          <option value="">Sem ref.</option>
-                          <option value="AMB">AMB</option>
-                          <option value="OAMB">OAMB</option>
-                        </select>
+                          className="w-full px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold uppercase text-slate-800 dark:text-slate-100"
+                        />
                       </div>
                       <div className="col-span-2 sm:col-span-3">
                         <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">
@@ -1316,9 +1376,11 @@ export const PartsEntryPanel: React.FC<PartsEntryPanelProps> = ({
                               <span className="text-slate-400">·</span>
                               <span
                                 className={`font-mono font-bold ${
-                                  entry.reference_type === 'AMB'
+                                  getRefGroup(entry.reference_type) === 'AMB'
                                     ? 'text-blue-700 dark:text-blue-400'
-                                    : 'text-amber-700 dark:text-amber-400'
+                                    : getRefGroup(entry.reference_type) === 'OAMB'
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-slate-700 dark:text-slate-300'
                                 }`}
                               >
                                 {entry.reference_type}

@@ -48,6 +48,8 @@ export interface NFeItem {
   quantidade: string;
   valorUnitario: string;
   valorTotal: string;
+  xPed?: string;
+  infAdProd?: string;
 }
 
 export interface ParsedNFeData {
@@ -84,6 +86,8 @@ export interface ParsedNFeData {
   };
   itens: NFeItem[];
   infCpl: string;
+  infAdFisco?: string;
+  xPed?: string;
   suggestedNotes: string;
   suggestedTypeHint: 'RETORNO' | 'ARMAZENAGEM' | null;
 }
@@ -463,6 +467,9 @@ export function parseNFeXml(xmlContent: string): ParsedNFeData {
     vNF: formatMoneyBr(textOf(icmsTot, 'vNF')),
   };
 
+  const compraNode = findDirect(infNFe, 'compra');
+  const headerXPed = textOf(compraNode, 'xPed');
+
   const detNodes = findAllDirect(infNFe, 'det');
   const itens: NFeItem[] = detNodes.map((det) => {
     const prod = findDirect(det, 'prod');
@@ -475,10 +482,13 @@ export function parseNFeXml(xmlContent: string): ParsedNFeData {
       quantidade: formatQtyBr(textOf(prod, 'qCom')),
       valorUnitario: formatMoneyBr(textOf(prod, 'vUnCom')),
       valorTotal: formatMoneyBr(textOf(prod, 'vProd')),
+      xPed: textOf(prod, 'xPed') || undefined,
+      infAdProd: textOf(det, 'infAdProd') || undefined,
     };
   });
 
   const infCpl = textOf(infAdic, 'infCpl');
+  const infAdFisco = textOf(infAdic, 'infAdFisco');
 
   const notesParts = [
     emitente.nome ? `Emit: ${emitente.nome}` : '',
@@ -514,6 +524,8 @@ export function parseNFeXml(xmlContent: string): ParsedNFeData {
     totais,
     itens,
     infCpl,
+    infAdFisco: infAdFisco || undefined,
+    xPed: headerXPed || undefined,
     suggestedNotes: notesParts.join(' | '),
     suggestedTypeHint,
   };

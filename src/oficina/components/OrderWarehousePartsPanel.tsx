@@ -89,7 +89,7 @@ export const OrderWarehousePartsPanel: React.FC<OrderWarehousePartsPanelProps> =
   const [customCode, setCustomCode] = useState('');
   const [customName, setCustomName] = useState('');
   const [customQty, setCustomQty] = useState(1);
-  const [customRef, setCustomRef] = useState<PartReferenceType>('AMB');
+  const [customRef, setCustomRef] = useState<PartReferenceType>('');
   const [busyAction, setBusyAction] = useState<string>('');
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -177,10 +177,7 @@ export const OrderWarehousePartsPanel: React.FC<OrderWarehousePartsPanelProps> =
           code: part.code || '',
           name: part.name,
           quantity: Math.max(1, defaultQty),
-          referenceType:
-            part.reference_type === 'AMB' || part.reference_type === 'OAMB'
-              ? part.reference_type
-              : '',
+          referenceType: (part.reference_type || '').trim().toUpperCase(),
           invoiceNumber: part.invoice_number || '',
           stockDeducted: false,
         };
@@ -568,16 +565,14 @@ export const OrderWarehousePartsPanel: React.FC<OrderWarehousePartsPanelProps> =
                   />
                 </div>
                 <div className="col-span-1 sm:col-span-2">
-                  <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">Ref.</label>
-                  <select
+                  <label className="block text-[11px] font-semibold text-slate-500 mb-0.5">Ref. AMB/OAMB</label>
+                  <input
+                    type="text"
+                    placeholder="AMB... / OAMB..."
                     value={customRef}
-                    onChange={(e) => setCustomRef(e.target.value as PartReferenceType)}
-                    className="w-full px-1.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold"
-                  >
-                    <option value="">—</option>
-                    <option value="AMB">AMB</option>
-                    <option value="OAMB">OAMB</option>
-                  </select>
+                    onChange={(e) => setCustomRef(e.target.value.toUpperCase().slice(0, 60))}
+                    className="w-full px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold uppercase"
+                  />
                 </div>
               </div>
               <div className="flex justify-end">
@@ -607,7 +602,7 @@ export const OrderWarehousePartsPanel: React.FC<OrderWarehousePartsPanelProps> =
               <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] text-slate-500">
                 <th className="py-2 px-2.5 font-semibold">Código</th>
                 <th className="py-2 px-2 font-semibold">Peça</th>
-                <th className="py-2 px-2 font-semibold w-20">Ref.</th>
+                <th className="py-2 px-2 font-semibold w-32">Ref.</th>
                 <th className="py-2 px-2 font-semibold text-center w-24">Qtd</th>
                 <th className="py-2 px-2 font-semibold">Situação</th>
                 {canManageWarehouseParts && <th className="py-2 px-2.5 font-semibold text-right">Ação</th>}
@@ -637,15 +632,13 @@ export const OrderWarehousePartsPanel: React.FC<OrderWarehousePartsPanelProps> =
                     </td>
                     <td className="py-2 px-2">
                       {canManageWarehouseParts && !item.stockDeducted ? (
-                        <select
+                        <input
+                          type="text"
+                          placeholder="AMB / OAMB"
                           value={item.referenceType || ''}
-                          onChange={(e) => handleRefChange(item.id, e.target.value as PartReferenceType)}
-                          className="px-1.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold text-[11px]"
-                        >
-                          <option value="">—</option>
-                          <option value="AMB">AMB</option>
-                          <option value="OAMB">OAMB</option>
-                        </select>
+                          onChange={(e) => handleRefChange(item.id, e.target.value.toUpperCase().slice(0, 60))}
+                          className="w-28 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold uppercase text-[11px]"
+                        />
                       ) : (
                         <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
                           {item.referenceType || '—'}
