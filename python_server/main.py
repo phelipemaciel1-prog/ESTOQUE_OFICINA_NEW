@@ -9119,6 +9119,26 @@ def _build_part_address(shelf_raw: Any, rack_raw: Any, box_raw: Any, addr_raw: A
     return {"shelf": shelf, "rack_level": rack, "box": box, "address_code": address_code}
 
 
+def _normalize_part_reference_type(val: Any) -> str:
+    clean = re.sub(r"\s+", " ", str(val or "").strip()).upper()[:60]
+    if not clean:
+        return ""
+    if clean == "AMBEV":
+        return "AMB"
+    return clean
+
+
+def _get_part_reference_group(val: Any) -> str:
+    clean = _normalize_part_reference_type(val)
+    if not clean:
+        return ""
+    if clean.startswith("OAMB") or re.search(r"\bOAMB", clean):
+        return "OAMB"
+    if clean.startswith("AMB") or re.search(r"\bAMB", clean):
+        return "AMB"
+    return ""
+
+
 def _map_workshop_part(r: Any) -> Dict[str, Any]:
     d = dict(r)
     photo_path = str(d.get("photo_path") or "")
@@ -9136,6 +9156,11 @@ def _map_workshop_part(r: Any) -> Dict[str, Any]:
         "address_code": str(d.get("address_code") or ""),
         "origin_type": str(d.get("origin_type") or "NOVA"),
         "origin_rg": str(d.get("origin_rg") or ""),
+        "reference_type": _normalize_part_reference_type(d.get("reference_type")),
+        "invoice_number": str(d.get("invoice_number") or ""),
+        "entry_date": str(d.get("entry_date") or ""),
+        "supplier": str(d.get("supplier") or ""),
+        "unit": str(d.get("unit") or "UN") or "UN",
         "to_identify": bool(d.get("to_identify")),
         "has_photo": bool(photo_path),
         "photo_url": f"/api/oficina/parts/{pid}/photo?v={urllib.parse.quote(str(d.get('updated_at') or '1'))}" if photo_path else "",
@@ -9152,6 +9177,7 @@ def list_workshop_parts(
     search: str = "",
     shelf: str = "",
     origin_type: str = "",
+    reference_type: str = "",
     to_identify: str = "",
     low_stock: str = "",
     _user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "manage_parts"])),
@@ -9161,14 +9187,23 @@ def list_workshop_parts(
     params: List[Any] = []
     if search.strip():
         q = f"%{search.strip()}%"
-        where.append("(NORM_PT(name) LIKE NORM_PT(?) OR NORM_PT(code) LIKE NORM_PT(?) OR NORM_PT(compatible_models) LIKE NORM_PT(?) OR NORM_PT(origin_rg) LIKE NORM_PT(?) OR NORM_PT(address_code) LIKE NORM_PT(?))")
-        params.extend([q, q, q, q, q])
+        where.append(
+            "(NORM_PT(name) LIKE NORM_PT(?) OR NORM_PT(code) LIKE NORM_PT(?) OR NORM_PT(compatible_models) LIKE NORM_PT(?) OR NORM_PT(origin_rg) LIKE NORM_PT(?) OR NORM_PT(address_code) LIKE NORM_PT(?) OR NORM_PT(invoice_number) LIKE NORM_PT(?) OR NORM_PT(supplier) LIKE NORM_PT(?) OR NORM_PT(reference_type) LIKE NORM_PT(?))"
+        )
+        params.extend([q, q, q, q, q, q, q, q])
     if shelf.strip() and shelf.strip().upper() != "TODAS":
         where.append("UPPER(shelf) = ?")
         params.append(shelf.strip().upper())
     if origin_type.strip() and origin_type.strip().upper() != "TODAS":
         where.append("UPPER(origin_type) = ?")
         params.append(origin_type.strip().upper())
+    ref_filter = reference_type.strip().upper()
+    if ref_filter == "OAMB":
+        where.append("UPPER(TRIM(COALESCE(reference_type, ''))) LIKE 'OAMB%'")
+    elif ref_filter == "AMB":
+        where.append("(UPPER(TRIM(COALESCE(reference_type, ''))) LIKE 'AMB%' AND UPPER(TRIM(COALESCE(reference_type, ''))) NOT LIKE 'OAMB%')")
+    elif ref_filter == "SEM_REF":
+        where.append("TRIM(COALESCE(reference_type, '')) = ''")
     if to_identify.strip() in ("1", "true"):
         where.append("to_identify = 1")
     elif to_identify.strip() in ("0", "false"):
@@ -9177,12 +9212,14 @@ def list_workshop_parts(
         where.append("to_identify = 0 AND quantity <= min_stock")
     where_sql = f"WHERE {' AND '.join(where)}" if where else ""
     rows = conn.execute(f"SELECT * FROM workshop_parts {where_sql} ORDER BY to_identify DESC, address_code ASC, name ASC", params).fetchall()
-    all_rows = conn.execute("SELECT shelf, quantity, min_stock, to_identify FROM workshop_parts").fetchall()
+    all_rows = conn.execute("SELECT shelf, quantity, min_stock, to_identify, reference_type FROM workshop_parts").fetchall()
     shelves = sorted({str(r["shelf"]).upper() for r in all_rows if r["shelf"]})
     total_units = sum(int(r["quantity"] or 0) for r in all_rows)
     to_identify_cnt = sum(1 for r in all_rows if r["to_identify"])
     low_cnt = sum(1 for r in all_rows if not r["to_identify"] and int(r["quantity"] or 0) <= int(r["min_stock"] or 0))
     zero_cnt = sum(1 for r in all_rows if not r["to_identify"] and int(r["quantity"] or 0) <= 0)
+    amb_cnt = sum(1 for r in all_rows if _get_part_reference_group(r["reference_type"]) == "AMB")
+    oamb_cnt = sum(1 for r in all_rows if _get_part_reference_group(r["reference_type"]) == "OAMB")
     pending_reqs = int(conn.execute("SELECT COUNT(*) FROM workshop_part_requests WHERE status = 'PENDENTE'").fetchone()[0])
     conn.close()
     return {
@@ -9195,6 +9232,8 @@ def list_workshop_parts(
             "zeroStockCount": zero_cnt,
             "toIdentifyCount": to_identify_cnt,
             "pendingRequests": pending_reqs,
+            "ambCount": amb_cnt,
+            "oambCount": oamb_cnt,
         },
     }
 
@@ -9217,6 +9256,11 @@ async def create_workshop_part(
     min_stock = max(0, int(body.get("min_stock") if body.get("min_stock") is not None else 1))
     origin_type = "RETIRADA" if str(body.get("origin_type") or "NOVA").strip().upper() == "RETIRADA" else "NOVA"
     origin_rg = str(body.get("origin_rg") or "").strip().upper() if origin_type == "RETIRADA" else ""
+    ref_type = _normalize_part_reference_type(body.get("reference_type"))
+    invoice_number = str(body.get("invoice_number") or "").strip()[:60]
+    entry_date = str(body.get("entry_date") or "").strip()[:20]
+    supplier = str(body.get("supplier") or "").strip()[:140]
+    unit = (str(body.get("unit") or "UN").strip().upper()[:12]) or "UN"
     addr = _build_part_address(body.get("shelf"), body.get("rack_level"), body.get("box"), body.get("address_code"))
     code = str(body.get("code") or "").strip().upper()
     compat = str(body.get("compatible_models") or "").strip()
@@ -9229,19 +9273,37 @@ async def create_workshop_part(
         INSERT INTO workshop_parts (
             code, name, compatible_models, quantity, min_stock,
             shelf, rack_level, box, address_code,
-            origin_type, origin_rg, to_identify, photo_path, notes,
+            origin_type, origin_rg, reference_type, invoice_number, entry_date, supplier, unit,
+            to_identify, photo_path, notes,
             created_by, updated_by, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
         """,
-        (code, name, compat, qty, min_stock, addr["shelf"], addr["rack_level"], addr["box"], addr["address_code"], origin_type, origin_rg, 1 if to_identify else 0, notes, user["full_name"], user["full_name"], now_iso, now_iso),
+        (
+            code, name, compat, qty, min_stock,
+            addr["shelf"], addr["rack_level"], addr["box"], addr["address_code"],
+            origin_type, origin_rg, ref_type, invoice_number, entry_date, supplier, unit,
+            1 if to_identify else 0, notes,
+            user["full_name"], user["full_name"], now_iso, now_iso,
+        ),
     )
     new_id = int(cur.lastrowid)
     if qty > 0:
         conn.execute(
-            "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, 'ENTRADA', ?, ?, '', '', ?, 'Saldo inicial no cadastro', ?, ?, ?)",
-            (new_id, qty, qty, origin_rg, user["full_name"], user["id"], stamp),
+            """
+            INSERT INTO workshop_part_movements (
+                part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+                invoice_number, entry_date, reference_type,
+                reason, actor_name, user_id, created_at
+            ) VALUES (?, 'ENTRADA', ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                new_id, qty, qty, origin_rg,
+                invoice_number, entry_date or now_iso[:10], ref_type,
+                f"Saldo inicial no cadastro{f' · NF {invoice_number}' if invoice_number else ''}{f' · {ref_type}' if ref_type else ''}",
+                user["full_name"], user["id"], stamp,
+            ),
         )
-    record_audit_log(conn, "PECAS", "PECA_CRIADA", f"Peça cadastrada: {name} · Qtd {qty}", user["full_name"], entity_rg=origin_rg, entity_id=str(new_id), user_id=user["id"])
+    record_audit_log(conn, "PECAS", "PECA_CRIADA", f"Peça cadastrada: {name} · Qtd {qty}{f' · {ref_type}' if ref_type else ''}", user["full_name"], entity_rg=origin_rg, entity_id=str(new_id), user_id=user["id"])
     created = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (new_id,)).fetchone()
     conn.commit()
     conn.close()
@@ -9448,6 +9510,530 @@ def list_recent_part_movements(
     return {"movements": [dict(r) for r in rows]}
 
 
+@app.get("/api/oficina/parts/entries")
+def list_workshop_part_entries(
+    search: str = "",
+    reference_type: str = "",
+    entry_type: str = "",
+    limit: int = 80,
+    _user: Dict[str, Any] = Depends(require_any_perm(["view_parts", "view_oficina", "manage_parts"])),
+):
+    conn = get_connection()
+    lim = min(200, max(1, limit))
+    where: List[str] = []
+    params: List[Any] = []
+    if search.strip():
+        q = f"%{search.strip()}%"
+        where.append(
+            """(
+              NORM_PT(e.invoice_number) LIKE NORM_PT(?)
+              OR NORM_PT(e.supplier) LIKE NORM_PT(?)
+              OR NORM_PT(e.notes) LIKE NORM_PT(?)
+              OR NORM_PT(e.nfe_key) LIKE NORM_PT(?)
+              OR EXISTS (
+                SELECT 1 FROM workshop_part_entry_items i
+                WHERE i.entry_id = e.id AND (NORM_PT(i.code) LIKE NORM_PT(?) OR NORM_PT(i.name) LIKE NORM_PT(?))
+              )
+            )"""
+        )
+        params.extend([q, q, q, q, q, q])
+    ref_filter = reference_type.strip().upper()
+    if ref_filter == "OAMB":
+        where.append(
+            """(
+              UPPER(TRIM(COALESCE(e.reference_type, ''))) LIKE 'OAMB%'
+              OR EXISTS (SELECT 1 FROM workshop_part_entry_items i WHERE i.entry_id = e.id AND UPPER(TRIM(COALESCE(i.reference_type, ''))) LIKE 'OAMB%')
+            )"""
+        )
+    elif ref_filter == "AMB":
+        where.append(
+            """(
+              (UPPER(TRIM(COALESCE(e.reference_type, ''))) LIKE 'AMB%' AND UPPER(TRIM(COALESCE(e.reference_type, ''))) NOT LIKE 'OAMB%')
+              OR EXISTS (SELECT 1 FROM workshop_part_entry_items i WHERE i.entry_id = e.id AND UPPER(TRIM(COALESCE(i.reference_type, ''))) LIKE 'AMB%' AND UPPER(TRIM(COALESCE(i.reference_type, ''))) NOT LIKE 'OAMB%')
+            )"""
+        )
+    type_filter = entry_type.strip().upper()
+    if type_filter in ("XML", "MANUAL"):
+        where.append("UPPER(e.entry_type) = ?")
+        params.append(type_filter)
+    where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+    entries = conn.execute(
+        f"SELECT * FROM workshop_part_entries e {where_sql} ORDER BY e.entry_date DESC, e.id DESC LIMIT ?",
+        [*params, lim],
+    ).fetchall()
+    entry_ids = [int(e["id"]) for e in entries]
+    items_by_entry: Dict[int, List[Dict[str, Any]]] = {}
+    if entry_ids:
+        placeholders = ",".join("?" for _ in entry_ids)
+        all_items = conn.execute(
+            f"SELECT * FROM workshop_part_entry_items WHERE entry_id IN ({placeholders}) ORDER BY id ASC",
+            entry_ids,
+        ).fetchall()
+        for it in all_items:
+            d = dict(it)
+            eid = int(d["entry_id"])
+            items_by_entry.setdefault(eid, []).append(d)
+    conn.close()
+    result = []
+    for e in entries:
+        ed = dict(e)
+        eid = int(ed["id"])
+        ed["id"] = eid
+        ed["total_items"] = int(ed.get("total_items") or 0)
+        ed["total_qty"] = int(ed.get("total_qty") or 0)
+        ed["items"] = items_by_entry.get(eid, [])
+        result.append(ed)
+    return {"entries": result}
+
+
+@app.post("/api/oficina/parts/entries", status_code=201)
+async def create_workshop_part_entry(
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["create_parts", "manage_parts"])),
+):
+    if str(user.get("role") or "").strip().upper() == "TECNICO":
+        raise HTTPException(status_code=403, detail="Apenas o administrativo pode lançar entradas de estoque físico.")
+    entry_type = "XML" if str(body.get("entry_type") or "MANUAL").strip().upper() == "XML" else "MANUAL"
+    invoice_number = str(body.get("invoice_number") or "").strip()[:60]
+    invoice_series = str(body.get("invoice_series") or "").strip()[:20]
+    nfe_key = re.sub(r"\D", "", str(body.get("nfe_key") or ""))[:44]
+    entry_date = str(body.get("entry_date") or "").strip()[:20] or datetime.now(timezone.utc).isoformat()[:10]
+    supplier = str(body.get("supplier") or "").strip()[:140]
+    supplier_doc = str(body.get("supplier_doc") or "").strip()[:32]
+    header_ref = _normalize_part_reference_type(body.get("reference_type"))
+    notes = str(body.get("notes") or "").strip()[:500]
+    raw_items = body.get("items") if isinstance(body.get("items"), list) else []
+    if not raw_items:
+        raise HTTPException(status_code=400, detail="Adicione ao menos uma peça para registrar a entrada.")
+    if len(raw_items) > 300:
+        raise HTTPException(status_code=400, detail="Limite de 300 itens por entrada.")
+
+    sanitized_items: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(raw_items):
+        it = raw if isinstance(raw, dict) else {}
+        code = str(it.get("code") or "").strip().upper()[:80]
+        name = str(it.get("name") or "").strip()[:200]
+        try:
+            quantity = int(float(it.get("quantity") or 0))
+        except Exception:
+            quantity = 0
+        if not name:
+            raise HTTPException(status_code=400, detail=f"Item #{idx + 1}: informe a descrição/nome da peça.")
+        if quantity <= 0:
+            raise HTTPException(status_code=400, detail=f'Item "{name}": informe uma quantidade maior que zero.')
+        unit = (str(it.get("unit") or "UN").strip().upper()[:12]) or "UN"
+        try:
+            unit_price = max(0.0, float(it.get("unit_price") or 0))
+        except Exception:
+            unit_price = 0.0
+        item_ref = _normalize_part_reference_type(it.get("reference_type")) or header_ref
+        try:
+            part_id_val = int(it.get("part_id") or 0)
+        except Exception:
+            part_id_val = 0
+        addr = _build_part_address(it.get("shelf"), it.get("rack_level"), it.get("box"), it.get("address_code"))
+        try:
+            min_stock = max(0, int(it.get("min_stock") if it.get("min_stock") is not None else 1))
+        except Exception:
+            min_stock = 1
+        sanitized_items.append({
+            "part_id": part_id_val if part_id_val > 0 else None,
+            "code": code,
+            "name": name,
+            "unit": unit,
+            "quantity": quantity,
+            "unit_price": unit_price,
+            "reference_type": item_ref,
+            "shelf": addr["shelf"],
+            "rack_level": addr["rack_level"],
+            "box": addr["box"],
+            "address_code": addr["address_code"],
+            "min_stock": min_stock,
+        })
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    stamp = now_br_sp()
+    conn = get_connection()
+    try:
+        if nfe_key and len(nfe_key) >= 20:
+            dup = conn.execute(
+                "SELECT id, invoice_number, entry_date FROM workshop_part_entries WHERE nfe_key = ? LIMIT 1",
+                (nfe_key,),
+            ).fetchone()
+            if dup:
+                conn.close()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Este XML (NF {dup['invoice_number'] or 'S/N'} · entrada #{dup['id']} em {dup['entry_date']}) já foi importado anteriormente. Para evitar duplicidade no estoque físico, a importação foi bloqueada.",
+                )
+
+        total_qty = sum(i["quantity"] for i in sanitized_items)
+        cur = conn.execute(
+            """
+            INSERT INTO workshop_part_entries (
+                entry_type, invoice_number, invoice_series, nfe_key, entry_date,
+                supplier, supplier_doc, reference_type, notes, total_items, total_qty,
+                created_by, user_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry_type, invoice_number, invoice_series, nfe_key, entry_date,
+                supplier, supplier_doc, header_ref, notes, len(sanitized_items), total_qty,
+                user["full_name"], user["id"], stamp,
+            ),
+        )
+        entry_id = int(cur.lastrowid)
+        created_count = 0
+        updated_count = 0
+
+        for item in sanitized_items:
+            existing_part = None
+            if item["part_id"]:
+                existing_part = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (item["part_id"],)).fetchone()
+            if not existing_part and item["code"]:
+                existing_part = conn.execute("SELECT * FROM workshop_parts WHERE UPPER(TRIM(code)) = ? LIMIT 1", (item["code"],)).fetchone()
+            if not existing_part:
+                existing_part = conn.execute("SELECT * FROM workshop_parts WHERE UPPER(TRIM(name)) = UPPER(TRIM(?)) LIMIT 1", (item["name"],)).fetchone()
+
+            if existing_part:
+                matched_existing = 1
+                target_part_id = int(existing_part["id"])
+                next_qty = int(existing_part["quantity"] or 0) + item["quantity"]
+                next_code = str(existing_part["code"] or "").strip() or item["code"]
+                next_ref = item["reference_type"] or _normalize_part_reference_type(existing_part["reference_type"])
+                next_nf = invoice_number or str(existing_part["invoice_number"] or "")
+                next_date = entry_date or str(existing_part["entry_date"] or "")
+                next_supplier = supplier or str(existing_part["supplier"] or "")
+                next_shelf = str(existing_part["shelf"] or "") or item["shelf"]
+                next_rack = str(existing_part["rack_level"] or "") or item["rack_level"]
+                next_box = str(existing_part["box"] or "") or item["box"]
+                next_addr = str(existing_part["address_code"] or "") or item["address_code"]
+                conn.execute(
+                    """
+                    UPDATE workshop_parts
+                    SET code = ?, quantity = ?, reference_type = ?, invoice_number = ?, entry_date = ?,
+                        supplier = ?, unit = ?, shelf = ?, rack_level = ?, box = ?, address_code = ?,
+                        updated_by = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        next_code, next_qty, next_ref, next_nf, next_date,
+                        next_supplier, item["unit"] or str(existing_part["unit"] or "UN"),
+                        next_shelf, next_rack, next_box, next_addr,
+                        user["full_name"], now_iso, target_part_id,
+                    ),
+                )
+                updated_count += 1
+            else:
+                matched_existing = 0
+                next_qty = item["quantity"]
+                pcur = conn.execute(
+                    """
+                    INSERT INTO workshop_parts (
+                        code, name, compatible_models, quantity, min_stock,
+                        shelf, rack_level, box, address_code,
+                        origin_type, origin_rg, reference_type, invoice_number, entry_date, supplier, unit,
+                        to_identify, photo_path, notes,
+                        created_by, updated_by, created_at, updated_at
+                    ) VALUES (?, ?, '', ?, ?, ?, ?, ?, ?, 'NOVA', '', ?, ?, ?, ?, ?, 0, '', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["code"], item["name"], next_qty, item["min_stock"],
+                        item["shelf"], item["rack_level"], item["box"], item["address_code"],
+                        item["reference_type"], invoice_number, entry_date, supplier, item["unit"],
+                        notes, user["full_name"], user["full_name"], now_iso, now_iso,
+                    ),
+                )
+                target_part_id = int(pcur.lastrowid)
+                created_count += 1
+
+            conn.execute(
+                """
+                INSERT INTO workshop_part_entry_items (
+                    entry_id, part_id, code, name, unit, quantity, unit_price,
+                    reference_type, shelf, rack_level, box, address_code, matched_existing
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry_id, target_part_id, item["code"], item["name"], item["unit"],
+                    item["quantity"], item["unit_price"], item["reference_type"],
+                    item["shelf"], item["rack_level"], item["box"], item["address_code"], matched_existing,
+                ),
+            )
+
+            reason_parts = [
+                "Entrada XML" if entry_type == "XML" else "Entrada manual",
+                f"NF {invoice_number}" if invoice_number else "",
+                item["reference_type"] or "",
+                supplier or "",
+            ]
+            reason_str = " · ".join([p for p in reason_parts if p])
+            conn.execute(
+                """
+                INSERT INTO workshop_part_movements (
+                    part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+                    invoice_number, entry_date, reference_type, entry_id,
+                    reason, actor_name, user_id, created_at
+                ) VALUES (?, 'ENTRADA', ?, ?, '', '', '', ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    target_part_id, item["quantity"], next_qty,
+                    invoice_number, entry_date, item["reference_type"], entry_id,
+                    reason_str, user["full_name"], user["id"], stamp,
+                ),
+            )
+
+        record_audit_log(
+            conn,
+            "PECAS",
+            "ENTRADA_XML" if entry_type == "XML" else "ENTRADA_MANUAL",
+            f"Entrada {entry_type} #{entry_id}{f' · NF {invoice_number}' if invoice_number else ''}{f' · {header_ref}' if header_ref else ''}: {len(sanitized_items)} item(ns), +{total_qty} un. ({created_count} nova(s), {updated_count} somada(s))",
+            user["full_name"],
+            entity_id=str(entry_id),
+            user_id=user["id"],
+        )
+        entry_row = dict(conn.execute("SELECT * FROM workshop_part_entries WHERE id = ?", (entry_id,)).fetchone())
+        entry_items = [dict(r) for r in conn.execute("SELECT * FROM workshop_part_entry_items WHERE entry_id = ? ORDER BY id ASC", (entry_id,)).fetchall()]
+        conn.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        conn.rollback()
+        conn.close()
+        raise HTTPException(status_code=500, detail=f"Erro ao registrar entrada de peças: {exc}")
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "entry", entry_id, user["full_name"])
+    return {
+        "ok": True,
+        "entry": {**entry_row, "items": entry_items},
+        "createdCount": created_count,
+        "updatedCount": updated_count,
+        "totalQty": total_qty,
+    }
+
+
+@app.post("/api/oficina/orders/{oid}/apply-parts")
+async def apply_order_warehouse_parts(
+    oid: str,
+    body: Dict[str, Any],
+    user: Dict[str, Any] = Depends(require_any_perm(["edit_os", "edit_parts", "manage_parts"])),
+):
+    if str(user.get("role") or "").strip().upper() == "TECNICO":
+        raise HTTPException(status_code=403, detail="Apenas o administrativo pode baixar ou estornar peças do estoque físico na OS.")
+    order_id = str(oid or "").strip()
+    action = "reverse" if body.get("action") == "reverse" else "deduct"
+    target_item_id = str(body.get("targetItemId") or "").strip()
+    remove_item = bool(body.get("removeItem"))
+    now_iso = datetime.now(timezone.utc).isoformat()
+    stamp = now_br_sp()
+
+    conn = get_connection()
+    row = _load_workshop_order_row(conn, order_id)
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Salve a OS primeiro antes de baixar peças do estoque físico.")
+
+    cur_order = json.loads(row["data_json"])
+    existing_applied = cur_order.get("pecasEstoqueAplicadas") if isinstance(cur_order.get("pecasEstoqueAplicadas"), list) else []
+    incoming_list = body.get("items") if isinstance(body.get("items"), list) else existing_applied
+
+    normalized_list: List[Dict[str, Any]] = []
+    for idx, raw_it in enumerate(incoming_list):
+        it = raw_it if isinstance(raw_it, dict) else {}
+        code = str(it.get("code") or "").strip().upper()
+        name = str(it.get("name") or "").strip()
+        if not name and not code:
+            continue
+        try:
+            pid_val = int(it.get("partId") or 0)
+        except Exception:
+            pid_val = 0
+        try:
+            qty_val = max(1, int(float(it.get("quantity") or 1)))
+        except Exception:
+            qty_val = 1
+        normalized_list.append({
+            "id": str(it.get("id") or f"ap-{int(time.time() * 1000)}-{idx}"),
+            "partId": pid_val if pid_val > 0 else None,
+            "code": code,
+            "name": name,
+            "quantity": qty_val,
+            "referenceType": _normalize_part_reference_type(it.get("referenceType")),
+            "invoiceNumber": str(it.get("invoiceNumber") or "").strip(),
+            "stockDeducted": bool(it.get("stockDeducted")),
+            "stockDeductedAt": str(it.get("stockDeductedAt") or ""),
+            "stockDeductedBy": str(it.get("stockDeductedBy") or ""),
+        })
+
+    existing_by_id = {str(ex.get("id")): ex for ex in existing_applied if isinstance(ex, dict) and ex.get("id")}
+    for it in normalized_list:
+        srv_ex = existing_by_id.get(it["id"])
+        if srv_ex:
+            it["stockDeducted"] = bool(srv_ex.get("stockDeducted"))
+            it["stockDeductedAt"] = str(srv_ex.get("stockDeductedAt") or "")
+            it["stockDeductedBy"] = str(srv_ex.get("stockDeductedBy") or "")
+            if not it["partId"] and int(srv_ex.get("partId") or 0) > 0:
+                it["partId"] = int(srv_ex["partId"])
+
+    os_code = str(cur_order.get("osOrcamento") or cur_order.get("osReprocesso") or "")
+    rg = str(cur_order.get("rg") or "").strip().upper()
+    deducted_count = 0
+    reversed_count = 0
+    history_details: List[str] = []
+
+    if action == "deduct":
+        candidates = [
+            it for it in normalized_list
+            if not it["stockDeducted"]
+            and (not target_item_id or it["id"] == target_item_id)
+            and (it["partId"] or it["code"])
+        ]
+        resolved_plan: List[Tuple[Dict[str, Any], Any]] = []
+        planned_by_pid: Dict[int, int] = {}
+        for item in candidates:
+            part_row = None
+            if item["partId"]:
+                part_row = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (item["partId"],)).fetchone()
+            if not part_row and item["code"]:
+                part_row = conn.execute("SELECT * FROM workshop_parts WHERE UPPER(TRIM(code)) = ? LIMIT 1", (item["code"],)).fetchone()
+            if not part_row:
+                if target_item_id:
+                    conn.close()
+                    raise HTTPException(status_code=404, detail=f'Peça "{item["code"] or item["name"]}" não encontrada no estoque físico.')
+                continue
+            pid = int(part_row["id"])
+            already = planned_by_pid.get(pid, 0)
+            avail = int(part_row["quantity"] or 0)
+            if avail - (already + item["quantity"]) < 0:
+                conn.close()
+                code_lbl = f"[{item['code']}] " if item["code"] else ""
+                raise HTTPException(status_code=400, detail=f"Saldo insuficiente para {code_lbl}{part_row['name']} (disponível: {avail} un., necessário: {already + item['quantity']} un.).")
+            planned_by_pid[pid] = already + item["quantity"]
+            resolved_plan.append((item, part_row))
+
+        if not resolved_plan:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Nenhuma peça vinculada ao estoque físico pendente de baixa nesta OS.")
+
+        for item, part_row in resolved_plan:
+            pid = int(part_row["id"])
+            fresh = conn.execute("SELECT quantity, invoice_number, reference_type, code, name FROM workshop_parts WHERE id = ?", (pid,)).fetchone()
+            next_qty = max(0, int(fresh["quantity"] or 0) - item["quantity"])
+            conn.execute("UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?", (next_qty, user["full_name"], now_iso, pid))
+            ref_type = item["referenceType"] or _normalize_part_reference_type(fresh["reference_type"])
+            inv_num = item["invoiceNumber"] or str(fresh["invoice_number"] or "")
+            conn.execute(
+                """
+                INSERT INTO workshop_part_movements (
+                    part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+                    invoice_number, entry_date, reference_type,
+                    reason, actor_name, user_id, created_at
+                ) VALUES (?, 'SAIDA', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid, -item["quantity"], next_qty, order_id, os_code, rg,
+                    inv_num, now_iso[:10], ref_type,
+                    f"Aplicação na OS {os_code or rg}{f' ({ref_type})' if ref_type else ''}",
+                    user["full_name"], user["id"], stamp,
+                ),
+            )
+            item["partId"] = pid
+            if not item["code"] and fresh["code"]:
+                item["code"] = str(fresh["code"])
+            if not item["referenceType"] and ref_type:
+                item["referenceType"] = ref_type
+            if not item["invoiceNumber"] and inv_num:
+                item["invoiceNumber"] = inv_num
+            item["stockDeducted"] = True
+            item["stockDeductedAt"] = stamp
+            item["stockDeductedBy"] = user["full_name"]
+            deducted_count += 1
+            code_tag = f"[{item['code']}] " if item["code"] else ""
+            history_details.append(f"-{item['quantity']}x {code_tag}{item['name']}")
+    else:
+        target = next((it for it in normalized_list if it["id"] == target_item_id), None)
+        if not target or not target["stockDeducted"]:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Esta peça não possui baixa ativa para estornar.")
+        part_row = None
+        if target["partId"]:
+            part_row = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (target["partId"],)).fetchone()
+        if not part_row and target["code"]:
+            part_row = conn.execute("SELECT * FROM workshop_parts WHERE UPPER(TRIM(code)) = ? LIMIT 1", (target["code"],)).fetchone()
+        if part_row:
+            pid = int(part_row["id"])
+            next_qty = int(part_row["quantity"] or 0) + target["quantity"]
+            conn.execute("UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?", (next_qty, user["full_name"], now_iso, pid))
+            conn.execute(
+                """
+                INSERT INTO workshop_part_movements (
+                    part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg,
+                    invoice_number, entry_date, reference_type,
+                    reason, actor_name, user_id, created_at
+                ) VALUES (?, 'ENTRADA', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid, target["quantity"], next_qty, order_id, os_code, rg,
+                    target["invoiceNumber"] or str(part_row["invoice_number"] or ""),
+                    now_iso[:10],
+                    target["referenceType"] or _normalize_part_reference_type(part_row["reference_type"]),
+                    f"Estorno de baixa da OS {os_code or rg}",
+                    user["full_name"], user["id"], stamp,
+                ),
+            )
+        target["stockDeducted"] = False
+        target["stockDeductedAt"] = ""
+        target["stockDeductedBy"] = ""
+        reversed_count = 1
+        tcode_tag = f"[{target['code']}] " if target["code"] else ""
+        history_details.append(f"+{target['quantity']}x {tcode_tag}{target['name']} (estorno)")
+
+    final_applied = [it for it in normalized_list if it["id"] != target_item_id] if (action == "reverse" and remove_item) else normalized_list
+    prev_hist = cur_order.get("historico") if isinstance(cur_order.get("historico"), list) else []
+    next_ver = max(1, int(row.get("version") or 1)) + 1
+    updated_order = {
+        **cur_order,
+        "id": order_id,
+        "version": next_ver,
+        "pecasEstoqueAplicadas": final_applied,
+        "historico": [
+            *prev_hist,
+            {
+                "at": stamp,
+                "action": f"Baixa de peças do estoque ({user['full_name']})" if action == "deduct" else f"Estorno de peça ao estoque ({user['full_name']})",
+                "detail": " · ".join(history_details),
+            },
+        ],
+    }
+    conn.execute(
+        "UPDATE workshop_orders SET version = ?, data_json = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+        (next_ver, json.dumps(updated_order), user["full_name"], now_iso, order_id),
+    )
+    next_updated_at = _sync_workshop_orders_mirror(conn)
+    record_audit_log(
+        conn,
+        "OFICINA",
+        "OS_BAIXA_PECAS" if action == "deduct" else "OS_ESTORNO_PECA",
+        f"OS {os_code or rg or order_id}: {' · '.join(history_details)}",
+        user["full_name"],
+        entity_rg=rg,
+        entity_id=order_id,
+        user_id=user["id"],
+    )
+    conn.commit()
+    conn.close()
+    await ws_manager.broadcast("oficina_parts", "apply_parts", order_id, user["full_name"])
+    await ws_manager.broadcast("oficina", "update", order_id, user["full_name"])
+    return {
+        "ok": True,
+        "order": updated_order,
+        "version": next_ver,
+        "updatedAt": next_updated_at,
+        "deductedCount": deducted_count,
+        "reversedCount": reversed_count,
+    }
+
+
 @app.post("/api/oficina/parts/shelf-count")
 async def shelf_count_workshop_parts(
     body: Dict[str, Any],
@@ -9509,6 +10095,11 @@ async def update_workshop_part(
     next_min = max(0, int(body["min_stock"])) if "min_stock" in body else int(existing["min_stock"] or 0)
     origin_type = ("RETIRADA" if str(body["origin_type"]).strip().upper() == "RETIRADA" else "NOVA") if "origin_type" in body else str(existing["origin_type"] or "NOVA")
     origin_rg = str(body.get("origin_rg", existing["origin_rg"]) or "").strip().upper() if origin_type == "RETIRADA" else ""
+    ref_type = _normalize_part_reference_type(body["reference_type"]) if "reference_type" in body else _normalize_part_reference_type(existing["reference_type"])
+    invoice_number = str(body["invoice_number"]).strip()[:60] if "invoice_number" in body else str(existing["invoice_number"] or "")
+    entry_date = str(body["entry_date"]).strip()[:20] if "entry_date" in body else str(existing["entry_date"] or "")
+    supplier = str(body["supplier"]).strip()[:140] if "supplier" in body else str(existing["supplier"] or "")
+    unit = ((str(body["unit"]).strip().upper()[:12]) or "UN") if "unit" in body else (str(existing["unit"] or "UN") or "UN")
     addr = _build_part_address(
         body["shelf"] if "shelf" in body else existing["shelf"],
         body["rack_level"] if "rack_level" in body else existing["rack_level"],
@@ -9523,7 +10114,8 @@ async def update_workshop_part(
         UPDATE workshop_parts
         SET code = ?, name = ?, compatible_models = ?, quantity = ?, min_stock = ?,
             shelf = ?, rack_level = ?, box = ?, address_code = ?,
-            origin_type = ?, origin_rg = ?, to_identify = ?, notes = ?,
+            origin_type = ?, origin_rg = ?, reference_type = ?, invoice_number = ?, entry_date = ?, supplier = ?, unit = ?,
+            to_identify = ?, notes = ?,
             updated_by = ?, updated_at = ?
         WHERE id = ?
         """,
@@ -9539,6 +10131,11 @@ async def update_workshop_part(
             addr["address_code"],
             origin_type,
             origin_rg,
+            ref_type,
+            invoice_number,
+            entry_date,
+            supplier,
+            unit,
             1 if to_identify else 0,
             str(body["notes"]).strip() if "notes" in body else str(existing["notes"] or ""),
             user["full_name"],
@@ -9548,8 +10145,8 @@ async def update_workshop_part(
     )
     if next_qty != prev_qty:
         conn.execute(
-            "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, 'AJUSTE', ?, ?, '', '', ?, 'Ajuste manual na ficha da peça', ?, ?, ?)",
-            (part_id, next_qty - prev_qty, next_qty, origin_rg, user["full_name"], user["id"], stamp),
+            "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, invoice_number, entry_date, reference_type, reason, actor_name, user_id, created_at) VALUES (?, 'AJUSTE', ?, ?, '', '', ?, ?, ?, ?, 'Ajuste manual na ficha da peça', ?, ?, ?)",
+            (part_id, next_qty - prev_qty, next_qty, origin_rg, invoice_number, entry_date, ref_type, user["full_name"], user["id"], stamp),
         )
     updated = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
     conn.commit()
@@ -9679,14 +10276,23 @@ async def move_workshop_part(
     os_id = str(body.get("os_id") or "").strip()
     os_code = str(body.get("os_code") or "").strip()
     rg = str(body.get("rg") or "").strip().upper()
+    invoice_number = str(body.get("invoice_number") or "").strip()[:60]
+    entry_date = str(body.get("entry_date") or "").strip()[:20]
+    ref_type = _normalize_part_reference_type(body.get("reference_type")) or _normalize_part_reference_type(existing["reference_type"])
     reason = str(body.get("reason") or "").strip()
     actor_name = str(body.get("actor_name") or "").strip() or user["full_name"]
     stamp = now_br_sp()
     now_iso = datetime.now(timezone.utc).isoformat()
-    conn.execute("UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?", (next_qty, user["full_name"], now_iso, part_id))
+    if move_type == "ENTRADA" and (invoice_number or entry_date or ref_type):
+        conn.execute(
+            "UPDATE workshop_parts SET quantity = ?, invoice_number = COALESCE(NULLIF(?, ''), invoice_number), entry_date = COALESCE(NULLIF(?, ''), entry_date), reference_type = COALESCE(NULLIF(?, ''), reference_type), updated_by = ?, updated_at = ? WHERE id = ?",
+            (next_qty, invoice_number, entry_date, ref_type, user["full_name"], now_iso, part_id),
+        )
+    else:
+        conn.execute("UPDATE workshop_parts SET quantity = ?, updated_by = ?, updated_at = ? WHERE id = ?", (next_qty, user["full_name"], now_iso, part_id))
     conn.execute(
-        "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, reason, actor_name, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (part_id, move_type, delta, next_qty, os_id, os_code, rg, reason, actor_name, user["id"], stamp),
+        "INSERT INTO workshop_part_movements (part_id, movement_type, qty_delta, qty_after, os_id, os_code, rg, invoice_number, entry_date, reference_type, reason, actor_name, user_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (part_id, move_type, delta, next_qty, os_id, os_code, rg, invoice_number, entry_date or now_iso[:10], ref_type, reason, actor_name, user["id"], stamp),
     )
     record_audit_log(conn, "PECAS", f"PECA_{move_type}", f"{move_type} de {abs(delta)}x {existing['name']} (saldo {next_qty}) · {actor_name}", user["full_name"], entity_rg=rg, entity_id=str(part_id), user_id=user["id"])
     updated = conn.execute("SELECT * FROM workshop_parts WHERE id = ?", (part_id,)).fetchone()
