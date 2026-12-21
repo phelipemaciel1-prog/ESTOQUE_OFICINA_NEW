@@ -319,6 +319,21 @@ def is_order_waiting_troca_peca_approval_state(order: Dict[str, Any]) -> bool:
     return normalize_workshop_text(order.get("trocaPecaAprovacaoStatus")) == "AGUARDANDO_ADM"
 
 
+def requires_troca_peca_approval_for_technician_state(order: Dict[str, Any]) -> bool:
+    if not is_parecer_troca_de_peca_state(order.get("parecerTecnico")):
+        return False
+    status = normalize_workshop_text(order.get("trocaPecaAprovacaoStatus"))
+    if status == "APROVADO":
+        return False
+    if status in ("AGUARDANDO_ADM", "RECUSADO"):
+        return True
+    if bool(order.get("trocaPecaPedidoInicialEnviado")):
+        return True
+    if bool(str(order.get("osReprocesso") or "").strip()):
+        return True
+    return False
+
+
 def is_order_authorized_for_technician_state(order: Dict[str, Any]) -> bool:
     if order.get("autorizadoTecnico") is True:
         return True
@@ -362,7 +377,7 @@ def get_technician_lock_reason_message(order: Dict[str, Any]) -> str:
             return f"OS bloqueada pela Oficina ({reason}). Alterações pelo técnico estão desabilitadas."
         return "OS bloqueada pela Oficina. Alterações pelo técnico estão desabilitadas."
     if is_order_waiting_troca_peca_approval_state(order):
-        return 'OS bloqueada aguardando aprovação do ADM para o parecer "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.'
+        return 'OS bloqueada aguardando aprovação do ADM para a 2ª solicitação de "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.'
     status_os = normalize_workshop_text(order.get("statusOS"))
     situacao_atual = normalize_workshop_text(order.get("situacaoAtual"))
     situacao_legacy = normalize_workshop_text(order.get("situacao"))
@@ -402,12 +417,20 @@ def sanitize_technician_order_mutation(
         "trocaPecaRecusadoPor": prev.get("trocaPecaRecusadoPor"),
         "trocaPecaRecusadoEm": prev.get("trocaPecaRecusadoEm"),
         "trocaPecaRecusadoMotivo": prev.get("trocaPecaRecusadoMotivo"),
+        "trocaPecaPedidoInicialEnviado": bool(prev.get("trocaPecaPedidoInicialEnviado")),
+        "trocaPecaPedidoInicialEm": str(prev.get("trocaPecaPedidoInicialEm") or ""),
+        "trocaPecaPedidoInicialPor": str(prev.get("trocaPecaPedidoInicialPor") or ""),
     }
     prev_approval = normalize_workshop_text(prev.get("trocaPecaAprovacaoStatus"))
+    already_completed_initial = (
+        prev_approval in ("AGUARDANDO_ADM", "RECUSADO")
+        or bool(prev.get("trocaPecaPedidoInicialEnviado"))
+        or bool(str(prev.get("osReprocesso") or result.get("osReprocesso") or "").strip())
+    )
     if is_parecer_troca_de_peca_state(result.get("parecerTecnico")):
         if prev_approval == "APROVADO":
             result["trocaPecaAprovacaoStatus"] = "APROVADO"
-        else:
+        elif already_completed_initial:
             result["trocaPecaAprovacaoStatus"] = "AGUARDANDO_ADM"
             result["trocaPecaAprovacaoSolicitadaEm"] = (
                 stamp if prev_approval == "RECUSADO" else str(prev.get("trocaPecaAprovacaoSolicitadaEm") or stamp)
@@ -419,6 +442,11 @@ def sanitize_technician_order_mutation(
                 result["trocaPecaRecusadoPor"] = ""
                 result["trocaPecaRecusadoEm"] = ""
                 result["trocaPecaRecusadoMotivo"] = ""
+        else:
+            # 1ª vez marcando TROCA DE PEÇA = pedido inicial de peças (sem trava de aprovação ADM)
+            result["trocaPecaAprovacaoStatus"] = ""
+            result["trocaPecaPedidoInicialEm"] = str(prev.get("trocaPecaPedidoInicialEm") or stamp)
+            result["trocaPecaPedidoInicialPor"] = str(prev.get("trocaPecaPedidoInicialPor") or actor_name)
     elif prev_approval in ("APROVADO", "AGUARDANDO_ADM", "RECUSADO"):
         result["trocaPecaAprovacaoStatus"] = prev.get("trocaPecaAprovacaoStatus")
     return result

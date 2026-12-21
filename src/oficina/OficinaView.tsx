@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   BarChart3,
+  BellRing,
   BookOpen,
   Calendar,
   CheckCircle2,
@@ -29,8 +30,10 @@ import {
   Settings,
   Smartphone,
   Tag,
+  Wrench,
   X,
 } from 'lucide-react';
+import { playScannerTone } from '../lib/scannerAudio';
 import type { AuthUser, CatalogItem, CompanySettings } from '../types';
 import {
   type AppConfig,
@@ -725,19 +728,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     void syncFromServer(forceInitialSync);
   }, [syncFromServer, syncTrigger, user.role]);
 
-  // Garante que o Painel do Técnico (inclusive em celulares com WebSocket dormindo) puxe prioridades novas ao focar a aba ou periodicamente
+  // Sincronização em tempo real tanto para o Técnico quanto para o ADM (ao focar a janela ou a cada 12s)
   useEffect(() => {
-    if (user.role !== 'TECNICO' && !isMobileTechMode) return;
     const handleWakeSync = () => {
       if (document.visibilityState === 'visible') {
-        void syncFromServer(true);
+        void syncFromServer(user.role === 'TECNICO');
       }
     };
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void syncFromServer(user.role === 'TECNICO');
       }
-    }, 15000);
+    }, 12000);
     window.addEventListener('focus', handleWakeSync);
     document.addEventListener('visibilitychange', handleWakeSync);
     return () => {
@@ -818,6 +820,97 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       }).length,
     [techBenchOrders]
   );
+
+  const [techAlertExpanded, setTechAlertExpanded] = useState(true);
+  const seenTechSubmissionKeysRef = useRef<Set<string> | null>(null);
+
+  const techSubmittedFeed = useMemo(() => {
+    const byId = new Map<string, ServiceOrder>();
+    for (const o of techBenchOrders) {
+      const info = getTechBenchInfo(o);
+      if (info.state === 'FINISHED_BY_TECH' || info.state === 'SENT_TO_ADM') {
+        byId.set(o.id, o);
+      }
+    }
+    for (const o of hydratedOrders) {
+      if (hasReopenRequest(o) && !byId.has(o.id)) {
+        byId.set(o.id, o);
+      }
+    }
+    const list = Array.from(byId.values());
+    const parsePtBrStamp = (raw?: string) => {
+      const s = String(raw || '').trim();
+      const m = s.match(/^(\d{2})\/(\d{2})\/(\d{4})(?:\s+(\d{2}):(\d{2}))?/);
+      if (!m) return 0;
+      return new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]), Number(m[4] || 0), Number(m[5] || 0)).getTime();
+    };
+    return list.sort((a, b) => {
+      const ia = getTechBenchInfo(a);
+      const ib = getTechBenchInfo(b);
+      const ta = parsePtBrStamp(ia.finishedAt || ia.sentAt || a.solicitacaoReaberturaEm || a.ultimoEnvioTecnicoEm || ia.openedAt);
+      const tb = parsePtBrStamp(ib.finishedAt || ib.sentAt || b.solicitacaoReaberturaEm || b.ultimoEnvioTecnicoEm || ib.openedAt);
+      return tb - ta;
+    });
+  }, [techBenchOrders, hydratedOrders]);
+
+  // Alerta instantâneo (toast + som suave) para o ADM assim que qualquer envio/conclusão do técnico chegar
+  useEffect(() => {
+    if (user.role === 'TECNICO' || isMobileTechMode) return;
+    if (!initialSyncCompletedRef.current) return;
+    const makeKey = (o: ServiceOrder) =>
+      [
+        o.id,
+        o.ultimoEnvioTecnicoEm || '',
+        o.ultimoEnvioTecnicoTipo || '',
+        o.aguardandoConferenciaEm || '',
+        o.devolvidoAoAdmEm || '',
+        o.solicitacaoAberturaEm || '',
+        o.solicitacaoReaberturaEm || '',
+        o.trocaPecaAprovacaoSolicitadaEm || '',
+        o.trocaPecaPedidoInicialEm || '',
+      ].join('|');
+
+    const currentKeys = new Set(techSubmittedFeed.map(makeKey));
+    if (seenTechSubmissionKeysRef.current === null) {
+      seenTechSubmissionKeysRef.current = currentKeys;
+      return;
+    }
+
+    const newlyArrived: ServiceOrder[] = [];
+    for (const o of techSubmittedFeed) {
+      const key = makeKey(o);
+      if (!seenTechSubmissionKeysRef.current.has(key)) {
+        newlyArrived.push(o);
+      }
+    }
+    seenTechSubmissionKeysRef.current = currentKeys;
+
+    if (newlyArrived.length > 0) {
+      const latest = newlyArrived[0];
+      const info = getTechBenchInfo(latest);
+      const actor = info.finishedBy || info.sentBy || latest.ultimoEnvioTecnicoPor || latest.tecnicoResponsavel || 'Técnico';
+      const stamp = info.finishedAt || info.sentAt || latest.solicitacaoReaberturaEm || latest.ultimoEnvioTecnicoEm || '';
+      const label =
+        info.state === 'FINISHED_BY_TECH'
+          ? info.isInitialPartOrder
+            ? 'Pedido de Peças concluído'
+            : 'OS finalizada pelo técnico'
+          : hasReopenRequest(latest)
+          ? 'Pedido de reabertura'
+          : info.sentLabel || 'Envio do técnico';
+      setTechAlertExpanded(true);
+      try {
+        playScannerTone('valid');
+      } catch {
+        // ignore audio blocked
+      }
+      setToastMsg(
+        newlyArrived.length === 1
+          ? `${actor} enviou RG ${latest.rg || '—'} (${label}${stamp ? ` · ${stamp}` : ''}) — disponível em Bancada do Técnico!`
+          : `${newlyArrived.length} novos envios do técnico chegaram em Bancada do Técnico!`
+      );
+    }
+  }, [techSubmittedFeed, user.role, isMobileTechMode]);
 
   const awaitingOsReprocessoOrders = useMemo(
     () => hydratedOrders.filter((o) => isOrderInAwaitingOsReprocessoTab(o, customOficinaTabs)),
@@ -4672,264 +4765,241 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           );
         })()}
 
-        {/* Cartões de Ação Imediata do Técnico — exibidos somente dentro da aba Conferir para manter as demais abas limpas */}
-        {subTab === 'to_check' &&
-          (reopenRequestsCount > 0 ||
-            returnedToAdmOrders.length > 0 ||
-            openRequestOrders.length > 0 ||
-            trocaPecaPendingOrders.length > 0) && (
-            <div className="space-y-2 pt-1">
-              {reopenRequestsCount > 0 && (
-                <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-bold text-amber-900 dark:text-amber-200">
-                      <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-                      <span>Solicitações de Reabertura do Técnico ({reopenRequestsCount})</span>
+        {/* Alerta Global de Envios do Técnico — visível em QUALQUER aba para o ADM nunca perder um envio */}
+        {techSubmittedFeed.length > 0 && (
+          <div className="rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/35 shadow-xs overflow-hidden text-xs">
+            <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 bg-indigo-100/75 dark:bg-indigo-950/60 border-b border-indigo-200/80 dark:border-indigo-800/80">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="inline-flex items-center gap-1.5 font-extrabold text-indigo-950 dark:text-indigo-100">
+                  <BellRing className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 animate-pulse" />
+                  <span>Envios do Técnico na Bancada ({techSubmittedFeed.length})</span>
+                </span>
+                {(() => {
+                  const finCount = techSubmittedFeed.filter((o) => getTechBenchInfo(o).state === 'FINISHED_BY_TECH').length;
+                  const partOrderCount = techSubmittedFeed.filter((o) => getTechBenchInfo(o).isInitialPartOrder).length;
+                  const retCount = returnedToAdmOrders.length + openRequestOrders.length + trocaPecaPendingOrders.length + reopenRequestsCount;
+                  return (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold tabular-nums">
+                      {finCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-600 text-white">
+                          {finCount} Finalizada(s)
+                        </span>
+                      )}
+                      {partOrderCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-md bg-amber-500 text-white">
+                          {partOrderCount} Pedido(s) de Peça
+                        </span>
+                      )}
+                      {retCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white">
+                          {retCount} Solicitação(ões) ADM
+                        </span>
+                      )}
                     </div>
-                  </div>
-                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                    {reopenRequestsOrders.map((reqOrder) => (
-                      <div
-                        key={reqOrder.id}
-                        className="p-2.5 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-amber-200 dark:border-amber-800 flex flex-wrap items-center justify-between gap-2"
-                      >
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                            RG {reqOrder.rg || '—'} ·{' '}
-                            {reqOrder.osOrcamento ? `OS ${reqOrder.osOrcamento}` : 'Sem OS'}
-                            {reqOrder.solicitacaoReaberturaPor ? (
-                              <span className="font-sans font-semibold text-amber-800 dark:text-amber-300 ml-1.5">
-                                · {reqOrder.solicitacaoReaberturaPor}
-                              </span>
-                            ) : null}
-                          </div>
-                          {reqOrder.solicitacaoReaberturaMotivo && (
-                            <div className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
-                              <strong>Motivo:</strong> {reqOrder.solicitacaoReaberturaMotivo}
-                            </div>
+                  );
+                })()}
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {subTab !== 'tech_bench' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubTab('tech_bench');
+                      setKpiQuickFilter(null);
+                      setOnlyWithoutOs(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] transition"
+                  >
+                    <Wrench className="w-3.5 h-3.5" />
+                    <span>Ir para Bancada do Técnico</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTechAlertExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white/90 dark:bg-slate-900 text-indigo-900 dark:text-indigo-200 font-semibold text-[11px] hover:bg-indigo-50"
+                >
+                  <span>{techAlertExpanded ? 'Recolher' : 'Ver envios'}</span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${techAlertExpanded ? 'rotate-180' : ''}`} />
+                </button>
+              </div>
+            </div>
+
+            {techAlertExpanded && (
+              <div className="p-2.5 space-y-1.5 max-h-56 overflow-y-auto">
+                {techSubmittedFeed.map((ord) => {
+                  const info = getTechBenchInfo(ord);
+                  const isReopen = hasReopenRequest(ord);
+                  const isReturned = Boolean(ord.devolvidoAoAdm);
+                  const isOpenReq = Boolean(ord.solicitacaoAbertura);
+                  const isPartSwapApproval = isOrderWaitingTrocaPecaApproval(ord);
+                  const isFinished = info.state === 'FINISHED_BY_TECH';
+                  const badgeLabel = isFinished
+                    ? info.isInitialPartOrder
+                      ? 'Pedido de Peças Enviado'
+                      : 'Concluída pelo Técnico'
+                    : isReopen
+                    ? 'Pedido de Reabertura'
+                    : info.sentLabel || 'Enviada pelo Técnico';
+                  const badgeCls = isFinished
+                    ? info.isInitialPartOrder
+                      ? 'bg-amber-500 text-white'
+                      : 'bg-emerald-600 text-white'
+                    : isReturned || isPartSwapApproval
+                    ? 'bg-rose-600 text-white'
+                    : isOpenReq || isReopen
+                    ? 'bg-amber-600 text-white'
+                    : info.isInitialPartOrder
+                    ? 'bg-amber-500 text-white'
+                    : 'bg-indigo-600 text-white';
+                  const eventStamp =
+                    info.finishedAt ||
+                    info.sentAt ||
+                    ord.solicitacaoReaberturaEm ||
+                    ord.ultimoEnvioTecnicoEm ||
+                    '';
+                  const eventActor =
+                    info.finishedBy ||
+                    info.sentBy ||
+                    ord.solicitacaoReaberturaPor ||
+                    ord.ultimoEnvioTecnicoPor ||
+                    ord.tecnicoResponsavel ||
+                    'Técnico';
+                  const eventDetail =
+                    (isReopen ? ord.solicitacaoReaberturaMotivo : '') ||
+                    (isReturned ? ord.devolvidoAoAdmMotivo : '') ||
+                    (isOpenReq ? ord.solicitacaoAberturaMotivo : '') ||
+                    (ord.resumoPecas ? `Peças: ${ord.resumoPecas}` : '') ||
+                    info.sentSummary ||
+                    ord.parecerTecnico ||
+                    '';
+
+                  return (
+                    <div
+                      key={ord.id}
+                      className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-indigo-200/80 dark:border-indigo-800/80 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wide ${badgeCls}`}>
+                            {badgeLabel}
+                          </span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-slate-100">
+                            RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
+                          </span>
+                          {ord.modelo && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[160px]">
+                              {ord.modelo}
+                            </span>
+                          )}
+                          <span className="text-[11px] font-semibold text-indigo-800 dark:text-indigo-300 tabular-nums">
+                            · {eventActor}
+                            {eventStamp ? ` · ${eventStamp}` : ''}
+                          </span>
+                          {info.openedAt && (
+                            <span className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              (Abriu: {info.openedAt})
+                            </span>
                           )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          {canReturnOsToTech && (
+                        {eventDetail && (
+                          <div className="text-[11px] text-slate-700 dark:text-slate-300 truncate">
+                            {eventDetail}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        {isPartSwapApproval && canManageTechRequests && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={workflowActionBusyId === ord.id}
+                              onClick={() => void handleApprovePartSwap(ord)}
+                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                            >
+                              {workflowActionBusyId === ord.id ? 'Aprovando...' : 'Aprovar 2ª Troca'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={workflowActionBusyId === ord.id}
+                              onClick={() => void handleRefusePartSwap(ord)}
+                              className="px-2 py-1 rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-semibold text-[11px] hover:bg-rose-50 disabled:opacity-50"
+                            >
+                              Recusar
+                            </button>
+                          </>
+                        )}
+                        {isReturned && canManageTechRequests && (
+                          <button
+                            type="button"
+                            disabled={workflowActionBusyId === ord.id}
+                            onClick={() => void handleResolveReturnToAdm(ord)}
+                            className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                          >
+                            Responder e Liberar
+                          </button>
+                        )}
+                        {isOpenReq && canManageTechRequests && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={workflowActionBusyId === ord.id}
+                              onClick={() => void handleRespondOpenRequest(ord, true)}
+                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
+                            >
+                              {workflowActionBusyId === ord.id ? 'Liberando...' : 'Liberar OS'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={workflowActionBusyId === ord.id}
+                              onClick={() => void handleRespondOpenRequest(ord, false)}
+                              className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] disabled:opacity-50"
+                            >
+                              Recusar
+                            </button>
+                          </>
+                        )}
+                        {isReopen && canReturnOsToTech && (
+                          <>
                             <button
                               type="button"
                               onClick={() => {
-                                setReturnTechTarget(reqOrder);
-                                setReturnTechReason(reqOrder.solicitacaoReaberturaMotivo || '');
+                                setReturnTechTarget(ord);
+                                setReturnTechReason(ord.solicitacaoReaberturaMotivo || '');
                               }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold"
                             >
-                              <RotateCcw className="w-3.5 h-3.5" />
+                              <RotateCcw className="w-3 h-3" />
                               <span>Devolver ao Técnico</span>
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingOrder(reqOrder);
-                              setIsOrderModalOpen(true);
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-50"
-                          >
-                            Abrir OS
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDismissReopenRequest(reqOrder)}
-                            className="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
-                          >
-                            Dispensar
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {(returnedToAdmOrders.length > 0 ||
-                openRequestOrders.length > 0 ||
-                trocaPecaPendingOrders.length > 0) && (
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5 text-xs">
-                  {returnedToAdmOrders.length > 0 && (
-                    <div className="p-3 rounded-xl border border-rose-300 dark:border-rose-700 bg-rose-50/90 dark:bg-rose-950/30 space-y-2">
-                      <div className="font-bold text-rose-900 dark:text-rose-200 flex items-center justify-between gap-2">
-                        <span>Devolvidas ao ADM ({returnedToAdmOrders.length})</span>
-                      </div>
-                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                        {returnedToAdmOrders.map((ord) => (
-                          <div
-                            key={ord.id}
-                            className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-rose-200 dark:border-rose-800 space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                                RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
-                              </span>
-                              <span className="text-[10px] text-rose-700 dark:text-rose-300 shrink-0">
-                                {ord.devolvidoAoAdmPor || 'Técnico'}
-                              </span>
-                            </div>
-                            {ord.devolvidoAoAdmMotivo && (
-                              <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
-                                {ord.devolvidoAoAdmMotivo}
-                              </p>
-                            )}
-                            <div className="flex items-center gap-1.5 pt-0.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingOrder(ord);
-                                  setIsOrderModalOpen(true);
-                                }}
-                                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-[11px]"
-                              >
-                                Abrir OS
-                              </button>
-                              {canManageTechRequests && (
-                                <button
-                                  type="button"
-                                  disabled={workflowActionBusyId === ord.id}
-                                  onClick={() => void handleResolveReturnToAdm(ord)}
-                                  className="px-2 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white font-semibold text-[11px] disabled:opacity-50"
-                                >
-                                  Responder e Liberar
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        ))}
+                            <button
+                              type="button"
+                              onClick={() => void handleDismissReopenRequest(ord)}
+                              className="px-2 py-1 rounded border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                            >
+                              Dispensar
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingOrder(ord);
+                            setIsOrderModalOpen(true);
+                          }}
+                          className="px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-[11px]"
+                        >
+                          Abrir OS
+                        </button>
                       </div>
                     </div>
-                  )}
-
-                  {openRequestOrders.length > 0 && (
-                    <div className="p-3 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-indigo-50/90 dark:bg-indigo-950/30 space-y-2">
-                      <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
-                        <span>Pedidos de Liberação ({openRequestOrders.length})</span>
-                      </div>
-                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                        {openRequestOrders.map((ord) => (
-                          <div
-                            key={ord.id}
-                            className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-indigo-200 dark:border-indigo-800 space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                                RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
-                              </span>
-                              <span className="text-[10px] text-indigo-700 dark:text-indigo-300 shrink-0">
-                                {ord.solicitacaoAberturaPor || 'Técnico'}
-                              </span>
-                            </div>
-                            {ord.solicitacaoAberturaMotivo && (
-                              <p className="text-[11px] text-slate-700 dark:text-slate-300 break-words">
-                                {ord.solicitacaoAberturaMotivo}
-                              </p>
-                            )}
-                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                              {canManageTechRequests && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={workflowActionBusyId === ord.id}
-                                    onClick={() => void handleRespondOpenRequest(ord, true)}
-                                    className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
-                                  >
-                                    {workflowActionBusyId === ord.id ? 'Liberando...' : 'Liberar OS'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={workflowActionBusyId === ord.id}
-                                    onClick={() => void handleRespondOpenRequest(ord, false)}
-                                    className="px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px] disabled:opacity-50"
-                                  >
-                                    Recusar Pedido
-                                  </button>
-                                </>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingOrder(ord);
-                                  setIsOrderModalOpen(true);
-                                }}
-                                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
-                              >
-                                Abrir OS
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {trocaPecaPendingOrders.length > 0 && (
-                    <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50/90 dark:bg-amber-950/30 space-y-2">
-                      <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center justify-between gap-2">
-                        <span>Troca de Peça — Ag. Aprovação ({trocaPecaPendingOrders.length})</span>
-                      </div>
-                      <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
-                        {trocaPecaPendingOrders.map((ord) => (
-                          <div
-                            key={ord.id}
-                            className="p-2 rounded-lg bg-white/95 dark:bg-slate-900/95 border border-amber-200 dark:border-amber-800 space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="font-mono font-bold text-slate-900 dark:text-slate-100 truncate">
-                                RG {ord.rg || '—'} · {ord.osOrcamento ? `OS ${ord.osOrcamento}` : 'Sem OS'}
-                              </span>
-                              <span className="text-[10px] text-amber-700 dark:text-amber-300 shrink-0">
-                                {ord.trocaPecaAprovacaoSolicitadaPor || ord.tecnicoResponsavel || 'Técnico'}
-                              </span>
-                            </div>
-                            {ord.resumoPecas && (
-                              <p className="text-[11px] text-slate-700 dark:text-slate-300 line-clamp-2">
-                                Peças: {ord.resumoPecas}
-                              </p>
-                            )}
-                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                              {canManageTechRequests && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={workflowActionBusyId === ord.id}
-                                    onClick={() => void handleApprovePartSwap(ord)}
-                                    className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-[11px] disabled:opacity-50"
-                                  >
-                                    {workflowActionBusyId === ord.id ? 'Aprovando...' : 'Aprovar Troca de Peça'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={workflowActionBusyId === ord.id}
-                                    onClick={() => void handleRefusePartSwap(ord)}
-                                    className="px-2 py-1 rounded border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-300 font-semibold text-[11px] hover:bg-rose-50 disabled:opacity-50"
-                                  >
-                                    Recusar
-                                  </button>
-                                </>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingOrder(ord);
-                                  setIsOrderModalOpen(true);
-                                }}
-                                className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-semibold text-[11px]"
-                              >
-                                Abrir OS
-                              </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Indicadores & Cartões de Atenção (recolhidos por padrão — 1 clique em "Indicadores") */}
         {showKpiStrip && (

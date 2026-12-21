@@ -605,6 +605,16 @@ export function isOrderWaitingTrocaPecaApprovalState(order: Record<string, unkno
   return status === 'AGUARDANDO_ADM';
 }
 
+export function requiresTrocaPecaApprovalForTechnicianState(order: Record<string, unknown>): boolean {
+  if (!isParecerTrocaDePecaState(order.parecerTecnico)) return false;
+  const status = normalizeWorkshopText(order.trocaPecaAprovacaoStatus);
+  if (status === 'APROVADO') return false;
+  if (status === 'AGUARDANDO_ADM' || status === 'RECUSADO') return true;
+  if (Boolean(order.trocaPecaPedidoInicialEnviado)) return true;
+  if (Boolean(String(order.osReprocesso || '').trim())) return true;
+  return false;
+}
+
 export function isOrderAuthorizedForTechnicianState(order: Record<string, unknown>): boolean {
   if (order.autorizadoTecnico === true) return true;
   if (order.autorizadoTecnico === false) return false;
@@ -642,7 +652,7 @@ export function getTechnicianLockReasonMessage(order: Record<string, unknown>): 
       : 'OS bloqueada pela Oficina. Alterações pelo técnico estão desabilitadas.';
   }
   if (isOrderWaitingTrocaPecaApprovalState(order)) {
-    return 'OS bloqueada aguardando aprovação do ADM para o parecer "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.';
+    return 'OS bloqueada aguardando aprovação do ADM para a 2ª solicitação de "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.';
   }
   const statusOs = normalizeWorkshopText(order.statusOS);
   const situacaoAtual = normalizeWorkshopText(order.situacaoAtual);
@@ -685,14 +695,23 @@ export function sanitizeTechnicianOrderMutation(
     trocaPecaRecusadoPor: prev.trocaPecaRecusadoPor,
     trocaPecaRecusadoEm: prev.trocaPecaRecusadoEm,
     trocaPecaRecusadoMotivo: prev.trocaPecaRecusadoMotivo,
+    trocaPecaPedidoInicialEnviado: Boolean(prev.trocaPecaPedidoInicialEnviado),
+    trocaPecaPedidoInicialEm: String(prev.trocaPecaPedidoInicialEm || ''),
+    trocaPecaPedidoInicialPor: String(prev.trocaPecaPedidoInicialPor || ''),
   };
 
   const prevApproval = normalizeWorkshopText(prev.trocaPecaAprovacaoStatus);
   const nextIsTroca = isParecerTrocaDePecaState(result.parecerTecnico);
+  const alreadyCompletedInitialPartOrder =
+    prevApproval === 'AGUARDANDO_ADM' ||
+    prevApproval === 'RECUSADO' ||
+    Boolean(prev.trocaPecaPedidoInicialEnviado) ||
+    Boolean(String(prev.osReprocesso || result.osReprocesso || '').trim());
+
   if (nextIsTroca) {
     if (prevApproval === 'APROVADO') {
       result.trocaPecaAprovacaoStatus = 'APROVADO';
-    } else {
+    } else if (alreadyCompletedInitialPartOrder) {
       result.trocaPecaAprovacaoStatus = 'AGUARDANDO_ADM';
       result.trocaPecaAprovacaoSolicitadaEm =
         prevApproval === 'RECUSADO' ? stamp : String(prev.trocaPecaAprovacaoSolicitadaEm || stamp);
@@ -703,6 +722,11 @@ export function sanitizeTechnicianOrderMutation(
         result.trocaPecaRecusadoEm = '';
         result.trocaPecaRecusadoMotivo = '';
       }
+    } else {
+      // 1ª vez marcando TROCA DE PEÇA = pedido inicial de peças (não exige aprovação ADM nem trava)
+      result.trocaPecaAprovacaoStatus = '';
+      result.trocaPecaPedidoInicialEm = String(prev.trocaPecaPedidoInicialEm || stamp);
+      result.trocaPecaPedidoInicialPor = String(prev.trocaPecaPedidoInicialPor || actorName);
     }
   } else if (prevApproval === 'APROVADO' || prevApproval === 'AGUARDANDO_ADM' || prevApproval === 'RECUSADO') {
     result.trocaPecaAprovacaoStatus = prev.trocaPecaAprovacaoStatus;

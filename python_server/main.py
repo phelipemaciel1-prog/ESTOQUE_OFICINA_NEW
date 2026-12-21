@@ -69,6 +69,7 @@ from security_helpers import (
     is_parecer_troca_de_peca_state,
     normalize_order_rg_key,
     normalize_workshop_text,
+    requires_troca_peca_approval_for_technician_state,
     sanitize_technician_order_mutation,
     sanitize_update_filename,
 )
@@ -7346,13 +7347,12 @@ async def _handle_tech_finish_order(
 
     if (
         str(user.get("role") or "").strip().upper() == "TECNICO"
-        and is_parecer_troca_de_peca_state(current.get("parecerTecnico"))
-        and str(current.get("trocaPecaAprovacaoStatus") or "").strip().upper() != "APROVADO"
+        and requires_troca_peca_approval_for_technician_state(current)
     ):
         conn.close()
         raise HTTPException(
             status_code=403,
-            detail='Esta OS possui parecer "TROCA DE PEÇA" e precisa de aprovação do ADM antes de continuar ou finalizar. Salve o parecer para solicitar aprovação administrativa.',
+            detail='Esta OS já teve solicitação anterior de "TROCA DE PEÇA" e precisa de aprovação do ADM antes de continuar ou finalizar. Salve o parecer para solicitar aprovação administrativa.',
         )
 
     parecer_raw = str(current.get("parecerTecnico") or "").strip()
@@ -7368,10 +7368,24 @@ async def _handle_tech_finish_order(
     next_ver = int(existing["version"]) + 1 if existing else 1
     prev_hist = current.get("historico") if isinstance(current.get("historico"), list) else []
     was_returned = bool(str(current.get("devolvidoAoTecnicoMotivo") or "").strip() or str(current.get("devolvidoAoTecnicoEm") or "").strip())
+    is_initial_troca_peca = (
+        is_parecer_troca_de_peca_state(current.get("parecerTecnico"))
+        and not bool(current.get("trocaPecaPedidoInicialEnviado"))
+        and str(current.get("trocaPecaAprovacaoStatus") or "").strip().upper() != "APROVADO"
+    )
+    parts_resumo = str(current.get("resumoPecas") or "").strip()
     finish_detail = (
-        f"{'Tratativa concluída · ' if was_returned else ''}Aguardando conferência · Obs: {obs}"
+        f"{'Tratativa concluída · ' if was_returned else ('Pedido inicial de peças enviado · ' if is_initial_troca_peca else '')}Aguardando conferência · Obs: {obs}"
         if obs
-        else ("Tratativa da devolução concluída · Enviada para Aguardando Conferência" if was_returned else "Enviada para Aguardando Conferência")
+        else (
+            "Tratativa da devolução concluída · Enviada para Aguardando Conferência"
+            if was_returned
+            else (
+                f"Pedido inicial de peças enviado pelo técnico ({parts_resumo})"
+                if is_initial_troca_peca and parts_resumo
+                else ("Pedido inicial de peças enviado pelo técnico" if is_initial_troca_peca else "Enviada para Aguardando Conferência")
+            )
+        )
     )
     updated_order: Dict[str, Any] = {
         **current,
@@ -7407,6 +7421,23 @@ async def _handle_tech_finish_order(
         "solicitacaoReaberturaPor": "",
         "solicitacaoReaberturaEm": "",
         "solicitacaoReaberturaMotivo": "",
+        **(
+            {
+                "trocaPecaPedidoInicialEnviado": True,
+                "trocaPecaPedidoInicialEm": str(current.get("trocaPecaPedidoInicialEm") or stamp),
+                "trocaPecaPedidoInicialPor": str(current.get("trocaPecaPedidoInicialPor") or user["full_name"]),
+            }
+            if is_parecer_troca_de_peca_state(current.get("parecerTecnico"))
+            else {}
+        ),
+        "ultimoEnvioTecnicoEm": stamp,
+        "ultimoEnvioTecnicoPor": user["full_name"],
+        "ultimoEnvioTecnicoTipo": "PEDIDO_PECA_CONCLUIDO" if is_initial_troca_peca else "CONCLUIDA",
+        "ultimoEnvioTecnicoResumo": (
+            f"Pedido de peças: {parts_resumo}" if parts_resumo else "Pedido inicial de peças (Troca de Peça)"
+        )
+        if is_initial_troca_peca
+        else (obs or parecer_raw or "Concluída pelo técnico"),
         "customTabId": "",
         "pinnedTabId": "tech_bench",
         "tecnicoResponsavel": str(current.get("tecnicoResponsavel") or "").strip() or user["full_name"],
@@ -7418,7 +7449,11 @@ async def _handle_tech_finish_order(
             *prev_hist,
             {
                 "at": stamp,
-                "action": f'Técnico finalizou ("Terminei") — {user["full_name"]}',
+                "action": (
+                    f'Técnico enviou pedido de peças ("Troca de Peça") — {user["full_name"]}'
+                    if is_initial_troca_peca
+                    else f'Técnico finalizou ("Terminei") — {user["full_name"]}'
+                ),
                 "detail": finish_detail,
             },
         ],
@@ -7856,6 +7891,11 @@ async def request_oficina_order_reopen(
         "solicitacaoReaberturaPor": user["full_name"],
         "solicitacaoReaberturaEm": stamp,
         "solicitacaoReaberturaMotivo": motivo,
+        "ultimoEnvioTecnicoEm": stamp,
+        "ultimoEnvioTecnicoPor": user["full_name"],
+        "ultimoEnvioTecnicoTipo": "SOLICITACAO_REABERTURA",
+        "ultimoEnvioTecnicoResumo": motivo,
+        **({"customTabId": "", "pinnedTabId": "tech_bench"} if not is_order_concluded_state(current) else {}),
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"Solicitação de reabertura por {user['full_name']}", "detail": f"Motivo: {motivo}"},
@@ -8241,6 +8281,10 @@ async def _handle_request_open_order(
         "solicitacaoAberturaRecusadaEm": "",
         "solicitacaoAberturaRecusadaPor": "",
         "solicitacaoAberturaRecusadaMotivo": "",
+        "ultimoEnvioTecnicoEm": stamp,
+        "ultimoEnvioTecnicoPor": user["full_name"],
+        "ultimoEnvioTecnicoTipo": "SOLICITACAO_ABERTURA",
+        "ultimoEnvioTecnicoResumo": motivo or "Solicitação de liberação pelo técnico",
         "customTabId": "",
         "pinnedTabId": "tech_bench",
         "historico": [
@@ -8544,6 +8588,10 @@ async def _handle_return_to_adm_order(
         "devolvidoAoAdmResolvidoEm": "",
         "devolvidoAoAdmResolvidoPor": "",
         "devolvidoAoAdmResposta": "",
+        "ultimoEnvioTecnicoEm": stamp,
+        "ultimoEnvioTecnicoPor": user["full_name"],
+        "ultimoEnvioTecnicoTipo": "DEVOLVIDA_ADM",
+        "ultimoEnvioTecnicoResumo": motivo,
         "customTabId": "",
         "pinnedTabId": "tech_bench",
         "recados": [*prev_notes, return_note],
@@ -8995,6 +9043,10 @@ async def start_oficina_order_bench(
         "bancadaIniciadaEm": stamp,
         "bancadaIniciadaPor": user["full_name"],
         "tecnicoResponsavel": user["full_name"],
+        "ultimoEnvioTecnicoEm": stamp,
+        "ultimoEnvioTecnicoPor": user["full_name"],
+        "ultimoEnvioTecnicoTipo": "INICIO_BANCADA",
+        "ultimoEnvioTecnicoResumo": "Equipamento em atendimento na bancada",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"Bancada iniciada por {user['full_name']}", "detail": "Equipamento em atendimento na bancada"},
@@ -11010,9 +11062,44 @@ async def technician_update_order(
         is_order_waiting_troca_peca_approval_state(updated_order)
         and not is_order_waiting_troca_peca_approval_state(prev_order_snapshot or {})
     )
-    if became_waiting_troca:
+    if can_evaluate:
+        is_initial_part_save = (
+            is_parecer_troca_de_peca_state(updated_order.get("parecerTecnico"))
+            and not is_order_waiting_troca_peca_approval_state(updated_order)
+            and str(updated_order.get("trocaPecaAprovacaoStatus") or "").strip().upper() != "APROVADO"
+        )
+        parts_resumo = str(updated_order.get("resumoPecas") or "").strip()
+        pause_label = str(
+            updated_order.get("motivoParadaPecaNome")
+            or updated_order.get("motivoParadaDetalhe")
+            or updated_order.get("motivoParada")
+            or ""
+        ).strip()
+        send_type = "ATUALIZACAO"
+        send_summary = str(
+            updated_order.get("avaliadoResumo")
+            or summary_text
+            or updated_order.get("parecerTecnico")
+            or "Atualização técnica"
+        ).strip()
+        if became_waiting_troca:
+            send_type = "APROVACAO_TROCA_PECA"
+            send_summary = f"2ª troca de peça: {parts_resumo}" if parts_resumo else "Solicitação de aprovação para 2ª troca de peça"
+        elif was_returned and not is_pause_update and not is_part_request_update:
+            send_type = "TRATATIVA"
+            send_summary = f"Tratativa: {prev_return_motivo}" if prev_return_motivo else "Tratativa enviada pelo técnico"
+        elif is_pause_update:
+            send_type = "PAUSADA"
+            send_summary = f"Pausada: {pause_label}" if pause_label else "OS pausada pelo técnico"
+        elif is_initial_part_save or is_part_request_update:
+            send_type = "PEDIDO_PECA"
+            send_summary = f"Pedido de peças: {parts_resumo}" if parts_resumo else "Pedido inicial de peças (Troca de Peça)"
         updated_order["customTabId"] = ""
         updated_order["pinnedTabId"] = "tech_bench"
+        updated_order["ultimoEnvioTecnicoEm"] = stamp_br
+        updated_order["ultimoEnvioTecnicoPor"] = user["full_name"]
+        updated_order["ultimoEnvioTecnicoTipo"] = send_type
+        updated_order["ultimoEnvioTecnicoResumo"] = send_summary
 
     hist_entry = payload.get("historyEntry")
     if isinstance(hist_entry, dict):
@@ -11033,7 +11120,7 @@ async def technician_update_order(
         updated_order["historico"] = [
             {
                 "at": stamp_br,
-                "action": f'Parecer "TROCA DE PEÇA" registrado por {user["full_name"]}',
+                "action": f'2ª solicitação de "TROCA DE PEÇA" registrada por {user["full_name"]}',
                 "detail": "OS bloqueada automaticamente aguardando aprovação do ADM.",
             },
             *prev_hist,

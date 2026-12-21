@@ -47,6 +47,7 @@ import {
   isParecerTrocaDePecaState,
   normalizeOrderRgKey,
   OFICINA_UPLOAD_FORMATS,
+  requiresTrocaPecaApprovalForTechnicianState,
   sanitizeTechnicianOrderMutation,
   sanitizeUpdateFilename,
   SEGREGATED_UPLOAD_FORMATS,
@@ -8902,12 +8903,11 @@ const handleTechFinishOrder = (req: AuthenticatedRequest, res: express.Response)
     }
     if (
       String(req.user!.role || '').trim().toUpperCase() === 'TECNICO' &&
-      isParecerTrocaDePecaState(current.parecerTecnico) &&
-      String(current.trocaPecaAprovacaoStatus || '').trim().toUpperCase() !== 'APROVADO'
+      requiresTrocaPecaApprovalForTechnicianState(current)
     ) {
       res.status(403).json({
         error:
-          'Esta OS possui parecer "TROCA DE PEÇA" e precisa de aprovação do ADM antes de continuar ou finalizar. Salve o parecer para solicitar aprovação administrativa.',
+          'Esta OS já teve solicitação anterior de "TROCA DE PEÇA" e precisa de aprovação do ADM antes de continuar ou finalizar. Salve o parecer para solicitar aprovação administrativa.',
       });
       return;
     }
@@ -8923,11 +8923,18 @@ const handleTechFinishOrder = (req: AuthenticatedRequest, res: express.Response)
     const nextVersion = existing ? Number(existing.version) + 1 : 1;
     const prevHist = Array.isArray(current.historico) ? current.historico : [];
     const wasReturned = Boolean(String(current.devolvidoAoTecnicoMotivo || '').trim() || String(current.devolvidoAoTecnicoEm || '').trim());
+    const isInitialTrocaPeca =
+      isParecerTrocaDePecaState(current.parecerTecnico) &&
+      !Boolean(current.trocaPecaPedidoInicialEnviado) &&
+      String(current.trocaPecaAprovacaoStatus || '').trim().toUpperCase() !== 'APROVADO';
+    const partsResumo = String(current.resumoPecas || '').trim();
     const finishDetail = obs
-      ? `${wasReturned ? 'Tratativa concluída · ' : ''}Aguardando conferência · Obs: ${obs}`
+      ? `${wasReturned ? 'Tratativa concluída · ' : isInitialTrocaPeca ? 'Pedido inicial de peças enviado · ' : ''}Aguardando conferência · Obs: ${obs}`
       : wasReturned
         ? 'Tratativa da devolução concluída · Enviada para Aguardando Conferência'
-        : 'Enviada para Aguardando Conferência';
+        : isInitialTrocaPeca
+          ? `Pedido inicial de peças enviado pelo técnico${partsResumo ? ` (${partsResumo})` : ''}`
+          : 'Enviada para Aguardando Conferência';
     const updatedOrder: Record<string, unknown> = {
       ...current,
       id: oid,
@@ -8962,6 +8969,21 @@ const handleTechFinishOrder = (req: AuthenticatedRequest, res: express.Response)
       solicitacaoReaberturaPor: '',
       solicitacaoReaberturaEm: '',
       solicitacaoReaberturaMotivo: '',
+      ...(isParecerTrocaDePecaState(current.parecerTecnico)
+        ? {
+            trocaPecaPedidoInicialEnviado: true,
+            trocaPecaPedidoInicialEm: String(current.trocaPecaPedidoInicialEm || stamp),
+            trocaPecaPedidoInicialPor: String(current.trocaPecaPedidoInicialPor || req.user!.full_name),
+          }
+        : {}),
+      ultimoEnvioTecnicoEm: stamp,
+      ultimoEnvioTecnicoPor: req.user!.full_name,
+      ultimoEnvioTecnicoTipo: isInitialTrocaPeca ? 'PEDIDO_PECA_CONCLUIDO' : 'CONCLUIDA',
+      ultimoEnvioTecnicoResumo: isInitialTrocaPeca
+        ? partsResumo
+          ? `Pedido de peças: ${partsResumo}`
+          : 'Pedido inicial de peças (Troca de Peça)'
+        : obs || parecerRaw || 'Concluída pelo técnico',
       customTabId: '',
       pinnedTabId: 'tech_bench',
       tecnicoResponsavel: String(current.tecnicoResponsavel || '').trim() || req.user!.full_name,
@@ -8973,7 +8995,9 @@ const handleTechFinishOrder = (req: AuthenticatedRequest, res: express.Response)
         ...prevHist,
         {
           at: stamp,
-          action: `Técnico finalizou ("Terminei") — ${req.user!.full_name}`,
+          action: isInitialTrocaPeca
+            ? `Técnico enviou pedido de peças ("Troca de Peça") — ${req.user!.full_name}`
+            : `Técnico finalizou ("Terminei") — ${req.user!.full_name}`,
           detail: finishDetail,
         },
       ],
@@ -9491,6 +9515,11 @@ app.post(
       solicitacaoReaberturaPor: req.user!.full_name,
       solicitacaoReaberturaEm: stamp,
       solicitacaoReaberturaMotivo: motivo,
+      ultimoEnvioTecnicoEm: stamp,
+      ultimoEnvioTecnicoPor: req.user!.full_name,
+      ultimoEnvioTecnicoTipo: 'SOLICITACAO_REABERTURA',
+      ultimoEnvioTecnicoResumo: motivo,
+      ...(!isOrderConcludedState(current) ? { customTabId: '', pinnedTabId: 'tech_bench' } : {}),
       historico: [
         ...prevHist,
         {
@@ -9973,6 +10002,10 @@ const handleRequestOpenOrder = (req: AuthenticatedRequest, res: express.Response
       solicitacaoAberturaRecusadaEm: '',
       solicitacaoAberturaRecusadaPor: '',
       solicitacaoAberturaRecusadaMotivo: '',
+      ultimoEnvioTecnicoEm: stamp,
+      ultimoEnvioTecnicoPor: req.user!.full_name,
+      ultimoEnvioTecnicoTipo: 'SOLICITACAO_ABERTURA',
+      ultimoEnvioTecnicoResumo: motivo || 'Solicitação de liberação pelo técnico',
       customTabId: '',
       pinnedTabId: 'tech_bench',
       historico: [
@@ -10273,6 +10306,10 @@ const handleReturnToAdmOrder = (req: AuthenticatedRequest, res: express.Response
       devolvidoAoAdmResolvidoEm: '',
       devolvidoAoAdmResolvidoPor: '',
       devolvidoAoAdmResposta: '',
+      ultimoEnvioTecnicoEm: stamp,
+      ultimoEnvioTecnicoPor: req.user!.full_name,
+      ultimoEnvioTecnicoTipo: 'DEVOLVIDA_ADM',
+      ultimoEnvioTecnicoResumo: motivo,
       customTabId: '',
       pinnedTabId: 'tech_bench',
       recados: [...prevNotes, returnNote],
@@ -10755,6 +10792,10 @@ app.post(
       bancadaIniciadaEm: stamp,
       bancadaIniciadaPor: req.user!.full_name,
       tecnicoResponsavel: req.user!.full_name,
+      ultimoEnvioTecnicoEm: stamp,
+      ultimoEnvioTecnicoPor: req.user!.full_name,
+      ultimoEnvioTecnicoTipo: 'INICIO_BANCADA',
+      ultimoEnvioTecnicoResumo: 'Equipamento em atendimento na bancada',
       historico: [
         ...prevHist,
         {
@@ -13463,9 +13504,34 @@ app.post(
     const becameWaitingTrocaPeca =
       isOrderWaitingTrocaPecaApprovalState(updatedOrder) &&
       !isOrderWaitingTrocaPecaApprovalState(prevOrderSnapshot || {});
-    if (becameWaitingTrocaPeca) {
+    if (canEvaluate) {
+      const isInitialPartOrderSave =
+        isParecerTrocaDePecaState(updatedOrder.parecerTecnico) &&
+        !isOrderWaitingTrocaPecaApprovalState(updatedOrder) &&
+        String(updatedOrder.trocaPecaAprovacaoStatus || '').trim().toUpperCase() !== 'APROVADO';
+      const partsResumo = String(updatedOrder.resumoPecas || '').trim();
+      const pauseLabel = String(updatedOrder.motivoParadaPecaNome || updatedOrder.motivoParadaDetalhe || updatedOrder.motivoParada || '').trim();
+      let sendType = 'ATUALIZACAO';
+      let sendSummary = String(updatedOrder.avaliadoResumo || summaryText || updatedOrder.parecerTecnico || 'Atualização técnica').trim();
+      if (becameWaitingTrocaPeca) {
+        sendType = 'APROVACAO_TROCA_PECA';
+        sendSummary = partsResumo ? `2ª troca de peça: ${partsResumo}` : 'Solicitação de aprovação para 2ª troca de peça';
+      } else if (wasReturned && !isPauseUpdate && !isPartRequestUpdate) {
+        sendType = 'TRATATIVA';
+        sendSummary = prevReturnMotivo ? `Tratativa: ${prevReturnMotivo}` : 'Tratativa enviada pelo técnico';
+      } else if (isPauseUpdate) {
+        sendType = 'PAUSADA';
+        sendSummary = pauseLabel ? `Pausada: ${pauseLabel}` : 'OS pausada pelo técnico';
+      } else if (isInitialPartOrderSave || isPartRequestUpdate) {
+        sendType = 'PEDIDO_PECA';
+        sendSummary = partsResumo ? `Pedido de peças: ${partsResumo}` : 'Pedido inicial de peças (Troca de Peça)';
+      }
       updatedOrder.customTabId = '';
       updatedOrder.pinnedTabId = 'tech_bench';
+      updatedOrder.ultimoEnvioTecnicoEm = stampBr;
+      updatedOrder.ultimoEnvioTecnicoPor = req.user!.full_name;
+      updatedOrder.ultimoEnvioTecnicoTipo = sendType;
+      updatedOrder.ultimoEnvioTecnicoResumo = sendSummary;
     }
 
     const histEntry = body.historyEntry;
@@ -13488,7 +13554,7 @@ app.post(
       updatedOrder.historico = [
         {
           at: stampBr,
-          action: `Parecer "TROCA DE PEÇA" registrado por ${req.user!.full_name}`,
+          action: `2ª solicitação de "TROCA DE PEÇA" registrada por ${req.user!.full_name}`,
           detail: 'OS bloqueada automaticamente aguardando aprovação do ADM.',
         },
         ...prevHist,

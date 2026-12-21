@@ -4,6 +4,7 @@ import {
   DEFAULT_CONFIG,
   buildOrderPatchForTargetTab,
   buildReopenToCheckPatch,
+  doesOrderRequireTrocaPecaApproval,
   formatIsoDateBr,
   getNormalizedScheduledDate,
   getOrderActiveCustomTab,
@@ -673,5 +674,61 @@ test('all 5 OS scheduled for tomorrow with Qualquer técnico appear for every te
     0
   );
 });
+
+test('1st-time TROCA DE PEÇA does not require ADM approval, 2nd-time does, and all tech sends route to tech_bench with timestamp', () => {
+  const baseOrder: ServiceOrder = {
+    id: 'os-troca-1',
+    rg: '77001',
+    marca: 'METALFRIO',
+    modelo: 'VN50',
+    situacaoAtual: 'EM CONSERTO',
+    statusOS: 'EM CONSERTO',
+    parecerTecnico: 'TROCA DE PEÇA',
+    resumoPecas: '1x TERMOSTATO',
+    autorizadoTecnico: true,
+    bancadaIniciadaEm: '21/12/2026 08:10',
+    bancadaIniciadaPor: 'João',
+  } as ServiceOrder;
+
+  // 1ª vez: não exige aprovação ADM
+  assert.equal(doesOrderRequireTrocaPecaApproval(baseOrder), false);
+
+  // Envio do 1º pedido de peças pelo técnico vai para Bancada do Técnico com selo Pedido de Peças e data/hora
+  const sentInitialPartOrder: ServiceOrder = {
+    ...baseOrder,
+    trocaPecaPedidoInicialEm: '21/12/2026 08:30',
+    trocaPecaPedidoInicialPor: 'João',
+    ultimoEnvioTecnicoEm: '21/12/2026 08:30',
+    ultimoEnvioTecnicoPor: 'João',
+    ultimoEnvioTecnicoTipo: 'PEDIDO_PECA',
+    ultimoEnvioTecnicoResumo: '1x TERMOSTATO',
+    pinnedTabId: 'tech_bench',
+  };
+  const infoInitial = getTechBenchInfo(sentInitialPartOrder);
+  assert.equal(infoInitial.state, 'SENT_TO_ADM');
+  assert.equal(infoInitial.isInitialPartOrder, true);
+  assert.equal(infoInitial.sentLabel, 'Pedido de Peças');
+  assert.equal(infoInitial.sentAt, '21/12/2026 08:30');
+  assert.equal(getOrderOficinaTabKey(sentInitialPartOrder), 'tech_bench');
+
+  // 2ª vez (após pedido inicial já concluído ou com OS Reprocesso): exige aprovação ADM
+  assert.equal(
+    doesOrderRequireTrocaPecaApproval({ ...baseOrder, trocaPecaPedidoInicialEnviado: true }),
+    true
+  );
+  assert.equal(
+    doesOrderRequireTrocaPecaApproval({ ...baseOrder, osReprocesso: 'REP-999' }),
+    true
+  );
+  assert.equal(
+    doesOrderRequireTrocaPecaApproval({
+      ...baseOrder,
+      trocaPecaPedidoInicialEnviado: true,
+      trocaPecaAprovacaoStatus: 'APROVADO',
+    }),
+    false
+  );
+});
+
 
 

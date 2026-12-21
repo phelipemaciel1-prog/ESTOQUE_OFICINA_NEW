@@ -2450,10 +2450,14 @@ export const TableView: React.FC<TableViewProps> = ({
                                   {bench.finishedBy ? ` · ${bench.finishedBy}` : ''}
                                 </span>
                               )}
-                              {bench.sentLabel && (
+                              {bench.sentLabel && !(bench.finishedAt && bench.sentLabel === 'Concluída pelo Técnico') && (
                                 <span
-                                  title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
-                                  className="inline-flex items-center gap-1 text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-300 font-mono tabular-nums"
+                                  title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}${bench.sentSummary ? ` · ${bench.sentSummary}` : ''}`}
+                                  className={`inline-flex items-center gap-1 text-[10px] font-extrabold px-1.5 py-0.5 rounded font-mono tabular-nums border ${
+                                    bench.isInitialPartOrder
+                                      ? 'bg-sky-100 text-sky-900 border-sky-300'
+                                      : 'bg-violet-100 text-violet-800 border-violet-300'
+                                  }`}
                                 >
                                   {bench.sentLabel}
                                   {bench.sentAt ? `: ${bench.sentAt}` : ''}
@@ -3208,10 +3212,14 @@ export const TableView: React.FC<TableViewProps> = ({
                               {bench.finishedBy ? ` · ${bench.finishedBy}` : ''}
                             </span>
                           )}
-                          {bench.sentLabel && (
+                          {bench.sentLabel && !(bench.finishedAt && bench.sentLabel === 'Concluída pelo Técnico') && (
                             <span
-                              title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
-                              className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-300 font-mono tabular-nums w-fit"
+                              title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}${bench.sentSummary ? ` · ${bench.sentSummary}` : ''}`}
+                              className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded font-mono tabular-nums w-fit border ${
+                                bench.isInitialPartOrder
+                                  ? 'bg-sky-100 text-sky-900 border-sky-300'
+                                  : 'bg-violet-100 text-violet-800 border-violet-300'
+                              }`}
                             >
                               {bench.sentLabel}
                               {bench.sentAt ? `: ${bench.sentAt}` : ''}
@@ -3930,10 +3938,14 @@ export const TableView: React.FC<TableViewProps> = ({
                             Finalizou: {bench.finishedAt}
                           </span>
                         )}
-                        {bench.sentLabel && (
+                        {bench.sentLabel && !(bench.finishedAt && bench.sentLabel === 'Concluída pelo Técnico') && (
                           <span
-                            title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
-                            className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-300 font-mono tabular-nums w-fit leading-tight"
+                            title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}${bench.sentSummary ? ` · ${bench.sentSummary}` : ''}`}
+                            className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded font-mono tabular-nums w-fit leading-tight border ${
+                              bench.isInitialPartOrder
+                                ? 'bg-sky-100 text-sky-900 border-sky-300'
+                                : 'bg-violet-100 text-violet-800 border-violet-300'
+                            }`}
                           >
                             {bench.sentLabel}
                             {bench.sentAt ? `: ${bench.sentAt}` : ''}

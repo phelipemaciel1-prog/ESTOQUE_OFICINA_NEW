@@ -426,8 +426,8 @@ describe('authorizeAndPrepareOficinaState', () => {
       parecerTecnico: 'EM ANÁLISE',
     };
 
-    // Técnico tenta salvar TROCA DE PEÇA e tentar se auto-aprovar -> servidor força AGUARDANDO_ADM e impede auto-aprovação
-    const sanitized = sanitizeTechnicianOrderMutation(
+    // 1ª vez que o técnico marca TROCA DE PEÇA = pedido inicial de peças (NÃO exige aprovação ADM nem trava, mas técnico não pode se auto-aprovar nem alterar autorização)
+    const firstPartRequest = sanitizeTechnicianOrderMutation(
       prevAuthorized,
       {
         ...prevAuthorized,
@@ -436,10 +436,33 @@ describe('authorizeAndPrepareOficinaState', () => {
         autorizadoTecnico: false,
       },
       'Técnico João',
+      '17/12/2026 09:50'
+    );
+    assert.equal(firstPartRequest.trocaPecaAprovacaoStatus, '');
+    assert.equal(firstPartRequest.trocaPecaPedidoInicialEm, '17/12/2026 09:50');
+    assert.equal(firstPartRequest.trocaPecaPedidoInicialPor, 'Técnico João');
+    assert.equal(firstPartRequest.autorizadoTecnico, true); // técnico não pode alterar flag de autorização
+    assert.equal(isOrderWaitingTrocaPecaApprovalState(firstPartRequest), false);
+    assert.equal(isOrderLockedForTechnicianState(firstPartRequest), false);
+
+    // 2ª vez marcando TROCA DE PEÇA (após pedido inicial já concluído/enviado) -> servidor força AGUARDANDO_ADM e impede auto-aprovação
+    const prevAfterInitialSent = {
+      ...firstPartRequest,
+      trocaPecaPedidoInicialEnviado: true,
+    };
+    const sanitized = sanitizeTechnicianOrderMutation(
+      prevAfterInitialSent,
+      {
+        ...prevAfterInitialSent,
+        parecerTecnico: 'TROCA DE PEÇA',
+        trocaPecaAprovacaoStatus: 'APROVADO',
+        autorizadoTecnico: false,
+      },
+      'Técnico João',
       '17/12/2026 10:00'
     );
     assert.equal(sanitized.trocaPecaAprovacaoStatus, 'AGUARDANDO_ADM');
-    assert.equal(sanitized.autorizadoTecnico, true); // técnico não pode alterar flag de autorização
+    assert.equal(sanitized.autorizadoTecnico, true);
     assert.equal(isOrderWaitingTrocaPecaApprovalState(sanitized), true);
     assert.equal(isOrderLockedForTechnicianState(sanitized), true);
     assert.match(getTechnicianLockReasonMessage(sanitized), /aguardando aprovação do ADM/i);

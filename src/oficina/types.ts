@@ -450,6 +450,15 @@ export interface ServiceOrder {
   trocaPecaRecusadoPor?: string;
   trocaPecaRecusadoEm?: string;
   trocaPecaRecusadoMotivo?: string;
+  /** 1ª vez que o técnico marcou TROCA DE PEÇA = pedido inicial de peças (não exige aprovação ADM) */
+  trocaPecaPedidoInicialEnviado?: boolean;
+  trocaPecaPedidoInicialEm?: string;
+  trocaPecaPedidoInicialPor?: string;
+  /** Registro unificado do último envio/ação do técnico com data e hora para exibição imediata ao ADM */
+  ultimoEnvioTecnicoEm?: string;
+  ultimoEnvioTecnicoPor?: string;
+  ultimoEnvioTecnicoTipo?: string;
+  ultimoEnvioTecnicoResumo?: string;
   devolvidoAoAdm?: boolean;
   devolvidoAoAdmMotivo?: string;
   devolvidoAoAdmPor?: string;
@@ -531,6 +540,52 @@ export function isOrderWaitingTrocaPecaApproval(order?: Partial<ServiceOrder> | 
   if (order.trocaPecaAprovacaoStatus === 'AGUARDANDO_ADM') return true;
   if (order.trocaPecaAprovacaoStatus === 'APROVADO') return false;
   return false;
+}
+
+/**
+ * Na 1ª vez que o técnico marca "TROCA DE PEÇA" em um chamado, trata-se do pedido inicial de peças
+ * (não exige aprovação ADM nem trava a OS). A aprovação ADM só é exigida a partir da 2ª vez
+ * (após um pedido inicial já enviado/finalizado, ou em OS já com Reprocesso/aprovação prévia).
+ */
+export function doesOrderRequireTrocaPecaApproval(order?: Partial<ServiceOrder> | null): boolean {
+  if (!order) return false;
+  if (!isParecerTrocaDePeca(order.parecerTecnico)) return false;
+  if (order.trocaPecaAprovacaoStatus === 'APROVADO') return false;
+  if (order.trocaPecaAprovacaoStatus === 'AGUARDANDO_ADM' || order.trocaPecaAprovacaoStatus === 'RECUSADO') {
+    return true;
+  }
+  if (Boolean(order.trocaPecaPedidoInicialEnviado)) return true;
+  if (Boolean(String(order.osReprocesso || '').trim())) return true;
+  return false;
+}
+
+export function getTechSendTypeLabel(tipo?: string | null): string {
+  switch (String(tipo || '').trim().toUpperCase()) {
+    case 'PEDIDO_PECA':
+      return 'Pedido de Peças';
+    case 'PEDIDO_PECA_CONCLUIDO':
+      return 'Pedido de Peças Enviado';
+    case 'CONCLUIDA':
+      return 'Concluída pelo Técnico';
+    case 'TRATATIVA':
+      return 'Tratativa Enviada';
+    case 'DEVOLVIDA_ADM':
+      return 'Devolvida ao ADM';
+    case 'SOLICITACAO_ABERTURA':
+      return 'Pedido de Liberação';
+    case 'SOLICITACAO_REABERTURA':
+      return 'Pedido de Reabertura';
+    case 'APROVACAO_TROCA_PECA':
+      return 'Aprovação 2ª Troca de Peça';
+    case 'PAUSADA':
+      return 'Pausada pelo Técnico';
+    case 'INICIO_BANCADA':
+      return 'Iniciou Bancada';
+    case 'ATUALIZACAO':
+      return 'Enviada pelo Técnico';
+    default:
+      return '';
+  }
 }
 
 export function isOrderAuthorizedForTechnician(order?: Partial<ServiceOrder> | null): boolean {
@@ -1185,6 +1240,8 @@ export interface TechBenchInfo {
   sentAt: string;
   sentBy: string;
   sentLabel: string;
+  sentSummary: string;
+  isInitialPartOrder: boolean;
 }
 
 export function getTechBenchInfo(order: ServiceOrder): TechBenchInfo {
@@ -1196,22 +1253,41 @@ export function getTechBenchInfo(order: ServiceOrder): TechBenchInfo {
   const finishedBy = isTechFinished
     ? String(order.aguardandoConferenciaPor || order.tecnicoResponsavel || '').trim()
     : '';
+  const isInitialPartOrder = Boolean(
+    isParecerTrocaDePeca(order.parecerTecnico) &&
+      !isOrderWaitingTrocaPecaApproval(order) &&
+      (order.trocaPecaPedidoInicialEm || order.trocaPecaPedidoInicialEnviado || order.ultimoEnvioTecnicoTipo === 'PEDIDO_PECA' || order.ultimoEnvioTecnicoTipo === 'PEDIDO_PECA_CONCLUIDO')
+  );
 
   let sentAt = '';
   let sentBy = '';
   let sentLabel = '';
+  let sentSummary = String(order.ultimoEnvioTecnicoResumo || '').trim();
+
   if (order.devolvidoAoAdm) {
     sentLabel = 'Devolvida ao ADM';
-    sentAt = String(order.devolvidoAoAdmEm || '').trim();
+    sentAt = String(order.devolvidoAoAdmEm || order.ultimoEnvioTecnicoEm || '').trim();
     sentBy = String(order.devolvidoAoAdmPor || order.tecnicoResponsavel || '').trim();
+    sentSummary = String(order.devolvidoAoAdmMotivo || sentSummary).trim();
   } else if (order.solicitacaoAbertura) {
     sentLabel = 'Pedido de liberação';
-    sentAt = String(order.solicitacaoAberturaEm || '').trim();
+    sentAt = String(order.solicitacaoAberturaEm || order.ultimoEnvioTecnicoEm || '').trim();
     sentBy = String(order.solicitacaoAberturaPor || order.tecnicoResponsavel || '').trim();
+    sentSummary = String(order.solicitacaoAberturaMotivo || sentSummary).trim();
   } else if (isOrderWaitingTrocaPecaApproval(order)) {
-    sentLabel = 'Aprovação troca de peça';
-    sentAt = String(order.trocaPecaAprovacaoSolicitadaEm || '').trim();
+    sentLabel = 'Aprovação 2ª troca de peça';
+    sentAt = String(order.trocaPecaAprovacaoSolicitadaEm || order.ultimoEnvioTecnicoEm || '').trim();
     sentBy = String(order.trocaPecaAprovacaoSolicitadaPor || order.tecnicoResponsavel || '').trim();
+    sentSummary = String(order.resumoPecas || sentSummary).trim();
+  } else if (order.ultimoEnvioTecnicoEm && String(order.ultimoEnvioTecnicoTipo || '').trim().toUpperCase() !== 'INICIO_BANCADA') {
+    sentLabel = getTechSendTypeLabel(order.ultimoEnvioTecnicoTipo) || 'Enviada pelo Técnico';
+    sentAt = String(order.ultimoEnvioTecnicoEm || '').trim();
+    sentBy = String(order.ultimoEnvioTecnicoPor || order.tecnicoResponsavel || '').trim();
+  } else if (order.trocaPecaPedidoInicialEm && isParecerTrocaDePeca(order.parecerTecnico)) {
+    sentLabel = 'Pedido de Peças';
+    sentAt = String(order.trocaPecaPedidoInicialEm || '').trim();
+    sentBy = String(order.trocaPecaPedidoInicialPor || order.tecnicoResponsavel || '').trim();
+    sentSummary = String(order.resumoPecas || sentSummary).trim();
   }
 
   let state: TechBenchActivityState = null;
@@ -1234,6 +1310,8 @@ export function getTechBenchInfo(order: ServiceOrder): TechBenchInfo {
     sentAt,
     sentBy,
     sentLabel,
+    sentSummary,
+    isInitialPartOrder,
   };
 }
 

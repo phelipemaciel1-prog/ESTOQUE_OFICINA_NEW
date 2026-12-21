@@ -115,6 +115,7 @@ import {
   isOrderLockedForTechnician,
   isOrderPaused,
   isOrderScheduledForDate,
+  doesOrderRequireTrocaPecaApproval,
   isOrderWaitingTrocaPecaApproval,
   isParecerEmpty,
   isParecerTrocaDePeca,
@@ -2242,7 +2243,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         updatedOrder.concluidoPor = user.full_name;
         updatedOrder.customTabId = '';
         updatedOrder.pinnedTabId = 'completed';
-      } else if (updatedOrder.trocaPecaAprovacaoStatus === 'AGUARDANDO_ADM') {
+      } else if (updatedOrder.trocaPecaAprovacaoStatus === 'AGUARDANDO_ADM' || isRestrictedTech) {
         updatedOrder.customTabId = '';
         updatedOrder.pinnedTabId = 'tech_bench';
       }
@@ -2341,11 +2342,15 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       playScannerTone('valid');
       setToastMsg(
         isOrderWaitingTrocaPecaApproval(finalSaved)
-          ? 'Parecer TROCA DE PEÇA salvo! Enviado para "Bancada do Técnico" (aguardando aprovação ADM).'
+          ? '2ª TROCA DE PEÇA salva! Enviada para "Bancada do Técnico" (aguardando aprovação ADM).'
+          : isRestrictedTech && isParecerTrocaDePeca(finalSaved.parecerTecnico) && finalSaved.trocaPecaAprovacaoStatus !== 'APROVADO'
+          ? 'Pedido de peças salvo e enviado para "Bancada do Técnico" (ADM) com data e hora!'
           : wasReturned && isOrderAwaitingConference(finalSaved)
           ? 'Tratativa salva! Enviada para "Bancada do Técnico" (ADM) e movida para sua aba "Concluídas".'
           : wasReturned
-          ? 'Tratativa salva e sincronizada!'
+          ? 'Tratativa salva e enviada para "Bancada do Técnico" (ADM)!'
+          : isRestrictedTech
+          ? 'Andamento salvo e enviado para "Bancada do Técnico" (ADM) com data e hora!'
           : 'Parecer, peças e fotos salvos e sincronizados!'
       );
       setTimeout(() => {
@@ -4662,14 +4667,25 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     </div>
                   </div>
                 )}
-                {!isLockedForCurrentUser && isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO' && (
+                {!isLockedForCurrentUser && doesOrderRequireTrocaPecaApproval(formData) && (
                   <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-[11px] font-bold text-amber-900 dark:text-amber-200 flex items-start gap-1.5">
                     <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                     <span>
-                      Ao salvar com parecer <strong>TROCA DE PEÇA</strong>, esta OS será encaminhada automaticamente para <strong>Aguardando aprovação ADM</strong>.
+                      Esta OS já teve pedido anterior de peça. Ao salvar novamente com <strong>TROCA DE PEÇA</strong>, será enviada para <strong>Aguardando aprovação ADM</strong> na Bancada do Técnico.
                     </span>
                   </div>
                 )}
+                {!isLockedForCurrentUser &&
+                  !doesOrderRequireTrocaPecaApproval(formData) &&
+                  isParecerTrocaDePeca(formData.parecerTecnico) &&
+                  formData.trocaPecaAprovacaoStatus !== 'APROVADO' && (
+                    <div className="p-2.5 rounded-lg bg-sky-50 dark:bg-sky-950/50 border border-sky-300 dark:border-sky-700 text-[11px] font-bold text-sky-900 dark:text-sky-200 flex items-start gap-1.5">
+                      <Package className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+                      <span>
+                        <strong>1º Pedido de Peças (sem bloqueio):</strong> não exige aprovação do ADM. Ao salvar ou finalizar, o pedido vai direto para a <strong>Bancada do Técnico</strong> com data e hora para o ADM providenciar as peças.
+                      </span>
+                    </div>
+                  )}
               </div>
 
               {/* Tipo de Porta & Fabricante (Preenche automático no PDF do Checklist) */}
@@ -5405,8 +5421,8 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         disabled={saving || finishBusy}
                         onClick={() => {
                           if (!validateParecerBeforeSave()) return;
-                          if (isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO') {
-                            setToastMsg('Parecer TROCA DE PEÇA exige aprovação do ADM antes de finalizar. Clique em "Enviar p/ Aprovação ADM" abaixo.');
+                          if (doesOrderRequireTrocaPecaApproval(formData)) {
+                            setToastMsg('2ª solicitação de TROCA DE PEÇA exige aprovação do ADM antes de finalizar. Clique em "Enviar p/ Aprovação ADM" abaixo.');
                             setTimeout(() => setToastMsg(''), 4000);
                             return;
                           }
@@ -5417,7 +5433,13 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         className="min-h-[48px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 shadow-md active:scale-95 transition disabled:opacity-50"
                       >
                         <CheckCircle2 className="w-5 h-5 shrink-0" />
-                        <span>Finalizar p/ Conferência</span>
+                        <span>
+                          {!doesOrderRequireTrocaPecaApproval(formData) &&
+                          isParecerTrocaDePeca(formData.parecerTecnico) &&
+                          formData.trocaPecaAprovacaoStatus !== 'APROVADO'
+                            ? 'Enviar Pedido & Finalizar'
+                            : 'Finalizar p/ Conferência'}
+                        </span>
                       </button>
                     )}
 
@@ -5463,8 +5485,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                       <span>
                         {saving
                           ? 'Salvando...'
-                          : isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO'
+                          : doesOrderRequireTrocaPecaApproval(formData)
                           ? 'Enviar p/ Aprovação ADM'
+                          : isParecerTrocaDePeca(formData.parecerTecnico) && formData.trocaPecaAprovacaoStatus !== 'APROVADO'
+                          ? 'Enviar Pedido de Peças'
                           : formData.devolvidoAoTecnicoMotivo
                           ? 'Salvar Tratativa'
                           : 'Salvar Andamento'}

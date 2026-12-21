@@ -1816,10 +1816,14 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                                   Finalizou: {bench.finishedAt}
                                 </span>
                               )}
-                              {bench.sentLabel && (
+                              {bench.sentLabel && !(bench.finishedAt && bench.sentLabel === 'Concluída pelo Técnico') && (
                                 <span
-                                  title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-200 border border-violet-300 dark:border-violet-700 font-extrabold"
+                                  title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}${bench.sentSummary ? ` · ${bench.sentSummary}` : ''}`}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-extrabold border ${
+                                    bench.isInitialPartOrder
+                                      ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-900 dark:text-sky-200 border-sky-300 dark:border-sky-700'
+                                      : 'bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-200 border-violet-300 dark:border-violet-700'
+                                  }`}
                                 >
                                   {bench.sentLabel}
                                   {bench.sentAt ? `: ${bench.sentAt}` : ''}
