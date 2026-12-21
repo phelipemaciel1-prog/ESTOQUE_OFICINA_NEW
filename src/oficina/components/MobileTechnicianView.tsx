@@ -973,7 +973,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
   const isDailyPriorityItem = useCallback(
     (item: UnifiedTechItem) => {
       if (!item.order) return false;
-      if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+      if (
+        isOrderBlocked(item.order) ||
+        isOrderCompleted(item.order) ||
+        isOrderAwaitingConference(item.order) ||
+        isOrderChecked(item.order)
+      ) {
+        return false;
+      }
       const isViewingToday = selectedDemandDate === getTodayIsoLocal();
       const returnedForAdjustment =
         isViewingToday &&
@@ -990,6 +997,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     for (const item of baseItems) {
       const o = item.order;
       if (!o) continue;
+      if (
+        isOrderBlocked(o) ||
+        isOrderCompleted(o) ||
+        isOrderAwaitingConference(o) ||
+        isOrderChecked(o)
+      ) {
+        continue;
+      }
       const d = getNormalizedScheduledDate(o);
       if (!d || !isOrderScheduledForDate(o, d, user, isRestrictedTech)) continue;
       counts.set(d, (counts.get(d) || 0) + 1);
@@ -1005,7 +1020,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const isUrgentItem = useCallback((item: UnifiedTechItem) => {
     if (!item.order) return false;
-    if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+    if (
+      isOrderBlocked(item.order) ||
+      isOrderCompleted(item.order) ||
+      isOrderAwaitingConference(item.order) ||
+      isOrderChecked(item.order)
+    ) {
+      return false;
+    }
     return item.order.prioridade === 'URGENTE' || isTechPriorityOrder(item.order);
   }, []);
 
@@ -1020,7 +1042,14 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
 
   const isWaitingPartItem = useCallback((item: UnifiedTechItem) => {
     if (!item.order) return false;
-    if (isOrderBlocked(item.order) || isOrderCompleted(item.order)) return false;
+    if (
+      isOrderBlocked(item.order) ||
+      isOrderCompleted(item.order) ||
+      isOrderAwaitingConference(item.order) ||
+      isOrderChecked(item.order)
+    ) {
+      return false;
+    }
     const sit = String(item.order.situacaoAtual || '').toUpperCase();
     return item.order.motivoParada === 'PECA' || sit.includes('PEÇA') || sit.includes('PECA') || isOrderWaitingTrocaPecaApproval(item.order);
   }, []);
@@ -1135,6 +1164,17 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     [baseItems]
   );
   const completedCount = completedItems.length;
+  const activeAllCount = useMemo(
+    () =>
+      baseItems.filter(
+        (i) =>
+          !i.order ||
+          (!isOrderBlocked(i.order) &&
+            !isOrderAwaitingConference(i.order) &&
+            !isOrderChecked(i.order))
+      ).length,
+    [baseItems]
+  );
   const withOsCount = useMemo(() => baseItems.filter((i) => !i.isStockOnly).length, [baseItems]);
   const stockOnlyCount = useMemo(() => baseItems.filter((i) => i.isStockOnly).length, [baseItems]);
   const touchedCount = useMemo(() => baseItems.filter((i) => i.touched).length, [baseItems]);
@@ -1373,26 +1413,36 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     }
 
     if (filterMode === 'ENVIADAS_HIST') {
-      const sentAndBlocked = baseItems.filter(
+      const techConcluded = baseItems.filter(
         (item) =>
           item.order &&
-          (isOrderAwaitingConference(item.order) ||
-            isOrderChecked(item.order) ||
-            isOrderBlocked(item.order))
+          !isOrderBlocked(item.order) &&
+          (isOrderAwaitingConference(item.order) || isOrderChecked(item.order))
       );
-      return [...sentAndBlocked, ...completedItems].sort((a, b) => {
-        const aConf = a.order && isOrderAwaitingConference(a.order) ? 0 : 1;
-        const bConf = b.order && isOrderAwaitingConference(b.order) ? 0 : 1;
-        if (aConf !== bConf) return aConf - bConf;
-        const aComp = a.order && isOrderCompleted(a.order) ? 1 : 0;
-        const bComp = b.order && isOrderCompleted(b.order) ? 1 : 0;
-        if (aComp !== bComp) return aComp - bComp;
+      return [...techConcluded, ...completedItems].sort((a, b) => {
+        const rank = (it: UnifiedTechItem) => {
+          if (!it.order) return 3;
+          if (isOrderAwaitingConference(it.order)) return 0;
+          if (isOrderChecked(it.order) && !isOrderCompleted(it.order)) return 1;
+          return 2;
+        };
+        const rDiff = rank(a) - rank(b);
+        if (rDiff !== 0) return rDiff;
         if (a.order && b.order) return compareOrdersByPriorityAndAge(a.order, b.order);
         return a.updatedAt.localeCompare(b.updatedAt);
       });
     }
 
     const filtered = baseItems.filter((item) => {
+      if (
+        filterMode === 'TODOS' &&
+        item.order &&
+        (isOrderBlocked(item.order) ||
+          isOrderAwaitingConference(item.order) ||
+          isOrderChecked(item.order))
+      ) {
+        return false;
+      }
       if (filterMode === 'PRIORIDADES_DIA' && !isDailyPriorityItem(item)) return false;
       if (filterMode === 'URGENTES' && !isUrgentItem(item)) return false;
       if (filterMode === 'FILA_SERVICOS' && !isServiceQueueItem(item)) return false;
@@ -2190,6 +2240,11 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
         updatedOrder.concluidoManual = true;
         updatedOrder.concluidoEm = nowStamp;
         updatedOrder.concluidoPor = user.full_name;
+        updatedOrder.customTabId = '';
+        updatedOrder.pinnedTabId = 'completed';
+      } else if (updatedOrder.trocaPecaAprovacaoStatus === 'AGUARDANDO_ADM') {
+        updatedOrder.customTabId = '';
+        updatedOrder.pinnedTabId = 'tech_bench';
       }
 
       if (!isRestrictedTech && currentOs && currentOs !== originalOs) {
@@ -2255,6 +2310,10 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
           auditadoPorPerfil: updatedOrder.auditadoPorPerfil,
           auditadoResumo: updatedOrder.auditadoResumo,
           concluidoManual: updatedOrder.concluidoManual,
+          concluidoEm: updatedOrder.concluidoEm,
+          concluidoPor: updatedOrder.concluidoPor,
+          pinnedTabId: updatedOrder.pinnedTabId,
+          customTabId: updatedOrder.customTabId,
           lastTouchedBy: updatedOrder.lastTouchedBy,
           lastTouchedAt: updatedOrder.lastTouchedAt,
           lastTouchedSummary: updatedOrder.lastTouchedSummary,
@@ -2282,9 +2341,9 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       playScannerTone('valid');
       setToastMsg(
         isOrderWaitingTrocaPecaApproval(finalSaved)
-          ? 'Parecer TROCA DE PEÇA salvo! OS encaminhada para Aguardando aprovação ADM.'
+          ? 'Parecer TROCA DE PEÇA salvo! Enviado para "Bancada do Técnico" (aguardando aprovação ADM).'
           : wasReturned && isOrderAwaitingConference(finalSaved)
-          ? 'Tratativa salva e enviada para Conferência do escritório!'
+          ? 'Tratativa salva! Enviada para "Bancada do Técnico" (ADM) e movida para sua aba "Concluídas".'
           : wasReturned
           ? 'Tratativa salva e sincronizada!'
           : 'Parecer, peças e fotos salvos e sincronizados!'
@@ -2385,7 +2444,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setFinishError('');
       setParecerError('');
       playScannerTone('valid');
-      showToast('Enviado para AGUARDANDO CONFERÊNCIA! O responsável foi avisado.', 4000);
+      showToast('OS concluída! Enviada para "Bancada do Técnico" (ADM) e movida para sua aba "Concluídas".', 4000);
     } catch (err) {
       const errMsg =
         err instanceof Error && err.message
@@ -3157,7 +3216,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
               filterMode === 'CONFERIDAS' ||
               filterMode === 'CONCLUIDAS' ||
               filterMode === 'BLOQUEADAS';
-            const sentHistoryTotal = awaitingConfCount + checkedCount + completedCount + blockedCount;
+            const concludedTabTotal = awaitingConfCount + checkedCount + completedCount;
             return (
               <>
                 <div className="grid grid-cols-4 gap-1.5">
@@ -3187,16 +3246,19 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     },
                     {
                       id: 'ENVIADAS_HIST' as TechFilterMode,
-                      label: 'Enviadas / Hist.',
-                      count: sentHistoryTotal,
+                      label: 'Concluídas',
+                      count: concludedTabTotal,
                       active: isSentHistoryGroup,
-                      activeCls: 'bg-purple-600 text-white border-purple-700',
-                      idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800',
+                      activeCls: 'bg-emerald-600 text-white border-emerald-700',
+                      idleCls:
+                        concludedTabTotal > 0
+                          ? 'bg-emerald-50/70 dark:bg-emerald-950/35 text-emerald-900 dark:text-emerald-200 border-emerald-300 dark:border-emerald-800'
+                          : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800',
                     },
                     {
                       id: 'TODOS' as TechFilterMode,
-                      label: 'Todos',
-                      count: baseItems.length,
+                      label: 'Todas Ativas',
+                      count: activeAllCount,
                       active: filterMode === 'TODOS' || filterMode === 'MINHAS_OS' || filterMode === 'PRIORIDADES',
                       activeCls: 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 border-slate-900',
                       idleCls: 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800',
@@ -3216,17 +3278,19 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                   ))}
                 </div>
 
-                {/* Sub-filtro limpo apenas quando estiver em Enviadas / Histórico */}
+                {/* Sub-filtro limpo apenas quando estiver na aba Concluídas */}
                 {isSentHistoryGroup && (
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px] font-bold">
                     {[
-                      { id: 'ENVIADAS_HIST' as TechFilterMode, label: 'Tudo', count: sentHistoryTotal },
-                      { id: 'AGUARDANDO_CONF' as TechFilterMode, label: 'Ag. Conferência', count: awaitingConfCount },
+                      { id: 'ENVIADAS_HIST' as TechFilterMode, label: 'Todas Concluídas', count: concludedTabTotal },
+                      { id: 'AGUARDANDO_CONF' as TechFilterMode, label: 'Enviadas p/ ADM', count: awaitingConfCount },
                       ...(checkedCount > 0
                         ? [{ id: 'CONFERIDAS' as TechFilterMode, label: 'Conferidas', count: checkedCount }]
                         : []),
-                      { id: 'CONCLUIDAS' as TechFilterMode, label: 'Concluídas', count: completedCount },
-                      { id: 'BLOQUEADAS' as TechFilterMode, label: 'Bloqueadas', count: blockedCount },
+                      { id: 'CONCLUIDAS' as TechFilterMode, label: 'Finalizadas ADM', count: completedCount },
+                      ...(blockedCount > 0
+                        ? [{ id: 'BLOQUEADAS' as TechFilterMode, label: 'Bloqueadas', count: blockedCount }]
+                        : []),
                     ].map((sub) => (
                       <button
                         key={sub.id}
@@ -3234,7 +3298,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                         onClick={() => selectFilterMode(sub.id)}
                         className={`min-h-[34px] px-2.5 py-1 rounded-lg border whitespace-nowrap tabular-nums transition ${
                           filterMode === sub.id
-                            ? 'bg-purple-600 text-white border-purple-700'
+                            ? 'bg-emerald-600 text-white border-emerald-700'
                             : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
                         }`}
                       >
@@ -3442,7 +3506,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                 }}
                 className="px-4 py-2 rounded-xl bg-blue-600 text-white font-bold text-xs"
               >
-                Ver todas as OS disponíveis ({baseItems.length})
+                Ver todas as OS ativas ({activeAllCount})
               </button>
             )}
           </div>
@@ -3827,10 +3891,29 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
                     Peça liberada: {item.order.pecaLiberadaNome}
                   </span>
                 )}
-                {item.order?.bancadaIniciadaEm && !paused && !awaitingConf && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-950/70 text-blue-800 dark:text-blue-200 font-bold border border-blue-200 dark:border-blue-800">
+                {item.order?.bancadaIniciadaEm && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-950/70 text-blue-800 dark:text-blue-200 font-bold border border-blue-200 dark:border-blue-800 tabular-nums">
                     <Wrench className="w-3 h-3" />
-                    Em bancada{item.order.bancadaIniciadaPor ? ` · ${item.order.bancadaIniciadaPor}` : ''}
+                    Abriu bancada: {item.order.bancadaIniciadaEm}
+                    {item.order.bancadaIniciadaPor ? ` · ${item.order.bancadaIniciadaPor}` : ''}
+                  </span>
+                )}
+                {item.order?.aguardandoConferenciaEm && (awaitingConf || checked || completed) && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/70 text-emerald-800 dark:text-emerald-200 font-bold border border-emerald-300 dark:border-emerald-700 tabular-nums">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Concluída pelo técnico: {item.order.aguardandoConferenciaEm}
+                  </span>
+                )}
+                {completed && (item.order?.concluidoEm || item.order?.dataFinalizacao) && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-700/15 dark:bg-emerald-950/70 text-emerald-900 dark:text-emerald-200 font-bold border border-emerald-400 dark:border-emerald-700 tabular-nums">
+                    <Lock className="w-3 h-3" />
+                    Finalizada ADM: {item.order.concluidoEm || item.order.dataFinalizacao}
+                  </span>
+                )}
+                {item.order?.devolvidoAoAdm && item.order?.devolvidoAoAdmEm && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-violet-100 dark:bg-violet-950/70 text-violet-800 dark:text-violet-200 font-bold border border-violet-300 dark:border-violet-700 tabular-nums">
+                    <CornerUpLeft className="w-3 h-3" />
+                    Enviada ao ADM: {item.order.devolvidoAoAdmEm}
                   </span>
                 )}
                 {item.order && getUnreadNotesCountForSide(item.order, 'TECH') > 0 && (

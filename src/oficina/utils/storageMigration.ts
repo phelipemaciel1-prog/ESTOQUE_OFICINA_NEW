@@ -306,6 +306,7 @@ export function normalizeOrderRecord(
     devolvidoAoAdmResolvidoPor: text('devolvidoAoAdmResolvidoPor'),
     devolvidoAoAdmResposta: text('devolvidoAoAdmResposta'),
     customTabId: text('customTabId'),
+    pinnedTabId: text('pinnedTabId') as ServiceOrder['pinnedTabId'],
   };
 }
 

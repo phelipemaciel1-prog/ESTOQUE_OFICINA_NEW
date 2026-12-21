@@ -54,6 +54,7 @@ import {
   getOrderBallOwner,
   getOrderOpenDays,
   getOrderOverdueDays,
+  getTechBenchInfo,
   getTechPrioritySealMeta,
   getTodayFormatted,
   getTodayIsoLocal,
@@ -1792,6 +1793,41 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
                             )}
                           </button>
                         )}
+
+                        {/* Datas/Horas da Bancada do Técnico (Abertura, Finalização e Envio ao ADM) */}
+                        {(() => {
+                          const bench = getTechBenchInfo(order);
+                          if (!bench.openedAt && !bench.finishedAt && !bench.sentLabel) return null;
+                          return (
+                            <div className="flex flex-wrap items-center gap-1 text-[10px] font-mono tabular-nums">
+                              {bench.openedAt && (
+                                <span
+                                  title={`Bancada iniciada por ${bench.openedBy || 'Técnico'} em ${bench.openedAt}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200 border border-blue-200 dark:border-blue-800 font-bold"
+                                >
+                                  Abriu: {bench.openedAt}
+                                </span>
+                              )}
+                              {bench.finishedAt && (
+                                <span
+                                  title={`Finalizada pelo técnico ${bench.finishedBy || ''} em ${bench.finishedAt}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-300 dark:border-emerald-700 font-extrabold"
+                                >
+                                  Finalizou: {bench.finishedAt}
+                                </span>
+                              )}
+                              {bench.sentLabel && (
+                                <span
+                                  title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-200 border border-violet-300 dark:border-violet-700 font-extrabold"
+                                >
+                                  {bench.sentLabel}
+                                  {bench.sentAt ? `: ${bench.sentAt}` : ''}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
 
                         {/* Alertas operacionais críticos */}
                         {(sealMeta || todayPriority || isWaitingTroca || order.devolvidoAoAdm || order.solicitacaoAbertura || isOrderSegregatedInOficina(order) || hasReopenRequest(order)) && (

@@ -459,6 +459,8 @@ export interface ServiceOrder {
   devolvidoAoAdmResposta?: string;
   /** ID de aba personalizada da Oficina (criada pelo ADM nas Configurações) à qual a OS está vinculada */
   customTabId?: string;
+  /** Aba fixada manualmente (padrão ou personalizada): ao alterar status/situação, a OS permanece nesta aba até ser movida explicitamente */
+  pinnedTabId?: OficinaMoveTargetTab | '';
 }
 
 export type CustomOficinaTabColor =
@@ -502,6 +504,7 @@ export const CUSTOM_OFICINA_TAB_COLORS: Array<{
 
 export type OficinaMoveTargetTab =
   | 'not_evaluated'
+  | 'tech_bench'
   | 'awaiting_os_reprocesso'
   | 'awaiting_parts'
   | 'to_check'
@@ -1171,24 +1174,116 @@ export function hasReopenRequest(order: Pick<ServiceOrder, 'solicitacaoReabertur
   return Boolean(order.solicitacaoReabertura);
 }
 
-export function isOrderSegregatedInOficina(order: ServiceOrder): boolean {
+export type TechBenchActivityState = 'FINISHED_BY_TECH' | 'SENT_TO_ADM' | 'OPEN_IN_BENCH' | null;
+
+export interface TechBenchInfo {
+  state: TechBenchActivityState;
+  openedAt: string;
+  openedBy: string;
+  finishedAt: string;
+  finishedBy: string;
+  sentAt: string;
+  sentBy: string;
+  sentLabel: string;
+}
+
+export function getTechBenchInfo(order: ServiceOrder): TechBenchInfo {
+  const openedAt = String(order.bancadaIniciadaEm || '').trim();
+  const openedBy = String(order.bancadaIniciadaPor || order.tecnicoResponsavel || '').trim();
+  const isTechFinished =
+    isOrderAwaitingConference(order) && getOrderConferenceOrigin(order) === 'TECNICO';
+  const finishedAt = isTechFinished ? String(order.aguardandoConferenciaEm || '').trim() : '';
+  const finishedBy = isTechFinished
+    ? String(order.aguardandoConferenciaPor || order.tecnicoResponsavel || '').trim()
+    : '';
+
+  let sentAt = '';
+  let sentBy = '';
+  let sentLabel = '';
+  if (order.devolvidoAoAdm) {
+    sentLabel = 'Devolvida ao ADM';
+    sentAt = String(order.devolvidoAoAdmEm || '').trim();
+    sentBy = String(order.devolvidoAoAdmPor || order.tecnicoResponsavel || '').trim();
+  } else if (order.solicitacaoAbertura) {
+    sentLabel = 'Pedido de liberação';
+    sentAt = String(order.solicitacaoAberturaEm || '').trim();
+    sentBy = String(order.solicitacaoAberturaPor || order.tecnicoResponsavel || '').trim();
+  } else if (isOrderWaitingTrocaPecaApproval(order)) {
+    sentLabel = 'Aprovação troca de peça';
+    sentAt = String(order.trocaPecaAprovacaoSolicitadaEm || '').trim();
+    sentBy = String(order.trocaPecaAprovacaoSolicitadaPor || order.tecnicoResponsavel || '').trim();
+  }
+
+  let state: TechBenchActivityState = null;
+  if (!isOrderCompleted(order) && !isOrderSegregatedInOficinaRaw(order) && !isOrderCheckedRaw(order)) {
+    if (isTechFinished) {
+      state = 'FINISHED_BY_TECH';
+    } else if (sentLabel) {
+      state = 'SENT_TO_ADM';
+    } else if (openedAt) {
+      state = 'OPEN_IN_BENCH';
+    }
+  }
+
+  return {
+    state,
+    openedAt,
+    openedBy,
+    finishedAt,
+    finishedBy,
+    sentAt,
+    sentBy,
+    sentLabel,
+  };
+}
+
+const VALID_BUILTIN_OFICINA_TABS = new Set<string>([
+  'not_evaluated',
+  'tech_bench',
+  'awaiting_os_reprocesso',
+  'awaiting_parts',
+  'to_check',
+  'checked',
+  'completed',
+  'segregated',
+]);
+
+export function resolveValidPinnedTab(
+  order: Pick<ServiceOrder, 'pinnedTabId'>,
+  customTabs?: readonly CustomOficinaTab[] | null
+): OficinaMoveTargetTab | null {
+  const raw = String(order.pinnedTabId || '').trim();
+  if (!raw) return null;
+  if (VALID_BUILTIN_OFICINA_TABS.has(raw)) {
+    return raw as OficinaMoveTargetTab;
+  }
+  if (raw.startsWith('custom:')) {
+    const cid = raw.slice('custom:'.length);
+    if (customTabs && customTabs.some((t) => t.id === cid)) {
+      return raw as OficinaMoveTargetTab;
+    }
+  }
+  return null;
+}
+
+function isOrderSegregatedInOficinaRaw(order: ServiceOrder): boolean {
   if (isOrderCompleted(order)) return false;
   return isOrderBlocked(order) || isLegacyEvaluationOrder(order);
 }
 
-export function isOrderCheckedInOficina(order: ServiceOrder): boolean {
-  return !isOrderCompleted(order) && !isOrderSegregatedInOficina(order) && Boolean(order.conferido);
+function isOrderCheckedRaw(order: ServiceOrder): boolean {
+  return !isOrderCompleted(order) && !isOrderSegregatedInOficinaRaw(order) && Boolean(order.conferido);
 }
 
-export function getOrderActiveCustomTab(
+function getOrderMatchedCustomTabRaw(
   order: ServiceOrder,
   customTabs?: readonly CustomOficinaTab[] | null
 ): CustomOficinaTab | null {
   if (!customTabs || customTabs.length === 0) return null;
   if (
     isOrderCompleted(order) ||
-    isOrderSegregatedInOficina(order) ||
-    isOrderCheckedInOficina(order) ||
+    isOrderSegregatedInOficinaRaw(order) ||
+    isOrderCheckedRaw(order) ||
     isOrderUrgentAdminAction(order)
   ) {
     return null;
@@ -1211,45 +1306,7 @@ export function getOrderActiveCustomTab(
   return null;
 }
 
-export function isOrderInCustomTab(
-  order: ServiceOrder,
-  tabId: string,
-  customTabs?: readonly CustomOficinaTab[] | null
-): boolean {
-  const matched = getOrderActiveCustomTab(order, customTabs);
-  return Boolean(matched && matched.id === tabId);
-}
-
-export function isOrderInAwaitingPartsTab(
-  order: ServiceOrder,
-  customTabs?: readonly CustomOficinaTab[] | null
-): boolean {
-  if (
-    isOrderCompleted(order) ||
-    isOrderSegregatedInOficina(order) ||
-    isOrderCheckedInOficina(order) ||
-    isOrderUrgentAdminAction(order) ||
-    Boolean(getOrderActiveCustomTab(order, customTabs))
-  ) {
-    return false;
-  }
-  return isOrderAwaitingParts(order);
-}
-
-export function isOrderInAwaitingOsReprocessoTab(
-  order: ServiceOrder,
-  customTabs?: readonly CustomOficinaTab[] | null
-): boolean {
-  if (
-    isOrderCompleted(order) ||
-    isOrderSegregatedInOficina(order) ||
-    isOrderCheckedInOficina(order) ||
-    isOrderUrgentAdminAction(order) ||
-    Boolean(getOrderActiveCustomTab(order, customTabs)) ||
-    isOrderInAwaitingPartsTab(order, customTabs)
-  ) {
-    return false;
-  }
+function isOrderAwaitingOsReprocessoRaw(order: ServiceOrder): boolean {
   if (isAwaitingOsReprocessoOrder(order)) return true;
   const sit = normOficinaText(order.situacaoAtual);
   const st = normOficinaText(order.statusOS);
@@ -1263,58 +1320,106 @@ export function isOrderInAwaitingOsReprocessoTab(
   );
 }
 
+export function getOrderOficinaTabKey(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): OficinaMoveTargetTab {
+  // 1. Aba fixada manualmente pelo ADM ou direcionada pelo Técnico (nunca muda sozinha ao editar status/situação)
+  const pinned = resolveValidPinnedTab(order, customTabs);
+  if (pinned) return pinned;
+
+  // 2. Roteamento automático padrão para OS sem aba fixada
+  if (isOrderCompleted(order)) return 'completed';
+  if (isOrderSegregatedInOficinaRaw(order)) return 'segregated';
+  if (isOrderCheckedRaw(order)) return 'checked';
+
+  // Atividades diretas do técnico (iniciou bancada, finalizou ou enviou/devolveu ao ADM) -> Bancada do Técnico
+  const benchInfo = getTechBenchInfo(order);
+  if (benchInfo.state !== null) return 'tech_bench';
+
+  const custom = getOrderMatchedCustomTabRaw(order, customTabs);
+  if (custom) return `custom:${custom.id}`;
+  if (isOrderAwaitingParts(order) && !isOrderUrgentAdminAction(order)) return 'awaiting_parts';
+  if (isOrderAwaitingOsReprocessoRaw(order) && !isOrderUrgentAdminAction(order)) return 'awaiting_os_reprocesso';
+  if (
+    isOrderAwaitingConference(order) ||
+    order.solicitacaoAbertura ||
+    isOrderWaitingTrocaPecaApproval(order) ||
+    order.devolvidoAoAdm ||
+    hasReopenRequest(order) ||
+    hasOrderBeenTouched(order)
+  ) {
+    return 'to_check';
+  }
+  return 'not_evaluated';
+}
+
+export function isOrderSegregatedInOficina(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  return getOrderOficinaTabKey(order, customTabs) === 'segregated';
+}
+
+export function isOrderCheckedInOficina(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  return getOrderOficinaTabKey(order, customTabs) === 'checked';
+}
+
+export function isOrderInTechBenchTab(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  return getOrderOficinaTabKey(order, customTabs) === 'tech_bench';
+}
+
+export function getOrderActiveCustomTab(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): CustomOficinaTab | null {
+  if (!customTabs || customTabs.length === 0) return null;
+  const key = getOrderOficinaTabKey(order, customTabs);
+  if (!key.startsWith('custom:')) return null;
+  const cid = key.slice('custom:'.length);
+  return customTabs.find((t) => t.id === cid) || null;
+}
+
+export function isOrderInCustomTab(
+  order: ServiceOrder,
+  tabId: string,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  return getOrderOficinaTabKey(order, customTabs) === `custom:${tabId}`;
+}
+
+export function isOrderInAwaitingPartsTab(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  return getOrderOficinaTabKey(order, customTabs) === 'awaiting_parts';
+}
+
+export function isOrderInAwaitingOsReprocessoTab(
+  order: ServiceOrder,
+  customTabs?: readonly CustomOficinaTab[] | null
+): boolean {
+  return getOrderOficinaTabKey(order, customTabs) === 'awaiting_os_reprocesso';
+}
+
 export function isOrderPendingAdminReview(
   order: ServiceOrder,
   customTabs?: readonly CustomOficinaTab[] | null
 ): boolean {
-  if (
-    isOrderCompleted(order) ||
-    isOrderSegregatedInOficina(order) ||
-    isOrderCheckedInOficina(order) ||
-    Boolean(getOrderActiveCustomTab(order, customTabs)) ||
-    isOrderInAwaitingPartsTab(order, customTabs) ||
-    isOrderInAwaitingOsReprocessoTab(order, customTabs)
-  ) {
-    return false;
-  }
-  return Boolean(
-    isOrderAwaitingConference(order) ||
-      order.solicitacaoAbertura ||
-      isOrderWaitingTrocaPecaApproval(order) ||
-      order.devolvidoAoAdm ||
-      hasReopenRequest(order) ||
-      hasOrderBeenTouched(order)
-  );
+  return getOrderOficinaTabKey(order, customTabs) === 'to_check';
 }
 
 export function isOrderNotEvaluatedInOficina(
   order: ServiceOrder,
   customTabs?: readonly CustomOficinaTab[] | null
 ): boolean {
-  return (
-    !isOrderCompleted(order) &&
-    !isOrderSegregatedInOficina(order) &&
-    !isOrderCheckedInOficina(order) &&
-    !getOrderActiveCustomTab(order, customTabs) &&
-    !isOrderInAwaitingPartsTab(order, customTabs) &&
-    !isOrderInAwaitingOsReprocessoTab(order, customTabs) &&
-    !isOrderPendingAdminReview(order, customTabs)
-  );
-}
-
-export function getOrderOficinaTabKey(
-  order: ServiceOrder,
-  customTabs?: readonly CustomOficinaTab[] | null
-): OficinaMoveTargetTab {
-  if (isOrderCompleted(order)) return 'completed';
-  if (isOrderSegregatedInOficina(order)) return 'segregated';
-  if (isOrderCheckedInOficina(order)) return 'checked';
-  const custom = getOrderActiveCustomTab(order, customTabs);
-  if (custom) return `custom:${custom.id}`;
-  if (isOrderInAwaitingPartsTab(order, customTabs)) return 'awaiting_parts';
-  if (isOrderInAwaitingOsReprocessoTab(order, customTabs)) return 'awaiting_os_reprocesso';
-  if (isOrderPendingAdminReview(order, customTabs)) return 'to_check';
-  return 'not_evaluated';
+  return getOrderOficinaTabKey(order, customTabs) === 'not_evaluated';
 }
 
 /**
@@ -1343,6 +1448,7 @@ export function buildReopenToCheckPatch(
     avaliacaoAntigaEm: '',
     avaliacaoAntigaNota: '',
     customTabId: '',
+    pinnedTabId: 'to_check',
     motivoParada: '',
     motivoParadaDetalhe: '',
     motivoParadaPecaNome: '',
@@ -1369,6 +1475,7 @@ export interface OrderTabMoveResult {
 /**
  * Gera automaticamente as alterações reais na OS ao mover ou arrastar a OS para qualquer aba da Oficina
  * (seja uma aba padrão ou uma aba personalizada criada nas Configurações).
+ * Sempre fixa `pinnedTabId` para que mudanças futuras de status/situação não movam a OS sozinha.
  */
 export function buildOrderPatchForTargetTab(
   order: ServiceOrder,
@@ -1382,6 +1489,7 @@ export function buildOrderPatchForTargetTab(
 
   const clearTerminalAndSegregated: Partial<ServiceOrder> = {
     customTabId: '',
+    pinnedTabId: targetTabId,
     concluidoManual: false,
     concluidoEm: '',
     concluidoPor: '',
@@ -1422,7 +1530,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Não Avaliados',
       historyAction: `Movida para "Não Avaliados" por ${actor}`,
-      historyDetail: 'Situação: AGUARDANDO AVALIAÇÃO · Etapa: Avaliação',
+      historyDetail: 'Situação: AGUARDANDO AVALIAÇÃO · Aba fixada',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1440,11 +1548,34 @@ export function buildOrderPatchForTargetTab(
     };
   }
 
+  if (targetTabId === 'tech_bench') {
+    return {
+      targetLabel: 'Bancada do Técnico',
+      historyAction: `Movida para "Bancada do Técnico" por ${actor}`,
+      historyDetail: 'Fixada na Bancada do Técnico · Status em conserto/atendimento',
+      movedToCompleted: false,
+      patch: {
+        ...clearTerminalAndSegregated,
+        ...clearPause,
+        bancadaIniciadaEm: order.bancadaIniciadaEm || stamp,
+        bancadaIniciadaPor: order.bancadaIniciadaPor || order.tecnicoResponsavel || actor,
+        situacaoAtual:
+          isOrderCompleted(order) || isOrderChecked(order) || isOrderSegregatedInOficinaRaw(order)
+            ? 'EM CONSERTO'
+            : order.situacaoAtual || 'EM CONSERTO',
+        statusOS:
+          isOrderCompleted(order) || isOrderChecked(order) || isOrderSegregatedInOficinaRaw(order)
+            ? 'EM CONSERTO'
+            : order.statusOS || order.situacaoAtual || 'EM CONSERTO',
+      },
+    };
+  }
+
   if (targetTabId === 'awaiting_os_reprocesso') {
     return {
       targetLabel: 'Ag. OS Reprocesso',
       historyAction: `Movida para "Ag. OS Reprocesso" por ${actor}`,
-      historyDetail: 'Situação: ABRIR OS REPROCESSO · Orçamento encerrado no Cold',
+      historyDetail: 'Situação: ABRIR OS REPROCESSO · Aba fixada',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1463,7 +1594,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Ag. Peça',
       historyAction: `Movida para "Ag. Peça" por ${actor}`,
-      historyDetail: 'Situação: AGUARDANDO PEÇA · Motivo de parada: Peça',
+      historyDetail: 'Situação: AGUARDANDO PEÇA · Aba fixada',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1481,7 +1612,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Conferir',
       historyAction: `Enviada para "Conferir" por ${actor}`,
-      historyDetail: 'Situação: AGUARDANDO CONFERÊNCIA (Escritório)',
+      historyDetail: 'Situação: AGUARDANDO CONFERÊNCIA (Escritório) · Aba fixada',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1500,7 +1631,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Conferidos',
       historyAction: `Marcada como "Conferido" por ${actor}`,
-      historyDetail: 'Situação: CONFERIDO · Pronta para finalizar',
+      historyDetail: 'Situação: CONFERIDO · Aba fixada',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1577,6 +1708,7 @@ export function buildOrderPatchForTargetTab(
       ...clearTerminalAndSegregated,
       ...clearAdminPings,
       customTabId: customTab.id,
+      pinnedTabId: targetTabId,
     };
 
     if (linkedSit) {
@@ -1587,7 +1719,7 @@ export function buildOrderPatchForTargetTab(
       isOrderCompleted(order) ||
       isOrderChecked(order) ||
       isOrderAwaitingConference(order) ||
-      isOrderSegregatedInOficina(order)
+      isOrderSegregatedInOficinaRaw(order)
     ) {
       patch.situacaoAtual = customTab.label.toUpperCase();
       patch.statusOS = customTab.label.toUpperCase();
@@ -1614,7 +1746,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: customTab.label,
       historyAction: `Movida para aba "${customTab.label}" por ${actor}`,
-      historyDetail: detailParts.join(' · ') || `Vinculada à aba personalizada "${customTab.label}"`,
+      historyDetail: detailParts.join(' · ') || `Fixada na aba personalizada "${customTab.label}"`,
       movedToCompleted: false,
       patch,
     };
@@ -1624,7 +1756,7 @@ export function buildOrderPatchForTargetTab(
 }
 
 export function isOrderUrgentAdminAction(order: ServiceOrder): boolean {
-  if (isOrderCompleted(order) || isOrderSegregatedInOficina(order)) {
+  if (isOrderCompleted(order) || isOrderSegregatedInOficinaRaw(order)) {
     return false;
   }
   return Boolean(

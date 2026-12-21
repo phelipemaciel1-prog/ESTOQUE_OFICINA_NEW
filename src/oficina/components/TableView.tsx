@@ -47,10 +47,12 @@ import {
   isOrderInAwaitingOsReprocessoTab,
   isOrderInAwaitingPartsTab,
   isOrderInCustomTab,
+  isOrderInTechBenchTab,
   isOrderPendingAdminReview,
   isOrderNotEvaluatedInOficina,
   isOrderUrgentAdminAction,
   isOrderCorrectedByTechnician,
+  getTechBenchInfo,
   getWorkshopActionOwner,
   formatIsoDateBr,
   sortOptionsPtBr,
@@ -118,6 +120,7 @@ interface TableViewProps {
   tableMode?:
     | 'stock_maint'
     | 'not_evaluated'
+    | 'tech_bench'
     | 'awaiting_os_reprocesso'
     | 'awaiting_parts'
     | 'to_check'
@@ -390,6 +393,7 @@ export const TableView: React.FC<TableViewProps> = ({
   const [toCheckSubFilter, setToCheckSubFilter] = useState<
     'ALL' | 'URGENT_ADM' | 'BENCH' | 'CONFERENCE' | 'OPEN_REQ' | 'PART_SWAP' | 'RETURNED_ADM'
   >('ALL');
+  const [techBenchSubFilter, setTechBenchSubFilter] = useState<'ALL' | 'OPEN' | 'FINISHED' | 'SENT'>('ALL');
   const [segregatedSubFilter, setSegregatedSubFilter] = useState<'ALL' | 'BLOCKED' | 'LEGACY'>('ALL');
   const [columnItemFilters, setColumnItemFilters] = useState<ColumnItemFilterMap>({});
   const [showExtraFilters, setShowExtraFilters] = useState(false);
@@ -400,6 +404,7 @@ export const TableView: React.FC<TableViewProps> = ({
     setSelectedIds([]);
     setCurrentPage(1);
     setToCheckSubFilter('ALL');
+    setTechBenchSubFilter('ALL');
     setSegregatedSubFilter('ALL');
   }, [tableMode]);
 
@@ -499,6 +504,7 @@ export const TableView: React.FC<TableViewProps> = ({
       isCustom?: boolean;
     }> = [
       { id: 'not_evaluated', label: 'Não Avaliados', dotClass: 'bg-slate-400' },
+      { id: 'tech_bench', label: 'Bancada do Técnico', dotClass: 'bg-indigo-500' },
       { id: 'awaiting_os_reprocesso', label: 'Ag. OS Reprocesso', dotClass: 'bg-amber-500' },
       { id: 'awaiting_parts', label: 'Ag. Peça', dotClass: 'bg-orange-500' },
       { id: 'to_check', label: 'Conferir', dotClass: 'bg-purple-500' },
@@ -561,6 +567,9 @@ export const TableView: React.FC<TableViewProps> = ({
     }
     if (tableMode === 'not_evaluated') {
       return orders.filter((o) => isOrderNotEvaluatedInOficina(o, customOficinaTabs));
+    }
+    if (tableMode === 'tech_bench') {
+      return orders.filter((o) => isOrderInTechBenchTab(o, customOficinaTabs));
     }
     if (tableMode === 'awaiting_parts') {
       return orders.filter((o) => isOrderInAwaitingPartsTab(o, customOficinaTabs));
@@ -754,6 +763,7 @@ export const TableView: React.FC<TableViewProps> = ({
       quickFilter !== 'ALL' ||
       statusFocusFilter !== 'ALL' ||
       toCheckSubFilter !== 'ALL' ||
+      techBenchSubFilter !== 'ALL' ||
       segregatedSubFilter !== 'ALL' ||
       metalfrioFilter !== 'ALL' ||
       prioritySealFilter !== 'ALL' ||
@@ -780,6 +790,7 @@ export const TableView: React.FC<TableViewProps> = ({
     setQuickFilter('ALL');
     setStatusFocusFilter('ALL');
     setToCheckSubFilter('ALL');
+    setTechBenchSubFilter('ALL');
     setSegregatedSubFilter('ALL');
     setMetalfrioFilter('ALL');
     setPrioritySealFilter('ALL');
@@ -900,6 +911,16 @@ export const TableView: React.FC<TableViewProps> = ({
           ? isOrderWaitingTrocaPecaApproval(o)
           : Boolean(o.devolvidoAoAdm);
 
+      const matchesTechBenchSub =
+        tableMode !== 'tech_bench' || techBenchSubFilter === 'ALL'
+          ? true
+          : (() => {
+              const info = getTechBenchInfo(o);
+              if (techBenchSubFilter === 'FINISHED') return info.state === 'FINISHED_BY_TECH';
+              if (techBenchSubFilter === 'SENT') return info.state === 'SENT_TO_ADM';
+              return info.state === 'OPEN_IN_BENCH' || info.state === null;
+            })();
+
       const matchesSegregatedSub =
         tableMode !== 'segregated' || segregatedSubFilter === 'ALL'
           ? true
@@ -929,6 +950,7 @@ export const TableView: React.FC<TableViewProps> = ({
         matchesPrioritySeal &&
         matchesPriorityTech &&
         matchesToCheckSub &&
+        matchesTechBenchSub &&
         matchesSegregatedSub
       );
     });
@@ -956,6 +978,7 @@ export const TableView: React.FC<TableViewProps> = ({
     priorityTechFilter,
     tableMode,
     toCheckSubFilter,
+    techBenchSubFilter,
     segregatedSubFilter,
     slaWarn,
   ]);
@@ -1352,6 +1375,73 @@ export const TableView: React.FC<TableViewProps> = ({
                 Puxados do Estoque Manutenção ({activeOrders.length}) · Marque os itens desejados para agendar em lote para o técnico
               </span>
             )}
+            {tableMode === 'tech_bench' && (() => {
+              const finishedCount = activeOrders.filter(
+                (o) => getTechBenchInfo(o).state === 'FINISHED_BY_TECH'
+              ).length;
+              const sentCount = activeOrders.filter(
+                (o) => getTechBenchInfo(o).state === 'SENT_TO_ADM'
+              ).length;
+              const openBenchCount = activeOrders.filter((o) => {
+                const st = getTechBenchInfo(o).state;
+                return st === 'OPEN_IN_BENCH' || st === null;
+              }).length;
+              const subItems: Array<{
+                id: 'ALL' | 'OPEN' | 'FINISHED' | 'SENT';
+                label: string;
+                count: number;
+                activeCls: string;
+                idleCls: string;
+              }> = [
+                {
+                  id: 'ALL',
+                  label: 'Todas na Bancada',
+                  count: activeOrders.length,
+                  activeCls: 'bg-indigo-600 text-white shadow-xs',
+                  idleCls: 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white',
+                },
+                {
+                  id: 'OPEN',
+                  label: 'Abertas / Em Bancada',
+                  count: openBenchCount,
+                  activeCls: 'bg-blue-600 text-white shadow-xs',
+                  idleCls: 'text-blue-700 dark:text-blue-300 hover:text-blue-900',
+                },
+                {
+                  id: 'FINISHED',
+                  label: 'Finalizadas pelo Técnico',
+                  count: finishedCount,
+                  activeCls: 'bg-emerald-600 text-white shadow-xs',
+                  idleCls: 'text-emerald-700 dark:text-emerald-300 hover:text-emerald-900',
+                },
+                {
+                  id: 'SENT',
+                  label: 'Enviadas ao ADM',
+                  count: sentCount,
+                  activeCls: 'bg-violet-600 text-white shadow-xs',
+                  idleCls: 'text-violet-700 dark:text-violet-300 hover:text-violet-900',
+                },
+              ];
+              return (
+                <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  {subItems.map((it) => (
+                    <button
+                      key={it.id}
+                      type="button"
+                      onClick={() => {
+                        setTechBenchSubFilter(it.id);
+                        setCurrentPage(1);
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap tabular-nums ${
+                        techBenchSubFilter === it.id ? it.activeCls : it.idleCls
+                      }`}
+                    >
+                      {it.label} ({it.count})
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
             {tableMode === 'to_check' && (() => {
               const urgentAdmCount = activeOrders.filter((o) => isOrderUrgentAdminAction(o)).length;
               const benchCount = activeOrders.filter(
@@ -2339,8 +2429,36 @@ export const TableView: React.FC<TableViewProps> = ({
                         {!order.id.startsWith('stock-virtual-') && (() => {
                           const owner = getWorkshopActionOwner(order);
                           const corrected = isOrderCorrectedByTechnician(order);
+                          const bench = getTechBenchInfo(order);
                           return (
                             <>
+                              {bench.openedAt && (
+                                <span
+                                  title={`Bancada iniciada por ${bench.openedBy || 'Técnico'} em ${bench.openedAt}`}
+                                  className="inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 font-mono tabular-nums"
+                                >
+                                  Abriu: {bench.openedAt}
+                                  {bench.openedBy ? ` · ${bench.openedBy}` : ''}
+                                </span>
+                              )}
+                              {bench.finishedAt && (
+                                <span
+                                  title={`Finalizada pelo técnico ${bench.finishedBy || ''} em ${bench.finishedAt}`}
+                                  className="inline-flex items-center gap-1 text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 font-mono tabular-nums"
+                                >
+                                  Finalizou: {bench.finishedAt}
+                                  {bench.finishedBy ? ` · ${bench.finishedBy}` : ''}
+                                </span>
+                              )}
+                              {bench.sentLabel && (
+                                <span
+                                  title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
+                                  className="inline-flex items-center gap-1 text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-300 font-mono tabular-nums"
+                                >
+                                  {bench.sentLabel}
+                                  {bench.sentAt ? `: ${bench.sentAt}` : ''}
+                                </span>
+                              )}
                               {corrected && (
                                 <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
                                   Corrigida p/ conferir
@@ -3069,8 +3187,36 @@ export const TableView: React.FC<TableViewProps> = ({
                     {!order.id.startsWith('stock-virtual-') && (() => {
                       const owner = getWorkshopActionOwner(order);
                       const corrected = isOrderCorrectedByTechnician(order);
+                      const bench = getTechBenchInfo(order);
                       return (
                         <>
+                          {bench.openedAt && (
+                            <span
+                              title={`Bancada iniciada por ${bench.openedBy || 'Técnico'} em ${bench.openedAt}`}
+                              className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 font-mono tabular-nums w-fit"
+                            >
+                              Abriu: {bench.openedAt}
+                              {bench.openedBy ? ` · ${bench.openedBy}` : ''}
+                            </span>
+                          )}
+                          {bench.finishedAt && (
+                            <span
+                              title={`Finalizada pelo técnico ${bench.finishedBy || ''} em ${bench.finishedAt}`}
+                              className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 font-mono tabular-nums w-fit"
+                            >
+                              Finalizou: {bench.finishedAt}
+                              {bench.finishedBy ? ` · ${bench.finishedBy}` : ''}
+                            </span>
+                          )}
+                          {bench.sentLabel && (
+                            <span
+                              title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
+                              className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-300 font-mono tabular-nums w-fit"
+                            >
+                              {bench.sentLabel}
+                              {bench.sentAt ? `: ${bench.sentAt}` : ''}
+                            </span>
+                          )}
                           {corrected && (
                             <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 w-fit">
                               Corrigida pelo técnico
@@ -3765,8 +3911,34 @@ export const TableView: React.FC<TableViewProps> = ({
                   {!order.id.startsWith('stock-virtual-') && (() => {
                     const owner = getWorkshopActionOwner(order);
                     const corrected = isOrderCorrectedByTechnician(order);
+                    const bench = getTechBenchInfo(order);
                     return (
                       <>
+                        {bench.openedAt && (
+                          <span
+                            title={`Bancada iniciada por ${bench.openedBy || 'Técnico'} em ${bench.openedAt}`}
+                            className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200 font-mono tabular-nums w-fit leading-tight"
+                          >
+                            Abriu: {bench.openedAt}
+                          </span>
+                        )}
+                        {bench.finishedAt && (
+                          <span
+                            title={`Finalizada pelo técnico ${bench.finishedBy || ''} em ${bench.finishedAt}`}
+                            className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 font-mono tabular-nums w-fit leading-tight"
+                          >
+                            Finalizou: {bench.finishedAt}
+                          </span>
+                        )}
+                        {bench.sentLabel && (
+                          <span
+                            title={`${bench.sentLabel} por ${bench.sentBy || 'Técnico'}${bench.sentAt ? ` em ${bench.sentAt}` : ''}`}
+                            className="text-[9px] font-extrabold px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 border border-violet-300 font-mono tabular-nums w-fit leading-tight"
+                          >
+                            {bench.sentLabel}
+                            {bench.sentAt ? `: ${bench.sentAt}` : ''}
+                          </span>
+                        )}
                         {corrected && (
                           <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200 w-fit leading-tight">
                             Corrigida pelo técnico

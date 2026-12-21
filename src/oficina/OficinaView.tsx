@@ -51,6 +51,7 @@ import {
   getOrderActiveCustomTab,
   getOrderConferenceOrigin,
   getOrderOficinaTabKey,
+  getTechBenchInfo,
   getTechPrioritySealMeta,
   getTodayFormatted,
   getTodayIsoLocal,
@@ -68,6 +69,7 @@ import {
   isOrderCompleted,
   isOrderInAwaitingOsReprocessoTab,
   isOrderInAwaitingPartsTab,
+  isOrderInTechBenchTab,
   isOrderNotEvaluatedInOficina,
   isOrderOverdueEffective,
   isOrderOverdueScheduled,
@@ -188,6 +190,7 @@ interface OficinaViewProps {
 type OficinaSubTab =
   | 'stock_maint'
   | 'not_evaluated'
+  | 'tech_bench'
   | 'awaiting_os_reprocesso'
   | 'awaiting_parts'
   | 'to_check'
@@ -203,6 +206,7 @@ const OFICINA_DRAG_MIME = 'application/x-oficina-order-ids';
 
 type OficinaQueueTableSubTab =
   | 'not_evaluated'
+  | 'tech_bench'
   | 'awaiting_os_reprocesso'
   | 'awaiting_parts'
   | 'to_check'
@@ -213,6 +217,7 @@ type OficinaQueueTableSubTab =
 function isOficinaQueueTableSubTab(tab: OficinaSubTab): tab is OficinaQueueTableSubTab {
   return (
     tab === 'not_evaluated' ||
+    tab === 'tech_bench' ||
     tab === 'awaiting_os_reprocesso' ||
     tab === 'awaiting_parts' ||
     tab === 'to_check' ||
@@ -497,6 +502,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     Array<{ id: OficinaMoveTargetTab; label: string; isCustom?: boolean }>
   >(
     () => [
+      { id: 'tech_bench', label: 'Bancada do Técnico' },
       { id: 'to_check', label: 'A Conferir' },
       { id: 'not_evaluated', label: 'Não Avaliados' },
       { id: 'awaiting_parts', label: 'Aguardando Peça' },
@@ -798,6 +804,20 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders, customOficinaTabs]
   );
   const notEvaluatedCount = notEvaluatedOrders.length;
+
+  const techBenchOrders = useMemo(
+    () => hydratedOrders.filter((o) => isOrderInTechBenchTab(o, customOficinaTabs)),
+    [hydratedOrders, customOficinaTabs]
+  );
+  const techBenchCount = techBenchOrders.length;
+  const techBenchActionCount = useMemo(
+    () =>
+      techBenchOrders.filter((o) => {
+        const info = getTechBenchInfo(o);
+        return info.state === 'FINISHED_BY_TECH' || info.state === 'SENT_TO_ADM';
+      }).length,
+    [techBenchOrders]
+  );
 
   const awaitingOsReprocessoOrders = useMemo(
     () => hydratedOrders.filter((o) => isOrderInAwaitingOsReprocessoTab(o, customOficinaTabs)),
@@ -1974,9 +1994,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         ...o,
         [field]: value,
         ...(field === 'situacaoAtual' ? { statusOS: value } : {}),
-        ...(field === 'situacaoAtual' || field === 'statusOS' || enteringConference
-          ? { customTabId: '' }
-          : {}),
         ...(enteringConference
           ? {
               aguardandoConferenciaPor: o.aguardandoConferenciaPor || user.full_name,
@@ -2155,12 +2172,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       ...(patch.situacaoAtual !== undefined && patch.statusOS === undefined
         ? { statusOS: patch.situacaoAtual }
         : {}),
-      ...(patch.customTabId === undefined &&
-      (patch.situacaoAtual !== undefined ||
-        patch.statusOS !== undefined ||
-        patch.conferido === true ||
-        enteringConference)
-        ? { customTabId: '' }
+      ...(patch.conferido === true
+        ? { customTabId: '', pinnedTabId: 'checked' as const }
         : {}),
       ...(enteringConference
         ? {
@@ -2293,6 +2306,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             situacaoAtual: 'CONCLUÍDA',
             statusOS: 'CONCLUÍDA',
             customTabId: '',
+            pinnedTabId: 'completed' as const,
             dataFinalizacao: o.dataFinalizacao || today,
             historico: [
               ...(o.historico || []),
@@ -2648,6 +2662,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         situacaoAtual: nextSit,
         statusOS: nextSit,
         customTabId: '',
+        pinnedTabId: 'checked' as const,
         historico: [
           ...(o.historico || []),
           {
@@ -2685,6 +2700,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         conferido: false,
         conferidoEm: '',
         conferidoPor: '',
+        pinnedTabId: '' as const,
         situacaoAtual: nextSit,
         statusOS: nextSit,
         historico: [
@@ -2727,6 +2743,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         situacaoAtual: nextSit,
         statusOS: nextSit,
         customTabId: '',
+        pinnedTabId: 'to_check' as const,
         historico: [
           ...(o.historico || []),
           {
@@ -2780,6 +2797,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         bloqueadoPor: user.full_name,
         bloqueadoEm: stamp,
         customTabId: '',
+        pinnedTabId: 'segregated' as const,
         historico: [
           ...(o.historico || []),
           {
@@ -2816,6 +2834,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         avaliacaoAntigaPor: '',
         avaliacaoAntigaEm: '',
         avaliacaoAntigaNota: '',
+        pinnedTabId: '' as const,
         historico: [
           ...(o.historico || []),
           {
@@ -2887,12 +2906,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         .includes('CONFERENCIA');
     const enrichedUpdates: Partial<ServiceOrder> = {
       ...updates,
-      ...(updates.customTabId === undefined &&
-      (updates.situacaoAtual !== undefined ||
-        updates.statusOS !== undefined ||
-        updates.avaliacaoAntiga === true ||
-        enteringConference)
-        ? { customTabId: '' }
+      ...(updates.avaliacaoAntiga === true
+        ? { customTabId: '', pinnedTabId: 'segregated' as const }
+        : updates.avaliacaoAntiga === false
+        ? { pinnedTabId: '' as const }
         : {}),
       // Alterar situação em massa NÃO tira a OS de conferência; só marca conferência pelo PC se escolher explicitamente "AGUARDANDO CONFERÊNCIA"
       ...(enteringConference
@@ -3100,7 +3117,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       autorizadoEm: stamp,
       // Garante que a OS fique aberta, destravada e visível na agenda do técnico
       concluidoManual: false,
-      customTabId: '',
       bloqueado: false,
       bloqueadoMotivo: '',
       bloqueadoPor: '',
@@ -3238,9 +3254,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         if (!realIdSet.has(o.id)) return o;
         const resetSit = isOrderCompleted(o) || isLockedOrFinishedStatus(o.situacaoAtual);
         const resetStatusOs = isOrderCompleted(o) || isLockedOrFinishedStatus(o.statusOS);
+        const shouldResetTab =
+          isOrderCompleted(o) ||
+          isOrderSegregatedInOficina(o, customOficinaTabs) ||
+          isOrderCheckedInOficina(o, customOficinaTabs);
         return {
           ...o,
           ...schedulePatch,
+          ...(shouldResetTab ? { customTabId: '', pinnedTabId: '' as const } : {}),
           ...(resetSit ? { situacaoAtual: 'PENDENTE' } : {}),
           ...(resetStatusOs ? { statusOS: 'PENDENTE' } : {}),
           historico: [...(o.historico || []), { at: stamp, action: `${actionLabel} por ${user.full_name}` }],
@@ -3392,6 +3413,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             situacaoAtual: o.situacaoAtual || 'ENCERRADO',
             statusOS: o.statusOS || 'ENCERRADO',
             customTabId: '',
+            pinnedTabId: 'completed' as const,
             dataFinalizacao: o.dataFinalizacao || today,
             historico: [...(o.historico || []), { at: stamp, action: `Conclusão em massa (${user.full_name})` }],
           }
@@ -3594,7 +3616,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       [field]: nextVal,
       [dateField]: nextVal ? stamp : '',
       [byField]: nextVal ? user.full_name : '',
-      ...(isOrc && nextVal ? { customTabId: '' } : {}),
       historico: [
         ...(order.historico || []),
         {
@@ -3741,16 +3762,9 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       const patch = patchMap.get(o.id);
       if (!patch) return o;
       const changes = patch.changes;
-      const shouldClearCustomTab = Boolean(
-        changes.encerradoColdOrcamento ||
-          changes.situacaoAtual !== undefined ||
-          changes.statusOS !== undefined ||
-          changes.osReprocesso
-      );
       return {
         ...o,
         ...changes,
-        ...(shouldClearCustomTab ? { customTabId: '' } : {}),
         ...(changes.encerradoColdOrcamento
           ? {
               encerradoColdOrcamentoEm: o.encerradoColdOrcamentoEm || stamp,
@@ -3895,6 +3909,17 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   accentDot: false,
                   dotClass: '',
                   activeBg: undefined as string | undefined,
+                  droppable: true,
+                },
+                {
+                  id: 'tech_bench' as OficinaSubTab,
+                  label: 'Bancada do Técnico',
+                  count: techBenchCount,
+                  title:
+                    'OS iniciadas na bancada, enviadas ao ADM ou finalizadas pelo técnico — distingue abertura e finalização com data e hora',
+                  accentDot: techBenchActionCount > 0,
+                  dotClass: techBenchActionCount > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-indigo-500',
+                  activeBg: '#4f46e5',
                   droppable: true,
                 },
                 {
@@ -5349,6 +5374,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                   activeCustomTab
                     ? (kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders).filter(
                         (o) => getOrderActiveCustomTab(o, customOficinaTabs)?.id === activeCustomTab.id
+                      )
+                    : subTab === 'tech_bench'
+                    ? (kpiQuickFilter || filterByPcAgendaDate ? openTableOrders : hydratedOrders).filter((o) =>
+                        isOrderInTechBenchTab(o, customOficinaTabs)
                       )
                     : kpiQuickFilter || filterByPcAgendaDate
                     ? openTableOrders

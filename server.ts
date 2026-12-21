@@ -8962,6 +8962,8 @@ const handleTechFinishOrder = (req: AuthenticatedRequest, res: express.Response)
       solicitacaoReaberturaPor: '',
       solicitacaoReaberturaEm: '',
       solicitacaoReaberturaMotivo: '',
+      customTabId: '',
+      pinnedTabId: 'tech_bench',
       tecnicoResponsavel: String(current.tecnicoResponsavel || '').trim() || req.user!.full_name,
       avaliado: true,
       avaliadoPor: String(current.avaliadoPor || '').trim() || req.user!.full_name,
@@ -9092,6 +9094,8 @@ app.post(
       conferido: false,
       conferidoEm: '',
       conferidoPor: '',
+      customTabId: '',
+      pinnedTabId: 'tech_bench',
       historico: [
         ...prevHist,
         {
@@ -9252,6 +9256,7 @@ const handleConcludeOrder = (req: AuthenticatedRequest, res: express.Response) =
       situacaoAtual: 'CONCLUÍDA',
       statusOS: 'CONCLUÍDA',
       customTabId: '',
+      pinnedTabId: 'completed',
       historico: [
         ...prevHist,
         {
@@ -9376,6 +9381,8 @@ const handleReturnToTechOrder = (req: AuthenticatedRequest, res: express.Respons
       devolvidoAoTecnicoPor: req.user!.full_name,
       devolvidoAoTecnicoEm: stamp,
       devolvidoAoTecnicoMotivo: motivo,
+      customTabId: '',
+      pinnedTabId: 'tech_bench',
       historico: [
         ...prevHist,
         {
@@ -9966,6 +9973,8 @@ const handleRequestOpenOrder = (req: AuthenticatedRequest, res: express.Response
       solicitacaoAberturaRecusadaEm: '',
       solicitacaoAberturaRecusadaPor: '',
       solicitacaoAberturaRecusadaMotivo: '',
+      customTabId: '',
+      pinnedTabId: 'tech_bench',
       historico: [
         ...prevHist,
         {
@@ -10264,6 +10273,8 @@ const handleReturnToAdmOrder = (req: AuthenticatedRequest, res: express.Response
       devolvidoAoAdmResolvidoEm: '',
       devolvidoAoAdmResolvidoPor: '',
       devolvidoAoAdmResposta: '',
+      customTabId: '',
+      pinnedTabId: 'tech_bench',
       recados: [...prevNotes, returnNote],
       recadosLidosTecnicoEm: nowIso,
       historico: [
@@ -10739,6 +10750,8 @@ app.post(
       motivoParada: '',
       motivoParadaDetalhe: '',
       motivoParadaPecaNome: '',
+      customTabId: '',
+      pinnedTabId: 'tech_bench',
       bancadaIniciadaEm: stamp,
       bancadaIniciadaPor: req.user!.full_name,
       tecnicoResponsavel: req.user!.full_name,
@@ -10823,6 +10836,7 @@ app.post(
       situacaoAtual: 'EM CONSERTO',
       statusOS: 'EM CONSERTO',
       customTabId: '',
+      pinnedTabId: 'tech_bench',
       motivoParada: '',
       motivoParadaDetalhe: '',
       motivoParadaPecaNome: '',
@@ -13411,6 +13425,8 @@ app.post(
         updatedOrder.conferido = false;
         updatedOrder.conferidoEm = '';
         updatedOrder.conferidoPor = '';
+        updatedOrder.customTabId = '';
+        updatedOrder.pinnedTabId = 'tech_bench';
       }
       updatedOrder.solicitacaoReabertura = false;
       updatedOrder.solicitacaoReaberturaPor = '';
@@ -13433,6 +13449,12 @@ app.post(
       updatedOrder.auditadoEm = String(patch.auditadoEm || now);
       updatedOrder.auditadoPorPerfil = String(req.user!.role || '');
       updatedOrder.auditadoResumo = String(patch.auditadoResumo || summaryText || 'Auditoria / Revisão');
+      if (patch.concluidoManual !== undefined) updatedOrder.concluidoManual = Boolean(patch.concluidoManual);
+      if (patch.concluidoEm !== undefined) updatedOrder.concluidoEm = String(patch.concluidoEm || '');
+      if (patch.concluidoPor !== undefined) updatedOrder.concluidoPor = String(patch.concluidoPor || '');
+      if (patch.dataFinalizacao !== undefined) updatedOrder.dataFinalizacao = String(patch.dataFinalizacao || '');
+      if (patch.pinnedTabId !== undefined) updatedOrder.pinnedTabId = String(patch.pinnedTabId || '');
+      if (patch.customTabId !== undefined) updatedOrder.customTabId = String(patch.customTabId || '');
     }
 
     if (canEvaluate) {
@@ -13441,6 +13463,10 @@ app.post(
     const becameWaitingTrocaPeca =
       isOrderWaitingTrocaPecaApprovalState(updatedOrder) &&
       !isOrderWaitingTrocaPecaApprovalState(prevOrderSnapshot || {});
+    if (becameWaitingTrocaPeca) {
+      updatedOrder.customTabId = '';
+      updatedOrder.pinnedTabId = 'tech_bench';
+    }
 
     const histEntry = body.historyEntry;
     if (histEntry && typeof histEntry === 'object') {

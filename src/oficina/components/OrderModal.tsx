@@ -818,21 +818,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     const isPartsSit = normNewSit.includes('PECA');
     const isConfSit = normNewSit.includes('CONFERENCIA');
     setFormData(prev => {
-      const currentCustomTab = (config.customOficinaTabs || []).find(
-        (t) => t.id === (prev.customTabId || '').trim()
-      );
-      const keepCustomTab =
-        currentCustomTab &&
-        currentCustomTab.linkedSituacao &&
-        currentCustomTab.linkedSituacao
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .toUpperCase() === normNewSit;
       return {
         ...prev,
         situacaoAtual: newSit,
         statusOS: newSit,
-        ...(keepCustomTab ? {} : { customTabId: '' }),
+        // Alterar situação/status NUNCA move a OS de aba sozinha (preserva customTabId e pinnedTabId)
         // Mantém a OS em Conferência ao editar qualquer campo/situação (só sai ao clicar em Conferido, Devolver ou Concluir)
         ...(isConfSit && !isOrderAwaitingConference(prev)
           ? {
@@ -1495,7 +1485,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearConference,
           ...clearConferido,
           ...clearPause,
-          customTabId: '',
           etapaOperacional: 'AVALIACAO',
           situacaoAtual: nextSit,
           statusOS: nextSit,
@@ -1508,7 +1497,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearConference,
           ...clearConferido,
           ...clearPause,
-          customTabId: '',
           etapaOperacional: 'AVALIACAO',
           situacaoAtual: 'AGUARDANDO OS DE REPROCESSO',
           statusOS: 'AGUARDANDO OS DE REPROCESSO',
@@ -1520,7 +1508,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearBlock,
           ...clearConference,
           ...clearConferido,
-          customTabId: '',
           etapaOperacional: 'REPARO',
           situacaoAtual: 'AGUARDANDO PEÇA',
           statusOS: 'AGUARDANDO PEÇA',
@@ -1536,7 +1523,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearConference,
           ...clearConferido,
           ...clearPause,
-          customTabId: '',
           autorizadoTecnico: true,
           autorizadoPor: prev.autorizadoPor || actor,
           autorizadoEm: prev.autorizadoEm || now,
@@ -1551,7 +1537,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearBlock,
           ...clearConferido,
           ...clearPause,
-          customTabId: '',
           situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
           statusOS: 'AGUARDANDO CONFERÊNCIA',
           aguardandoConferenciaOrigem: prev.aguardandoConferenciaOrigem || 'ESCRITORIO',
@@ -1566,7 +1551,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearBlock,
           ...clearConference,
           ...clearPause,
-          customTabId: '',
           situacaoAtual: 'CONFERIDO',
           statusOS: 'CONFERIDO',
           conferido: true,
@@ -2219,32 +2203,37 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                           </select>
                         </div>
 
-                        {Array.isArray(config.customOficinaTabs) && config.customOficinaTabs.length > 0 && (
-                          <div>
-                            <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-                              Aba Personalizada (Oficina)
-                            </label>
-                            <select
-                              disabled={!canEdit}
-                              value={formData.customTabId || ''}
-                              onChange={(e) => {
-                                const nextTabId = e.target.value;
-                                const matchedTab = (config.customOficinaTabs || []).find(
-                                  (t) => t.id === nextTabId
-                                );
-                                setFormData((prev) => {
-                                  if (!matchedTab) {
-                                    return { ...prev, customTabId: '' };
-                                  }
-                                  const nextSit = (matchedTab.linkedSituacao || '').trim();
+                        <div>
+                          <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                            Aba da Oficina (Fixa — não muda ao alterar status)
+                          </label>
+                          <select
+                            disabled={!canEdit}
+                            value={
+                              formData.pinnedTabId ||
+                              (formData.customTabId ? `custom:${formData.customTabId}` : '')
+                            }
+                            onChange={(e) => {
+                              const nextVal = e.target.value as ServiceOrder['pinnedTabId'];
+                              setFormData((prev) => {
+                                if (!nextVal) {
+                                  return { ...prev, pinnedTabId: '', customTabId: '' };
+                                }
+                                if (nextVal.startsWith('custom:')) {
+                                  const cid = nextVal.slice('custom:'.length);
+                                  const matchedTab = (config.customOficinaTabs || []).find(
+                                    (t) => t.id === cid
+                                  );
+                                  const nextSit = (matchedTab?.linkedSituacao || '').trim();
                                   return {
                                     ...prev,
-                                    customTabId: matchedTab.id,
+                                    pinnedTabId: nextVal,
+                                    customTabId: cid,
                                     ...(nextSit ? { situacaoAtual: nextSit, statusOS: nextSit } : {}),
-                                    ...(matchedTab.linkedEtapa
+                                    ...(matchedTab?.linkedEtapa
                                       ? { etapaOperacional: matchedTab.linkedEtapa }
                                       : {}),
-                                    ...(matchedTab.linkedMotivoParada
+                                    ...(matchedTab?.linkedMotivoParada
                                       ? {
                                           motivoParada: matchedTab.linkedMotivoParada,
                                           motivoParadaEm: prev.motivoParadaEm || getNowTimestampPtBr(),
@@ -2252,20 +2241,32 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                         }
                                       : {}),
                                   };
-                                });
-                              }}
-                              className="w-full px-2.5 py-2 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20 text-xs disabled:opacity-70"
-                            >
-                              <option value="">Fluxo padrão (sem vínculo fixo)</option>
-                              {config.customOficinaTabs.map((tab) => (
-                                <option key={tab.id} value={tab.id}>
-                                  {tab.label}
-                                  {tab.linkedSituacao ? ` (${tab.linkedSituacao})` : ''}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
+                                }
+                                return {
+                                  ...prev,
+                                  pinnedTabId: nextVal,
+                                  customTabId: '',
+                                };
+                              });
+                            }}
+                            className="w-full px-2.5 py-2 rounded-lg border border-blue-300 dark:border-blue-700 bg-blue-50/40 dark:bg-blue-950/20 text-xs disabled:opacity-70"
+                          >
+                            <option value="">Automático (seguir fluxo padrão)</option>
+                            <option value="not_evaluated">Não Avaliados</option>
+                            <option value="tech_bench">Bancada do Técnico</option>
+                            <option value="awaiting_os_reprocesso">Ag. OS Reprocesso</option>
+                            <option value="awaiting_parts">Ag. Peça</option>
+                            <option value="to_check">Conferir</option>
+                            <option value="checked">Conferidos</option>
+                            <option value="segregated">Segregados</option>
+                            {(config.customOficinaTabs || []).map((tab) => (
+                              <option key={tab.id} value={`custom:${tab.id}`}>
+                                {tab.label}
+                                {tab.linkedSituacao ? ` (${tab.linkedSituacao})` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
 
                         <div className="grid grid-cols-2 gap-2">
                           <div>

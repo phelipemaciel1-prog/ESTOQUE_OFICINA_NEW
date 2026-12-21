@@ -7408,6 +7408,7 @@ async def _handle_tech_finish_order(
         "solicitacaoReaberturaEm": "",
         "solicitacaoReaberturaMotivo": "",
         "customTabId": "",
+        "pinnedTabId": "tech_bench",
         "tecnicoResponsavel": str(current.get("tecnicoResponsavel") or "").strip() or user["full_name"],
         "avaliado": True,
         "avaliadoPor": str(current.get("avaliadoPor") or "").strip() or user["full_name"],
@@ -7514,6 +7515,7 @@ async def tech_undo_oficina_order(
         "conferidoEm": "",
         "conferidoPor": "",
         "customTabId": "",
+        "pinnedTabId": "tech_bench",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"Envio para conferência desfeito por {user['full_name']}", "detail": "Voltou para EM CONSERTO"},
@@ -7651,6 +7653,7 @@ async def _handle_conclude_order(
         "situacaoAtual": "CONCLUÍDA",
         "statusOS": "CONCLUÍDA",
         "customTabId": "",
+        "pinnedTabId": "completed",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"OS Concluída por {user['full_name']}", "detail": "Conferida e movida para Concluídas"},
@@ -7760,6 +7763,7 @@ async def _handle_return_to_tech_order(
         "devolvidoAoTecnicoEm": stamp,
         "devolvidoAoTecnicoMotivo": motivo,
         "customTabId": "",
+        "pinnedTabId": "tech_bench",
         "historico": [
             *prev_hist,
             {"at": stamp, "action": f"Devolvida ao técnico por {user['full_name']}", "detail": f"Motivo: {motivo}"},
@@ -8237,6 +8241,8 @@ async def _handle_request_open_order(
         "solicitacaoAberturaRecusadaEm": "",
         "solicitacaoAberturaRecusadaPor": "",
         "solicitacaoAberturaRecusadaMotivo": "",
+        "customTabId": "",
+        "pinnedTabId": "tech_bench",
         "historico": [
             *prev_hist,
             {
@@ -8539,6 +8545,7 @@ async def _handle_return_to_adm_order(
         "devolvidoAoAdmResolvidoPor": "",
         "devolvidoAoAdmResposta": "",
         "customTabId": "",
+        "pinnedTabId": "tech_bench",
         "recados": [*prev_notes, return_note],
         "recadosLidosTecnicoEm": now_iso,
         "historico": [
@@ -8977,6 +8984,7 @@ async def start_oficina_order_bench(
         "motivoParadaDetalhe": "",
         "motivoParadaPecaNome": "",
         "customTabId": "",
+        "pinnedTabId": "tech_bench",
         "conferido": False,
         "conferidoEm": "",
         "conferidoPor": "",
@@ -9052,6 +9060,7 @@ async def release_oficina_order_part(
         "motivoParadaDetalhe": "",
         "motivoParadaPecaNome": "",
         "customTabId": "",
+        "pinnedTabId": "tech_bench",
         "pecaLiberadaEm": stamp,
         "pecaLiberadaPor": user["full_name"],
         "pecaLiberadaNome": part_name,
@@ -10917,9 +10926,8 @@ async def technician_update_order(
         updated_order["anexos"] = []
 
     is_pause_update = bool(str(patch.get("motivoParada") or "").strip())
-    if is_pause_update and str(updated_order.get("motivoParada") or "").strip().upper() == "PECA":
-        updated_order["customTabId"] = ""
-    if can_evaluate and not is_pause_update and not str(updated_order.get("parecerTecnico") or "").strip():
+    is_part_request_update = bool(payload.get("partRequestUpdate"))
+    if can_evaluate and not is_pause_update and not is_part_request_update and not str(updated_order.get("parecerTecnico") or "").strip():
         conn.close()
         raise HTTPException(
             status_code=400,
@@ -10932,7 +10940,7 @@ async def technician_update_order(
         or str(updated_order.get("devolvidoAoTecnicoPor") or "").strip()
     )
     stamp_br = now_br_sp()
-    if can_evaluate and patch.get("avaliado") is not False:
+    if can_evaluate and patch.get("avaliado") is not False and (not is_part_request_update or bool(str(updated_order.get("parecerTecnico") or "").strip())):
         updated_order["avaliado"] = True
         updated_order["avaliadoPor"] = str(patch.get("avaliadoPor") or user["full_name"])
         updated_order["avaliadoEm"] = str(patch.get("avaliadoEm") or now)
@@ -10944,14 +10952,34 @@ async def technician_update_order(
         updated_order["lastTouchedAt"] = str(patch.get("lastTouchedAt") or now)
         if summary_text:
             updated_order["lastTouchedSummary"] = summary_text
-        if was_returned:
+        if was_returned and not is_pause_update and not is_part_request_update:
             updated_order["devolvidoAoTecnicoPor"] = ""
             updated_order["devolvidoAoTecnicoEm"] = ""
             updated_order["devolvidoAoTecnicoMotivo"] = ""
+            updated_order["situacaoAtual"] = "AGUARDANDO CONFERÊNCIA"
+            updated_order["statusOS"] = "AGUARDANDO CONFERÊNCIA"
+            updated_order["aguardandoConferenciaOrigem"] = "TECNICO"
+            updated_order["aguardandoConferenciaPor"] = user["full_name"]
+            updated_order["aguardandoConferenciaEm"] = stamp_br
+            updated_order["aguardandoConferenciaObs"] = (
+                f"Tratativa enviada pelo técnico (Devolução: {prev_return_motivo})"
+                if prev_return_motivo
+                else "Tratativa de devolução enviada pelo técnico"
+            )
+            updated_order["conferido"] = False
+            updated_order["conferidoEm"] = ""
+            updated_order["conferidoPor"] = ""
+            updated_order["customTabId"] = ""
+            updated_order["pinnedTabId"] = "tech_bench"
         updated_order["solicitacaoReabertura"] = False
         updated_order["solicitacaoReaberturaPor"] = ""
         updated_order["solicitacaoReaberturaEm"] = ""
         updated_order["solicitacaoReaberturaMotivo"] = ""
+    elif can_evaluate and is_part_request_update:
+        updated_order["lastTouchedBy"] = str(patch.get("lastTouchedBy") or user["full_name"])
+        updated_order["lastTouchedAt"] = str(patch.get("lastTouchedAt") or now)
+        if summary_text:
+            updated_order["lastTouchedSummary"] = summary_text
     elif not can_evaluate:
         existing = orders[idx] if idx >= 0 else {}
         updated_order["avaliado"] = bool(existing.get("avaliado"))
@@ -10963,6 +10991,18 @@ async def technician_update_order(
         updated_order["auditadoEm"] = str(patch.get("auditadoEm") or now)
         updated_order["auditadoPorPerfil"] = str(user.get("role") or "")
         updated_order["auditadoResumo"] = str(patch.get("auditadoResumo") or summary_text or "Auditoria / Revisão")
+        if "concluidoManual" in patch:
+            updated_order["concluidoManual"] = bool(patch.get("concluidoManual"))
+        if "concluidoEm" in patch:
+            updated_order["concluidoEm"] = str(patch.get("concluidoEm") or "")
+        if "concluidoPor" in patch:
+            updated_order["concluidoPor"] = str(patch.get("concluidoPor") or "")
+        if "dataFinalizacao" in patch:
+            updated_order["dataFinalizacao"] = str(patch.get("dataFinalizacao") or "")
+        if "pinnedTabId" in patch:
+            updated_order["pinnedTabId"] = str(patch.get("pinnedTabId") or "")
+        if "customTabId" in patch:
+            updated_order["customTabId"] = str(patch.get("customTabId") or "")
 
     if can_evaluate:
         updated_order = sanitize_technician_order_mutation(prev_order_snapshot, updated_order, user["full_name"], stamp_br)
@@ -10970,6 +11010,9 @@ async def technician_update_order(
         is_order_waiting_troca_peca_approval_state(updated_order)
         and not is_order_waiting_troca_peca_approval_state(prev_order_snapshot or {})
     )
+    if became_waiting_troca:
+        updated_order["customTabId"] = ""
+        updated_order["pinnedTabId"] = "tech_bench"
 
     hist_entry = payload.get("historyEntry")
     if isinstance(hist_entry, dict):
