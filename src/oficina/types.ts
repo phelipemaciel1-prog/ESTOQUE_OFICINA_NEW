@@ -1131,10 +1131,13 @@ export function sortOptionsPtBr(items: readonly string[]): string[] {
 export function isOrderAwaitingConference(
   order: Pick<
     ServiceOrder,
-    'situacaoAtual' | 'statusOS' | 'concluidoManual' | 'aguardandoConferenciaEm' | 'conferido' | 'bloqueado'
+    'situacaoAtual' | 'statusOS' | 'concluidoManual' | 'aguardandoConferenciaEm' | 'conferido' | 'bloqueado' | 'devolvidoAoTecnicoEm'
   >
 ): boolean {
   if (order.concluidoManual || order.conferido || isOrderBlocked(order)) return false;
+  if ((order.devolvidoAoTecnicoEm || '').trim() && !(order.aguardandoConferenciaEm || '').trim()) {
+    return false;
+  }
   const sit = normOficinaText(order.situacaoAtual);
   const st = normOficinaText(order.statusOS);
   return (
@@ -1537,8 +1540,6 @@ export function buildReopenToCheckPatch(
     aguardandoConferenciaPor: actor,
     aguardandoConferenciaEm: stamp,
     aguardandoConferenciaOrigem: 'ESCRITORIO',
-    situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
-    statusOS: 'AGUARDANDO CONFERÊNCIA',
   };
 }
 
@@ -1608,7 +1609,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Não Avaliados',
       historyAction: `Movida para "Não Avaliados" por ${actor}`,
-      historyDetail: 'Situação: AGUARDANDO AVALIAÇÃO · Aba fixada',
+      historyDetail: 'Aba fixada (Situação/Status preservados)',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1620,8 +1621,6 @@ export function buildOrderPatchForTargetTab(
         avaliadoEm: '',
         avaliadoResumo: '',
         etapaOperacional: 'AVALIACAO',
-        situacaoAtual: 'AGUARDANDO AVALIAÇÃO',
-        statusOS: 'AGUARDANDO AVALIAÇÃO',
       },
     };
   }
@@ -1630,21 +1629,13 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Bancada do Técnico',
       historyAction: `Movida para "Bancada do Técnico" por ${actor}`,
-      historyDetail: 'Fixada na Bancada do Técnico · Status em conserto/atendimento',
+      historyDetail: 'Fixada na Bancada do Técnico (Situação/Status preservados)',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
         ...clearPause,
         bancadaIniciadaEm: order.bancadaIniciadaEm || stamp,
         bancadaIniciadaPor: order.bancadaIniciadaPor || order.tecnicoResponsavel || actor,
-        situacaoAtual:
-          isOrderCompleted(order) || isOrderChecked(order) || isOrderSegregatedInOficinaRaw(order)
-            ? 'EM CONSERTO'
-            : order.situacaoAtual || 'EM CONSERTO',
-        statusOS:
-          isOrderCompleted(order) || isOrderChecked(order) || isOrderSegregatedInOficinaRaw(order)
-            ? 'EM CONSERTO'
-            : order.statusOS || order.situacaoAtual || 'EM CONSERTO',
       },
     };
   }
@@ -1653,7 +1644,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Ag. OS Reprocesso',
       historyAction: `Movida para "Ag. OS Reprocesso" por ${actor}`,
-      historyDetail: 'Situação: ABRIR OS REPROCESSO · Aba fixada',
+      historyDetail: 'Aba fixada (Situação/Status preservados)',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1662,8 +1653,6 @@ export function buildOrderPatchForTargetTab(
         encerradoColdOrcamento: true,
         encerradoColdOrcamentoEm: order.encerradoColdOrcamentoEm || stamp,
         encerradoColdOrcamentoPor: order.encerradoColdOrcamentoPor || actor,
-        situacaoAtual: 'ABRIR OS REPROCESSO',
-        statusOS: 'ABRIR OS REPROCESSO',
       },
     };
   }
@@ -1672,7 +1661,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Ag. Peça',
       historyAction: `Movida para "Ag. Peça" por ${actor}`,
-      historyDetail: 'Situação: AGUARDANDO PEÇA · Aba fixada',
+      historyDetail: 'Aba fixada (Situação/Status preservados)',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1680,8 +1669,6 @@ export function buildOrderPatchForTargetTab(
         motivoParada: 'PECA',
         motivoParadaEm: order.motivoParadaEm || stamp,
         motivoParadaPor: order.motivoParadaPor || actor,
-        situacaoAtual: 'AGUARDANDO PEÇA',
-        statusOS: 'AGUARDANDO PEÇA',
       },
     };
   }
@@ -1690,7 +1677,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Conferir',
       historyAction: `Enviada para "Conferir" por ${actor}`,
-      historyDetail: 'Situação: AGUARDANDO CONFERÊNCIA (Escritório) · Aba fixada',
+      historyDetail: 'Aguardando Conferência (Escritório) · Aba fixada (Situação/Status preservados)',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1699,8 +1686,6 @@ export function buildOrderPatchForTargetTab(
         aguardandoConferenciaPor: actor,
         aguardandoConferenciaEm: stamp,
         aguardandoConferenciaOrigem: 'ESCRITORIO',
-        situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
-        statusOS: 'AGUARDANDO CONFERÊNCIA',
       },
     };
   }
@@ -1709,7 +1694,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Conferidos',
       historyAction: `Marcada como "Conferido" por ${actor}`,
-      historyDetail: 'Situação: CONFERIDO · Aba fixada',
+      historyDetail: 'Aba fixada (Situação/Status preservados)',
       movedToCompleted: false,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1718,8 +1703,6 @@ export function buildOrderPatchForTargetTab(
         conferido: true,
         conferidoEm: stamp,
         conferidoPor: actor,
-        situacaoAtual: 'CONFERIDO',
-        statusOS: 'CONFERIDO',
       },
     };
   }
@@ -1728,7 +1711,7 @@ export function buildOrderPatchForTargetTab(
     return {
       targetLabel: 'Finalizados',
       historyAction: `Finalizada por ${actor}`,
-      historyDetail: `Situação: CONCLUÍDA · Finalizada em ${order.dataFinalizacao || todayBr}`,
+      historyDetail: `Finalizada em ${order.dataFinalizacao || todayBr} (Situação/Status preservados)`,
       movedToCompleted: true,
       patch: {
         ...clearTerminalAndSegregated,
@@ -1738,8 +1721,6 @@ export function buildOrderPatchForTargetTab(
         concluidoEm: stamp,
         concluidoPor: actor,
         dataFinalizacao: order.dataFinalizacao || todayBr,
-        situacaoAtual: 'CONCLUÍDA',
-        statusOS: 'CONCLUÍDA',
       },
     };
   }
@@ -1777,7 +1758,6 @@ export function buildOrderPatchForTargetTab(
     const customTab = (customTabs || []).find((t) => t.id === customId);
     if (!customTab) return null;
 
-    const linkedSit = (customTab.linkedSituacao || '').trim();
     const linkedEtapa = customTab.linkedEtapa || '';
     const linkedPause = customTab.linkedMotivoParada || '';
     const detailParts: string[] = [];
@@ -1788,21 +1768,6 @@ export function buildOrderPatchForTargetTab(
       customTabId: customTab.id,
       pinnedTabId: targetTabId,
     };
-
-    if (linkedSit) {
-      patch.situacaoAtual = linkedSit;
-      patch.statusOS = linkedSit;
-      detailParts.push(`Situação: ${linkedSit}`);
-    } else if (
-      isOrderCompleted(order) ||
-      isOrderChecked(order) ||
-      isOrderAwaitingConference(order) ||
-      isOrderSegregatedInOficinaRaw(order)
-    ) {
-      patch.situacaoAtual = customTab.label.toUpperCase();
-      patch.statusOS = customTab.label.toUpperCase();
-      detailParts.push(`Situação: ${customTab.label.toUpperCase()}`);
-    }
 
     if (linkedEtapa) {
       patch.etapaOperacional = linkedEtapa;
@@ -1815,7 +1780,7 @@ export function buildOrderPatchForTargetTab(
       patch.motivoParadaEm = stamp;
       patch.motivoParadaPor = actor;
       detailParts.push(`Parada: ${getPauseReasonLabel(linkedPause)}`);
-    } else if (!situationRequiresPauseReason(patch.situacaoAtual || order.situacaoAtual)) {
+    } else if (!situationRequiresPauseReason(order.situacaoAtual)) {
       patch.motivoParada = '';
       patch.motivoParadaDetalhe = '';
       patch.motivoParadaPecaNome = '';

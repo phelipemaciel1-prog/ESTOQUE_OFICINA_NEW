@@ -403,6 +403,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   })());
   const pushTimerRef = useRef<number | null>(null);
   const inFlightPushCountRef = useRef(0);
+  const localMutationSeqRef = useRef(0);
   const latestStateRef = useRef({ orders, parts, config });
   latestStateRef.current = { orders, parts, config };
 
@@ -552,12 +553,21 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const syncFromServer = useCallback(
     async (allowInitialSnapshot = false) => {
       if (pushTimerRef.current !== null || inFlightPushCountRef.current > 0) return;
+      const seqBeforeFetch = localMutationSeqRef.current;
       setIsSyncing(true);
       try {
         const res = await fetchServerSyncStateWithError();
         if (!res.ok) {
           setSyncStatus('local-only');
           setSyncErrorMsg(res.error);
+          return;
+        }
+        // Se o usuário editou algo localmente enquanto a busca no servidor estava em voo, descarta o snapshot antigo
+        if (
+          localMutationSeqRef.current !== seqBeforeFetch ||
+          pushTimerRef.current !== null ||
+          inFlightPushCountRef.current > 0
+        ) {
           return;
         }
         const srv = res.data;
@@ -695,6 +705,13 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         }
 
         if (serverChanged) {
+          if (
+            localMutationSeqRef.current !== seqBeforeFetch ||
+            pushTimerRef.current !== null ||
+            inFlightPushCountRef.current > 0
+          ) {
+            return;
+          }
           isApplyingRemoteRef.current = true;
           setOrders(baseOrders);
           setParts(baseParts);
@@ -765,6 +782,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       isApplyingRemoteRef.current = false;
       return;
     }
+
+    localMutationSeqRef.current += 1;
 
     if (!shouldAutoPushWorkshopState(initialSyncCompletedRef.current, canEdit)) return;
 
@@ -1639,37 +1658,17 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       });
     }
 
-    // Em qualquer hipótese, reabrir uma OS que estava concluída envia automaticamente para a aba Conferir
+    // Em qualquer hipótese, reabrir uma OS que estava concluída envia automaticamente para a aba Conferir (preservando Situação/Status)
     if (existing && isOrderCompleted(existing) && !isOrderCompleted(finalOrder)) {
       const reopenPatch = buildReopenToCheckPatch(user.full_name, stamp);
-      const normFinalSit = (finalOrder.situacaoAtual || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toUpperCase()
-        .trim();
-      const shouldResetSit =
-        !normFinalSit ||
-        normFinalSit === 'PENDENTE' ||
-        normFinalSit === 'CONCLUIDA' ||
-        normFinalSit === 'CONCLUIDO' ||
-        normFinalSit === 'ENCERRADO' ||
-        normFinalSit === 'ENCERRADA' ||
-        normFinalSit === 'FINALIZADO' ||
-        normFinalSit === 'FINALIZADA';
       finalOrder = {
         ...finalOrder,
         ...reopenPatch,
-        ...(shouldResetSit
-          ? {}
-          : {
-              situacaoAtual: finalOrder.situacaoAtual,
-              statusOS: finalOrder.statusOS || finalOrder.situacaoAtual,
-            }),
       };
       extraHistory.push({
         at: stamp,
         action: `Reaberta por ${user.full_name}`,
-        detail: 'Enviada automaticamente para a aba Conferir',
+        detail: 'Enviada automaticamente para a aba Conferir (Situação/Status preservados)',
       });
       setToastMsg(`OS ${finalOrder.osOrcamento || finalOrder.rg} reaberta e enviada para a aba Conferir!`);
     }
@@ -2396,8 +2395,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             solicitacaoReaberturaPor: '',
             solicitacaoReaberturaEm: '',
             solicitacaoReaberturaMotivo: '',
-            situacaoAtual: 'CONCLUÍDA',
-            statusOS: 'CONCLUÍDA',
             customTabId: '',
             pinnedTabId: 'completed' as const,
             dataFinalizacao: o.dataFinalizacao || today,
@@ -2733,11 +2730,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const stamp = getNowTimestampPtBr();
     const nextList = orders.map((o) => {
       if (!idSet.has(o.id)) return o;
-      const normSit = (o.situacaoAtual || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toUpperCase();
-      const nextSit = !o.situacaoAtual || normSit.includes('CONFERENCIA') ? 'CONFERIDO' : o.situacaoAtual;
       return {
         ...o,
         concluidoManual: false,
@@ -2752,8 +2744,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         solicitacaoReaberturaPor: '',
         solicitacaoReaberturaEm: '',
         solicitacaoReaberturaMotivo: '',
-        situacaoAtual: nextSit,
-        statusOS: nextSit,
         customTabId: '',
         pinnedTabId: 'checked' as const,
         historico: [
@@ -2761,7 +2751,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           {
             at: stamp,
             action: `Marcada como Conferido por ${user.full_name}`,
-            detail: 'Movida para a aba Conferidos (aguardando decisão de conclusão)',
+            detail: 'Movida para a aba Conferidos (Situação/Status preservados)',
           },
         ],
       };
@@ -2783,25 +2773,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const stamp = getNowTimestampPtBr();
     const nextList = orders.map((o) => {
       if (o.id !== order.id) return o;
-      const normSit = (o.situacaoAtual || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toUpperCase();
-      const nextSit = normSit === 'CONFERIDO' ? 'PENDENTE' : o.situacaoAtual || 'PENDENTE';
       return {
         ...o,
         conferido: false,
         conferidoEm: '',
         conferidoPor: '',
         pinnedTabId: '' as const,
-        situacaoAtual: nextSit,
-        statusOS: nextSit,
         historico: [
           ...(o.historico || []),
           {
             at: stamp,
             action: `Removida de Conferidos por ${user.full_name}`,
-            detail: 'Retornou para a fila ativa da Oficina',
+            detail: 'Retornou para a fila ativa da Oficina (Situação/Status preservados)',
           },
         ],
       };
@@ -2816,14 +2799,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     const stamp = getNowTimestampPtBr();
     const nextList = orders.map((o) => {
       if (!idSet.has(o.id)) return o;
-      const normSit = (o.situacaoAtual || '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toUpperCase();
-      const nextSit =
-        !o.situacaoAtual || normSit === 'PENDENTE' || normSit === 'CONFERIDO'
-          ? 'AGUARDANDO CONFERÊNCIA'
-          : o.situacaoAtual;
       return {
         ...o,
         concluidoManual: false,
@@ -2833,8 +2808,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
         aguardandoConferenciaPor: user.full_name,
         aguardandoConferenciaEm: stamp,
         aguardandoConferenciaOrigem: 'ESCRITORIO' as const,
-        situacaoAtual: nextSit,
-        statusOS: nextSit,
         customTabId: '',
         pinnedTabId: 'to_check' as const,
         historico: [
@@ -2842,7 +2815,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           {
             at: stamp,
             action: `Enviada p/ Conferência (PC) por ${user.full_name}`,
-            detail: 'Marcada para conferência pelo escritório (cor ciano)',
+            detail: 'Marcada para conferência pelo escritório (Situação/Status preservados)',
           },
         ],
       };
@@ -3325,28 +3298,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       createdFromStock.push(newOrd);
     });
 
-    const isLockedOrFinishedStatus = (val?: string | null) => {
-      const n = String(val || '')
-        .trim()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toUpperCase();
-      return (
-        n.includes('CONCLU') ||
-        n.includes('ENCERRAD') ||
-        n.includes('FINALIZ') ||
-        n.includes('CONFERENCIA') ||
-        n === 'CONFERIDO' ||
-        n === 'CONFERIDA'
-      );
-    };
-
     const nextList = [
       ...createdFromStock,
       ...orders.map((o) => {
         if (!realIdSet.has(o.id)) return o;
-        const resetSit = isOrderCompleted(o) || isLockedOrFinishedStatus(o.situacaoAtual);
-        const resetStatusOs = isOrderCompleted(o) || isLockedOrFinishedStatus(o.statusOS);
         const shouldResetTab =
           isOrderCompleted(o) ||
           isOrderSegregatedInOficina(o, customOficinaTabs) ||
@@ -3355,8 +3310,6 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           ...o,
           ...schedulePatch,
           ...(shouldResetTab ? { customTabId: '', pinnedTabId: '' as const } : {}),
-          ...(resetSit ? { situacaoAtual: 'PENDENTE' } : {}),
-          ...(resetStatusOs ? { statusOS: 'PENDENTE' } : {}),
           historico: [...(o.historico || []), { at: stamp, action: `${actionLabel} por ${user.full_name}` }],
         };
       }),

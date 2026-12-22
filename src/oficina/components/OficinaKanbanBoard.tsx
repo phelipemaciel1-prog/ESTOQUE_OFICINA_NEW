@@ -250,6 +250,10 @@ export function classifyAdminKanbanColumn(order: ServiceOrder): AdminKanbanColum
   ) {
     return 'AVALIADA_OS';
   }
+  if (order.pinnedTabId === 'awaiting_parts') return 'PARADA_PECA';
+  if (order.pinnedTabId === 'awaiting_os_reprocesso') return 'AVALIADA_OS';
+  if (order.pinnedTabId === 'tech_bench') return 'EM_REPARO';
+  if (order.pinnedTabId === 'not_evaluated') return 'ENTRADA';
   const sit = String(order.situacaoAtual || order.statusOS || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -635,24 +639,23 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
         ...clearConferencePatch,
         conferido: true,
         conferidoEm: order.conferidoEm || nowStamp,
-        situacaoAtual: 'CONFERIDO',
-        statusOS: 'CONFERIDO',
+        pinnedTabId: 'checked',
+        customTabId: '',
         etapaOperacional: 'EMBALAGEM',
       };
     }
 
     if (targetCol === 'ENTRADA') {
-      const hasRealParecer = !isPlaceholderParecer(order.parecerTecnico);
-      const nextSit = hasRealParecer ? 'AGUARDANDO REAVALIAÇÃO' : 'AGUARDANDO AVALIAÇÃO';
       return {
         ...baseReset,
         ...clearPausePatch,
         ...clearConferencePatch,
-        situacaoAtual: nextSit,
-        statusOS: nextSit,
+        encerradoColdOrcamento: false,
         conferido: false,
         conferidoEm: '',
         conferidoPor: '',
+        pinnedTabId: 'not_evaluated',
+        customTabId: '',
         etapaOperacional: 'AVALIACAO',
       };
     }
@@ -661,13 +664,13 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
       return {
         ...baseReset,
         ...clearConferencePatch,
-        situacaoAtual: 'AGUARDANDO PEÇA',
-        statusOS: 'AGUARDANDO PEÇA',
         motivoParada: order.motivoParada || 'PECA',
         motivoParadaEm: order.motivoParadaEm || nowStamp,
         conferido: false,
         conferidoEm: '',
         conferidoPor: '',
+        pinnedTabId: 'awaiting_parts',
+        customTabId: '',
         etapaOperacional: 'REPARO',
       };
     }
@@ -677,11 +680,11 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
         ...baseReset,
         ...clearPausePatch,
         ...clearConferencePatch,
-        situacaoAtual: 'EM CONSERTO',
-        statusOS: 'EM CONSERTO',
         conferido: false,
         conferidoEm: '',
         conferidoPor: '',
+        pinnedTabId: 'tech_bench',
+        customTabId: '',
         etapaOperacional: resolveOrderOperationalStage(order) || 'REPARO',
       };
     }
@@ -690,13 +693,13 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
       return {
         ...baseReset,
         ...clearPausePatch,
-        situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
-        statusOS: 'AGUARDANDO CONFERÊNCIA',
         aguardandoConferenciaOrigem: order.aguardandoConferenciaOrigem || 'ESCRITORIO',
         aguardandoConferenciaEm: order.aguardandoConferenciaEm || nowStamp,
         conferido: false,
         conferidoEm: '',
         conferidoPor: '',
+        pinnedTabId: 'to_check',
+        customTabId: '',
       };
     }
 
@@ -705,11 +708,12 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
       ...baseReset,
       ...clearPausePatch,
       ...clearConferencePatch,
-      situacaoAtual: 'EM ANÁLISE',
-      statusOS: 'EM ANÁLISE',
+      encerradoColdOrcamento: true,
       conferido: false,
       conferidoEm: '',
       conferidoPor: '',
+      pinnedTabId: 'awaiting_os_reprocesso',
+      customTabId: '',
       etapaOperacional: 'AVALIACAO',
     };
   };
@@ -724,14 +728,7 @@ export const OficinaKanbanBoard: React.FC<OficinaKanbanBoardProps> = ({
       ? customTabs.find((t) => t.id === inlineDraft.customTabId) || null
       : null;
 
-    let resolvedSituation = inlineDraft.situacaoAtual;
-    if (
-      customTabChanged &&
-      chosenCustomTab?.linkedSituacao &&
-      inlineDraft.situacaoAtual === (order.situacaoAtual || order.statusOS || 'PENDENTE')
-    ) {
-      resolvedSituation = chosenCustomTab.linkedSituacao;
-    }
+    const resolvedSituation = inlineDraft.situacaoAtual;
     const needsPause = situationRequiresPauseReason(resolvedSituation);
 
     const patch: Partial<ServiceOrder> = {

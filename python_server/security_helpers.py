@@ -289,15 +289,13 @@ def _strip_accents_upper(value: Any) -> str:
 
 
 def is_order_concluded_state(order: Dict[str, Any]) -> bool:
-    if bool(order.get("concluidoManual")):
-        return True
+    if isinstance(order.get("concluidoManual"), bool):
+        return bool(order.get("concluidoManual"))
     status_os = _strip_accents_upper(order.get("statusOS"))
     situacao_atual = _strip_accents_upper(order.get("situacaoAtual"))
     situacao_legacy = _strip_accents_upper(order.get("situacao"))
     if "CONCLU" in status_os or "CONCLU" in situacao_atual or "CONCLU" in situacao_legacy:
         return True
-    if isinstance(order.get("concluidoManual"), bool) and order.get("concluidoManual") is False:
-        return False
     return bool(str(order.get("dataFinalizacao") or "").strip()) or bool(
         str(order.get("dataConclusao") or "").strip()
     )
@@ -359,6 +357,11 @@ def is_order_locked_for_technician_state(order: Dict[str, Any]) -> bool:
         return True
     if not is_order_authorized_for_technician_state(order):
         return True
+    returned_to_tech_active = bool(str(order.get("devolvidoAoTecnicoEm") or "").strip()) and not bool(
+        str(order.get("aguardandoConferenciaEm") or "").strip()
+    )
+    if returned_to_tech_active:
+        return False
     status_os = normalize_workshop_text(order.get("statusOS"))
     situacao_atual = normalize_workshop_text(order.get("situacaoAtual"))
     situacao_legacy = normalize_workshop_text(order.get("situacao"))
@@ -378,16 +381,24 @@ def get_technician_lock_reason_message(order: Dict[str, Any]) -> str:
         return "OS bloqueada pela Oficina. Alterações pelo técnico estão desabilitadas."
     if is_order_waiting_troca_peca_approval_state(order):
         return 'OS bloqueada aguardando aprovação do ADM para a 2ª solicitação de "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.'
+    returned_to_tech_active = bool(str(order.get("devolvidoAoTecnicoEm") or "").strip()) and not bool(
+        str(order.get("aguardandoConferenciaEm") or "").strip()
+    )
     status_os = normalize_workshop_text(order.get("statusOS"))
     situacao_atual = normalize_workshop_text(order.get("situacaoAtual"))
     situacao_legacy = normalize_workshop_text(order.get("situacao"))
     is_concl_or_conf = (
         is_order_concluded_state(order)
         or bool(order.get("conferido"))
-        or "CONFERENCIA" in status_os
-        or "CONFERENCIA" in situacao_atual
-        or "CONFERENCIA" in situacao_legacy
         or bool(str(order.get("aguardandoConferenciaEm") or "").strip())
+        or (
+            not returned_to_tech_active
+            and (
+                "CONFERENCIA" in status_os
+                or "CONFERENCIA" in situacao_atual
+                or "CONFERENCIA" in situacao_legacy
+            )
+        )
     )
     if is_concl_or_conf:
         return 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.'

@@ -7391,8 +7391,6 @@ async def _handle_tech_finish_order(
         **current,
         "id": clean_oid,
         "version": next_ver,
-        "situacaoAtual": "AGUARDANDO CONFERÊNCIA",
-        "statusOS": "AGUARDANDO CONFERÊNCIA",
         "concluidoManual": False,
         "dataConclusao": "",
         "avaliacaoAntiga": False,
@@ -7539,8 +7537,6 @@ async def tech_undo_oficina_order(
         **current,
         "id": clean_oid,
         "version": next_ver,
-        "situacaoAtual": "EM CONSERTO",
-        "statusOS": "EM CONSERTO",
         "concluidoManual": False,
         "aguardandoConferenciaPor": "",
         "aguardandoConferenciaEm": "",
@@ -7685,8 +7681,6 @@ async def _handle_conclude_order(
         "solicitacaoReaberturaEm": "",
         "solicitacaoReaberturaMotivo": "",
         "dataFinalizacao": str(current.get("dataFinalizacao") or "").strip() or today_br,
-        "situacaoAtual": "CONCLUÍDA",
-        "statusOS": "CONCLUÍDA",
         "customTabId": "",
         "pinnedTabId": "completed",
         "historico": [
@@ -7778,8 +7772,6 @@ async def _handle_return_to_tech_order(
         "concluidoEm": "",
         "dataFinalizacao": "",
         "dataConclusao": "",
-        "situacaoAtual": "EM CONSERTO",
-        "statusOS": "EM CONSERTO",
         "autorizadoTecnico": True,
         "autorizadoPor": str(current.get("autorizadoPor") or user["full_name"]),
         "autorizadoEm": str(current.get("autorizadoEm") or stamp),
@@ -9026,8 +9018,6 @@ async def start_oficina_order_bench(
         "id": clean_oid,
         "version": next_ver,
         "concluidoManual": False,
-        "situacaoAtual": "EM CONSERTO",
-        "statusOS": "EM CONSERTO",
         "motivoParada": "",
         "motivoParadaDetalhe": "",
         "motivoParadaPecaNome": "",
@@ -9106,8 +9096,6 @@ async def release_oficina_order_part(
         "id": clean_oid,
         "version": next_ver,
         "concluidoManual": False,
-        "situacaoAtual": "EM CONSERTO",
-        "statusOS": "EM CONSERTO",
         "motivoParada": "",
         "motivoParadaDetalhe": "",
         "motivoParadaPecaNome": "",
@@ -9512,8 +9500,6 @@ async def update_workshop_part_request(
                     "id": target_row["id"],
                     "version": next_ver,
                     "concluidoManual": False,
-                    "situacaoAtual": "EM CONSERTO",
-                    "statusOS": "EM CONSERTO",
                     "motivoParada": "",
                     "motivoParadaDetalhe": "",
                     "motivoParadaPecaNome": "",
@@ -11008,8 +10994,6 @@ async def technician_update_order(
             updated_order["devolvidoAoTecnicoPor"] = ""
             updated_order["devolvidoAoTecnicoEm"] = ""
             updated_order["devolvidoAoTecnicoMotivo"] = ""
-            updated_order["situacaoAtual"] = "AGUARDANDO CONFERÊNCIA"
-            updated_order["statusOS"] = "AGUARDANDO CONFERÊNCIA"
             updated_order["aguardandoConferenciaOrigem"] = "TECNICO"
             updated_order["aguardandoConferenciaPor"] = user["full_name"]
             updated_order["aguardandoConferenciaEm"] = stamp_br

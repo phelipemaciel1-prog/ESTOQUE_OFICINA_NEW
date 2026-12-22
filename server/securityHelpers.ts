@@ -558,7 +558,9 @@ export function normalizeOsNumberKey(value: unknown): string {
 }
 
 export function isOrderConcludedState(order: Record<string, unknown>): boolean {
-  if (Boolean(order.concluidoManual)) return true;
+  if (typeof order.concluidoManual === 'boolean') {
+    return order.concluidoManual;
+  }
   const statusOs = String(order.statusOS || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -577,9 +579,6 @@ export function isOrderConcludedState(order: Record<string, unknown>): boolean {
     situacaoLegacy.includes('CONCLU')
   ) {
     return true;
-  }
-  if (typeof order.concluidoManual === 'boolean' && order.concluidoManual === false) {
-    return false;
   }
   return (
     Boolean(String(order.dataFinalizacao || '').trim()) ||
@@ -633,6 +632,10 @@ export function isOrderLockedForTechnicianState(order: Record<string, unknown>):
   if (Boolean(order.conferido)) return true;
   if (isOrderWaitingTrocaPecaApprovalState(order)) return true;
   if (!isOrderAuthorizedForTechnicianState(order)) return true;
+  const returnedToTechActive =
+    Boolean(String(order.devolvidoAoTecnicoEm || '').trim()) &&
+    !Boolean(String(order.aguardandoConferenciaEm || '').trim());
+  if (returnedToTechActive) return false;
   const statusOs = normalizeWorkshopText(order.statusOS);
   const situacaoAtual = normalizeWorkshopText(order.situacaoAtual);
   const situacaoLegacy = normalizeWorkshopText(order.situacao);
@@ -654,16 +657,20 @@ export function getTechnicianLockReasonMessage(order: Record<string, unknown>): 
   if (isOrderWaitingTrocaPecaApprovalState(order)) {
     return 'OS bloqueada aguardando aprovação do ADM para a 2ª solicitação de "TROCA DE PEÇA". Aguarde a liberação administrativa para continuar o serviço.';
   }
+  const returnedToTechActive =
+    Boolean(String(order.devolvidoAoTecnicoEm || '').trim()) &&
+    !Boolean(String(order.aguardandoConferenciaEm || '').trim());
   const statusOs = normalizeWorkshopText(order.statusOS);
   const situacaoAtual = normalizeWorkshopText(order.situacaoAtual);
   const situacaoLegacy = normalizeWorkshopText(order.situacao);
   const isConcludedOrConference =
     isOrderConcludedState(order) ||
     Boolean(order.conferido) ||
-    statusOs.includes('CONFERENCIA') ||
-    situacaoAtual.includes('CONFERENCIA') ||
-    situacaoLegacy.includes('CONFERENCIA') ||
-    Boolean(String(order.aguardandoConferenciaEm || '').trim());
+    Boolean(String(order.aguardandoConferenciaEm || '').trim()) ||
+    (!returnedToTechActive &&
+      (statusOs.includes('CONFERENCIA') ||
+        situacaoAtual.includes('CONFERENCIA') ||
+        situacaoLegacy.includes('CONFERENCIA')));
   if (isConcludedOrConference) {
     return 'OS bloqueada para edição pelo técnico após "Terminei", "Conferido" ou "Concluída". Use "Solicitar Reabertura" para pedir devolução ao escritório.';
   }

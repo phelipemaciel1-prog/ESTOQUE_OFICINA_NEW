@@ -907,10 +907,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     const nowStamp = getNowTimestampPtBr();
     const forceConclude = mode === 'conclude';
     const shouldConclude = forceConclude || (mode === 'save' && Boolean(formData.concluidoManual));
-    const normCurSit = (formData.situacaoAtual || '')
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .toUpperCase();
 
     let base: ServiceOrder;
     if (shouldConclude) {
@@ -927,16 +923,13 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         solicitacaoReaberturaPor: '',
         solicitacaoReaberturaEm: '',
         solicitacaoReaberturaMotivo: '',
-        situacaoAtual: formData.situacaoAtual || 'ENCERRADO',
-        statusOS: formData.statusOS || formData.situacaoAtual || 'ENCERRADO',
+        situacaoAtual: formData.situacaoAtual || formData.statusOS || 'PENDENTE',
+        statusOS: formData.statusOS || formData.situacaoAtual || 'PENDENTE',
         dataFinalizacao: formData.dataFinalizacao || getTodayFormatted(),
         customTabId: '',
+        pinnedTabId: 'completed',
       };
     } else if (mode === 'conferido') {
-      const nextSit =
-        !formData.situacaoAtual || normCurSit.includes('CONFERENCIA')
-          ? 'CONFERIDO'
-          : formData.situacaoAtual;
       base = {
         ...formData,
         concluidoManual: false,
@@ -951,15 +944,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         solicitacaoReaberturaPor: '',
         solicitacaoReaberturaEm: '',
         solicitacaoReaberturaMotivo: '',
-        situacaoAtual: nextSit,
-        statusOS: nextSit,
+        situacaoAtual: formData.situacaoAtual || formData.statusOS || 'PENDENTE',
+        statusOS: formData.statusOS || formData.situacaoAtual || 'PENDENTE',
         customTabId: '',
+        pinnedTabId: 'checked',
       };
     } else if (mode === 'office_conference') {
-      const nextSit =
-        !formData.situacaoAtual || normCurSit === 'PENDENTE' || normCurSit === 'CONFERIDO'
-          ? 'AGUARDANDO CONFERÊNCIA'
-          : formData.situacaoAtual;
       base = {
         ...formData,
         concluidoManual: false,
@@ -969,9 +959,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
         aguardandoConferenciaPor: currentUserName || 'Escritório',
         aguardandoConferenciaEm: nowStamp,
         aguardandoConferenciaOrigem: 'ESCRITORIO',
-        situacaoAtual: nextSit,
-        statusOS: nextSit,
+        situacaoAtual: formData.situacaoAtual || formData.statusOS || 'PENDENTE',
+        statusOS: formData.statusOS || formData.situacaoAtual || 'PENDENTE',
         customTabId: '',
+        pinnedTabId: 'to_check',
       };
     } else {
       base = {
@@ -1477,8 +1468,6 @@ export const OrderModal: React.FC<OrderModalProps> = ({
 
     setFormData((prev) => {
       if (stage === 'ENTRADA') {
-        const hasRealParecer = !isPlaceholderParecer(prev.parecerTecnico);
-        const nextSit = hasRealParecer ? 'AGUARDANDO REAVALIAÇÃO' : 'AGUARDANDO AVALIAÇÃO';
         return {
           ...prev,
           ...clearBlock,
@@ -1486,8 +1475,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearConferido,
           ...clearPause,
           etapaOperacional: 'AVALIACAO',
-          situacaoAtual: nextSit,
-          statusOS: nextSit,
+          pinnedTabId: 'not_evaluated',
+          customTabId: '',
         };
       }
       if (stage === 'AVALIADA_OS') {
@@ -1497,9 +1486,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearConference,
           ...clearConferido,
           ...clearPause,
+          encerradoColdOrcamento: true,
           etapaOperacional: 'AVALIACAO',
-          situacaoAtual: 'AGUARDANDO OS DE REPROCESSO',
-          statusOS: 'AGUARDANDO OS DE REPROCESSO',
+          pinnedTabId: 'awaiting_os_reprocesso',
+          customTabId: '',
         };
       }
       if (stage === 'PARADA_PECA') {
@@ -1509,11 +1499,11 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearConference,
           ...clearConferido,
           etapaOperacional: 'REPARO',
-          situacaoAtual: 'AGUARDANDO PEÇA',
-          statusOS: 'AGUARDANDO PEÇA',
           motivoParada: prev.motivoParada || 'PECA',
           motivoParadaEm: prev.motivoParadaEm || now,
           motivoParadaPor: prev.motivoParadaPor || actor,
+          pinnedTabId: 'awaiting_parts',
+          customTabId: '',
         };
       }
       if (stage === 'EM_REPARO') {
@@ -1527,8 +1517,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           autorizadoPor: prev.autorizadoPor || actor,
           autorizadoEm: prev.autorizadoEm || now,
           etapaOperacional: 'REPARO',
-          situacaoAtual: 'EM CONSERTO',
-          statusOS: 'EM CONSERTO',
+          pinnedTabId: 'tech_bench',
+          customTabId: '',
         };
       }
       if (stage === 'CONFERENCIA') {
@@ -1537,12 +1527,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearBlock,
           ...clearConferido,
           ...clearPause,
-          situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
-          statusOS: 'AGUARDANDO CONFERÊNCIA',
           aguardandoConferenciaOrigem: prev.aguardandoConferenciaOrigem || 'ESCRITORIO',
           aguardandoConferenciaEm: prev.aguardandoConferenciaEm || now,
           aguardandoConferenciaPor: prev.aguardandoConferenciaPor || actor,
           etapaOperacional: 'TESTE',
+          pinnedTabId: 'to_check',
+          customTabId: '',
         };
       }
       if (stage === 'CONFERIDO') {
@@ -1551,12 +1541,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
           ...clearBlock,
           ...clearConference,
           ...clearPause,
-          situacaoAtual: 'CONFERIDO',
-          statusOS: 'CONFERIDO',
           conferido: true,
           conferidoEm: prev.conferidoEm || now,
           conferidoPor: prev.conferidoPor || actor,
           etapaOperacional: 'EMBALAGEM',
+          pinnedTabId: 'checked',
+          customTabId: '',
         };
       }
       return {
@@ -2224,12 +2214,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                                   const matchedTab = (config.customOficinaTabs || []).find(
                                     (t) => t.id === cid
                                   );
-                                  const nextSit = (matchedTab?.linkedSituacao || '').trim();
                                   return {
                                     ...prev,
                                     pinnedTabId: nextVal,
                                     customTabId: cid,
-                                    ...(nextSit ? { situacaoAtual: nextSit, statusOS: nextSit } : {}),
                                     ...(matchedTab?.linkedEtapa
                                       ? { etapaOperacional: matchedTab.linkedEtapa }
                                       : {}),

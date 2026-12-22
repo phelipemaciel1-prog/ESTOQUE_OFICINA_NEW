@@ -2235,8 +2235,6 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       };
 
       if (forceConclude && !isRestrictedTech) {
-        updatedOrder.situacaoAtual = 'ENCERRADO';
-        updatedOrder.statusOS = 'ENCERRADO';
         updatedOrder.dataFinalizacao = updatedOrder.dataFinalizacao || getTodayFormatted();
         updatedOrder.concluidoManual = true;
         updatedOrder.concluidoEm = nowStamp;
@@ -2497,7 +2495,6 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
     setPauseBusy(true);
     try {
       const nowStamp = getNowTimestampPtBr();
-      const nextSit = pauseReason === 'PECA' ? 'AGUARDANDO PEÇA' : 'PARADA';
       const reasonLabel = getPauseReasonLabel(pauseReason);
       const detailTxt = pauseDetail.trim();
       const partTxt = pauseReason === 'PECA' ? pausePartName.trim() : '';
@@ -2509,8 +2506,6 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       };
       const pausedOrder: ServiceOrder = {
         ...formData,
-        situacaoAtual: nextSit,
-        statusOS: nextSit,
         concluidoManual: false,
         aguardandoConferenciaPor: '',
         aguardandoConferenciaEm: '',
@@ -2556,7 +2551,7 @@ export const MobileTechnicianView: React.FC<MobileTechnicianViewProps> = ({
       setPauseDetail('');
       setPausePartName('');
       playScannerTone('valid');
-      setToastMsg(`OS marcada como ${nextSit} (${reasonLabel}).`);
+      setToastMsg(`Parada registrada (${reasonLabel}) e enviada para "Bancada do Técnico" (ADM).`);
       setTimeout(() => setToastMsg(''), 3000);
     } catch {
       setToastMsg('Erro ao registrar parada da OS.');

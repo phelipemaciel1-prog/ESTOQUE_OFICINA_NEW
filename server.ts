@@ -8939,8 +8939,6 @@ const handleTechFinishOrder = (req: AuthenticatedRequest, res: express.Response)
       ...current,
       id: oid,
       version: nextVersion,
-      situacaoAtual: 'AGUARDANDO CONFERÊNCIA',
-      statusOS: 'AGUARDANDO CONFERÊNCIA',
       concluidoManual: false, // NEVER concludes or touches stock!
       dataConclusao: '', // Never treat as legacy completed while waiting for Admin conference
       avaliacaoAntiga: false,
@@ -9108,8 +9106,6 @@ app.post(
       ...current,
       id: oid,
       version: nextVersion,
-      situacaoAtual: 'EM CONSERTO',
-      statusOS: 'EM CONSERTO',
       concluidoManual: false,
       aguardandoConferenciaPor: '',
       aguardandoConferenciaEm: '',
@@ -9277,8 +9273,6 @@ const handleConcludeOrder = (req: AuthenticatedRequest, res: express.Response) =
       solicitacaoReaberturaEm: '',
       solicitacaoReaberturaMotivo: '',
       dataFinalizacao: String(current.dataFinalizacao || '').trim() || todayBr,
-      situacaoAtual: 'CONCLUÍDA',
-      statusOS: 'CONCLUÍDA',
       customTabId: '',
       pinnedTabId: 'completed',
       historico: [
@@ -9386,8 +9380,6 @@ const handleReturnToTechOrder = (req: AuthenticatedRequest, res: express.Respons
       concluidoEm: '',
       dataFinalizacao: '',
       dataConclusao: '',
-      situacaoAtual: 'EM CONSERTO',
-      statusOS: 'EM CONSERTO',
       autorizadoTecnico: true,
       autorizadoPor: String(current.autorizadoPor || req.user!.full_name),
       autorizadoEm: String(current.autorizadoEm || stamp),
@@ -10782,8 +10774,6 @@ app.post(
       id: oid,
       version: nextVersion,
       concluidoManual: false,
-      situacaoAtual: 'EM CONSERTO',
-      statusOS: 'EM CONSERTO',
       motivoParada: '',
       motivoParadaDetalhe: '',
       motivoParadaPecaNome: '',
@@ -10874,8 +10864,6 @@ app.post(
       id: oid,
       version: nextVersion,
       concluidoManual: false,
-      situacaoAtual: 'EM CONSERTO',
-      statusOS: 'EM CONSERTO',
       customTabId: '',
       pinnedTabId: 'tech_bench',
       motivoParada: '',
@@ -11484,8 +11472,6 @@ app.put(
                   id: targetRow.id,
                   version: nextVer,
                   concluidoManual: false,
-                  situacaoAtual: 'EM CONSERTO',
-                  statusOS: 'EM CONSERTO',
                   customTabId: '',
                   motivoParada: '',
                   motivoParadaDetalhe: '',
@@ -13455,8 +13441,6 @@ app.post(
         updatedOrder.devolvidoAoTecnicoPor = '';
         updatedOrder.devolvidoAoTecnicoEm = '';
         updatedOrder.devolvidoAoTecnicoMotivo = '';
-        updatedOrder.situacaoAtual = 'AGUARDANDO CONFERÊNCIA';
-        updatedOrder.statusOS = 'AGUARDANDO CONFERÊNCIA';
         updatedOrder.aguardandoConferenciaOrigem = 'TECNICO';
         updatedOrder.aguardandoConferenciaPor = req.user!.full_name;
         updatedOrder.aguardandoConferenciaEm = stampBr;

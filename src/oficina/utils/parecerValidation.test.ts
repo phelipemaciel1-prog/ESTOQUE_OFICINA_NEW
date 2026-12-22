@@ -219,35 +219,40 @@ test('buildOrderPatchForTargetTab mutates real OS fields so moved/dropped OS alw
       '19/12/2026'
     );
     assert.ok(moveRes, `Expected valid move result for ${target}`);
+    const originalSit = current.situacaoAtual;
+    const originalStatus = current.statusOS;
     const updated: ServiceOrder = { ...current, ...moveRes.patch };
     assert.equal(
       getOrderOficinaTabKey(updated, customTabs),
       target,
       `Order did not land in target tab ${target}`
     );
+    assert.equal(
+      updated.situacaoAtual,
+      originalSit,
+      `Expected situacaoAtual to remain unchanged when moving to ${target}`
+    );
+    assert.equal(
+      updated.statusOS,
+      originalStatus,
+      `Expected statusOS to remain unchanged when moving to ${target}`
+    );
 
     if (target === 'awaiting_parts') {
       assert.equal(updated.motivoParada, 'PECA');
-      assert.equal(updated.situacaoAtual, 'AGUARDANDO PEÇA');
     } else if (target === 'awaiting_os_reprocesso') {
       assert.equal(updated.encerradoColdOrcamento, true);
-      assert.equal(updated.situacaoAtual, 'ABRIR OS REPROCESSO');
     } else if (target === 'custom:tab-pintura') {
       assert.equal(updated.customTabId, 'tab-pintura');
-      assert.equal(updated.situacaoAtual, 'EM PINTURA EXTERNA');
-      assert.equal(updated.statusOS, 'EM PINTURA EXTERNA');
       assert.equal(updated.etapaOperacional, 'REPARO');
       assert.equal(updated.motivoParada, 'OUTRO');
     } else if (target === 'checked') {
       assert.equal(updated.conferido, true);
-      assert.equal(updated.situacaoAtual, 'CONFERIDO');
     } else if (target === 'completed') {
       assert.equal(updated.concluidoManual, true);
-      assert.equal(updated.situacaoAtual, 'CONCLUÍDA');
       assert.equal(moveRes.movedToCompleted, true);
     } else if (target === 'not_evaluated') {
       assert.equal(updated.avaliado, false);
-      assert.equal(updated.situacaoAtual, 'AGUARDANDO AVALIAÇÃO');
     }
 
     assert.equal(updated.pinnedTabId, target, `Expected pinnedTabId to be pinned to ${target}`);
@@ -423,7 +428,7 @@ test('technician bench actions route to Bancada do Técnico even if order had cu
   assert.ok(moveRes);
   const movedOrder: ServiceOrder = { ...finalizedOrder, ...moveRes.patch };
   assert.equal(isOrderCompleted(movedOrder), false);
-  assert.equal(movedOrder.situacaoAtual, 'EM PINTURA');
+  assert.equal(movedOrder.situacaoAtual, 'CONCLUÍDA');
   assert.equal(movedOrder.customTabId, 'tab-pintura');
   assert.equal(movedOrder.pinnedTabId, 'custom:tab-pintura');
   assert.equal(getOrderOficinaTabKey(movedOrder, customTabs), 'custom:tab-pintura');

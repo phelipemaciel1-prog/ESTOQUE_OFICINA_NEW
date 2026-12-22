@@ -338,7 +338,8 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
             json={"obs": "Diagnóstico inicial concluído"},
         )
         self.assertEqual(fin_res.status_code, 200, fin_res.text)
-        self.assertEqual(fin_res.json()["order"]["situacaoAtual"], "AGUARDANDO CONFERÊNCIA")
+        self.assertTrue(fin_res.json()["order"].get("aguardandoConferenciaEm"))
+        self.assertEqual(fin_res.json()["order"]["situacaoAtual"], "PENDENTE")
 
     def test_duplicate_prevention_merge_safe_state_and_atomic_merge(self):
         admin_res = self.client.post("/api/auth/login", json={"username": "admin", "password": "tec1234"})
@@ -508,7 +509,7 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
         self.assertEqual(r_attend.status_code, 200, r_attend.text)
         released = r_attend.json().get("releasedOrder")
         self.assertIsNotNone(released)
-        self.assertEqual(released["situacaoAtual"], "EM CONSERTO")
+        self.assertEqual(released["situacaoAtual"], "AGUARDANDO PEÇA")
         self.assertEqual(released["motivoParada"], "")
         self.assertEqual(released["pecaLiberadaNome"], "COMPRESSOR R134A")
         self.assertTrue(any(n["side"] == "OFFICE" for n in released.get("recados", [])))
@@ -690,7 +691,7 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
         self.assertFalse(unlocked.get("concluidoManual"))
         self.assertEqual(unlocked.get("dataFinalizacao", ""), "")
         self.assertFalse(unlocked.get("solicitacaoReabertura"))
-        self.assertEqual(unlocked.get("situacaoAtual"), "EM CONSERTO")
+        self.assertEqual(unlocked.get("situacaoAtual"), "AGUARDANDO CONFERÊNCIA")
 
         # Technician can edit again!
         r_edit_ok = self.client.post(
@@ -781,7 +782,8 @@ class OficinaSecurityAndSyncApiTests(unittest.TestCase):
             },
         )
         self.assertEqual(r_flat_fin.status_code, 200, r_flat_fin.text)
-        self.assertEqual(r_flat_fin.json()["order"]["situacaoAtual"], "AGUARDANDO CONFERÊNCIA")
+        self.assertTrue(r_flat_fin.json()["order"].get("aguardandoConferenciaEm"))
+        self.assertEqual(r_flat_fin.json()["order"].get("pinnedTabId"), "tech_bench")
 
         # 5. Unknown POST /api/... returns JSON 404 (never 405 Method Not Allowed)
         r_404 = self.client.post("/api/oficina/rota-inexistente-teste", headers=admin_headers, json={})
