@@ -173,6 +173,11 @@ import { MetalfrioBatchModal } from './components/MetalfrioBatchModal';
 import { ColdReconcileModal, type ColdReconcilePatch } from './components/ColdReconcileModal';
 import { OficinaKanbanBoard } from './components/OficinaKanbanBoard';
 import { QuickConferenceDrawer } from './components/QuickConferenceDrawer';
+import { BatchRgPriorityModal } from './components/BatchRgPriorityModal';
+import {
+  applyBatchRgPriorityPlan,
+  type BatchRgPriorityPlan,
+} from './utils/batchRgPriority';
 
 import type { BrowserNotificationPreferences } from '../lib/browserNotifications';
 
@@ -338,6 +343,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
   const [priorityDispatchMode, setPriorityDispatchMode] = useState<'AGENDA' | TechPrioritySeal>('AGENDA');
   const [priorityDispatchObs, setPriorityDispatchObs] = useState<string>('');
   const [priorityDispatchDayDate, setPriorityDispatchDayDate] = useState<string>('');
+  const [isBatchRgModalOpen, setIsBatchRgModalOpen] = useState<boolean>(false);
   const [stockConcludeQueue, setStockConcludeQueue] = useState<
     Array<{ rg: string; isScrap: boolean }>
   >([]);
@@ -3367,6 +3373,97 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       });
   };
 
+  const handleConfirmBatchRgPriority = (payload: {
+    plan: BatchRgPriorityPlan;
+    dayIso: string;
+    mode: 'AGENDA' | TechPrioritySeal;
+    technicianUserId: string;
+    obs: string;
+  }) => {
+    if (!canManageTechRequests) {
+      setToastMsg('Sem permissão para enviar lote de RGs ao técnico.');
+      return;
+    }
+    const { plan, dayIso, mode, technicianUserId, obs } = payload;
+    if (!plan || plan.items.length === 0) return;
+
+    const chosenUser = technicianUserId
+      ? technicianUsers.find((u) => String(u.id) === String(technicianUserId)) || null
+      : null;
+
+    const { nextOrders, updatedCount, createdCount, generatedOsNumbers } =
+      applyBatchRgPriorityPlan({
+        existingOrders: orders,
+        plan,
+        dayIso,
+        mode,
+        chosenUser,
+        obs,
+        actorName: user.full_name,
+        customOficinaTabs: config.customOficinaTabs,
+      });
+
+    const { updatedOrders, updatedConfig } = deductPartsStockForOrders(nextOrders, config);
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    localMutationSeqRef.current += 1;
+    isApplyingRemoteRef.current = true;
+    setOrders(updatedOrders);
+    if (updatedConfig !== config) setConfig(updatedConfig);
+    if (dayIso) {
+      setPcAgendaDate(dayIso);
+    }
+
+    const totalProcessed = updatedCount + createdCount;
+    const dateBr = formatIsoDateBr(dayIso);
+    const genRange =
+      generatedOsNumbers.length === 1
+        ? generatedOsNumbers[0]
+        : generatedOsNumbers.length > 1
+          ? `${generatedOsNumbers[0]} a ${generatedOsNumbers[generatedOsNumbers.length - 1]}`
+          : '';
+
+    const partsSummary = [
+      `${totalProcessed} RG(s) enviado(s) para Prioridade do Técnico`,
+      dateBr ? `em ${dateBr}` : '',
+      chosenUser ? `(${chosenUser.full_name})` : '(todos os técnicos)',
+      createdCount > 0 ? `· ${createdCount} OS genérica(s) criada(s)` : '',
+      genRange ? `(${genRange})` : '',
+      updatedCount > 0 ? `· ${updatedCount} OS existente(s) preservada(s)` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    setToastMsg(`${partsSummary}.`);
+    setIsBatchRgModalOpen(false);
+
+    inFlightPushCountRef.current += 1;
+    void pushServerSyncState({
+      orders: updatedOrders,
+      parts,
+      config: updatedConfig,
+    })
+      .then((pushed) => {
+        if (pushed?.ok) {
+          lastServerUpdatedAtRef.current = pushed.updatedAt;
+          try {
+            localStorage.setItem(SYNC_TS_KEY, String(pushed.updatedAt));
+          } catch {
+            // ignore
+          }
+        } else {
+          setToastMsg(
+            'Atenção: lote de RGs salvo localmente — falha ao sincronizar com o servidor. Clique em Sincronizar.'
+          );
+        }
+      })
+      .finally(() => {
+        inFlightPushCountRef.current = Math.max(0, inFlightPushCountRef.current - 1);
+      });
+  };
+
   const handleRescheduleOverdue = useCallback(
     (targetIso: string) => {
       if (!canManageTechRequests) {
@@ -4173,6 +4270,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Nova OS</span>
+              </button>
+            )}
+
+            {canManageTechRequests && (canCreateOs || canEditOs) && (
+              <button
+                type="button"
+                onClick={() => setIsBatchRgModalOpen(true)}
+                title="Colar vários RGs (ignorando apóstrofo/crase inicial), gerar OS genérica GENxxxx e mandar em lote para Prioridade do Dia do Técnico sem apagar dados"
+                className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 min-h-[40px] md:min-h-0 px-3 py-2 md:px-2.5 md:py-1.5 rounded-lg text-xs font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-amber-800 dark:text-amber-200 whitespace-nowrap transition-colors"
+              >
+                <Flame className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                <span>Lote RGs → Prioridade</span>
               </button>
             )}
 
@@ -6668,6 +6777,18 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {isBatchRgModalOpen && (
+        <BatchRgPriorityModal
+          isOpen={isBatchRgModalOpen}
+          onClose={() => setIsBatchRgModalOpen(false)}
+          existingOrders={orders}
+          stockMaintenance={stockMaintenance}
+          technicianUsers={technicianUsers}
+          defaultDateIso={pcAgendaDate || getTodayIsoLocal()}
+          onConfirm={handleConfirmBatchRgPriority}
+        />
       )}
 
       {confirmDialog && (

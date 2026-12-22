@@ -1,0 +1,418 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Calendar,
+  CheckCircle2,
+  ClipboardList,
+  Flame,
+  Package,
+  ShieldCheck,
+  Sparkles,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import {
+  ServiceOrder,
+  TECH_PRIORITY_SEALS,
+  TechPrioritySeal,
+  TechnicianUserOption,
+  formatIsoDateBr,
+  getTodayIsoLocal,
+  shiftIsoDateLocal,
+} from '../types';
+import type { StockMaintenanceEquipment } from '../utils/networkSync';
+import {
+  BatchRgPriorityPlan,
+  buildBatchRgPriorityPlan,
+} from '../utils/batchRgPriority';
+
+interface BatchRgPriorityModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  existingOrders: ServiceOrder[];
+  stockMaintenance: StockMaintenanceEquipment[];
+  technicianUsers: TechnicianUserOption[];
+  defaultDateIso?: string;
+  onConfirm: (payload: {
+    plan: BatchRgPriorityPlan;
+    dayIso: string;
+    mode: 'AGENDA' | TechPrioritySeal;
+    technicianUserId: string;
+    obs: string;
+  }) => void;
+}
+
+export const BatchRgPriorityModal: React.FC<BatchRgPriorityModalProps> = ({
+  isOpen,
+  onClose,
+  existingOrders,
+  stockMaintenance,
+  technicianUsers,
+  defaultDateIso,
+  onConfirm,
+}) => {
+  const todayIso = getTodayIsoLocal();
+  const tomorrowIso = shiftIsoDateLocal(todayIso, 1);
+
+  const [rawText, setRawText] = useState('');
+  const [dayIso, setDayIso] = useState(defaultDateIso || todayIso);
+  const [mode, setMode] = useState<'AGENDA' | TechPrioritySeal>('PRIORIDADE');
+  const [technicianUserId, setTechnicianUserId] = useState('');
+  const [obs, setObs] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const plan = useMemo(
+    () =>
+      buildBatchRgPriorityPlan({
+        rawText,
+        existingOrders,
+        stockMaintenance,
+      }),
+    [rawText, existingOrders, stockMaintenance]
+  );
+
+  if (!isOpen) return null;
+
+  const handleSubmit = () => {
+    if (plan.items.length === 0) {
+      setErrorMsg('Cole ou digite pelo menos 1 RG válido para enviar ao técnico.');
+      return;
+    }
+    if (!dayIso.trim() && mode === 'AGENDA' && !technicianUserId) {
+      setErrorMsg('Escolha uma data, um técnico ou um selo de prioridade.');
+      return;
+    }
+    setErrorMsg('');
+    onConfirm({
+      plan,
+      dayIso: dayIso.trim().slice(0, 10),
+      mode,
+      technicianUserId,
+      obs: obs.trim(),
+    });
+    setRawText('');
+    setObs('');
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/65 flex items-center justify-center p-2 sm:p-4">
+      <div className="w-full max-w-4xl max-h-[92vh] bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl flex flex-col overflow-hidden">
+        {/* Cabeçalho */}
+        <div className="px-4 py-3.5 sm:px-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-gradient-to-r from-amber-50 via-white to-blue-50 dark:from-slate-900 dark:via-slate-900 dark:to-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-sm">
+              <ClipboardList className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-tight">
+                Enviar Vários RGs em Lote → Prioridade do Técnico
+              </h3>
+              <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                Ignora crase (<code className="font-mono font-bold">`</code>) e apóstrofo (<code className="font-mono font-bold">&apos;</code>) no início · Gera OS genérica <strong className="font-mono">GENxxxx</strong> · Não apaga nenhum dado existente.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Fechar"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Corpo */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          {/* Garantia de segurança */}
+          <div className="flex items-start gap-2.5 px-3 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            <div>
+              <strong>Modo 100% seguro:</strong> se o RG já tiver uma OS aberta na Oficina, todos os dados dela (OS real, parecer, fotos, peças e status) são mantidos intactos e apenas a prioridade/agenda é atualizada. Para RGs novos (ou sem número de OS), o sistema gera automaticamente uma OS genérica sequencial (<span className="font-mono font-bold">GEN0001</span>, <span className="font-mono font-bold">GEN0002</span>...).
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Coluna Esquerda: Entrada de RGs */}
+            <div className="lg:col-span-6 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-extrabold text-slate-700 dark:text-slate-200 uppercase tracking-wide">
+                  Cole ou digite os RGs (1 por linha ou separados por vírgula)
+                </label>
+                {rawText.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => setRawText('')}
+                    className="text-[11px] font-bold text-slate-500 hover:text-rose-600"
+                  >
+                    Limpar lista
+                  </button>
+                )}
+              </div>
+              <textarea
+                rows={8}
+                value={rawText}
+                onChange={(e) => {
+                  setRawText(e.target.value);
+                  if (errorMsg) setErrorMsg('');
+                }}
+                placeholder={"Exemplo (pode colar direto do Excel/Cold):\n'2200123456\n`2200654321\n2200987654-1\n'2200445566"}
+                className="w-full rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-amber-500 resize-y"
+              />
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 font-bold">
+                  Válidos: <strong className="font-mono text-slate-900 dark:text-white">{plan.items.length}</strong>
+                </span>
+                {plan.updateExistingCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200 font-bold">
+                    OS já aberta: {plan.updateExistingCount}
+                  </span>
+                )}
+                {plan.createFromStockCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 font-bold">
+                    Do Estoque: {plan.createFromStockCount}
+                  </span>
+                )}
+                {plan.createNewCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200 font-bold">
+                    Novos c/ GEN: {plan.createNewCount}
+                  </span>
+                )}
+                {plan.duplicateCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-semibold">
+                    Duplicados na cola ignorados: {plan.duplicateCount}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Coluna Direita: Configuração da Prioridade do Dia */}
+            <div className="lg:col-span-6 space-y-3 bg-slate-50 dark:bg-slate-800/40 rounded-xl p-3.5 border border-slate-200 dark:border-slate-700/80">
+              {/* Data */}
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 uppercase mb-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-blue-600" />
+                  Data da Prioridade / Agenda do Dia
+                </label>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="date"
+                    value={dayIso}
+                    onChange={(e) => setDayIso(e.target.value)}
+                    className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setDayIso(todayIso)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${
+                      dayIso === todayIso
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    Hoje ({formatIsoDateBr(todayIso).slice(0, 5)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDayIso(tomorrowIso)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold border transition ${
+                      dayIso === tomorrowIso
+                        ? 'bg-blue-600 text-white border-blue-600'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                    }`}
+                  >
+                    Amanhã ({formatIsoDateBr(tomorrowIso).slice(0, 5)})
+                  </button>
+                </div>
+              </div>
+
+              {/* Selo / Modo */}
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 uppercase mb-1.5">
+                  <Flame className="w-3.5 h-3.5 text-rose-500" />
+                  Selo / Nível na Tela do Técnico
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setMode('AGENDA')}
+                    className={`px-2.5 py-2 rounded-lg text-left text-xs font-bold border transition ${
+                      mode === 'AGENDA'
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    Agenda do Dia
+                    <span className={`block text-[10px] font-normal ${mode === 'AGENDA' ? 'text-blue-100' : 'text-slate-500'}`}>
+                      Sem selo extra
+                    </span>
+                  </button>
+                  {TECH_PRIORITY_SEALS.map((seal) => {
+                    const active = mode === seal.value;
+                    return (
+                      <button
+                        key={seal.value}
+                        type="button"
+                        onClick={() => setMode(seal.value)}
+                        className={`px-2.5 py-2 rounded-lg text-left text-xs font-bold border transition ${
+                          active
+                            ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {seal.label}
+                        <span className={`block text-[10px] font-normal ${active ? 'text-rose-100' : 'text-slate-500'}`}>
+                          Destaque p/ técnico
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Técnico destino */}
+              <div>
+                <label className="flex items-center gap-1.5 text-xs font-extrabold text-slate-700 dark:text-slate-200 uppercase mb-1">
+                  <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
+                  Técnico Responsável
+                </label>
+                <select
+                  value={technicianUserId}
+                  onChange={(e) => setTechnicianUserId(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100"
+                >
+                  <option value="">Qualquer técnico (todos veem na Agenda/Prioridade)</option>
+                  {technicianUsers.map((t) => (
+                    <option key={t.id} value={String(t.id)}>
+                      {t.full_name} ({t.username})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Observação */}
+              <div>
+                <label className="block text-xs font-extrabold text-slate-700 dark:text-slate-200 uppercase mb-1">
+                  Recado / Observação do Lote (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={obs}
+                  onChange={(e) => setObs(e.target.value)}
+                  placeholder="Ex.: Prioridade carga da tarde / avaliar primeiro"
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Pré-visualização ao vivo */}
+          {plan.items.length > 0 && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+              <div className="px-3 py-2 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-extrabold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+                  Conferência antes de enviar ({plan.items.length} RG{plan.items.length > 1 ? 's' : ''})
+                </span>
+                {plan.generatedOsCount > 0 && (
+                  <span className="text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                    {plan.generatedOsCount} OS genérica(s) GEN será(ão) gerada(s)
+                  </span>
+                )}
+              </div>
+              <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+                {plan.items.map((item) => (
+                  <div
+                    key={item.normKey}
+                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="font-mono font-extrabold text-slate-900 dark:text-white">
+                        {item.cleanedRg}
+                      </span>
+                      {item.strippedPrefix && (
+                        <span
+                          title={`Texto original colado: ${item.raw}`}
+                          className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400"
+                        >
+                          limpo de <code className="font-mono">{item.raw}</code>
+                        </span>
+                      )}
+                      <span
+                        className={`font-mono text-[11px] font-extrabold px-2 py-0.5 rounded border ${
+                          item.generatedGenericOs
+                            ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        OS: {item.assignedOs}
+                      </span>
+                      {(item.marca || item.modelo || item.cdd) && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
+                          {[item.cdd, item.marca, item.modelo].filter(Boolean).join(' · ')}
+                        </span>
+                      )}
+                    </div>
+
+                    <div>
+                      {item.action === 'UPDATE_EXISTING' ? (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-200">
+                          <CheckCircle2 className="w-3 h-3" />
+                          OS aberta (mantém dados)
+                        </span>
+                      ) : item.action === 'CREATE_FROM_STOCK' ? (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200">
+                          <Package className="w-3 h-3" />
+                          Puxa do Estoque + GEN
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-200">
+                          <Sparkles className="w-3 h-3" />
+                          Cria OS genérica GEN
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {errorMsg && (
+            <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+        </div>
+
+        {/* Rodapé */}
+        <div className="px-4 py-3 sm:px-5 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/90 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            Todas as suas OS atuais permanecem intactas.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-2 rounded-lg text-xs font-bold border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700"
+            >
+              Cancelar
+            </button>
+            <button
+              type="button"
+              disabled={plan.items.length === 0}
+              onClick={handleSubmit}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-extrabold bg-amber-500 hover:bg-amber-600 text-white shadow-sm disabled:opacity-45 disabled:cursor-not-allowed transition"
+            >
+              <Flame className="w-4 h-4" />
+              <span>
+                Enviar {plan.items.length > 0 ? `${plan.items.length} RG${plan.items.length > 1 ? 's' : ''}` : 'Lote'} p/ Prioridade
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
