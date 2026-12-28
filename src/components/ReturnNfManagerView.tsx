@@ -44,6 +44,7 @@ import {
 import { BatchReturnDatesModal } from './BatchReturnDatesModal';
 import { BatchReturnNfCheckPanel } from './BatchReturnNfCheckPanel';
 import { FiscalFilesDownloadMenu } from './FiscalFilesDownloadMenu';
+import { FiscalPairBadge } from './FiscalPairBadge';
 import { ReturnCollectionModal } from './ReturnCollectionModal';
 
 interface ReturnNfManagerViewProps {
@@ -268,6 +269,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
           eq.cdd,
           eq.status,
           eq.nf_retorno_num,
+          eq.nf_armazenagem_num,
           eq.nf_retorno_access_key,
           eq.nf_retorno_collected_by,
           eq.nf_retorno_driver_cpf,
@@ -1929,18 +1931,21 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                             className="rounded border-slate-300 text-blue-600"
                           />
                         </td>
-                        <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap">
-                          {onOpenEquipment ? (
-                            <button
-                              type="button"
-                              onClick={() => onOpenEquipment(eq.rg)}
-                              className="text-blue-700 dark:text-blue-400 hover:underline"
-                            >
-                              {eq.rg}
-                            </button>
-                          ) : (
-                            eq.rg
-                          )}
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {onOpenEquipment ? (
+                              <button
+                                type="button"
+                                onClick={() => onOpenEquipment(eq.rg)}
+                                className="font-mono font-semibold text-blue-700 dark:text-blue-400 hover:underline"
+                              >
+                                {eq.rg}
+                              </button>
+                            ) : (
+                              <span className="font-mono font-semibold">{eq.rg}</span>
+                            )}
+                            <FiscalPairBadge equipment={eq} />
+                          </div>
                         </td>
                         <td className="px-3 py-2 text-slate-800 dark:text-slate-200">{eq.modelo || '—'}</td>
                         <td className="px-3 py-2 text-slate-600 dark:text-slate-300">{eq.logomarca || '—'}</td>

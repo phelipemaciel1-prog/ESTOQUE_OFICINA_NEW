@@ -36,6 +36,7 @@ import { decodeNFeAccessKey } from '../lib/nfeXmlParser';
 import type { CompanySettings, Equipment } from '../types';
 import { BatchFiscalModal } from './BatchFiscalModal';
 import { BatchReturnDatesModal } from './BatchReturnDatesModal';
+import { FiscalPairBadge } from './FiscalPairBadge';
 import { XmlZipImportModal } from './XmlZipImportModal';
 
 function formatShortAccessKey(key: string): string {
@@ -1141,15 +1142,18 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
                         )}
                       </button>
                       <div className="min-w-0">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenEquipment ? onOpenEquipment(eq.rg) : onOpenFiscalSheet(eq.rg)
-                          }
-                          className="font-mono font-bold text-sm text-blue-700 dark:text-blue-400 hover:underline text-left"
-                        >
-                          RG {eq.rg}
-                        </button>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenEquipment ? onOpenEquipment(eq.rg) : onOpenFiscalSheet(eq.rg)
+                            }
+                            className="font-mono font-bold text-sm text-blue-700 dark:text-blue-400 hover:underline text-left"
+                          >
+                            RG {eq.rg}
+                          </button>
+                          <FiscalPairBadge equipment={eq} />
+                        </div>
                         <div className="text-xs text-slate-600 dark:text-slate-300 truncate">
                           {eq.cdd || '—'} · {eq.logomarca || '—'} · {eq.modelo || '—'}
                         </div>
@@ -1305,15 +1309,18 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap">
                         <div className="flex flex-col gap-0.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              onOpenEquipment ? onOpenEquipment(eq.rg) : onOpenFiscalSheet(eq.rg)
-                            }
-                            className="font-mono font-semibold text-blue-700 dark:text-blue-400 hover:underline text-left tabular-nums"
-                          >
-                            {eq.rg}
-                          </button>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenEquipment ? onOpenEquipment(eq.rg) : onOpenFiscalSheet(eq.rg)
+                              }
+                              className="font-mono font-semibold text-blue-700 dark:text-blue-400 hover:underline text-left tabular-nums"
+                            >
+                              {eq.rg}
+                            </button>
+                            <FiscalPairBadge equipment={eq} />
+                          </div>
                           {eq.is_active === 0 && (
                             <span className="text-[10px] font-medium text-slate-500">
                               Saída registrada

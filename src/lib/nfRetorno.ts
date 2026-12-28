@@ -137,3 +137,96 @@ export function getNfRetornoStageLabel(stage: NfRetornoStage): string {
   return 'Aguardando NF';
 }
 
+export type FiscalPairState = 'BOTH_OK' | 'REMESSA_ONLY' | 'RETORNO_ONLY' | 'NONE';
+
+export interface FiscalPairInfo {
+  state: FiscalPairState;
+  hasRemessa: boolean;
+  hasRetorno: boolean;
+  remessaDocs: string;
+  retornoDocs: string;
+  tooltip: string;
+}
+
+export function hasNfArmazenagemRecord(
+  eq: Pick<
+    Equipment,
+    | 'nf_armazenagem_status'
+    | 'nf_armazenagem_num'
+    | 'nf_armazenagem_has_xml'
+    | 'nf_armazenagem_has_pdf'
+  >
+): boolean {
+  if (eq.nf_armazenagem_has_xml || eq.nf_armazenagem_has_pdf) return true;
+  if (String(eq.nf_armazenagem_num || '').trim()) return true;
+  const st = normalizePtText(eq.nf_armazenagem_status);
+  return (
+    st === 'DOCUMENTO ANEXADO' ||
+    st === 'EMITIDA' ||
+    st === 'CONFERIDA' ||
+    st === 'ENVIADA MTF' ||
+    st === 'ENVIADA'
+  );
+}
+
+export function getFiscalPairStatus(
+  eq: Pick<
+    Equipment,
+    | 'nf_retorno_status'
+    | 'nf_retorno_num'
+    | 'nf_retorno_collected_date'
+    | 'nf_retorno_has_xml'
+    | 'nf_retorno_has_pdf'
+    | 'nf_armazenagem_status'
+    | 'nf_armazenagem_num'
+    | 'nf_armazenagem_has_xml'
+    | 'nf_armazenagem_has_pdf'
+  >
+): FiscalPairInfo {
+  const hasRemessa = hasNfArmazenagemRecord(eq);
+  const hasRetorno =
+    Boolean(eq.nf_retorno_has_xml || eq.nf_retorno_has_pdf) ||
+    Boolean(String(eq.nf_retorno_collected_date || '').trim()) ||
+    hasExplicitNfRetornoRecord(eq);
+
+  const remessaDocs = [
+    eq.nf_armazenagem_has_xml ? 'XML' : '',
+    eq.nf_armazenagem_has_pdf ? 'PDF' : '',
+  ]
+    .filter(Boolean)
+    .join('+');
+
+  const retornoDocs = [
+    eq.nf_retorno_has_xml ? 'XML' : '',
+    eq.nf_retorno_has_pdf ? 'PDF' : '',
+  ]
+    .filter(Boolean)
+    .join('+');
+
+  const remessaSummary = hasRemessa
+    ? `OK${eq.nf_armazenagem_num ? ` (#${eq.nf_armazenagem_num})` : ''}${remessaDocs ? ` [${remessaDocs}]` : ''}`
+    : 'Não anexada';
+  const retornoSummary = hasRetorno
+    ? `OK${eq.nf_retorno_num ? ` (#${eq.nf_retorno_num})` : ''}${retornoDocs ? ` [${retornoDocs}]` : ''}`
+    : 'Não anexada';
+
+  const state: FiscalPairState =
+    hasRemessa && hasRetorno
+      ? 'BOTH_OK'
+      : hasRemessa
+        ? 'REMESSA_ONLY'
+        : hasRetorno
+          ? 'RETORNO_ONLY'
+          : 'NONE';
+
+  return {
+    state,
+    hasRemessa,
+    hasRetorno,
+    remessaDocs,
+    retornoDocs,
+    tooltip: `NF Remessa (Armazenagem): ${remessaSummary} · NF Retorno: ${retornoSummary}`,
+  };
+}
+
+

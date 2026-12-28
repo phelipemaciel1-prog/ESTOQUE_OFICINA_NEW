@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildFiscalDownloadFilename, resolveFiscalTypeLabel } from './fiscalFilename.ts';
+import { getFiscalPairStatus } from './nfRetorno.ts';
 
 test('buildFiscalDownloadFilename formats RETORNO PDF and XML correctly', () => {
   assert.equal(
@@ -80,3 +81,37 @@ test('buildFiscalDownloadFilename uses safe fallbacks and prevents traversal or 
   assert.ok(!dangerous.includes('\n'));
   assert.equal(dangerous, '12345_EVIL_LOGO_SECRET_NF_42_DROP_REMESSA.xml');
 });
+
+test('getFiscalPairStatus distinguishes REMESSA_ONLY, BOTH_OK, RETORNO_ONLY, and NONE', () => {
+  const onlyRemessa = getFiscalPairStatus({
+    nf_armazenagem_has_xml: 1,
+    nf_armazenagem_num: '5511',
+    nf_retorno_status: 'Pendente',
+  });
+  assert.equal(onlyRemessa.state, 'REMESSA_ONLY');
+  assert.equal(onlyRemessa.hasRemessa, true);
+  assert.equal(onlyRemessa.hasRetorno, false);
+
+  const bothOk = getFiscalPairStatus({
+    nf_armazenagem_has_xml: 1,
+    nf_armazenagem_num: '5511',
+    nf_retorno_has_xml: 1,
+    nf_retorno_num: '9922',
+    nf_retorno_status: 'Enviada MTF',
+  });
+  assert.equal(bothOk.state, 'BOTH_OK');
+
+  const onlyRetorno = getFiscalPairStatus({
+    nf_retorno_status: 'Enviada MTF',
+    nf_retorno_num: '9922',
+  });
+  assert.equal(onlyRetorno.state, 'RETORNO_ONLY');
+
+  const none = getFiscalPairStatus({
+    nf_retorno_status: 'Sem NF Armazenagem',
+  });
+  assert.equal(none.state, 'NONE');
+  assert.equal(none.hasRemessa, false);
+  assert.equal(none.hasRetorno, false);
+});
+

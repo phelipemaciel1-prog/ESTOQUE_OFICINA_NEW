@@ -31,6 +31,7 @@ import {
 } from '../lib/nfRetorno';
 import { exportReturnEquipmentsExcel } from '../lib/returnCollectionPdf';
 import { FiscalFilesDownloadMenu } from './FiscalFilesDownloadMenu';
+import { FiscalPairBadge } from './FiscalPairBadge';
 import type { Equipment } from '../types';
 
 type BatchResultFilter =
@@ -743,19 +744,22 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                               className="rounded border-slate-300 text-blue-600"
                             />
                           </td>
-                          <td className="px-3 py-2 font-mono font-bold whitespace-nowrap">
-                            {onOpenEquipment ? (
-                              <button
-                                type="button"
-                                onClick={() => onOpenEquipment(eq.rg)}
-                                className="text-blue-700 dark:text-blue-400 hover:underline"
-                                title="Abrir ficha completa sem perder o filtro"
-                              >
-                                {eq.rg}
-                              </button>
-                            ) : (
-                              eq.rg
-                            )}
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {onOpenEquipment ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenEquipment(eq.rg)}
+                                  className="font-mono font-bold text-blue-700 dark:text-blue-400 hover:underline"
+                                  title="Abrir ficha completa sem perder o filtro"
+                                >
+                                  {eq.rg}
+                                </button>
+                              ) : (
+                                <span className="font-mono font-bold">{eq.rg}</span>
+                              )}
+                              <FiscalPairBadge equipment={eq} />
+                            </div>
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap">
                             {isWithNf ? (

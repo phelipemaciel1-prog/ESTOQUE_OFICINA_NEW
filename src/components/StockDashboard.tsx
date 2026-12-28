@@ -67,6 +67,7 @@ import { BatchFiscalLinkerView } from './BatchFiscalLinkerView';
 import { BatchFiscalModal } from './BatchFiscalModal';
 import { ColumnConfiguratorModal } from './ColumnConfiguratorModal';
 import { FiscalFilesDownloadMenu } from './FiscalFilesDownloadMenu';
+import { FiscalPairBadge } from './FiscalPairBadge';
 import { ReturnNfManagerView } from './ReturnNfManagerView';
 import { SegregatedStockView } from './SegregatedStockView';
 
@@ -1836,26 +1837,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                       </span>
                                     </button>
                                   )}
-                                  {hasArmInfo && (
-                                    <button
-                                      type="button"
-                                      onClick={() => onOpenEquipment(eq.rg)}
-                                      title={`NF de Armazenagem / Remessa${eq.nf_armazenagem_num ? ` #${eq.nf_armazenagem_num}` : ''} — clique para abrir a ficha`}
-                                      className="inline-flex items-center gap-1 rounded-md border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold leading-none text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200 hover:bg-indigo-100 transition"
-                                    >
-                                      <FileCode2 className="h-3 w-3 shrink-0" />
-                                      <span>
-                                        NF Remessa{eq.nf_armazenagem_num ? ` #${eq.nf_armazenagem_num}` : ''}
-                                        {eq.nf_armazenagem_has_xml || eq.nf_armazenagem_has_pdf
-                                          ? ` (${[
-                                              eq.nf_armazenagem_has_xml ? 'XML' : '',
-                                              eq.nf_armazenagem_has_pdf ? 'PDF' : '',
-                                            ]
-                                              .filter(Boolean)
-                                              .join('+')})`
-                                          : ''}
-                                      </span>
-                                    </button>
+                                  {(hasArmInfo || hasRetDocs || nfStage !== 'PENDENTE' || isEligibleForNfRetorno(eq)) && (
+                                    <FiscalPairBadge equipment={eq} />
                                   )}
                                   {blocked && (
                                     <span
