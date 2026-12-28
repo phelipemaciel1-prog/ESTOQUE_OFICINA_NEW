@@ -894,9 +894,20 @@ def list_equipments(
         nf_filter_clause = (
             "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido'))"
         )
+    elif nf_ret_norm == "SEM_NF_ARMAZENAGEM":
+        nf_filter_clause = (
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Sem NF Armazenagem', 'Sem NF de Armazenagem') "
+            "AND TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) = '')"
+        )
+    elif nf_ret_norm == "COM_NF_ARMAZENAGEM":
+        nf_filter_clause = (
+            "(EXISTS (SELECT 1 FROM fiscal_records fr_arm WHERE fr_arm.equipment_rg = e.rg AND fr_arm.nf_type = 'ARMAZENAGEM' "
+            "AND (TRIM(COALESCE(fr_arm.nf_number, '')) != '' OR fr_arm.pdf_attachment_id IS NOT NULL OR fr_arm.xml_attachment_id IS NOT NULL "
+            "OR fr_arm.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Enviada MTF'))))"
+        )
     elif nf_ret_norm == "PENDENTE":
         nf_filter_clause = (
-            f"({return_eligible_sql} AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica'))"
+            f"({return_eligible_sql} AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica', 'Sem NF Armazenagem', 'Sem NF de Armazenagem'))"
         )
     if nf_filter_clause:
         where.append(nf_filter_clause)
@@ -938,7 +949,11 @@ def list_equipments(
           (SELECT pdf_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_pdf_id,
           (SELECT xml_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_xml_id,
           (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_status,
-          (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_num
+          (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_num,
+          (SELECT CASE WHEN pdf_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_has_pdf,
+          (SELECT CASE WHEN xml_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_has_xml,
+          (SELECT pdf_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_pdf_id,
+          (SELECT xml_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_xml_id
         FROM equipments e WHERE {where_sql} ORDER BY e.{sort_col} {direction}, e.id ASC
     """
     if all in ("1", "true"):
@@ -1388,6 +1403,33 @@ async def upload_attachments(
     return {"attachments": saved}
 
 
+def _sanitize_fiscal_segment(raw: Any, fallback: str, max_len: int = 40) -> str:
+    text = str(raw or "").strip()
+    norm = unicodedata.normalize("NFD", text)
+    ascii_only = "".join(ch for ch in norm if unicodedata.category(ch) != "Mn").upper()
+    cleaned = re.sub(r"[^A-Z0-9]+", "_", ascii_only).strip("_")
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len].rstrip("_") or fallback
+
+
+def build_fiscal_download_filename(
+    rg: Any,
+    logomarca: Any = None,
+    nf_number: Any = None,
+    nf_type: Any = "RETORNO",
+    ext: str = "pdf",
+) -> str:
+    safe_rg = _sanitize_fiscal_segment(rg, "SEM_RG", 32)
+    safe_logo = _sanitize_fiscal_segment(logomarca, "SEM_LOGO", 36)
+    safe_nf = _sanitize_fiscal_segment(nf_number, "SEM_NF", 24)
+    norm_type = unicodedata.normalize("NFD", str(nf_type or "").strip())
+    type_upper = "".join(ch for ch in norm_type if unicodedata.category(ch) != "Mn").upper()
+    type_label = "REMESSA" if ("ARMAZENAGEM" in type_upper or "REMESSA" in type_upper) else "RETORNO"
+    safe_ext = "xml" if str(ext or "").strip().lower().lstrip(".") == "xml" else "pdf"
+    return f"{safe_rg}_{safe_logo}_{safe_nf}_{type_label}.{safe_ext}"
+
+
 @app.get("/api/attachments/{att_id}/file")
 def get_attachment_file(
     att_id: int,
@@ -1396,15 +1438,68 @@ def get_attachment_file(
 ):
     conn = get_connection()
     row = conn.execute("SELECT * FROM attachments WHERE id = ?", (att_id,)).fetchone()
-    conn.close()
     if not row:
+        conn.close()
         raise HTTPException(status_code=404, detail="Arquivo não encontrado.")
     abs_path = resolve_safe_subpath(get_tec_paths()["root"], row["rel_path"])
     if not abs_path.exists():
+        conn.close()
         raise HTTPException(status_code=404, detail="Arquivo físico ausente.")
     content_type, force_att = get_safe_serving_meta(row["mime_type"], row["original_name"])
-    disp = "attachment" if (download == "1" or force_att) else "inline"
+    is_download = download == "1" or force_att
+    disp = "attachment" if is_download else "inline"
     safe_header_name = urllib.parse.quote(Path(row["original_name"]).name)
+
+    if is_download:
+        fiscal_link = conn.execute(
+            """
+            SELECT fr.equipment_rg, fr.nf_type, fr.nf_number, e.logomarca
+            FROM fiscal_records fr
+            LEFT JOIN equipments e ON e.rg = fr.equipment_rg
+            WHERE fr.pdf_attachment_id = ? OR fr.xml_attachment_id = ?
+            ORDER BY fr.id DESC
+            LIMIT 1
+            """,
+            (att_id, att_id),
+        ).fetchone()
+        cat_upper = str(row["category"] or "").upper()
+        orig_lower = str(row["original_name"] or "").lower()
+        mime_lower = str(row["mime_type"] or "").lower()
+        is_xml = cat_upper.endswith("_XML") or orig_lower.endswith(".xml") or "xml" in mime_lower
+        is_pdf = cat_upper.endswith("_PDF") or orig_lower.endswith(".pdf") or "pdf" in mime_lower
+
+        if fiscal_link and (is_xml or is_pdf):
+            safe_header_name = build_fiscal_download_filename(
+                fiscal_link["equipment_rg"],
+                fiscal_link["logomarca"],
+                fiscal_link["nf_number"],
+                fiscal_link["nf_type"],
+                "xml" if is_xml else "pdf",
+            )
+        elif (
+            row["equipment_rg"]
+            and (cat_upper.startswith("NF_RETORNO_") or cat_upper.startswith("NF_ARMAZENAGEM_"))
+            and (is_xml or is_pdf)
+        ):
+            derived_type = "ARMAZENAGEM" if cat_upper.startswith("NF_ARMAZENAGEM_") else "RETORNO"
+            eq_info = conn.execute(
+                """
+                SELECT e.logomarca,
+                  (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = ? ORDER BY fr.id DESC LIMIT 1) as nf_number
+                FROM equipments e
+                WHERE e.rg = ?
+                """,
+                (derived_type, row["equipment_rg"]),
+            ).fetchone()
+            safe_header_name = build_fiscal_download_filename(
+                row["equipment_rg"],
+                eq_info["logomarca"] if eq_info else None,
+                eq_info["nf_number"] if eq_info else None,
+                derived_type,
+                "xml" if is_xml else "pdf",
+            )
+
+    conn.close()
     return FileResponse(
         str(abs_path),
         media_type=content_type,
@@ -2224,19 +2319,23 @@ async def quick_nf_retorno(
         raise HTTPException(status_code=400, detail="Nenhum equipamento informado.")
 
     raw_stage = str(payload.get("stage") or "").strip().upper()
-    if raw_stage in ("PENDENTE", "ENVIADA_MTF", "RECOLHIDO"):
+    if raw_stage in ("PENDENTE", "SEM_NF_ARMAZENAGEM", "ENVIADA_MTF", "RECOLHIDO"):
         resolved_stage = raw_stage
     else:
         resolved_stage = "PENDENTE" if payload.get("marked") is False else "ENVIADA_MTF"
 
-    nf_number = str(payload.get("nf_number") or "").strip()
+    def _sanitize_iso_date(val: Any) -> str:
+        s = str(val or "").strip()[:10]
+        return s if re.match(r"^\d{4}-\d{2}-\d{2}$", s) else ""
+
+    nf_number = str(payload.get("nf_number") or "").strip()[:80]
     access_key = re.sub(r"\D+", "", str(payload.get("access_key") or ""))[:44]
-    issue_date = str(payload.get("issue_date") or "").strip()
-    sent_date = str(payload.get("sent_date") or "").strip()
-    collected_date = str(payload.get("collected_date") or "").strip()
-    collected_by = str(payload.get("collected_by") or "").strip()
-    collected_notes = str(payload.get("collected_notes") or "").strip()
-    notes = str(payload.get("notes") or "").strip()
+    issue_date = _sanitize_iso_date(payload.get("issue_date"))
+    sent_date = _sanitize_iso_date(payload.get("sent_date"))
+    collected_date = _sanitize_iso_date(payload.get("collected_date"))
+    collected_by = str(payload.get("collected_by") or "").strip()[:160]
+    collected_notes = str(payload.get("collected_notes") or "").strip()[:500]
+    notes = str(payload.get("notes") or "").strip()[:500]
     record_exit = bool(payload.get("record_exit"))
     now = datetime.now(timezone.utc).isoformat()
     today_iso = now[:10]
@@ -2298,6 +2397,22 @@ async def quick_nf_retorno(
                         "INSERT INTO exit_history (equipment_rg, cdd, logomarca, modelo, exit_date, responsible, reason, observations, recorded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (rg, eq_row["cdd"] or "", eq_row["logomarca"] or "", eq_row["modelo"] or "", final_col, final_col_by, f"Recolhido Metalfrio{f' (NF Retorno {final_num})' if final_num else ''}", final_col_notes or final_notes, user["full_name"], now),
                     )
+        elif resolved_stage == "SEM_NF_ARMAZENAGEM":
+            final_notes = notes or str((existing["notes"] if existing else "") or "").strip()
+            if existing:
+                conn.execute(
+                    "UPDATE fiscal_records SET status = ?, nf_number = '', access_key = '', issue_date = '', sent_date = '', collected_date = '', collected_by = '', collected_notes = '', notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Sem NF Armazenagem", final_notes, user["full_name"], now, existing["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', '', '', '', '', '', '', '', 'Sem NF Armazenagem', ?, NULL, NULL, ?, ?, ?)",
+                    (rg, final_notes, user["full_name"], now, now),
+                )
+            conn.execute(
+                "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
+                (rg, "Equipamento marcado como Sem NF de Armazenagem", json.dumps({"stage": "SEM_NF_ARMAZENAGEM", "notes": final_notes}), user["id"], user["full_name"], now),
+            )
         else:
             if existing:
                 conn.execute(
@@ -2314,6 +2429,8 @@ async def quick_nf_retorno(
         if resolved_stage == "RECOLHIDO"
         else "NF_RETORNO_ENVIADA_MTF"
         if resolved_stage == "ENVIADA_MTF"
+        else "NF_RETORNO_SEM_ARMAZENAGEM"
+        if resolved_stage == "SEM_NF_ARMAZENAGEM"
         else "NF_RETORNO_PENDENTE"
     )
     audit_summary = (
@@ -2321,6 +2438,8 @@ async def quick_nf_retorno(
         if resolved_stage == "RECOLHIDO"
         else f"NF de Retorno enviada p/ Metalfrio para {len(rg_list)} equipamento(s)" + (f" (NF {nf_number})" if nf_number else "")
         if resolved_stage == "ENVIADA_MTF"
+        else f"{len(rg_list)} equipamento(s) marcados como Sem NF de Armazenagem"
+        if resolved_stage == "SEM_NF_ARMAZENAGEM"
         else f"NF de Retorno retornada para Pendente em {len(rg_list)} equipamento(s)"
     )
     record_audit_log(conn, "ESTOQUE", audit_action, audit_summary, user["full_name"], user_id=user["id"])
@@ -2328,7 +2447,12 @@ async def quick_nf_retorno(
     conn.close()
     await ws_manager.broadcast("fiscal", "quick_retorno", rg_list[0], user["full_name"])
     await ws_manager.broadcast("equipments", "quick_retorno", rg_list[0], user["full_name"])
-    return {"ok": True, "count": len(rg_list), "stage": resolved_stage, "marked": resolved_stage != "PENDENTE"}
+    return {
+        "ok": True,
+        "count": len(rg_list),
+        "stage": resolved_stage,
+        "marked": resolved_stage not in ("PENDENTE", "SEM_NF_ARMAZENAGEM"),
+    }
 
 
 @app.post("/api/fiscal/batch-return-dates")
@@ -2502,13 +2626,28 @@ async def download_fiscal_batch(
 
     raw_ft = str(payload.get("fileTypes") or "ALL").strip().upper()
     file_types = "XML" if raw_ft == "XML" else "PDF" if raw_ft == "PDF" else "ALL"
-    raw_nt = str(payload.get("nfType") or "RETORNO").strip().upper()
-    nf_type = "ARMAZENAGEM" if raw_nt == "ARMAZENAGEM" else "ALL" if raw_nt == "ALL" else "RETORNO"
-    deduplicate = payload.get("deduplicate") is not False
+    raw_nt = str(payload.get("nfType") or "ALL").strip().upper()
+    nf_type = (
+        "ARMAZENAGEM"
+        if raw_nt in ("ARMAZENAGEM", "REMESSA")
+        else "RETORNO"
+        if raw_nt == "RETORNO"
+        else "ALL"
+    )
+    deduplicate = payload.get("deduplicate") is True
 
     conn = get_connection()
     root_dir = Path(get_tec_paths()["root"])
     placeholders = ", ".join(["?"] * len(rg_list))
+
+    equip_rows = conn.execute(
+        f"SELECT rg, logomarca FROM equipments WHERE rg IN ({placeholders})",
+        rg_list,
+    ).fetchall()
+    logo_by_rg: Dict[str, str] = {
+        str(er["rg"]): str(er["logomarca"] or "").strip() for er in equip_rows
+    }
+
     nf_filter_sql = "" if nf_type == "ALL" else " AND fr.nf_type = ?"
     fiscal_params: List[Any] = list(rg_list) if nf_type == "ALL" else [*rg_list, nf_type]
 
@@ -2522,6 +2661,7 @@ async def download_fiscal_batch(
           fr.access_key,
           COALESCE(NULLIF(fr.sent_date, ''), fr.issue_date) as ref_date,
           fr.status,
+          e.logomarca,
           pdf.id as pdf_id,
           pdf.original_name as pdf_name,
           pdf.rel_path as pdf_rel_path,
@@ -2529,6 +2669,7 @@ async def download_fiscal_batch(
           xml.original_name as xml_name,
           xml.rel_path as xml_rel_path
         FROM fiscal_records fr
+        LEFT JOIN equipments e ON e.rg = fr.equipment_rg
         LEFT JOIN attachments pdf ON pdf.id = fr.pdf_attachment_id
         LEFT JOIN attachments xml ON xml.id = fr.xml_attachment_id
         WHERE fr.equipment_rg IN ({placeholders}){nf_filter_sql}
@@ -2546,23 +2687,28 @@ async def download_fiscal_batch(
             latest_records.append(row)
 
     candidates: List[Dict[str, Any]] = []
-    seen_att_ids: Set[int] = set()
+    seen_rg_att_keys: Set[str] = set()
 
     def push_candidate(c: Dict[str, Any]):
         if file_types == "XML" and c["kind"] != "XML":
             return
         if file_types == "PDF" and c["kind"] != "PDF":
             return
-        if c["attachment_id"] in seen_att_ids:
+        key = f"{c['rg']}::{c['nf_type']}::{c['kind']}::{c['attachment_id']}"
+        if key in seen_rg_att_keys:
             return
-        seen_att_ids.add(c["attachment_id"])
+        seen_rg_att_keys.add(key)
         candidates.append(c)
 
     for row in latest_records:
+        row_nf_type = "ARMAZENAGEM" if str(row["nf_type"] or "").upper() == "ARMAZENAGEM" else "RETORNO"
+        logo = str(row["logomarca"] or logo_by_rg.get(row["equipment_rg"], "") or "").strip()
         if row["xml_id"] and row["xml_rel_path"]:
             push_candidate({
                 "kind": "XML",
                 "rg": row["equipment_rg"],
+                "logomarca": logo,
+                "nf_type": row_nf_type,
                 "nf_number": str(row["nf_number"] or "").strip(),
                 "access_key": str(row["access_key"] or "").strip(),
                 "ref_date": str(row["ref_date"] or "").strip(),
@@ -2574,6 +2720,8 @@ async def download_fiscal_batch(
             push_candidate({
                 "kind": "PDF",
                 "rg": row["equipment_rg"],
+                "logomarca": logo,
+                "nf_type": row_nf_type,
                 "nf_number": str(row["nf_number"] or "").strip(),
                 "access_key": str(row["access_key"] or "").strip(),
                 "ref_date": str(row["ref_date"] or "").strip(),
@@ -2599,17 +2747,22 @@ async def download_fiscal_batch(
             """,
             [*rg_list, *allowed_categories],
         ).fetchall()
-        latest_by_rg: Dict[str, Any] = {}
+        latest_by_rg_type: Dict[str, Any] = {}
         for r in latest_records:
-            if r["equipment_rg"] not in latest_by_rg:
-                latest_by_rg[r["equipment_rg"]] = r
+            key = f"{r['equipment_rg']}::{str(r['nf_type'] or '').upper()}"
+            if key not in latest_by_rg_type:
+                latest_by_rg_type[key] = r
         for att in extra_atts:
+            att_cat = str(att["category"] or "").upper()
+            att_nf_type = "ARMAZENAGEM" if att_cat.startswith("NF_ARMAZENAGEM_") else "RETORNO"
             orig_name = str(att["original_name"] or f"doc_{att['id']}")
-            is_xml = str(att["category"] or "").endswith("_XML") or orig_name.lower().endswith(".xml")
-            info = latest_by_rg.get(att["equipment_rg"])
+            is_xml = att_cat.endswith("_XML") or orig_name.lower().endswith(".xml")
+            info = latest_by_rg_type.get(f"{att['equipment_rg']}::{att_nf_type}")
             push_candidate({
                 "kind": "XML" if is_xml else "PDF",
                 "rg": att["equipment_rg"],
+                "logomarca": str((info["logomarca"] if info else None) or logo_by_rg.get(att["equipment_rg"], "") or "").strip(),
+                "nf_type": att_nf_type,
                 "nf_number": str((info["nf_number"] if info else "") or "").strip(),
                 "access_key": str((info["access_key"] if info else "") or "").strip(),
                 "ref_date": str((info["ref_date"] if info else "") or "").strip(),
@@ -2618,112 +2771,159 @@ async def download_fiscal_batch(
                 "attachment_id": int(att["id"]),
             })
 
-    def sanitize_entry_filename(raw_name: str, fallback_ext: str, nf_num: str) -> str:
-        base = os.path.basename(raw_name or "")
-        normalized = unicodedata.normalize("NFD", base)
-        ascii_only = "".join(ch for ch in normalized if unicodedata.category(ch) != "Mn")
-        cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", ascii_only).strip("_")
-        if not cleaned:
-            cleaned = f"documento.{fallback_ext}"
-        if not cleaned.lower().endswith(f".{fallback_ext}"):
-            cleaned = f"{cleaned}.{fallback_ext}"
-        clean_nf = re.sub(r"[^a-zA-Z0-9_-]", "", nf_num or "")
-        if clean_nf and clean_nf.lower() not in cleaned.lower():
-            cleaned = f"NF_{clean_nf}_{cleaned}"
-        return cleaned[:140]
-
-    mem_zip = io.BytesIO()
+    prepared_entries: List[Dict[str, Any]] = []
     seen_hashes: Dict[str, str] = {}
-    used_zip_names: Set[str] = set()
-    files_per_group: Dict[str, Set[str]] = {}
+    seen_per_rg_hash: Set[str] = set()
     xml_count = 0
     pdf_count = 0
 
+    for c in candidates:
+        try:
+            abs_path = _safe_subpath(root_dir, str(c["rel_path"]))
+        except Exception:
+            continue
+        if not abs_path.exists() or not abs_path.is_file():
+            continue
+        try:
+            data = abs_path.read_bytes()
+        except Exception:
+            continue
+
+        sha = hashlib.sha256(data).hexdigest()
+        per_rg_key = f"{c['rg']}::{c['nf_type']}::{c['kind']}::{sha}"
+        if per_rg_key in seen_per_rg_hash:
+            continue
+        seen_per_rg_hash.add(per_rg_key)
+
+        global_hash_key = f"{c['nf_type']}:{c['kind']}:{sha}"
+        if deduplicate and global_hash_key in seen_hashes:
+            continue
+
+        ext = "xml" if c["kind"] == "XML" else "pdf"
+        base_file = build_fiscal_download_filename(
+            c["rg"], c["logomarca"], c["nf_number"], c["nf_type"], ext
+        )
+        seen_hashes[global_hash_key] = base_file
+        prepared_entries.append({
+            "kind": c["kind"],
+            "base_file": base_file,
+            "data": data,
+            "group_key": f"{c['nf_type']}||{c['nf_number'] or 'SEM_NF'}||{c['access_key'] or ''}",
+            "rg": c["rg"],
+            "nf_type": c["nf_type"],
+            "nf_number": c["nf_number"],
+            "access_key": c["access_key"],
+            "ref_date": c["ref_date"],
+        })
+        if c["kind"] == "XML":
+            xml_count += 1
+        else:
+            pdf_count += 1
+
+    total_files = xml_count + pdf_count
+    if total_files == 0:
+        conn.close()
+        nf_label = (
+            "de Remessa/Armazenagem"
+            if nf_type == "ARMAZENAGEM"
+            else "de Retorno"
+            if nf_type == "RETORNO"
+            else "de Retorno ou Remessa/Armazenagem"
+        )
+        err_msg = (
+            f"Nenhum arquivo XML {nf_label} anexado foi encontrado para os equipamentos selecionados."
+            if file_types == "XML"
+            else f"Nenhum arquivo PDF {nf_label} anexado foi encontrado para os equipamentos selecionados."
+            if file_types == "PDF"
+            else f"Nenhum arquivo XML ou PDF {nf_label} anexado foi encontrado para os equipamentos selecionados."
+        )
+        raise HTTPException(status_code=404, detail=err_msg)
+
+    if total_files == 1:
+        only = prepared_entries[0]
+        record_audit_log(
+            conn,
+            "ESTOQUE",
+            "NF_DOWNLOAD_ARQUIVO",
+            f"Download fiscal ({nf_type}/{file_types}): {only['base_file']} (RG {only['rg']})",
+            user["full_name"],
+            user_id=user["id"],
+        )
+        conn.commit()
+        conn.close()
+        return Response(
+            content=only["data"],
+            media_type="application/xml; charset=utf-8" if only["kind"] == "XML" else "application/pdf",
+            headers={
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": f'attachment; filename="{only["base_file"]}"',
+                "X-Files-Count": "1",
+                "X-Xml-Count": str(xml_count),
+                "X-Pdf-Count": str(pdf_count),
+                "Access-Control-Expose-Headers": "Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count",
+            },
+        )
+
+    mem_zip = io.BytesIO()
+    used_zip_names: Set[str] = set()
+    files_per_group: Dict[str, Set[str]] = {}
+    use_subfolders = xml_count > 0 and pdf_count > 0
+
     with zipfile.ZipFile(mem_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-        for c in candidates:
-            try:
-                abs_path = _safe_subpath(root_dir, str(c["rel_path"]))
-            except Exception:
-                continue
-            if not abs_path.exists() or not abs_path.is_file():
-                continue
-            try:
-                data = abs_path.read_bytes()
-            except Exception:
-                continue
-
-            hash_key = f"{c['kind']}:{hashlib.sha256(data).hexdigest()}"
-            group_key = f"{c['nf_number'] or 'SEM_NF'}||{c['access_key'] or ''}"
-            files_per_group.setdefault(group_key, set())
-
-            if deduplicate and hash_key in seen_hashes:
-                files_per_group[group_key].add(seen_hashes[hash_key])
-                continue
-
-            ext = "xml" if c["kind"] == "XML" else "pdf"
-            folder = "XML" if c["kind"] == "XML" else "PDF"
-            base_file = sanitize_entry_filename(c["original_name"], ext, c["nf_number"])
-            entry_path = f"{folder}/{base_file}"
+        for entry in prepared_entries:
+            ext = "xml" if entry["kind"] == "XML" else "pdf"
+            folder_prefix = ("XML/" if entry["kind"] == "XML" else "PDF/") if use_subfolders else ""
+            entry_path = f"{folder_prefix}{entry['base_file']}"
             if entry_path.lower() in used_zip_names:
-                stem = base_file[: -(len(ext) + 1)]
+                stem = entry["base_file"][: -(len(ext) + 1)]
                 suffix = 2
-                while f"{folder}/{stem}_{suffix}.{ext}".lower() in used_zip_names:
+                while f"{folder_prefix}{stem}_{suffix}.{ext}".lower() in used_zip_names:
                     suffix += 1
-                entry_path = f"{folder}/{stem}_{suffix}.{ext}"
-
+                entry_path = f"{folder_prefix}{stem}_{suffix}.{ext}"
             used_zip_names.add(entry_path.lower())
-            seen_hashes[hash_key] = entry_path
-            files_per_group[group_key].add(entry_path)
-            zf.writestr(entry_path, data)
-            if c["kind"] == "XML":
-                xml_count += 1
-            else:
-                pdf_count += 1
-
-        total_files = xml_count + pdf_count
-        if total_files == 0:
-            conn.close()
-            err_msg = (
-                "Nenhum arquivo XML anexado foi encontrado para os equipamentos selecionados."
-                if file_types == "XML"
-                else "Nenhum arquivo PDF anexado foi encontrado para os equipamentos selecionados."
-                if file_types == "PDF"
-                else "Nenhum arquivo XML ou PDF anexado foi encontrado para os equipamentos selecionados."
-            )
-            raise HTTPException(status_code=404, detail=err_msg)
+            files_per_group.setdefault(entry["group_key"], set()).add(entry_path)
+            zf.writestr(entry_path, entry["data"])
 
         group_map: Dict[str, Dict[str, Any]] = {}
-        for row in latest_records:
-            nf_num = str(row["nf_number"] or "").strip()
-            acc_key = str(row["access_key"] or "").strip()
-            g_key = f"{nf_num or 'SEM_NF'}||{acc_key or ''}"
+        for entry in prepared_entries:
+            g_key = entry["group_key"]
             if g_key not in group_map:
                 group_map[g_key] = {
-                    "nf_number": nf_num,
-                    "access_key": acc_key,
-                    "ref_date": str(row["ref_date"] or "").strip(),
+                    "nf_type": "REMESSA (ARMAZENAGEM)" if entry["nf_type"] == "ARMAZENAGEM" else "RETORNO",
+                    "nf_number": entry["nf_number"],
+                    "access_key": entry["access_key"],
+                    "ref_date": entry["ref_date"],
                     "rgs": [],
                     "files": set(files_per_group.get(g_key, set())),
                 }
             g = group_map[g_key]
-            if row["equipment_rg"] not in g["rgs"]:
-                g["rgs"].append(row["equipment_rg"])
-            if not g["ref_date"] and row["ref_date"]:
-                g["ref_date"] = str(row["ref_date"]).strip()
+            if entry["rg"] not in g["rgs"]:
+                g["rgs"].append(entry["rg"])
+            if not g["ref_date"] and entry["ref_date"]:
+                g["ref_date"] = entry["ref_date"]
 
+        nf_scope_title = (
+            "REMESSA (ARMAZENAGEM)"
+            if nf_type == "ARMAZENAGEM"
+            else "RETORNO"
+            if nf_type == "RETORNO"
+            else "RETORNO E REMESSA (ARMAZENAGEM)"
+        )
         manifest_lines = [
             "========================================================================",
-            "PACOTE DE NOTAS FISCAIS DE RETORNO - METALFRIO (TEC REFRIMAXX)",
+            f"PACOTE DE NOTAS FISCAIS ({nf_scope_title}) - TEC REFRIMAXX",
             "========================================================================",
             f"Gerado em: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}",
             f"Equipamentos no lote: {len(rg_list)}",
             f"Arquivos no pacote: {total_files} ({xml_count} XML(s) | {pdf_count} PDF(s))",
-            f"Filtro aplicado: {'XML + PDF' if file_types == 'ALL' else file_types} | Deduplicado: {'Sim' if deduplicate else 'Não'}",
+            f"Filtro aplicado: {'XML + PDF' if file_types == 'ALL' else file_types} | Tipo: {nf_scope_title}",
+            "Padrão de nome: {RG}_{LOGO}_{NUMERO_NF}_{RETORNO|REMESSA}.{xml|pdf}",
             "",
         ]
         for idx, g in enumerate(group_map.values(), start=1):
             manifest_lines.append(
-                f"[{idx}] NF: {g['nf_number'] or '(Sem número)'}" + (f" | Data: {g['ref_date']}" if g["ref_date"] else "")
+                f"[{idx}] {g['nf_type']} · NF: {g['nf_number'] or '(Sem número)'}" + (f" | Data: {g['ref_date']}" if g["ref_date"] else "")
             )
             manifest_lines.append(f"    Chave de Acesso (44 díg.): {g['access_key'] or '(Não informada)'}")
             manifest_lines.append(f"    RGs ({len(g['rgs'])}): {', '.join(g['rgs'])}")
@@ -2737,7 +2937,7 @@ async def download_fiscal_batch(
         conn,
         "ESTOQUE",
         "NF_RETORNO_DOWNLOAD_LOTE",
-        f"Download em lote ({file_types}): {total_files} arquivo(s) ({xml_count} XML, {pdf_count} PDF) de {len(rg_list)} equipamento(s)",
+        f"Download em lote ({nf_type}/{file_types}): {total_files} arquivo(s) ({xml_count} XML, {pdf_count} PDF) de {len(rg_list)} equipamento(s)",
         user["full_name"],
         user_id=user["id"],
     )
@@ -2746,12 +2946,15 @@ async def download_fiscal_batch(
 
     date_stamp = datetime.now().strftime("%Y-%m-%d")
     suffix_label = "XMLs" if file_types == "XML" else "PDFs" if file_types == "PDF" else "XML_PDF"
-    download_name = f"NF_Retorno_MTF_{suffix_label}_{date_stamp}.zip"
+    type_slug = "Remessa" if nf_type == "ARMAZENAGEM" else "Retorno" if nf_type == "RETORNO" else "Retorno_Remessa"
+    download_name = f"NFs_{type_slug}_{suffix_label}_{date_stamp}.zip"
 
     return Response(
         content=mem_zip.getvalue(),
         media_type="application/zip",
         headers={
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "X-Content-Type-Options": "nosniff",
             "Content-Disposition": f'attachment; filename="{download_name}"',
             "X-Files-Count": str(total_files),
             "X-Xml-Count": str(xml_count),
@@ -3162,12 +3365,18 @@ async def commit_xml_batch(
             if not xml_bytes and not pdf_bytes:
                 continue
 
+            raw_item_type = str(item.get("nf_type") or payload.get("nf_type") or "RETORNO").strip().upper()
+            item_nf_type = "ARMAZENAGEM" if raw_item_type in ("ARMAZENAGEM", "REMESSA") else "RETORNO"
+            xml_category = "NF_ARMAZENAGEM_XML" if item_nf_type == "ARMAZENAGEM" else "NF_RETORNO_XML"
+            pdf_category = "NF_ARMAZENAGEM_PDF" if item_nf_type == "ARMAZENAGEM" else "NF_RETORNO_PDF"
+
             nf_number = str(item.get("nf_number") or "").strip()
             access_key = re.sub(r"\D", "", str(item.get("access_key") or ""))[:44]
             issue_date = str(item.get("issue_date") or "").strip()
             sent_date = str(item.get("sent_date") or "").strip() or today_iso
-            raw_status = str(item.get("status") or "Enviada MTF").strip()
-            final_status = raw_status if raw_status in ALLOWED_STATUSES else "Enviada MTF"
+            default_status = "Documento anexado" if item_nf_type == "ARMAZENAGEM" else "Enviada MTF"
+            raw_status = str(item.get("status") or default_status).strip()
+            final_status = raw_status if raw_status in ALLOWED_STATUSES else default_status
             notes = str(item.get("notes") or "").strip()
 
             item_linked_any = False
@@ -3196,8 +3405,8 @@ async def commit_xml_batch(
                     xml_target.write_bytes(xml_bytes)
                     xml_rel = f"documentos/{safe_rg}/{xml_stored}"
                     cur = conn.execute(
-                        "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, 'NF_RETORNO_XML', ?, ?, ?, 'application/xml', ?, ?, ?)",
-                        (rg, safe_xml_orig, xml_stored, xml_rel, len(xml_bytes), user["full_name"], now),
+                        "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, 'application/xml', ?, ?, ?)",
+                        (rg, xml_category, safe_xml_orig, xml_stored, xml_rel, len(xml_bytes), user["full_name"], now),
                     )
                     xml_id = cur.lastrowid
 
@@ -3210,21 +3419,21 @@ async def commit_xml_batch(
                     pdf_target.write_bytes(pdf_bytes)
                     pdf_rel = f"documentos/{safe_rg}/{pdf_stored}"
                     pcur = conn.execute(
-                        "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, 'NF_RETORNO_PDF', ?, ?, ?, 'application/pdf', ?, ?, ?)",
-                        (rg, safe_pdf_orig, pdf_stored, pdf_rel, len(pdf_bytes), user["full_name"], now),
+                        "INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, 'application/pdf', ?, ?, ?)",
+                        (rg, pdf_category, safe_pdf_orig, pdf_stored, pdf_rel, len(pdf_bytes), user["full_name"], now),
                     )
                     pdf_id = pcur.lastrowid
 
                 existing = conn.execute(
-                    "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, notes, pdf_attachment_id, xml_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1",
-                    (rg,),
+                    "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, notes, pdf_attachment_id, xml_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = ? ORDER BY id DESC LIMIT 1",
+                    (rg, item_nf_type),
                 ).fetchone()
 
                 final_issue = issue_date or (str(existing["issue_date"] or "").strip() if existing else "") or sent_date
-                final_sent = "" if final_status == "Pendente" else sent_date
+                final_sent = "" if (item_nf_type == "ARMAZENAGEM" or final_status == "Pendente") else sent_date
                 final_collected = (
                     (str(existing["collected_date"] or "").strip() if existing else "") or sent_date
-                    if final_status == "Recolhido"
+                    if (item_nf_type == "RETORNO" and final_status == "Recolhido")
                     else ""
                 )
                 final_pdf_id = pdf_id if pdf_id is not None else (existing["pdf_attachment_id"] if existing else None)
@@ -3250,9 +3459,10 @@ async def commit_xml_batch(
                     )
                 else:
                     conn.execute(
-                        "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)",
                         (
                             rg,
+                            item_nf_type,
                             nf_number,
                             access_key,
                             final_issue,
@@ -3269,12 +3479,13 @@ async def commit_xml_batch(
                     )
 
                 doc_kind = "XML + PDF" if (xml_id and pdf_id) else ("XML" if xml_id else "PDF")
+                nf_title = "NF Remessa/Armazenagem" if item_nf_type == "ARMAZENAGEM" else "NF Retorno"
                 conn.execute(
                     "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_XML_LOTE', ?, ?, ?, ?, ?)",
                     (
                         rg,
-                        f"NF Retorno #{nf_number or 'S/N'} ({final_status}) vinculada via {doc_kind} em lote{f' · Envio MTF: {final_sent}' if final_sent else ''}",
-                        json.dumps({"nf_type": "RETORNO", "nf_number": nf_number, "access_key": access_key, "sent_date": final_sent, "status": final_status, "xml_filename": safe_xml_orig or None, "pdf_filename": safe_pdf_orig or None, "has_xml": bool(xml_id), "has_pdf": bool(pdf_id)}),
+                        f"{nf_title} #{nf_number or 'S/N'} ({final_status}) vinculada via {doc_kind} em lote{f' · Envio MTF: {final_sent}' if final_sent else ''}",
+                        json.dumps({"nf_type": item_nf_type, "nf_number": nf_number, "access_key": access_key, "sent_date": final_sent, "status": final_status, "xml_filename": safe_xml_orig or None, "pdf_filename": safe_pdf_orig or None, "has_xml": bool(xml_id), "has_pdf": bool(pdf_id)}),
                         user["id"],
                         user["full_name"],
                         now,

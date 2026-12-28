@@ -9,7 +9,10 @@ import {
   Edit3,
   ExternalLink,
   FileCheck2,
+  FileSpreadsheet,
   FileWarning,
+  FileX2,
+  Receipt,
   SearchX,
   Truck,
   X,
@@ -26,9 +29,16 @@ import {
   getNfRetornoStageLabel,
   type NfRetornoStage,
 } from '../lib/nfRetorno';
+import { exportReturnEquipmentsExcel } from '../lib/returnCollectionPdf';
+import { FiscalFilesDownloadMenu } from './FiscalFilesDownloadMenu';
 import type { Equipment } from '../types';
 
-type BatchResultFilter = 'FOUND' | 'WITH_NF' | 'WITHOUT_NF' | 'NOT_FOUND';
+type BatchResultFilter =
+  | 'FOUND'
+  | 'WITH_NF'
+  | 'WITHOUT_NF'
+  | 'SEM_NF_ARMAZENAGEM'
+  | 'NOT_FOUND';
 
 interface BatchReturnNfCheckPanelProps {
   rawText: string;
@@ -77,6 +87,7 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
   const visibleItems = useMemo<BatchReturnNfMatchItem[]>(() => {
     if (resultFilter === 'WITH_NF') return report.withNfItems;
     if (resultFilter === 'WITHOUT_NF') return report.withoutNfItems;
+    if (resultFilter === 'SEM_NF_ARMAZENAGEM') return report.semNfArmazenagemItems;
     if (resultFilter === 'NOT_FOUND') return report.notFoundItems;
     return report.foundItems;
   }, [report, resultFilter]);
@@ -92,12 +103,24 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
     [selectedRgs, foundRgSet]
   );
 
-  const visibleSelectableRgs = useMemo(
+  const visibleEquipments = useMemo(
     () =>
       visibleItems
         .filter((it) => it.found && it.equipment)
-        .map((it) => it.equipment!.rg),
+        .map((it) => it.equipment!),
     [visibleItems]
+  );
+
+  const selectedEquipments = useMemo(() => {
+    const selectedSet = new Set(validSelectedRgs);
+    return report.foundItems
+      .filter((it) => it.equipment && selectedSet.has(it.equipment.rg))
+      .map((it) => it.equipment!);
+  }, [report.foundItems, validSelectedRgs]);
+
+  const visibleSelectableRgs = useMemo(
+    () => visibleEquipments.map((eq) => eq.rg),
+    [visibleEquipments]
   );
 
   const allVisibleSelected =
@@ -123,13 +146,19 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
     }
   };
 
-  const openQuickNfModal = (rgs: string[], existingEq?: Equipment | null) => {
+  const openQuickNfModal = (
+    rgs: string[],
+    existingEq?: Equipment | null,
+    presetStage?: NfRetornoStage
+  ) => {
     const today = getTodayIsoSp();
     setQuickNfError('');
     setQuickNfRgs(rgs);
     if (existingEq) {
       const currentStage = getEquipmentNfRetornoStage(existingEq);
-      setQuickNfStage(currentStage === 'PENDENTE' ? 'ENVIADA_MTF' : currentStage);
+      setQuickNfStage(
+        presetStage || (currentStage === 'PENDENTE' ? 'ENVIADA_MTF' : currentStage)
+      );
       setQuickNfNumber(existingEq.nf_retorno_num || '');
       setQuickNfSentDate((existingEq.nf_retorno_date || '').slice(0, 10) || today);
       setQuickNfCollectedDate(
@@ -140,7 +169,7 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
         existingEq.nf_retorno_collected_notes || existingEq.nf_retorno_notes || ''
       );
     } else {
-      setQuickNfStage('ENVIADA_MTF');
+      setQuickNfStage(presetStage || 'ENVIADA_MTF');
       setQuickNfNumber('');
       setQuickNfSentDate(today);
       setQuickNfCollectedDate(today);
@@ -150,21 +179,50 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
     setQuickNfRecordExit(false);
   };
 
-  const handleQuickNfSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!quickNfRgs || quickNfRgs.length === 0) return;
+  const handleQuickMarkSemNfArmazenagem = async (rgs: string[]) => {
+    if (rgs.length === 0 || quickNfSaving) return;
     setQuickNfSaving(true);
     setQuickNfError('');
     try {
       await apiFetch('/api/equipments/quick-nf-retorno', {
         method: 'POST',
         body: JSON.stringify({
+          rgs,
+          stage: 'SEM_NF_ARMAZENAGEM',
+          marked: false,
+        }),
+      });
+      await onDataUpdated(
+        `${rgs.length} RG(s) marcado(s) como Sem NF de Armazenagem.`
+      );
+    } catch (err) {
+      setQuickNfError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao marcar Sem NF de Armazenagem.'
+      );
+    } finally {
+      setQuickNfSaving(false);
+    }
+  };
+
+  const handleQuickNfSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickNfRgs || quickNfRgs.length === 0) return;
+    setQuickNfSaving(true);
+    setQuickNfError('');
+    try {
+      const isNoNfStage =
+        quickNfStage === 'PENDENTE' || quickNfStage === 'SEM_NF_ARMAZENAGEM';
+      await apiFetch('/api/equipments/quick-nf-retorno', {
+        method: 'POST',
+        body: JSON.stringify({
           rgs: quickNfRgs,
           stage: quickNfStage,
-          marked: quickNfStage !== 'PENDENTE',
-          nf_number: quickNfNumber.trim(),
-          sent_date: quickNfStage === 'PENDENTE' ? '' : quickNfSentDate,
-          issue_date: quickNfStage === 'PENDENTE' ? '' : quickNfSentDate,
+          marked: !isNoNfStage,
+          nf_number: isNoNfStage ? '' : quickNfNumber.trim(),
+          sent_date: isNoNfStage ? '' : quickNfSentDate,
+          issue_date: isNoNfStage ? '' : quickNfSentDate,
           collected_date: quickNfStage === 'RECOLHIDO' ? quickNfCollectedDate : '',
           collected_by: quickNfStage === 'RECOLHIDO' ? quickNfCollectedBy.trim() : '',
           collected_notes: quickNfStage === 'RECOLHIDO' ? quickNfNotes.trim() : '',
@@ -177,8 +235,10 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
         quickNfStage === 'RECOLHIDO'
           ? `${count} RG(s) atualizado(s) para Recolhido pela Metalfrio.`
           : quickNfStage === 'ENVIADA_MTF'
-            ? `NF de Retorno salva (${quickNfNumber.trim() ? `#${quickNfNumber.trim()} · ` : ''}${formatIsoDateBr(quickNfSentDate) || 'enviada'}) para ${count} RG(s).`
-            : `NF de Retorno retornada para Sem NF / Pendente em ${count} RG(s).`;
+            ? `Enviado p/ MTF salvo (${quickNfNumber.trim() ? `#${quickNfNumber.trim()} · ` : ''}${formatIsoDateBr(quickNfSentDate) || 'enviado'}) para ${count} RG(s).`
+            : quickNfStage === 'SEM_NF_ARMAZENAGEM'
+              ? `${count} RG(s) marcado(s) como Sem NF de Armazenagem.`
+              : `NF de Retorno retornada para Sem NF / Pendente em ${count} RG(s).`;
       setQuickNfRgs(null);
       await onDataUpdated(msg);
     } catch (err) {
@@ -188,6 +248,34 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
     } finally {
       setQuickNfSaving(false);
     }
+  };
+
+  const handleExportFilteredExcel = () => {
+    if (visibleEquipments.length === 0) return;
+    const isSemArm = resultFilter === 'SEM_NF_ARMAZENAGEM';
+    exportReturnEquipmentsExcel({
+      equipments: visibleEquipments,
+      mode: isSemArm ? 'SEM_NF_ARMAZENAGEM' : 'AUTO',
+      filePrefix: isSemArm
+        ? 'Lote_Sem_NF_Armazenagem'
+        : resultFilter === 'WITH_NF'
+          ? 'Lote_Com_NF_Retorno'
+          : resultFilter === 'WITHOUT_NF'
+            ? 'Lote_Sem_NF_Retorno'
+            : 'Lote_Retornos_NF',
+    });
+  };
+
+  const handleExportSelectedExcel = () => {
+    if (selectedEquipments.length === 0) return;
+    exportReturnEquipmentsExcel({
+      equipments: selectedEquipments,
+      mode: resultFilter === 'SEM_NF_ARMAZENAGEM' ? 'SEM_NF_ARMAZENAGEM' : 'AUTO',
+      filePrefix:
+        resultFilter === 'SEM_NF_ARMAZENAGEM'
+          ? 'Selecionados_Sem_NF_Armazenagem'
+          : 'Selecionados_Retornos_NF',
+    });
   };
 
   return (
@@ -303,7 +391,7 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
 
       {/* Cards clicáveis de filtro rápido */}
       {report.items.length > 0 && (
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
           <button
             type="button"
             onClick={() => setResultFilter('FOUND')}
@@ -368,18 +456,39 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
 
           <button
             type="button"
-            onClick={() => setResultFilter('NOT_FOUND')}
+            onClick={() => setResultFilter('SEM_NF_ARMAZENAGEM')}
             className={`text-left rounded-xl p-3.5 border transition ${
-              resultFilter === 'NOT_FOUND'
+              resultFilter === 'SEM_NF_ARMAZENAGEM'
                 ? 'border-rose-600 ring-2 ring-rose-500/25 bg-rose-50/60 dark:bg-rose-950/35'
                 : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-rose-300'
             }`}
           >
             <div className="text-[11px] font-bold text-rose-700 dark:text-rose-400 flex items-center gap-1">
+              <FileX2 className="w-3.5 h-3.5" />
+              Sem NF Armazenagem
+            </div>
+            <div className="mt-1 text-2xl font-display font-bold tabular-nums text-rose-800 dark:text-rose-300">
+              {report.semNfArmazenagemItems.length}
+            </div>
+            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+              Excel limpo (CDD, RG, Logo, Modelo)
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setResultFilter('NOT_FOUND')}
+            className={`text-left rounded-xl p-3.5 border transition ${
+              resultFilter === 'NOT_FOUND'
+                ? 'border-slate-600 ring-2 ring-slate-500/25 bg-slate-100/70 dark:bg-slate-800/60'
+                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1">
               <SearchX className="w-3.5 h-3.5" />
               Não Encontrados
             </div>
-            <div className="mt-1 text-2xl font-display font-bold tabular-nums text-rose-800 dark:text-rose-300">
+            <div className="mt-1 text-2xl font-display font-bold tabular-nums text-slate-800 dark:text-slate-200">
               {report.notFoundItems.length}
             </div>
             <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -404,6 +513,39 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
+                {visibleEquipments.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleExportFilteredExcel}
+                      title={
+                        resultFilter === 'SEM_NF_ARMAZENAGEM'
+                          ? 'Baixar planilha limpa com CDD, RG, Logo e Modelo dos itens Sem NF de Armazenagem'
+                          : 'Baixar planilha Excel do filtro atual'
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200 text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-950/60 whitespace-nowrap"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>
+                        {resultFilter === 'SEM_NF_ARMAZENAGEM'
+                          ? `Excel Sem NF Armaz. (${visibleEquipments.length})`
+                          : `Excel do Filtro (${visibleEquipments.length})`}
+                      </span>
+                    </button>
+
+                    {validSelectedRgs.length === 0 && (
+                      <FiscalFilesDownloadMenu
+                        rgs={visibleEquipments.map((eq) => eq.rg)}
+                        label={`Baixar XML/PDF Filtro (${visibleEquipments.length})`}
+                        defaultNfType="ALL"
+                        variant="outline"
+                        onSuccess={(msg) => onDataUpdated(msg)}
+                        onError={(msg) => setQuickNfError(msg)}
+                      />
+                    )}
+                  </>
+                )}
+
                 {report.withoutNfItems.length > 0 && (
                   <button
                     type="button"
@@ -419,21 +561,6 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                     Selecionar Sem NF ({report.withoutNfItems.length})
                   </button>
                 )}
-                {report.withNfItems.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setSelectedRgs(
-                        report.withNfItems
-                          .filter((i) => i.equipment)
-                          .map((i) => i.equipment!.rg)
-                      )
-                    }
-                    className="px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200 text-xs font-semibold hover:bg-emerald-100 dark:hover:bg-emerald-950/60 whitespace-nowrap"
-                  >
-                    Selecionar Com NF ({report.withNfItems.length})
-                  </button>
-                )}
 
                 {validSelectedRgs.length > 0 && (
                   <>
@@ -445,14 +572,46 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                       Limpar seleção
                     </button>
 
+                    <FiscalFilesDownloadMenu
+                      rgs={validSelectedRgs}
+                      label={`Baixar XML/PDF (${validSelectedRgs.length})`}
+                      defaultNfType="ALL"
+                      variant="primary"
+                      onSuccess={(msg) => onDataUpdated(msg)}
+                      onError={(msg) => setQuickNfError(msg)}
+                    />
+
+                    <button
+                      type="button"
+                      onClick={handleExportSelectedExcel}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap shadow-xs"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>Excel Selecionados ({validSelectedRgs.length})</span>
+                    </button>
+
                     {canEditNf && (
                       <button
                         type="button"
-                        onClick={() => openQuickNfModal(validSelectedRgs, null)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap shadow-xs"
+                        onClick={() =>
+                          openQuickNfModal(validSelectedRgs, null, 'ENVIADA_MTF')
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap shadow-xs"
                       >
-                        <Edit3 className="w-3.5 h-3.5" />
-                        <span>Editar NF em Lote ({validSelectedRgs.length})</span>
+                        <Receipt className="w-3.5 h-3.5" />
+                        <span>Enviado p/ MTF ({validSelectedRgs.length})</span>
+                      </button>
+                    )}
+
+                    {canEditNf && (
+                      <button
+                        type="button"
+                        disabled={quickNfSaving}
+                        onClick={() => handleQuickMarkSemNfArmazenagem(validSelectedRgs)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold whitespace-nowrap shadow-xs disabled:opacity-50"
+                      >
+                        <FileX2 className="w-3.5 h-3.5" />
+                        <span>Sem NF Armazenagem ({validSelectedRgs.length})</span>
                       </button>
                     )}
 
@@ -471,10 +630,10 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                       <button
                         type="button"
                         onClick={() => onOpenManifest(validSelectedRgs)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-xs font-semibold whitespace-nowrap"
                       >
                         <Truck className="w-3.5 h-3.5" />
-                        <span>Montar Romaneio ({validSelectedRgs.length})</span>
+                        <span>Romaneio ({validSelectedRgs.length})</span>
                       </button>
                     )}
                   </>
@@ -610,6 +769,11 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                                 <CheckCircle2 className="w-3 h-3" />
                                 COM NF · {getNfRetornoStageLabel(st)}
                               </span>
+                            ) : st === 'SEM_NF_ARMAZENAGEM' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-extrabold bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-200 border border-rose-300 dark:border-rose-700">
+                                <FileX2 className="w-3 h-3" />
+                                SEM NF DE ARMAZENAGEM
+                              </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-extrabold bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border border-amber-300 dark:border-amber-700">
                                 <FileWarning className="w-3 h-3" />
@@ -723,12 +887,13 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                 <label className="block text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300 mb-1.5">
                   Etapa da NF de Retorno
                 </label>
-                <div className="grid grid-cols-3 gap-1.5">
+                <div className="grid grid-cols-2 gap-1.5">
                   {(
                     [
-                      { id: 'PENDENTE', label: 'Sem NF / Pendente' },
-                      { id: 'ENVIADA_MTF', label: 'NF Enviada p/ MTF' },
+                      { id: 'ENVIADA_MTF', label: 'Enviado p/ MTF' },
+                      { id: 'SEM_NF_ARMAZENAGEM', label: 'Sem NF de Armazenagem' },
                       { id: 'RECOLHIDO', label: 'Recolhido MTF' },
+                      { id: 'PENDENTE', label: 'Aguardando NF' },
                     ] as Array<{ id: NfRetornoStage; label: string }>
                   ).map((opt) => (
                     <button
@@ -741,7 +906,9 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                             ? 'bg-emerald-600 text-white border-emerald-600'
                             : opt.id === 'ENVIADA_MTF'
                               ? 'bg-blue-600 text-white border-blue-600'
-                              : 'bg-amber-600 text-white border-amber-600'
+                              : opt.id === 'SEM_NF_ARMAZENAGEM'
+                                ? 'bg-rose-600 text-white border-rose-600'
+                                : 'bg-amber-600 text-white border-amber-600'
                           : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
                       }`}
                     >
@@ -751,7 +918,7 @@ export const BatchReturnNfCheckPanel: React.FC<BatchReturnNfCheckPanelProps> = (
                 </div>
               </div>
 
-              {quickNfStage !== 'PENDENTE' && (
+              {quickNfStage !== 'PENDENTE' && quickNfStage !== 'SEM_NF_ARMAZENAGEM' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">

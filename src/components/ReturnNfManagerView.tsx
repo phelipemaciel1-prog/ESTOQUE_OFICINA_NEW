@@ -9,11 +9,14 @@ import {
   Edit3,
   FileDown,
   FileSpreadsheet,
+  FileX2,
   Plus,
+  Receipt,
   RefreshCw,
   Search,
   Trash2,
   Truck,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import type {
@@ -35,10 +38,12 @@ import {
   buildAdHocManifestFromEquipments,
   exportDailyCollectionsReportPdf,
   exportDriverSignatureManifestPdf,
+  exportReturnEquipmentsExcel,
   exportReturnManagerExcel,
 } from '../lib/returnCollectionPdf';
 import { BatchReturnDatesModal } from './BatchReturnDatesModal';
 import { BatchReturnNfCheckPanel } from './BatchReturnNfCheckPanel';
+import { FiscalFilesDownloadMenu } from './FiscalFilesDownloadMenu';
 import { ReturnCollectionModal } from './ReturnCollectionModal';
 
 interface ReturnNfManagerViewProps {
@@ -123,6 +128,18 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
   const [modalInitialDate, setModalInitialDate] = useState<string | undefined>(undefined);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [revertOnDelete, setRevertOnDelete] = useState(false);
+
+  // Quick NF Retorno Modal (Enviado p/ MTF com data, Sem NF de Armazenagem, Recolhido, Aguardando)
+  const [quickNfRgs, setQuickNfRgs] = useState<string[] | null>(null);
+  const [quickNfStage, setQuickNfStage] = useState<NfRetornoStage>('ENVIADA_MTF');
+  const [quickNfNumber, setQuickNfNumber] = useState('');
+  const [quickNfSentDate, setQuickNfSentDate] = useState('');
+  const [quickNfCollectedDate, setQuickNfCollectedDate] = useState('');
+  const [quickNfCollectedBy, setQuickNfCollectedBy] = useState('');
+  const [quickNfNotes, setQuickNfNotes] = useState('');
+  const [quickNfRecordExit, setQuickNfRecordExit] = useState(false);
+  const [quickNfSaving, setQuickNfSaving] = useState(false);
+  const [quickNfError, setQuickNfError] = useState('');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -342,6 +359,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
         ? returnEquipments
         : returnEquipments.filter((eq) => (eq.cdd || '').trim() === cddFilter);
     let aguardandoNf = 0;
+    let semNfArmazenagem = 0;
     let nfEnviada = 0;
     let recolhidosTotal = 0;
     let recolhidosPeriodo = 0;
@@ -349,6 +367,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
     for (const eq of scoped) {
       const st = getEquipmentNfRetornoStage(eq);
       if (st === 'PENDENTE') aguardandoNf += 1;
+      else if (st === 'SEM_NF_ARMAZENAGEM') semNfArmazenagem += 1;
       else if (st === 'ENVIADA_MTF') nfEnviada += 1;
       else {
         recolhidosTotal += 1;
@@ -362,6 +381,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
     return {
       total: scoped.length,
       aguardandoNf,
+      semNfArmazenagem,
       nfEnviada,
       recolhidosTotal,
       recolhidosPeriodo: Math.max(recolhidosPeriodo, unitsInManifests + unassignedCollectedInRange.length),
@@ -425,7 +445,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
       const st = getEquipmentNfRetornoStage(eq);
       const cddKey = (eq.cdd || 'Sem CDD').trim();
       const c = cddMap.get(cddKey) || { cdd: cddKey, pend: 0, env: 0, col: 0, total: 0 };
-      if (st === 'PENDENTE') c.pend += 1;
+      if (st === 'PENDENTE' || st === 'SEM_NF_ARMAZENAGEM') c.pend += 1;
       else if (st === 'ENVIADA_MTF') c.env += 1;
       else c.col += 1;
       c.total += 1;
@@ -433,7 +453,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
 
       const mKey = (eq.modelo || 'Modelo não informado').trim();
       const m = modelMap.get(mKey) || { label: mKey, pend: 0, env: 0, col: 0, total: 0 };
-      if (st === 'PENDENTE') m.pend += 1;
+      if (st === 'PENDENTE' || st === 'SEM_NF_ARMAZENAGEM') m.pend += 1;
       else if (st === 'ENVIADA_MTF') m.env += 1;
       else m.col += 1;
       m.total += 1;
@@ -508,6 +528,149 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
       company,
       fileSlug: activeRange.slug,
     });
+  };
+
+  const selectedEquipmentsInBase = useMemo(() => {
+    const set = new Set(selectedRgs);
+    return returnEquipments.filter((eq) => set.has(eq.rg));
+  }, [returnEquipments, selectedRgs]);
+
+  const handleExportFilteredBaseExcel = () => {
+    if (filteredReturnEquipments.length === 0) return;
+    const isSemArm = stageFilter === 'SEM_NF_ARMAZENAGEM';
+    exportReturnEquipmentsExcel({
+      equipments: filteredReturnEquipments,
+      mode: isSemArm ? 'SEM_NF_ARMAZENAGEM' : 'AUTO',
+      filePrefix: isSemArm
+        ? 'Sem_NF_Armazenagem'
+        : stageFilter === 'ENVIADA_MTF'
+          ? 'Enviado_MTF'
+          : stageFilter === 'PENDENTE'
+            ? 'Aguardando_NF'
+            : stageFilter === 'RECOLHIDO'
+              ? 'Recolhidos_MTF'
+              : 'Filtro_Retornos_NF',
+    });
+  };
+
+  const handleExportSelectedBaseExcel = () => {
+    if (selectedEquipmentsInBase.length === 0) return;
+    exportReturnEquipmentsExcel({
+      equipments: selectedEquipmentsInBase,
+      mode: stageFilter === 'SEM_NF_ARMAZENAGEM' ? 'SEM_NF_ARMAZENAGEM' : 'AUTO',
+      filePrefix:
+        stageFilter === 'SEM_NF_ARMAZENAGEM'
+          ? 'Selecionados_Sem_NF_Armazenagem'
+          : 'Selecionados_Retornos_NF',
+    });
+  };
+
+  const openQuickNfModal = (
+    rgs: string[],
+    existingEq?: Equipment | null,
+    presetStage?: NfRetornoStage
+  ) => {
+    const today = getTodayIsoSp();
+    setQuickNfError('');
+    setQuickNfRgs(rgs);
+    if (existingEq) {
+      const currentStage = getEquipmentNfRetornoStage(existingEq);
+      setQuickNfStage(
+        presetStage || (currentStage === 'PENDENTE' ? 'ENVIADA_MTF' : currentStage)
+      );
+      setQuickNfNumber(existingEq.nf_retorno_num || '');
+      setQuickNfSentDate((existingEq.nf_retorno_date || '').slice(0, 10) || today);
+      setQuickNfCollectedDate(
+        (existingEq.nf_retorno_collected_date || '').slice(0, 10) || today
+      );
+      setQuickNfCollectedBy(existingEq.nf_retorno_collected_by || '');
+      setQuickNfNotes(
+        existingEq.nf_retorno_collected_notes || existingEq.nf_retorno_notes || ''
+      );
+    } else {
+      setQuickNfStage(presetStage || 'ENVIADA_MTF');
+      setQuickNfNumber('');
+      setQuickNfSentDate(today);
+      setQuickNfCollectedDate(today);
+      setQuickNfCollectedBy('');
+      setQuickNfNotes('');
+    }
+    setQuickNfRecordExit(false);
+  };
+
+  const handleQuickMarkSemNfArmazenagem = async (rgs: string[]) => {
+    if (rgs.length === 0 || quickNfSaving) return;
+    setQuickNfSaving(true);
+    setError('');
+    try {
+      await apiFetch('/api/equipments/quick-nf-retorno', {
+        method: 'POST',
+        body: JSON.stringify({
+          rgs,
+          stage: 'SEM_NF_ARMAZENAGEM',
+          marked: false,
+        }),
+      });
+      setSelectedRgs([]);
+      setFeedback(`${rgs.length} equipamento(s) marcado(s) como Sem NF de Armazenagem.`);
+      await loadData();
+      onDataChanged?.();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao marcar Sem NF de Armazenagem.'
+      );
+    } finally {
+      setQuickNfSaving(false);
+    }
+  };
+
+  const handleQuickNfSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickNfRgs || quickNfRgs.length === 0) return;
+    setQuickNfSaving(true);
+    setQuickNfError('');
+    try {
+      const isNoNfStage =
+        quickNfStage === 'PENDENTE' || quickNfStage === 'SEM_NF_ARMAZENAGEM';
+      await apiFetch('/api/equipments/quick-nf-retorno', {
+        method: 'POST',
+        body: JSON.stringify({
+          rgs: quickNfRgs,
+          stage: quickNfStage,
+          marked: !isNoNfStage,
+          nf_number: isNoNfStage ? '' : quickNfNumber.trim(),
+          sent_date: isNoNfStage ? '' : quickNfSentDate,
+          issue_date: isNoNfStage ? '' : quickNfSentDate,
+          collected_date: quickNfStage === 'RECOLHIDO' ? quickNfCollectedDate : '',
+          collected_by: quickNfStage === 'RECOLHIDO' ? quickNfCollectedBy.trim() : '',
+          collected_notes: quickNfStage === 'RECOLHIDO' ? quickNfNotes.trim() : '',
+          notes: quickNfNotes.trim(),
+          record_exit: quickNfStage === 'RECOLHIDO' && quickNfRecordExit,
+        }),
+      });
+      const count = quickNfRgs.length;
+      const msg =
+        quickNfStage === 'RECOLHIDO'
+          ? `${count} equipamento(s) marcado(s) como Recolhido pela Metalfrio.`
+          : quickNfStage === 'ENVIADA_MTF'
+            ? `Enviado p/ MTF salvo (${quickNfNumber.trim() ? `#${quickNfNumber.trim()} · ` : ''}${formatIsoDateBr(quickNfSentDate) || 'enviado'}) para ${count} equipamento(s).`
+            : quickNfStage === 'SEM_NF_ARMAZENAGEM'
+              ? `${count} equipamento(s) marcado(s) como Sem NF de Armazenagem.`
+              : `${count} equipamento(s) retornado(s) para Aguardando NF.`;
+      setQuickNfRgs(null);
+      if (count > 1) setSelectedRgs([]);
+      setFeedback(msg);
+      await loadData();
+      onDataChanged?.();
+    } catch (err) {
+      setQuickNfError(
+        err instanceof Error ? err.message : 'Erro ao atualizar NF de Retorno.'
+      );
+    } finally {
+      setQuickNfSaving(false);
+    }
   };
 
   const toggleSelectRg = (rg: string) => {
@@ -610,7 +773,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
       )}
 
       {/* Executive KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         <button
           type="button"
           onClick={() => {
@@ -651,6 +814,30 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
           </div>
           <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
             Sem NF vinculada/enviada
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setStageFilter('SEM_NF_ARMAZENAGEM');
+            setSubTab('BASE');
+          }}
+          className="text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-rose-300 dark:hover:border-rose-700 rounded-xl p-3.5 transition-colors"
+        >
+          <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-400">
+            Sem NF Armazenagem
+          </div>
+          <div className="mt-1 flex items-baseline gap-2">
+            <span className="text-2xl font-display font-bold tabular-nums text-rose-800 dark:text-rose-300">
+              {kpis.semNfArmazenagem}
+            </span>
+            <span className="text-xs font-mono tabular-nums text-slate-500">
+              {pct(kpis.semNfArmazenagem, kpis.total)}%
+            </span>
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+            Filtrar e baixar Excel
           </div>
         </button>
 
@@ -846,14 +1033,31 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
             ))}
           </select>
 
-          {subTab === 'BASE' && (
+          {(subTab === 'BASE' || subTab === 'DASHBOARD') && (
             <select
               value={stageFilter}
-              onChange={(e) => setStageFilter(e.target.value as 'TODOS' | NfRetornoStage)}
-              className="px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+              onChange={(e) => {
+                const val = e.target.value as 'TODOS' | NfRetornoStage;
+                setStageFilter(val);
+                if (val !== 'TODOS' && subTab !== 'BASE') {
+                  setSubTab('BASE');
+                }
+              }}
+              className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border bg-white dark:bg-slate-950 ${
+                stageFilter === 'SEM_NF_ARMAZENAGEM'
+                  ? 'border-rose-400 text-rose-800 dark:text-rose-300'
+                  : stageFilter === 'ENVIADA_MTF'
+                    ? 'border-blue-400 text-blue-800 dark:text-blue-300'
+                    : stageFilter === 'RECOLHIDO'
+                      ? 'border-emerald-400 text-emerald-800 dark:text-emerald-300'
+                      : stageFilter === 'PENDENTE'
+                        ? 'border-amber-400 text-amber-800 dark:text-amber-300'
+                        : 'border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+              }`}
             >
               <option value="TODOS">Todas as etapas</option>
               <option value="PENDENTE">Aguardando NF</option>
+              <option value="SEM_NF_ARMAZENAGEM">Sem NF de Armazenagem</option>
               <option value="ENVIADA_MTF">NF Enviada · P/ Coleta</option>
               <option value="RECOLHIDO">Recolhido</option>
             </select>
@@ -972,6 +1176,11 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                     title={`Aguardando NF: ${kpis.aguardandoNf}`}
                   />
                   <div
+                    style={{ width: `${(kpis.semNfArmazenagem / kpis.total) * 100}%` }}
+                    className="bg-rose-500 transition-all"
+                    title={`Sem NF de Armazenagem: ${kpis.semNfArmazenagem}`}
+                  />
+                  <div
                     style={{ width: `${(kpis.nfEnviada / kpis.total) * 100}%` }}
                     className="bg-blue-600 transition-all"
                     title={`NF Enviada · P/ Coleta: ${kpis.nfEnviada}`}
@@ -988,6 +1197,10 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
             <div className="flex flex-wrap items-center gap-x-6 gap-y-1.5 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
               <span>
                 <strong className="text-amber-700 dark:text-amber-400">{kpis.aguardandoNf}</strong> Aguardando NF ({pct(kpis.aguardandoNf, kpis.total)}%)
+              </span>
+              <span className="text-slate-300 dark:text-slate-700">·</span>
+              <span>
+                <strong className="text-rose-700 dark:text-rose-400">{kpis.semNfArmazenagem}</strong> Sem NF Armazenagem ({pct(kpis.semNfArmazenagem, kpis.total)}%)
               </span>
               <span className="text-slate-300 dark:text-slate-700">·</span>
               <span>
@@ -1512,7 +1725,43 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {filteredReturnEquipments.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleExportFilteredBaseExcel}
+                    title={
+                      stageFilter === 'SEM_NF_ARMAZENAGEM'
+                        ? 'Baixar planilha limpa com CDD, RG, Logo e Modelo dos equipamentos Sem NF de Armazenagem'
+                        : 'Baixar planilha Excel do filtro atual'
+                    }
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200 text-xs font-bold hover:bg-emerald-100 dark:hover:bg-emerald-950/60 whitespace-nowrap"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>
+                      {stageFilter === 'SEM_NF_ARMAZENAGEM'
+                        ? `Excel Sem NF Armaz. (${filteredReturnEquipments.length})`
+                        : `Excel do Filtro (${filteredReturnEquipments.length})`}
+                    </span>
+                  </button>
+
+                  {selectedRgs.length === 0 && (
+                    <FiscalFilesDownloadMenu
+                      rgs={filteredReturnEquipments.map((eq) => eq.rg)}
+                      label={`Baixar XML/PDF Filtro (${filteredReturnEquipments.length})`}
+                      defaultNfType="ALL"
+                      variant="outline"
+                      onSuccess={(msg) => {
+                        setError('');
+                        setFeedback(msg);
+                      }}
+                      onError={(msg) => setError(msg)}
+                    />
+                  )}
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={selectAllReadyInBase}
@@ -1520,6 +1769,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
               >
                 Selecionar prontos p/ coleta
               </button>
+
               {selectedRgs.length > 0 && (
                 <>
                   <button
@@ -1529,6 +1779,56 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                   >
                     Limpar seleção
                   </button>
+
+                  <FiscalFilesDownloadMenu
+                    rgs={selectedRgs}
+                    label={`Baixar XML/PDF (${selectedRgs.length})`}
+                    defaultNfType="ALL"
+                    variant="primary"
+                    onSuccess={(msg) => {
+                      setError('');
+                      setFeedback(msg);
+                    }}
+                    onError={(msg) => setError(msg)}
+                  />
+
+                  <button
+                    type="button"
+                    onClick={handleExportSelectedBaseExcel}
+                    title="Baixar planilha Excel apenas dos equipamentos selecionados"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap shadow-xs"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Excel Selecionados ({selectedRgs.length})</span>
+                  </button>
+
+                  {canEditDates && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openQuickNfModal(selectedRgs, null, 'ENVIADA_MTF')
+                      }
+                      title="Marcar selecionados como Enviado p/ MTF informando a data"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold whitespace-nowrap shadow-xs"
+                    >
+                      <Receipt className="w-3.5 h-3.5" />
+                      <span>Enviado p/ MTF ({selectedRgs.length})</span>
+                    </button>
+                  )}
+
+                  {canEditDates && (
+                    <button
+                      type="button"
+                      disabled={quickNfSaving}
+                      onClick={() => handleQuickMarkSemNfArmazenagem(selectedRgs)}
+                      title="Marcar selecionados como Sem NF de Armazenagem"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold whitespace-nowrap shadow-xs disabled:opacity-50"
+                    >
+                      <FileX2 className="w-3.5 h-3.5" />
+                      <span>Sem NF Armazenagem ({selectedRgs.length})</span>
+                    </button>
+                  )}
+
                   {canEditDates && (
                     <button
                       type="button"
@@ -1540,14 +1840,15 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                       <span>Alterar Datas ({selectedRgs.length})</span>
                     </button>
                   )}
+
                   {canManage && (
                     <button
                       type="button"
                       onClick={() => openNewManifest(selectedRgs)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white text-xs font-semibold whitespace-nowrap"
                     >
                       <Truck className="w-3.5 h-3.5" />
-                      <span>Montar Romaneio ({selectedRgs.length})</span>
+                      <span>Romaneio ({selectedRgs.length})</span>
                     </button>
                   )}
                 </>
@@ -1584,12 +1885,16 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                   <th className="px-3 py-2.5">NF Retorno</th>
                   <th className="px-3 py-2.5">Envio MTF</th>
                   <th className="px-3 py-2.5">Recolhimento / Motorista</th>
+                  {canEditDates && <th className="px-3 py-2.5 text-right">Ações</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {filteredReturnEquipments.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="px-4 py-10 text-center text-slate-500 dark:text-slate-400">
+                    <td
+                      colSpan={canEditDates ? 10 : 9}
+                      className="px-4 py-10 text-center text-slate-500 dark:text-slate-400"
+                    >
                       Nenhum equipamento encontrado com os filtros atuais.
                     </td>
                   </tr>
@@ -1602,12 +1907,18 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                         ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
                         : st === 'ENVIADA_MTF'
                           ? 'text-blue-700 dark:text-blue-400 font-semibold'
-                          : 'text-amber-700 dark:text-amber-400 font-medium';
+                          : st === 'SEM_NF_ARMAZENAGEM'
+                            ? 'text-rose-700 dark:text-rose-400 font-bold'
+                            : 'text-amber-700 dark:text-amber-400 font-medium';
                     return (
                       <tr
                         key={eq.rg}
                         className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 ${
-                          checked ? 'bg-blue-50/50 dark:bg-blue-950/20' : ''
+                          checked
+                            ? 'bg-blue-50/50 dark:bg-blue-950/20'
+                            : st === 'SEM_NF_ARMAZENAGEM'
+                              ? 'bg-rose-50/35 dark:bg-rose-950/15'
+                              : ''
                         }`}
                       >
                         <td className="px-3 py-2 text-center">
@@ -1637,7 +1948,14 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                           {eq.cdd || '—'}
                         </td>
                         <td className={`px-3 py-2 whitespace-nowrap ${stageColor}`}>
-                          {getNfRetornoStageLabel(st)}
+                          {st === 'SEM_NF_ARMAZENAGEM' ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700 text-[11px] font-bold text-rose-800 dark:text-rose-200">
+                              <FileX2 className="w-3 h-3" />
+                              {getNfRetornoStageLabel(st)}
+                            </span>
+                          ) : (
+                            getNfRetornoStageLabel(st)
+                          )}
                         </td>
                         <td className="px-3 py-2 font-mono font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
                           {eq.nf_retorno_num ? `#${eq.nf_retorno_num}` : '—'}
@@ -1663,6 +1981,19 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                             '—'
                           )}
                         </td>
+                        {canEditDates && (
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => openQuickNfModal([eq.rg], eq)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-700 transition"
+                              title="Marcar Enviado p/ MTF, Sem NF de Armazenagem ou Recolhido"
+                            >
+                              <Edit3 className="w-3 h-3" />
+                              <span>Editar NF</span>
+                            </button>
+                          </td>
+                        )}
                       </tr>
                     );
                   })
@@ -1746,6 +2077,174 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
           onDataChanged?.();
         }}
       />
+
+      {/* Quick NF Retorno Modal (Enviado p/ MTF com data, Sem NF de Armazenagem, Recolhido, Aguardando) */}
+      {quickNfRgs && quickNfRgs.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-3">
+          <div className="w-full max-w-lg bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden">
+            <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950">
+              <div>
+                <h4 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  Atualizar Retorno de NF (
+                  {quickNfRgs.length === 1
+                    ? `RG ${quickNfRgs[0]}`
+                    : `${quickNfRgs.length} equipamentos`}
+                  )
+                </h4>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Marque como Enviado p/ MTF com data, Sem NF de Armazenagem, Recolhido ou Aguardando NF.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQuickNfRgs(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleQuickNfSubmit} className="p-4 space-y-3 text-xs">
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300 mb-1.5">
+                  Etapa do Retorno
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {(
+                    [
+                      { id: 'ENVIADA_MTF', label: 'Enviado p/ MTF' },
+                      { id: 'SEM_NF_ARMAZENAGEM', label: 'Sem NF de Armazenagem' },
+                      { id: 'RECOLHIDO', label: 'Recolhido MTF' },
+                      { id: 'PENDENTE', label: 'Aguardando NF' },
+                    ] as Array<{ id: NfRetornoStage; label: string }>
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setQuickNfStage(opt.id)}
+                      className={`px-2.5 py-2 rounded-lg font-bold border transition text-center ${
+                        quickNfStage === opt.id
+                          ? opt.id === 'RECOLHIDO'
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : opt.id === 'ENVIADA_MTF'
+                              ? 'bg-blue-600 text-white border-blue-600'
+                              : opt.id === 'SEM_NF_ARMAZENAGEM'
+                                ? 'bg-rose-600 text-white border-rose-600'
+                                : 'bg-amber-600 text-white border-amber-600'
+                          : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {quickNfStage !== 'PENDENTE' && quickNfStage !== 'SEM_NF_ARMAZENAGEM' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Data de Envio p/ MTF
+                    </label>
+                    <input
+                      type="date"
+                      value={quickNfSentDate}
+                      onChange={(e) => setQuickNfSentDate(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Nº da NF de Retorno (opcional)
+                    </label>
+                    <input
+                      type="text"
+                      value={quickNfNumber}
+                      onChange={(e) => setQuickNfNumber(e.target.value)}
+                      placeholder="Ex.: 123456"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {quickNfStage === 'RECOLHIDO' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Data do Recolhimento
+                    </label>
+                    <input
+                      type="date"
+                      value={quickNfCollectedDate}
+                      onChange={(e) => setQuickNfCollectedDate(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      Motorista / Transportadora
+                    </label>
+                    <input
+                      type="text"
+                      value={quickNfCollectedBy}
+                      onChange={(e) => setQuickNfCollectedBy(e.target.value)}
+                      placeholder="Nome do motorista"
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                  <label className="sm:col-span-2 inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={quickNfRecordExit}
+                      onChange={(e) => setQuickNfRecordExit(e.target.checked)}
+                      className="rounded border-slate-300 text-emerald-600"
+                    />
+                    <span>Registrar saída automática no Estoque ao salvar</span>
+                  </label>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                  Observações (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={quickNfNotes}
+                  onChange={(e) => setQuickNfNotes(e.target.value)}
+                  placeholder="Anotação sobre a NF, armazenagem ou coleta..."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              {quickNfError && (
+                <div className="px-3 py-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-semibold">
+                  {quickNfError}
+                </div>
+              )}
+
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={quickNfSaving}
+                  onClick={() => setQuickNfRgs(null)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={quickNfSaving}
+                  className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold shadow-xs disabled:opacity-50"
+                >
+                  {quickNfSaving ? 'Salvando...' : 'Salvar'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

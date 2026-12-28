@@ -12,6 +12,7 @@ import multer from 'multer';
 import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
+import { buildFiscalDownloadFilename } from './src/lib/fiscalFilename.ts';
 import {
   ALL_PERMISSIONS,
   auditorMayAccessPath,
@@ -1081,11 +1082,33 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
         IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido')
       )`;
     }
+    if (filterKey === 'SEM_NF_ARMAZENAGEM') {
+      return `(
+        (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
+        IN ('Sem NF Armazenagem', 'Sem NF de Armazenagem')
+        AND TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) = ''
+      )`;
+    }
+    if (filterKey === 'COM_NF_ARMAZENAGEM') {
+      return `(
+        EXISTS (
+          SELECT 1 FROM fiscal_records fr_arm
+          WHERE fr_arm.equipment_rg = e.rg
+            AND fr_arm.nf_type = 'ARMAZENAGEM'
+            AND (
+              TRIM(COALESCE(fr_arm.nf_number, '')) != ''
+              OR fr_arm.pdf_attachment_id IS NOT NULL
+              OR fr_arm.xml_attachment_id IS NOT NULL
+              OR fr_arm.status IN ('Conferida', 'Documento anexado', 'Emitida', 'Enviada MTF')
+            )
+        )
+      )`;
+    }
     if (filterKey === 'PENDENTE') {
       return `(
         ${returnEligibleSql}
         AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente')
-        NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica')
+        NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica', 'Sem NF Armazenagem', 'Sem NF de Armazenagem')
       )`;
     }
     return null;
@@ -1131,7 +1154,11 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       (SELECT pdf_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_pdf_id,
       (SELECT xml_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'RETORNO' ORDER BY fr.id DESC LIMIT 1) as nf_retorno_xml_id,
       (SELECT status FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_status,
-      (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_num
+      (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_num,
+      (SELECT CASE WHEN pdf_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_has_pdf,
+      (SELECT CASE WHEN xml_attachment_id IS NOT NULL THEN 1 ELSE 0 END FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_has_xml,
+      (SELECT pdf_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_pdf_id,
+      (SELECT xml_attachment_id FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = 'ARMAZENAGEM' ORDER BY fr.id DESC LIMIT 1) as nf_armazenagem_xml_id
     FROM equipments e
     WHERE ${whereSql}
     ORDER BY e.${sort} ${dir}, e.id ASC
@@ -1939,6 +1966,8 @@ app.get('/api/attachments/:id/file', authenticateMiddleware, requireAnyPermissio
   const row = db.prepare('SELECT * FROM attachments WHERE id = ?').get(Number(req.params.id)) as
     | {
         id: number;
+        equipment_rg?: string;
+        category?: string;
         original_name: string;
         rel_path: string;
         mime_type: string;
@@ -1957,12 +1986,73 @@ app.get('/api/attachments/:id/file', authenticateMiddleware, requireAnyPermissio
 
   const serving = getSafeServingMeta(row.mime_type, row.original_name);
   const download = req.query.download === '1' || serving.forceAttachment;
+  let finalFilename = encodeURIComponent(path.basename(row.original_name));
+  if (download) {
+    const fiscalLink = db
+      .prepare(
+        `
+        SELECT fr.equipment_rg, fr.nf_type, fr.nf_number, e.logomarca
+        FROM fiscal_records fr
+        LEFT JOIN equipments e ON e.rg = fr.equipment_rg
+        WHERE fr.pdf_attachment_id = ? OR fr.xml_attachment_id = ?
+        ORDER BY fr.id DESC
+        LIMIT 1
+      `
+      )
+      .get(row.id, row.id) as
+      | { equipment_rg: string; nf_type: string; nf_number: string | null; logomarca: string | null }
+      | undefined;
+
+    const catUpper = String(row.category || '').toUpperCase();
+    const isXml =
+      catUpper.endsWith('_XML') ||
+      String(row.original_name || '').toLowerCase().endsWith('.xml') ||
+      String(row.mime_type || '').toLowerCase().includes('xml');
+    const isPdf =
+      catUpper.endsWith('_PDF') ||
+      String(row.original_name || '').toLowerCase().endsWith('.pdf') ||
+      String(row.mime_type || '').toLowerCase().includes('pdf');
+
+    if (fiscalLink && (isXml || isPdf)) {
+      finalFilename = buildFiscalDownloadFilename({
+        rg: fiscalLink.equipment_rg,
+        logomarca: fiscalLink.logomarca,
+        nfNumber: fiscalLink.nf_number,
+        nfType: fiscalLink.nf_type,
+        ext: isXml ? 'xml' : 'pdf',
+      });
+    } else if (
+      row.equipment_rg &&
+      (catUpper.startsWith('NF_RETORNO_') || catUpper.startsWith('NF_ARMAZENAGEM_')) &&
+      (isXml || isPdf)
+    ) {
+      const derivedType = catUpper.startsWith('NF_ARMAZENAGEM_') ? 'ARMAZENAGEM' : 'RETORNO';
+      const eqInfo = db
+        .prepare(
+          `
+          SELECT e.logomarca,
+            (SELECT nf_number FROM fiscal_records fr WHERE fr.equipment_rg = e.rg AND fr.nf_type = ? ORDER BY fr.id DESC LIMIT 1) as nf_number
+          FROM equipments e
+          WHERE e.rg = ?
+        `
+        )
+        .get(derivedType, row.equipment_rg) as { logomarca?: string | null; nf_number?: string | null } | undefined;
+      finalFilename = buildFiscalDownloadFilename({
+        rg: row.equipment_rg,
+        logomarca: eqInfo?.logomarca,
+        nfNumber: eqInfo?.nf_number,
+        nfType: derivedType,
+        ext: isXml ? 'xml' : 'pdf',
+      });
+    }
+  }
+
   res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Type', serving.contentType);
   res.setHeader(
     'Content-Disposition',
-    `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(path.basename(row.original_name))}"`
+    `${download ? 'attachment' : 'inline'}; filename="${finalFilename}"`
   );
   fs.createReadStream(abs).pipe(res);
 });
@@ -3107,7 +3197,7 @@ app.post(
   (req: AuthenticatedRequest, res) => {
     const body = (req.body || {}) as {
       rgs?: unknown;
-      stage?: 'PENDENTE' | 'ENVIADA_MTF' | 'RECOLHIDO';
+      stage?: 'PENDENTE' | 'SEM_NF_ARMAZENAGEM' | 'ENVIADA_MTF' | 'RECOLHIDO';
       marked?: boolean;
       nf_number?: string;
       issue_date?: string;
@@ -3128,9 +3218,11 @@ app.post(
     }
 
     const rawStage = String(body.stage || '').trim().toUpperCase();
-    const resolvedStage: 'PENDENTE' | 'ENVIADA_MTF' | 'RECOLHIDO' =
+    const resolvedStage: 'PENDENTE' | 'SEM_NF_ARMAZENAGEM' | 'ENVIADA_MTF' | 'RECOLHIDO' =
       rawStage === 'RECOLHIDO'
         ? 'RECOLHIDO'
+        : rawStage === 'SEM_NF_ARMAZENAGEM'
+        ? 'SEM_NF_ARMAZENAGEM'
         : rawStage === 'PENDENTE'
         ? 'PENDENTE'
         : rawStage === 'ENVIADA_MTF'
@@ -3139,14 +3231,18 @@ app.post(
         ? 'PENDENTE'
         : 'ENVIADA_MTF';
 
-    const nfNumber = String(body.nf_number || '').trim();
+    const sanitizeIsoDate = (val?: unknown): string => {
+      const s = String(val || '').trim().slice(0, 10);
+      return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '';
+    };
+    const nfNumber = String(body.nf_number || '').trim().slice(0, 80);
     const accessKey = String(body.access_key || '').replace(/\D/g, '').slice(0, 44);
-    const issueDate = String(body.issue_date || '').trim();
-    const sentDate = String(body.sent_date || '').trim();
-    const collectedDate = String(body.collected_date || '').trim();
-    const collectedBy = String(body.collected_by || '').trim();
-    const collectedNotes = String(body.collected_notes || '').trim();
-    const notes = String(body.notes || '').trim();
+    const issueDate = sanitizeIsoDate(body.issue_date);
+    const sentDate = sanitizeIsoDate(body.sent_date);
+    const collectedDate = sanitizeIsoDate(body.collected_date);
+    const collectedBy = String(body.collected_by || '').trim().slice(0, 160);
+    const collectedNotes = String(body.collected_notes || '').trim().slice(0, 500);
+    const notes = String(body.notes || '').trim().slice(0, 500);
     const recordExit = Boolean(body.record_exit);
     const db = getDb();
     const now = new Date().toISOString();
@@ -3317,6 +3413,48 @@ app.post(
               );
             }
           }
+        } else if (resolvedStage === 'SEM_NF_ARMAZENAGEM') {
+          const finalNotes = notes || String(existing?.notes || '').trim();
+          if (existing) {
+            updateFiscal.run(
+              'Sem NF Armazenagem',
+              '',
+              '',
+              '',
+              '',
+              '',
+              '',
+              '',
+              finalNotes,
+              req.user!.full_name,
+              now,
+              existing.id
+            );
+          } else {
+            insertFiscal.run(
+              rg,
+              '',
+              '',
+              '',
+              '',
+              '',
+              '',
+              '',
+              'Sem NF Armazenagem',
+              finalNotes,
+              req.user!.full_name,
+              now,
+              now
+            );
+          }
+          insertLog.run(
+            rg,
+            'Equipamento marcado como Sem NF de Armazenagem',
+            JSON.stringify({ stage: 'SEM_NF_ARMAZENAGEM', notes: finalNotes }),
+            req.user!.id,
+            req.user!.full_name,
+            now
+          );
         } else {
           if (existing) {
             updateFiscal.run(
@@ -3352,12 +3490,16 @@ app.post(
             ? 'NF_RETORNO_RECOLHIDO'
             : resolvedStage === 'ENVIADA_MTF'
             ? 'NF_RETORNO_ENVIADA_MTF'
+            : resolvedStage === 'SEM_NF_ARMAZENAGEM'
+            ? 'NF_RETORNO_SEM_ARMAZENAGEM'
             : 'NF_RETORNO_PENDENTE',
         summary:
           resolvedStage === 'RECOLHIDO'
             ? `${rgs.length} equipamento(s) marcados como Recolhidos pela Metalfrio`
             : resolvedStage === 'ENVIADA_MTF'
             ? `NF de Retorno enviada p/ Metalfrio para ${rgs.length} equipamento(s)${nfNumber ? ` (NF ${nfNumber})` : ''}`
+            : resolvedStage === 'SEM_NF_ARMAZENAGEM'
+            ? `${rgs.length} equipamento(s) marcados como Sem NF de Armazenagem`
             : `NF de Retorno retornada para Pendente em ${rgs.length} equipamento(s)`,
         userId: req.user!.id,
         userName: req.user!.full_name,
@@ -3367,7 +3509,12 @@ app.post(
     tx();
     broadcastSync('fiscal', 'quick_retorno', rgs[0], req.user!.full_name);
     broadcastSync('equipments', 'quick_retorno', rgs[0], req.user!.full_name);
-    res.json({ ok: true, count: rgs.length, stage: resolvedStage, marked: resolvedStage !== 'PENDENTE' });
+    res.json({
+      ok: true,
+      count: rgs.length,
+      stage: resolvedStage,
+      marked: resolvedStage !== 'PENDENTE' && resolvedStage !== 'SEM_NF_ARMAZENAGEM',
+    });
   }
 );
 
@@ -3601,14 +3748,27 @@ app.post(
     const rawFileTypes = String(body.fileTypes || 'ALL').trim().toUpperCase();
     const fileTypes: 'ALL' | 'XML' | 'PDF' =
       rawFileTypes === 'XML' ? 'XML' : rawFileTypes === 'PDF' ? 'PDF' : 'ALL';
-    const rawNfType = String(body.nfType || 'RETORNO').trim().toUpperCase();
+    const rawNfType = String(body.nfType || 'ALL').trim().toUpperCase();
     const nfType: 'RETORNO' | 'ARMAZENAGEM' | 'ALL' =
-      rawNfType === 'ARMAZENAGEM' ? 'ARMAZENAGEM' : rawNfType === 'ALL' ? 'ALL' : 'RETORNO';
-    const deduplicate = body.deduplicate !== false;
+      rawNfType === 'ARMAZENAGEM' || rawNfType === 'REMESSA'
+        ? 'ARMAZENAGEM'
+        : rawNfType === 'RETORNO'
+        ? 'RETORNO'
+        : 'ALL';
+    // Default false so each RG receives its own RG_LOGO_NF_RETORNO/REMESSA file even when batch-attached
+    const deduplicate = body.deduplicate === true;
 
     const db = getDb();
     const paths = getTecPaths();
     const placeholders = rgs.map(() => '?').join(', ');
+
+    const equipRows = db
+      .prepare(`SELECT rg, logomarca FROM equipments WHERE rg IN (${placeholders})`)
+      .all(...rgs) as Array<{ rg: string; logomarca: string | null }>;
+    const logoByRg = new Map<string, string>();
+    for (const eq of equipRows) {
+      logoByRg.set(eq.rg, String(eq.logomarca || '').trim());
+    }
 
     const nfFilterSql = nfType === 'ALL' ? '' : ' AND fr.nf_type = ?';
     const fiscalParams: unknown[] = nfType === 'ALL' ? [...rgs] : [...rgs, nfType];
@@ -3623,6 +3783,7 @@ app.post(
           fr.access_key,
           COALESCE(NULLIF(fr.sent_date, ''), fr.issue_date) as ref_date,
           fr.status,
+          e.logomarca,
           pdf.id as pdf_id,
           pdf.original_name as pdf_name,
           pdf.rel_path as pdf_rel_path,
@@ -3630,6 +3791,7 @@ app.post(
           xml.original_name as xml_name,
           xml.rel_path as xml_rel_path
         FROM fiscal_records fr
+        LEFT JOIN equipments e ON e.rg = fr.equipment_rg
         LEFT JOIN attachments pdf ON pdf.id = fr.pdf_attachment_id
         LEFT JOIN attachments xml ON xml.id = fr.xml_attachment_id
         WHERE fr.equipment_rg IN (${placeholders})${nfFilterSql}
@@ -3644,6 +3806,7 @@ app.post(
       access_key: string;
       ref_date: string;
       status: string;
+      logomarca: string | null;
       pdf_id: number | null;
       pdf_name: string | null;
       pdf_rel_path: string | null;
@@ -3666,6 +3829,8 @@ app.post(
     type FileCandidate = {
       kind: 'XML' | 'PDF';
       rg: string;
+      logomarca: string;
+      nfType: 'RETORNO' | 'ARMAZENAGEM';
       nfNumber: string;
       accessKey: string;
       refDate: string;
@@ -3675,21 +3840,27 @@ app.post(
     };
 
     const candidates: FileCandidate[] = [];
-    const seenAttachmentIds = new Set<number>();
+    const seenRgAttKey = new Set<string>();
 
     const pushCandidate = (c: FileCandidate) => {
       if (fileTypes === 'XML' && c.kind !== 'XML') return;
       if (fileTypes === 'PDF' && c.kind !== 'PDF') return;
-      if (seenAttachmentIds.has(c.attachmentId)) return;
-      seenAttachmentIds.add(c.attachmentId);
+      const key = `${c.rg}::${c.nfType}::${c.kind}::${c.attachmentId}`;
+      if (seenRgAttKey.has(key)) return;
+      seenRgAttKey.add(key);
       candidates.push(c);
     };
 
     for (const row of latestRecords) {
+      const rowNfType: 'RETORNO' | 'ARMAZENAGEM' =
+        String(row.nf_type || '').toUpperCase() === 'ARMAZENAGEM' ? 'ARMAZENAGEM' : 'RETORNO';
+      const logo = String(row.logomarca || logoByRg.get(row.equipment_rg) || '').trim();
       if (row.xml_id && row.xml_rel_path) {
         pushCandidate({
           kind: 'XML',
           rg: row.equipment_rg,
+          logomarca: logo,
+          nfType: rowNfType,
           nfNumber: String(row.nf_number || '').trim(),
           accessKey: String(row.access_key || '').trim(),
           refDate: String(row.ref_date || '').trim(),
@@ -3702,6 +3873,8 @@ app.post(
         pushCandidate({
           kind: 'PDF',
           rg: row.equipment_rg,
+          logomarca: logo,
+          nfType: rowNfType,
           nfNumber: String(row.nf_number || '').trim(),
           accessKey: String(row.access_key || '').trim(),
           refDate: String(row.ref_date || '').trim(),
@@ -3712,7 +3885,7 @@ app.post(
       }
     }
 
-    // Fallback: attachments directly categorized under NF_RETORNO_PDF / NF_RETORNO_XML
+    // Fallback: attachments directly categorized under NF_RETORNO_* or NF_ARMAZENAGEM_*
     const allowedCategories: string[] = [];
     if (nfType === 'RETORNO' || nfType === 'ALL') {
       allowedCategories.push('NF_RETORNO_PDF', 'NF_RETORNO_XML');
@@ -3737,17 +3910,24 @@ app.post(
         rel_path: string;
       }>;
 
-      const latestByRg = new Map<string, (typeof latestRecords)[number]>();
+      const latestByRgType = new Map<string, (typeof latestRecords)[number]>();
       for (const r of latestRecords) {
-        if (!latestByRg.has(r.equipment_rg)) latestByRg.set(r.equipment_rg, r);
+        const key = `${r.equipment_rg}::${String(r.nf_type || '').toUpperCase()}`;
+        if (!latestByRgType.has(key)) latestByRgType.set(key, r);
       }
 
       for (const att of extraAtts) {
-        const isXml = att.category.endsWith('_XML') || att.original_name.toLowerCase().endsWith('.xml');
-        const info = latestByRg.get(att.equipment_rg);
+        const attCat = String(att.category || '').toUpperCase();
+        const attNfType: 'RETORNO' | 'ARMAZENAGEM' = attCat.startsWith('NF_ARMAZENAGEM_')
+          ? 'ARMAZENAGEM'
+          : 'RETORNO';
+        const isXml = attCat.endsWith('_XML') || att.original_name.toLowerCase().endsWith('.xml');
+        const info = latestByRgType.get(`${att.equipment_rg}::${attNfType}`);
         pushCandidate({
           kind: isXml ? 'XML' : 'PDF',
           rg: att.equipment_rg,
+          logomarca: String(info?.logomarca || logoByRg.get(att.equipment_rg) || '').trim(),
+          nfType: attNfType,
           nfNumber: String(info?.nf_number || '').trim(),
           accessKey: String(info?.access_key || '').trim(),
           refDate: String(info?.ref_date || '').trim(),
@@ -3758,24 +3938,21 @@ app.post(
       }
     }
 
-    const sanitizeEntryFilename = (rawName: string, fallbackExt: string, nfNum: string): string => {
-      const base = path.basename(rawName || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-      let cleaned = base.replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/^_+|_+$/g, '');
-      if (!cleaned) cleaned = `documento.${fallbackExt}`;
-      if (!cleaned.toLowerCase().endsWith(`.${fallbackExt}`)) {
-        cleaned = `${cleaned}.${fallbackExt}`;
-      }
-      const cleanNf = nfNum.replace(/[^a-zA-Z0-9_-]/g, '');
-      if (cleanNf && !cleaned.toLowerCase().includes(cleanNf.toLowerCase())) {
-        cleaned = `NF_${cleanNf}_${cleaned}`;
-      }
-      return cleaned.slice(0, 140);
+    type PreparedEntry = {
+      kind: 'XML' | 'PDF';
+      baseFile: string;
+      buf: Buffer;
+      groupKey: string;
+      rg: string;
+      nfType: 'RETORNO' | 'ARMAZENAGEM';
+      nfNumber: string;
+      accessKey: string;
+      refDate: string;
     };
 
-    const zip = new AdmZip();
+    const preparedEntries: PreparedEntry[] = [];
     const seenHashes = new Map<string, string>();
-    const usedZipNames = new Set<string>();
-    const filesPerGroup = new Map<string, Set<string>>();
+    const seenPerRgHash = new Set<string>();
     let xmlCount = 0;
     let pdfCount = 0;
 
@@ -3794,86 +3971,164 @@ app.post(
         continue;
       }
 
-      const hashKey = `${c.kind}:${createHash('sha256').update(buf).digest('hex')}`;
-      const groupKey = `${c.nfNumber || 'SEM_NF'}||${c.accessKey || ''}`;
-      if (!filesPerGroup.has(groupKey)) filesPerGroup.set(groupKey, new Set());
+      const sha = createHash('sha256').update(buf).digest('hex');
+      const perRgKey = `${c.rg}::${c.nfType}::${c.kind}::${sha}`;
+      if (seenPerRgHash.has(perRgKey)) continue;
+      seenPerRgHash.add(perRgKey);
 
-      if (deduplicate && seenHashes.has(hashKey)) {
-        filesPerGroup.get(groupKey)!.add(seenHashes.get(hashKey)!);
+      const globalHashKey = `${c.nfType}:${c.kind}:${sha}`;
+      const groupKey = `${c.nfType}||${c.nfNumber || 'SEM_NF'}||${c.accessKey || ''}`;
+
+      if (deduplicate && seenHashes.has(globalHashKey)) {
         continue;
       }
 
       const ext = c.kind === 'XML' ? 'xml' : 'pdf';
-      const folder = c.kind === 'XML' ? 'XML' : 'PDF';
-      const baseFile = sanitizeEntryFilename(c.originalName, ext, c.nfNumber);
-      let entryPath = `${folder}/${baseFile}`;
-      if (usedZipNames.has(entryPath.toLowerCase())) {
-        const stem = baseFile.slice(0, -(ext.length + 1));
-        let suffix = 2;
-        while (usedZipNames.has(`${folder}/${stem}_${suffix}.${ext}`.toLowerCase())) {
-          suffix += 1;
-        }
-        entryPath = `${folder}/${stem}_${suffix}.${ext}`;
-      }
+      const baseFile = buildFiscalDownloadFilename({
+        rg: c.rg,
+        logomarca: c.logomarca,
+        nfNumber: c.nfNumber,
+        nfType: c.nfType,
+        ext,
+      });
 
-      usedZipNames.add(entryPath.toLowerCase());
-      seenHashes.set(hashKey, entryPath);
-      filesPerGroup.get(groupKey)!.add(entryPath);
-      zip.addFile(entryPath, buf);
+      seenHashes.set(globalHashKey, baseFile);
+      preparedEntries.push({
+        kind: c.kind,
+        baseFile,
+        buf,
+        groupKey,
+        rg: c.rg,
+        nfType: c.nfType,
+        nfNumber: c.nfNumber,
+        accessKey: c.accessKey,
+        refDate: c.refDate,
+      });
       if (c.kind === 'XML') xmlCount += 1;
       else pdfCount += 1;
     }
 
     const totalFiles = xmlCount + pdfCount;
     if (totalFiles === 0) {
+      const nfLabel =
+        nfType === 'ARMAZENAGEM'
+          ? 'de Remessa/Armazenagem'
+          : nfType === 'RETORNO'
+          ? 'de Retorno'
+          : 'de Retorno ou Remessa/Armazenagem';
       res.status(404).json({
         error:
           fileTypes === 'XML'
-            ? 'Nenhum arquivo XML anexado foi encontrado para os equipamentos selecionados.'
+            ? `Nenhum arquivo XML ${nfLabel} anexado foi encontrado para os equipamentos selecionados.`
             : fileTypes === 'PDF'
-            ? 'Nenhum arquivo PDF anexado foi encontrado para os equipamentos selecionados.'
-            : 'Nenhum arquivo XML ou PDF anexado foi encontrado para os equipamentos selecionados.',
+            ? `Nenhum arquivo PDF ${nfLabel} anexado foi encontrado para os equipamentos selecionados.`
+            : `Nenhum arquivo XML ou PDF ${nfLabel} anexado foi encontrado para os equipamentos selecionados.`,
       });
       return;
     }
 
-    // Build clean UTF-8 manifest with NF numbers, 44-digit keys, and linked RGs
+    // If exactly 1 file matched, return the renamed XML/PDF directly without needing to unzip
+    if (totalFiles === 1) {
+      const only = preparedEntries[0];
+      recordAuditLog(db, {
+        module: 'ESTOQUE',
+        action: 'NF_DOWNLOAD_ARQUIVO',
+        summary: `Download fiscal (${nfType}/${fileTypes}): ${only.baseFile} (RG ${only.rg})`,
+        userId: req.user!.id,
+        userName: req.user!.full_name,
+      });
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader(
+        'Content-Type',
+        only.kind === 'XML' ? 'application/xml; charset=utf-8' : 'application/pdf'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${only.baseFile}"`);
+      res.setHeader('X-Files-Count', '1');
+      res.setHeader('X-Xml-Count', String(xmlCount));
+      res.setHeader('X-Pdf-Count', String(pdfCount));
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count'
+      );
+      res.send(only.buf);
+      return;
+    }
+
+    const zip = new AdmZip();
+    const usedZipNames = new Set<string>();
+    const filesPerGroup = new Map<string, Set<string>>();
+    const useSubfolders = xmlCount > 0 && pdfCount > 0;
+
+    for (const entry of preparedEntries) {
+      const ext = entry.kind === 'XML' ? 'xml' : 'pdf';
+      const folderPrefix = useSubfolders ? `${entry.kind === 'XML' ? 'XML' : 'PDF'}/` : '';
+      let entryPath = `${folderPrefix}${entry.baseFile}`;
+      if (usedZipNames.has(entryPath.toLowerCase())) {
+        const stem = entry.baseFile.slice(0, -(ext.length + 1));
+        let suffix = 2;
+        while (usedZipNames.has(`${folderPrefix}${stem}_${suffix}.${ext}`.toLowerCase())) {
+          suffix += 1;
+        }
+        entryPath = `${folderPrefix}${stem}_${suffix}.${ext}`;
+      }
+      usedZipNames.add(entryPath.toLowerCase());
+      if (!filesPerGroup.has(entry.groupKey)) filesPerGroup.set(entry.groupKey, new Set());
+      filesPerGroup.get(entry.groupKey)!.add(entryPath);
+      zip.addFile(entryPath, entry.buf);
+    }
+
     const groupMap = new Map<
       string,
-      { nfNumber: string; accessKey: string; refDate: string; rgs: string[]; files: Set<string> }
+      {
+        nfType: string;
+        nfNumber: string;
+        accessKey: string;
+        refDate: string;
+        rgs: string[];
+        files: Set<string>;
+      }
     >();
-    for (const row of latestRecords) {
-      const nfNumber = String(row.nf_number || '').trim();
-      const accessKey = String(row.access_key || '').trim();
-      const groupKey = `${nfNumber || 'SEM_NF'}||${accessKey || ''}`;
-      if (!groupMap.has(groupKey)) {
-        groupMap.set(groupKey, {
-          nfNumber,
-          accessKey,
-          refDate: String(row.ref_date || '').trim(),
+    for (const entry of preparedEntries) {
+      if (!groupMap.has(entry.groupKey)) {
+        groupMap.set(entry.groupKey, {
+          nfType: entry.nfType === 'ARMAZENAGEM' ? 'REMESSA (ARMAZENAGEM)' : 'RETORNO',
+          nfNumber: entry.nfNumber,
+          accessKey: entry.accessKey,
+          refDate: entry.refDate,
           rgs: [],
-          files: new Set(filesPerGroup.get(groupKey) || []),
+          files: new Set(filesPerGroup.get(entry.groupKey) || []),
         });
       }
-      const g = groupMap.get(groupKey)!;
-      if (!g.rgs.includes(row.equipment_rg)) g.rgs.push(row.equipment_rg);
-      if (!g.refDate && row.ref_date) g.refDate = String(row.ref_date).trim();
+      const g = groupMap.get(entry.groupKey)!;
+      if (!g.rgs.includes(entry.rg)) g.rgs.push(entry.rg);
+      if (!g.refDate && entry.refDate) g.refDate = entry.refDate;
     }
+
+    const nfScopeTitle =
+      nfType === 'ARMAZENAGEM'
+        ? 'REMESSA (ARMAZENAGEM)'
+        : nfType === 'RETORNO'
+        ? 'RETORNO'
+        : 'RETORNO E REMESSA (ARMAZENAGEM)';
 
     const manifestLines: string[] = [
       '========================================================================',
-      'PACOTE DE NOTAS FISCAIS DE RETORNO - METALFRIO (TEC REFRIMAXX)',
+      `PACOTE DE NOTAS FISCAIS (${nfScopeTitle}) - TEC REFRIMAXX`,
       '========================================================================',
       `Gerado em: ${new Date().toLocaleString('pt-BR')}`,
       `Equipamentos no lote: ${rgs.length}`,
       `Arquivos no pacote: ${totalFiles} (${xmlCount} XML(s) | ${pdfCount} PDF(s))`,
-      `Filtro aplicado: ${fileTypes === 'ALL' ? 'XML + PDF' : fileTypes} | Deduplicado: ${deduplicate ? 'Sim' : 'Não'}`,
+      `Filtro aplicado: ${fileTypes === 'ALL' ? 'XML + PDF' : fileTypes} | Tipo: ${nfScopeTitle}`,
+      `Padrão de nome: {RG}_{LOGO}_{NUMERO_NF}_{RETORNO|REMESSA}.{xml|pdf}`,
       '',
     ];
 
     let idx = 1;
     for (const g of groupMap.values()) {
-      manifestLines.push(`[${idx}] NF: ${g.nfNumber || '(Sem número)'}${g.refDate ? ` | Data: ${g.refDate}` : ''}`);
+      manifestLines.push(
+        `[${idx}] ${g.nfType} · NF: ${g.nfNumber || '(Sem número)'}${g.refDate ? ` | Data: ${g.refDate}` : ''}`
+      );
       manifestLines.push(`    Chave de Acesso (44 díg.): ${g.accessKey || '(Não informada)'}`);
       manifestLines.push(`    RGs (${g.rgs.length}): ${g.rgs.join(', ')}`);
       if (g.files.size > 0) {
@@ -3888,7 +4143,7 @@ app.post(
     recordAuditLog(db, {
       module: 'ESTOQUE',
       action: 'NF_RETORNO_DOWNLOAD_LOTE',
-      summary: `Download em lote (${fileTypes}): ${totalFiles} arquivo(s) (${xmlCount} XML, ${pdfCount} PDF) de ${rgs.length} equipamento(s)`,
+      summary: `Download em lote (${nfType}/${fileTypes}): ${totalFiles} arquivo(s) (${xmlCount} XML, ${pdfCount} PDF) de ${rgs.length} equipamento(s)`,
       userId: req.user!.id,
       userName: req.user!.full_name,
     });
@@ -3896,14 +4151,21 @@ app.post(
     const zipBuffer = zip.toBuffer();
     const dateStamp = getTodayIsoSp();
     const suffixLabel = fileTypes === 'XML' ? 'XMLs' : fileTypes === 'PDF' ? 'PDFs' : 'XML_PDF';
-    const downloadName = `NF_Retorno_MTF_${suffixLabel}_${dateStamp}.zip`;
+    const typeSlug =
+      nfType === 'ARMAZENAGEM' ? 'Remessa' : nfType === 'RETORNO' ? 'Retorno' : 'Retorno_Remessa';
+    const downloadName = `NFs_${typeSlug}_${suffixLabel}_${dateStamp}.zip`;
 
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
     res.setHeader('X-Files-Count', String(totalFiles));
     res.setHeader('X-Xml-Count', String(xmlCount));
     res.setHeader('X-Pdf-Count', String(pdfCount));
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count');
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Disposition, X-Files-Count, X-Xml-Count, X-Pdf-Count'
+    );
     res.send(zipBuffer);
   }
 );
@@ -4352,8 +4614,10 @@ app.post(
   requirePermission('manage_fiscal'),
   (req: AuthenticatedRequest, res) => {
     const body = (req.body || {}) as {
+      nf_type?: string;
       items?: Array<{
         rgs?: unknown;
+        nf_type?: string;
         nf_number?: string;
         access_key?: string;
         issue_date?: string;
@@ -4401,7 +4665,7 @@ app.post(
       const tx = db.transaction(() => {
         const checkEquip = db.prepare('SELECT rg FROM equipments WHERE UPPER(rg) = UPPER(?)');
         const findLatest = db.prepare(
-          "SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, notes, pdf_attachment_id, xml_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = 'RETORNO' ORDER BY id DESC LIMIT 1"
+          'SELECT id, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, notes, pdf_attachment_id, xml_attachment_id FROM fiscal_records WHERE equipment_rg = ? AND nf_type = ? ORDER BY id DESC LIMIT 1'
         );
         const insertAtt = db.prepare(`
           INSERT INTO attachments (equipment_rg, category, original_name, stored_name, rel_path, mime_type, size_bytes, uploaded_by, created_at)
@@ -4417,7 +4681,7 @@ app.post(
           INSERT INTO fiscal_records (
             equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes,
             status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at
-          ) VALUES (?, 'RETORNO', ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?)
         `);
         const insertLog = db.prepare(`
           INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at)
@@ -4429,6 +4693,12 @@ app.post(
             ? Array.from(new Set(item.rgs.map((r) => String(r || '').trim()).filter(Boolean)))
             : [];
           if (rgs.length === 0) return;
+
+          const rawItemType = String(item.nf_type || body.nf_type || 'RETORNO').trim().toUpperCase();
+          const itemNfType: 'RETORNO' | 'ARMAZENAGEM' =
+            rawItemType === 'ARMAZENAGEM' || rawItemType === 'REMESSA' ? 'ARMAZENAGEM' : 'RETORNO';
+          const xmlCategory = itemNfType === 'ARMAZENAGEM' ? 'NF_ARMAZENAGEM_XML' : 'NF_RETORNO_XML';
+          const pdfCategory = itemNfType === 'ARMAZENAGEM' ? 'NF_ARMAZENAGEM_PDF' : 'NF_RETORNO_PDF';
 
           const xmlText = String(item.xml_text || '');
           const hasXml = xmlText.trim().length > 0;
@@ -4462,8 +4732,9 @@ app.post(
           const accessKey = String(item.access_key || '').replace(/\D/g, '').slice(0, 44);
           const issueDate = String(item.issue_date || '').trim();
           const sentDate = String(item.sent_date || '').trim() || todayIso;
-          const rawStatus = String(item.status || 'Enviada MTF').trim();
-          const finalStatus = ALLOWED_STATUSES.has(rawStatus) ? rawStatus : 'Enviada MTF';
+          const defaultStatus = itemNfType === 'ARMAZENAGEM' ? 'Documento anexado' : 'Enviada MTF';
+          const rawStatus = String(item.status || defaultStatus).trim();
+          const finalStatus = ALLOWED_STATUSES.has(rawStatus) ? rawStatus : defaultStatus;
           const notes = String(item.notes || '').trim();
 
           let itemLinkedAny = false;
@@ -4495,7 +4766,7 @@ app.post(
               const xmlRelPath = `documentos/${safeRg}/${xmlStoredName}`;
               const xmlInfo = insertAtt.run(
                 rg,
-                'NF_RETORNO_XML',
+                xmlCategory,
                 safeXmlOriginal,
                 xmlStoredName,
                 xmlRelPath,
@@ -4519,7 +4790,7 @@ app.post(
               const pdfRelPath = `documentos/${safeRg}/${pdfStoredName}`;
               const pdfInfo = insertAtt.run(
                 rg,
-                'NF_RETORNO_PDF',
+                pdfCategory,
                 safePdfOriginal,
                 pdfStoredName,
                 pdfRelPath,
@@ -4531,7 +4802,7 @@ app.post(
               pdfId = Number(pdfInfo.lastInsertRowid);
             }
 
-            const existing = findLatest.get(rg) as
+            const existing = findLatest.get(rg, itemNfType) as
               | {
                   id: number;
                   nf_number?: string;
@@ -4546,9 +4817,10 @@ app.post(
               | undefined;
 
             const finalIssue = issueDate || String(existing?.issue_date || '').trim() || sentDate;
-            const finalSent = finalStatus === 'Pendente' ? '' : sentDate;
+            const finalSent =
+              itemNfType === 'ARMAZENAGEM' || finalStatus === 'Pendente' ? '' : sentDate;
             const finalCollected =
-              finalStatus === 'Recolhido'
+              itemNfType === 'RETORNO' && finalStatus === 'Recolhido'
                 ? String(existing?.collected_date || '').trim() || sentDate
                 : '';
             const finalPdfId = pdfId ?? existing?.pdf_attachment_id ?? null;
@@ -4572,6 +4844,7 @@ app.post(
             } else {
               insertFiscal.run(
                 rg,
+                itemNfType,
                 nfNumber,
                 accessKey,
                 finalIssue,
@@ -4588,11 +4861,12 @@ app.post(
             }
 
             const docKindLabel = xmlId && pdfId ? 'XML + PDF' : xmlId ? 'XML' : 'PDF';
+            const nfTitle = itemNfType === 'ARMAZENAGEM' ? 'NF Remessa/Armazenagem' : 'NF Retorno';
             insertLog.run(
               rg,
-              `NF Retorno #${nfNumber || 'S/N'} (${finalStatus}) vinculada via ${docKindLabel} em lote${finalSent ? ` · Envio MTF: ${finalSent}` : ''}`,
+              `${nfTitle} #${nfNumber || 'S/N'} (${finalStatus}) vinculada via ${docKindLabel} em lote${finalSent ? ` · Envio MTF: ${finalSent}` : ''}`,
               JSON.stringify({
-                nf_type: 'RETORNO',
+                nf_type: itemNfType,
                 nf_number: nfNumber,
                 access_key: accessKey,
                 sent_date: finalSent,

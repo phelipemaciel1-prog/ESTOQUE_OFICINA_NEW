@@ -35,8 +35,11 @@ export const MASTER_COLUMNS: ColumnDef[] = [
   { key: 'cliente_nacional', label: 'Cliente Nacional', defaultVisible: false },
   { key: 'canal', label: 'Canal', defaultVisible: false },
   { key: 'conectividade', label: 'Conectividade', defaultVisible: false },
+  { key: 'nf_retorno_status', label: 'Situação NF Retorno', defaultVisible: false },
+  { key: 'nf_retorno_date', label: 'Data Envio MTF', defaultVisible: false, mono: true },
   { key: 'nf_retorno_num', label: 'NF Retorno', defaultVisible: false, mono: true },
-  { key: 'nf_armazenagem_num', label: 'NF Armazenagem', defaultVisible: false, mono: true },
+  { key: 'nf_armazenagem_num', label: 'NF Armazenagem (Remessa)', defaultVisible: false, mono: true },
+  { key: 'tag_type', label: 'Marcação', defaultVisible: false },
 ];
 
 export const DEFAULT_VISIBLE_COLUMNS = [
@@ -87,6 +90,14 @@ export function getEquipmentCellValue(eq: Equipment, key: string): string {
     } catch {
       return '';
     }
+  }
+  if (key === 'nf_retorno_date') {
+    const raw = String(eq.nf_retorno_date || '').trim().slice(0, 10);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+      const [y, m, d] = raw.split('-');
+      return `${d}/${m}/${y}`;
+    }
+    return raw;
   }
   const val = (eq as unknown as Record<string, unknown>)[key];
   if (val === null || val === undefined) return '';

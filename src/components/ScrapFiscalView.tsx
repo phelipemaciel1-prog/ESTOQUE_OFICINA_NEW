@@ -424,7 +424,7 @@ export const ScrapFiscalView: React.FC<ScrapFiscalViewProps> = ({
           rgs,
           fileTypes,
           nfType: 'RETORNO',
-          deduplicate: true,
+          deduplicate: false,
         }),
       });
 

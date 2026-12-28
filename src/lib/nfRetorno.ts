@@ -1,6 +1,10 @@
 import type { Equipment, FiscalRecord } from '../types';
 
-export type NfRetornoStage = 'PENDENTE' | 'ENVIADA_MTF' | 'RECOLHIDO';
+export type NfRetornoStage =
+  | 'PENDENTE'
+  | 'SEM_NF_ARMAZENAGEM'
+  | 'ENVIADA_MTF'
+  | 'RECOLHIDO';
 
 export function normalizePtText(value?: string | null): string {
   return String(value || '')
@@ -49,6 +53,9 @@ export function isEligibleForNfRetorno(
   >
 ): boolean {
   if (hasExplicitNfRetornoRecord(eq)) return true;
+  if (getNfRetornoStageFromStatus(eq.nf_retorno_status) === 'SEM_NF_ARMAZENAGEM') {
+    return true;
+  }
   const haystacks = [eq.status, eq.condicao, eq.tag_type, eq.legenda].map((v) =>
     normalizePtText(v)
   );
@@ -60,6 +67,7 @@ export function hasExplicitNfRetornoRecord(
 ): boolean {
   const st = normalizePtText(eq.nf_retorno_status);
   if (!st) return Boolean((eq.nf_retorno_num || '').trim());
+  if (isSemNfArmazenagemStatus(st)) return false;
   return (
     st === 'RECOLHIDO' ||
     st === 'ENVIADA MTF' ||
@@ -70,10 +78,24 @@ export function hasExplicitNfRetornoRecord(
   );
 }
 
+export function isSemNfArmazenagemStatus(normalizedOrRaw?: string | null): boolean {
+  const norm = normalizePtText(normalizedOrRaw);
+  if (!norm) return false;
+  return (
+    norm === 'SEM_NF_ARMAZENAGEM' ||
+    norm === 'SEM NF ARMAZENAGEM' ||
+    norm === 'SEM NF DE ARMAZENAGEM' ||
+    (norm.includes('SEM NF') && norm.includes('ARMAZENAG'))
+  );
+}
+
 export function getNfRetornoStageFromStatus(status?: string | null): NfRetornoStage {
   const norm = normalizePtText(status);
   if (norm === 'RECOLHIDO' || norm === 'COLETADO' || norm === 'RECOLHIDO MTF') {
     return 'RECOLHIDO';
+  }
+  if (isSemNfArmazenagemStatus(norm)) {
+    return 'SEM_NF_ARMAZENAGEM';
   }
   if (
     norm === 'ENVIADA MTF' ||
@@ -111,6 +133,7 @@ export function formatIsoDateBr(raw?: string | null): string {
 export function getNfRetornoStageLabel(stage: NfRetornoStage): string {
   if (stage === 'RECOLHIDO') return 'Recolhido';
   if (stage === 'ENVIADA_MTF') return 'NF Enviada · P/ Coleta';
+  if (stage === 'SEM_NF_ARMAZENAGEM') return 'Sem NF de Armazenagem';
   return 'Aguardando NF';
 }
 

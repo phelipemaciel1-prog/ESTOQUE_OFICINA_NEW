@@ -9,6 +9,10 @@ import type {
   ReturnCollectionManifest,
 } from '../types';
 import { formatIsoDateBr, getEquipmentNfRetornoStage, getNfRetornoStageLabel } from './nfRetorno';
+import {
+  buildReturnExportSheetData,
+  type ReturnExcelExportMode,
+} from './returnExportRows';
 
 function detectImgFormat(dataUrl: string): 'PNG' | 'JPEG' | 'WEBP' {
   const head = dataUrl.slice(0, 40).toLowerCase();
@@ -764,20 +768,26 @@ export function exportReturnManagerExcel(params: {
 
   // Sheet 1: Resumo Gerencial
   let pendentes = 0;
+  let semNfArmazenagem = 0;
   let enviadas = 0;
   let recolhidos = 0;
-  const cddMap = new Map<string, { pend: number; env: number; col: number }>();
+  const cddMap = new Map<
+    string,
+    { pend: number; semArm: number; env: number; col: number }
+  >();
   const modelMap = new Map<string, number>();
 
   for (const eq of equipments) {
     const st = getEquipmentNfRetornoStage(eq);
     if (st === 'PENDENTE') pendentes += 1;
+    else if (st === 'SEM_NF_ARMAZENAGEM') semNfArmazenagem += 1;
     else if (st === 'ENVIADA_MTF') enviadas += 1;
     else recolhidos += 1;
 
     const cdd = (eq.cdd || 'Sem CDD').trim();
-    const cur = cddMap.get(cdd) || { pend: 0, env: 0, col: 0 };
+    const cur = cddMap.get(cdd) || { pend: 0, semArm: 0, env: 0, col: 0 };
     if (st === 'PENDENTE') cur.pend += 1;
+    else if (st === 'SEM_NF_ARMAZENAGEM') cur.semArm += 1;
     else if (st === 'ENVIADA_MTF') cur.env += 1;
     else cur.col += 1;
     cddMap.set(cdd, cur);
@@ -793,14 +803,26 @@ export function exportReturnManagerExcel(params: {
     ['INDICADORES GERAIS', 'QUANTIDADE', 'PARTICIPAÇÃO'],
     ['Total Base de Retornos', equipments.length, '100%'],
     ['Aguardando NF de Retorno', pendentes, equipments.length ? `${Math.round((pendentes / equipments.length) * 100)}%` : '0%'],
+    ['Sem NF de Armazenagem', semNfArmazenagem, equipments.length ? `${Math.round((semNfArmazenagem / equipments.length) * 100)}%` : '0%'],
     ['NF Enviada · Aguardando Coleta', enviadas, equipments.length ? `${Math.round((enviadas / equipments.length) * 100)}%` : '0%'],
     ['Recolhidos pela Metalfrio', recolhidos, equipments.length ? `${Math.round((recolhidos / equipments.length) * 100)}%` : '0%'],
     ['Romaneios de Coleta no Período', manifests.length, `${manifests.reduce((s, m) => s + m.items.length, 0)} un.`],
     [],
-    ['RESUMO POR CDD', 'AGUARDANDO NF', 'ENVIADA MTF', 'RECOLHIDO', 'TOTAL'],
+    ['RESUMO POR CDD', 'AGUARDANDO NF', 'SEM NF ARMAZ.', 'ENVIADA MTF', 'RECOLHIDO', 'TOTAL'],
     ...Array.from(cddMap.entries())
-      .sort((a, b) => b[1].pend + b[1].env + b[1].col - (a[1].pend + a[1].env + a[1].col))
-      .map(([cdd, v]) => [cdd, v.pend, v.env, v.col, v.pend + v.env + v.col]),
+      .sort(
+        (a, b) =>
+          b[1].pend + b[1].semArm + b[1].env + b[1].col -
+          (a[1].pend + a[1].semArm + a[1].env + a[1].col)
+      )
+      .map(([cdd, v]) => [
+        cdd,
+        v.pend,
+        v.semArm,
+        v.env,
+        v.col,
+        v.pend + v.semArm + v.env + v.col,
+      ]),
     [],
     ['TOP MODELOS NA BASE DE RETORNOS', 'QUANTIDADE'],
     ...Array.from(modelMap.entries())
@@ -810,7 +832,7 @@ export function exportReturnManagerExcel(params: {
   ];
 
   const wsSummary = XLSX.utils.aoa_to_sheet(summaryRows);
-  wsSummary['!cols'] = [{ wch: 36 }, { wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 14 }];
+  wsSummary['!cols'] = [{ wch: 36 }, { wch: 16 }, { wch: 16 }, { wch: 16 }, { wch: 14 }, { wch: 14 }];
   if (wsSummary['A1']) {
     wsSummary['A1'].s = { font: { bold: true, sz: 13, color: { rgb: '0F172A' } } };
   }
@@ -950,6 +972,77 @@ export function exportReturnManagerExcel(params: {
   XLSX.utils.book_append_sheet(wb, wsEq, 'Base de Retornos');
 
   XLSX.writeFile(wb, `Gerencial_Retornos_NF_${fileSlug || fileDateSlug()}.xlsx`);
+}
+
+/**
+ * Exports either selected equipments or the currently filtered return-NF list to Excel (.xlsx).
+ * When mode is 'SEM_NF_ARMAZENAGEM' (or 'AUTO' and all exported items are Sem NF de Armazenagem),
+ * outputs the clean 4-column table: CDD, RG, Logo, Modelo.
+ */
+export function exportReturnEquipmentsExcel(params: {
+  equipments: Equipment[];
+  mode?: ReturnExcelExportMode;
+  filePrefix?: string;
+}): void {
+  const { equipments, mode = 'AUTO', filePrefix } = params;
+  if (!equipments || equipments.length === 0) return;
+
+  const sheetData = buildReturnExportSheetData(equipments, mode);
+  const wb = XLSX.utils.book_new();
+
+  const headerStyle = {
+    font: { bold: true, color: { rgb: 'FFFFFF' }, sz: 10 },
+    fill: {
+      fgColor: {
+        rgb: sheetData.resolvedMode === 'SEM_NF_ARMAZENAGEM' ? '9F1239' : '0F172A',
+      },
+    },
+    alignment: { vertical: 'center', horizontal: 'center', wrapText: true },
+    border: {
+      top: { style: 'thin', color: { rgb: 'CBD5E1' } },
+      bottom: { style: 'thin', color: { rgb: 'CBD5E1' } },
+      left: { style: 'thin', color: { rgb: 'CBD5E1' } },
+      right: { style: 'thin', color: { rgb: 'CBD5E1' } },
+    },
+  };
+  const cellBorder = {
+    top: { style: 'thin', color: { rgb: 'E2E8F0' } },
+    bottom: { style: 'thin', color: { rgb: 'E2E8F0' } },
+    left: { style: 'thin', color: { rgb: 'E2E8F0' } },
+    right: { style: 'thin', color: { rgb: 'E2E8F0' } },
+  };
+
+  const ws = XLSX.utils.aoa_to_sheet([sheetData.headers, ...sheetData.rows]);
+  ws['!cols'] = sheetData.colWidths.map((wch) => ({ wch }));
+
+  for (let c = 0; c < sheetData.headers.length; c++) {
+    const ref = XLSX.utils.encode_cell({ r: 0, c });
+    if (ws[ref]) ws[ref].s = headerStyle;
+  }
+  const textColSet = new Set(sheetData.textColIndexes);
+  for (let r = 1; r <= sheetData.rows.length; r++) {
+    for (let c = 0; c < sheetData.headers.length; c++) {
+      const ref = XLSX.utils.encode_cell({ r, c });
+      if (ws[ref]) {
+        ws[ref].s = { border: cellBorder, font: { sz: 10 } };
+        if (textColSet.has(c)) {
+          ws[ref].t = 's';
+          ws[ref].z = '@';
+        }
+      }
+    }
+  }
+
+  XLSX.utils.book_append_sheet(wb, ws, sheetData.sheetName);
+
+  const defaultPrefix =
+    sheetData.resolvedMode === 'SEM_NF_ARMAZENAGEM'
+      ? 'Sem_NF_Armazenagem'
+      : 'Retornos_NF';
+  const safePrefix = (filePrefix || defaultPrefix)
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  XLSX.writeFile(wb, `${safePrefix || defaultPrefix}_${fileDateSlug()}.xlsx`);
 }
 
 /**

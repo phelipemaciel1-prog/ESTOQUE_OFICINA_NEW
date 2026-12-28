@@ -130,6 +130,10 @@ export interface Equipment {
   nf_retorno_xml_id?: number | null;
   nf_armazenagem_status?: string | null;
   nf_armazenagem_num?: string | null;
+  nf_armazenagem_has_pdf?: number;
+  nf_armazenagem_has_xml?: number;
+  nf_armazenagem_pdf_id?: number | null;
+  nf_armazenagem_xml_id?: number | null;
   tag_type?: string;
   tag_comment?: string;
   tag_highlight?: number;

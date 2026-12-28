@@ -28,6 +28,7 @@ export interface BatchReturnNfReport {
   foundItems: BatchReturnNfMatchItem[];
   withNfItems: BatchReturnNfMatchItem[];
   withoutNfItems: BatchReturnNfMatchItem[];
+  semNfArmazenagemItems: BatchReturnNfMatchItem[];
   notFoundItems: BatchReturnNfMatchItem[];
   enviadaMtfCount: number;
   recolhidoCount: number;
@@ -189,6 +190,7 @@ export function evaluateBatchReturnNf(
   const foundItems: BatchReturnNfMatchItem[] = [];
   const withNfItems: BatchReturnNfMatchItem[] = [];
   const withoutNfItems: BatchReturnNfMatchItem[] = [];
+  const semNfArmazenagemItems: BatchReturnNfMatchItem[] = [];
   const notFoundItems: BatchReturnNfMatchItem[] = [];
   let enviadaMtfCount = 0;
   let recolhidoCount = 0;
@@ -211,10 +213,12 @@ export function evaluateBatchReturnNf(
     }
 
     const stage = getEquipmentNfRetornoStage(eq);
+    const isSemNfArmazenagem = stage === 'SEM_NF_ARMAZENAGEM';
     const hasReturnNf =
-      stage !== 'PENDENTE' ||
-      hasExplicitNfRetornoRecord(eq) ||
-      Boolean(String(eq.nf_retorno_num || '').trim());
+      !isSemNfArmazenagem &&
+      (stage !== 'PENDENTE' ||
+        hasExplicitNfRetornoRecord(eq) ||
+        Boolean(String(eq.nf_retorno_num || '').trim()));
 
     const matched: BatchReturnNfMatchItem = {
       raw: entry.raw,
@@ -228,6 +232,10 @@ export function evaluateBatchReturnNf(
 
     items.push(matched);
     foundItems.push(matched);
+
+    if (isSemNfArmazenagem) {
+      semNfArmazenagemItems.push(matched);
+    }
 
     if (hasReturnNf) {
       withNfItems.push(matched);
@@ -246,6 +254,7 @@ export function evaluateBatchReturnNf(
     foundItems,
     withNfItems,
     withoutNfItems,
+    semNfArmazenagemItems,
     notFoundItems,
     enviadaMtfCount,
     recolhidoCount,

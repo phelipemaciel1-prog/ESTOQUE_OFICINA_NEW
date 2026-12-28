@@ -151,6 +151,7 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
   const [feedback, setFeedback] = useState('');
 
   // Batch controls
+  const [batchNfType, setBatchNfType] = useState<'RETORNO' | 'ARMAZENAGEM'>('RETORNO');
   const [batchSentDate, setBatchSentDate] = useState(todayIso);
   const [batchStatus, setBatchStatus] = useState<
     'Enviada MTF' | 'Documento anexado' | 'Emitida' | 'Recolhido'
@@ -435,7 +436,7 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
       try {
         const danfe = generateDanfeMirrorPdf(row.parsed, {
           equipmentRg: targetRgs.join(', '),
-          nfType: 'RETORNO',
+          nfType: batchNfType,
         });
         pdfBase64 = await blobToBase64(danfe.blob);
         pdfFilename = danfe.filename;
@@ -446,6 +447,7 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
 
     return {
       rgs: targetRgs,
+      nf_type: batchNfType,
       nf_number: row.nfNumber.trim(),
       access_key: row.accessKey.replace(/\D/g, '').slice(0, 44),
       issue_date: row.issueDate.trim(),
@@ -829,10 +831,36 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
       {rows.length > 0 && (
         <>
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <div>
                 <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  Data de Envio p/ Metalfrio
+                  Tipo de Nota Fiscal
+                </label>
+                <select
+                  value={batchNfType}
+                  onChange={(e) => {
+                    const nextType = e.target.value as 'RETORNO' | 'ARMAZENAGEM';
+                    setBatchNfType(nextType);
+                    if (nextType === 'ARMAZENAGEM' && batchStatus === 'Enviada MTF') {
+                      setBatchStatus('Documento anexado');
+                    } else if (nextType === 'RETORNO' && batchStatus === 'Documento anexado') {
+                      setBatchStatus('Enviada MTF');
+                    }
+                  }}
+                  className={`w-full px-2.5 py-1.5 text-xs font-semibold rounded-lg border bg-white dark:bg-slate-950 ${
+                    batchNfType === 'ARMAZENAGEM'
+                      ? 'border-indigo-400 text-indigo-800 dark:text-indigo-300'
+                      : 'border-blue-400 text-blue-800 dark:text-blue-300'
+                  }`}
+                >
+                  <option value="RETORNO">NF de Retorno</option>
+                  <option value="ARMAZENAGEM">NF de Remessa (Armazenagem)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  {batchNfType === 'ARMAZENAGEM' ? 'Data de Referência' : 'Data de Envio p/ Metalfrio'}
                 </label>
                 <input
                   type="date"
@@ -851,10 +879,10 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
                   onChange={(e) => setBatchStatus(e.target.value as typeof batchStatus)}
                   className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                 >
-                  <option value="Enviada MTF">Enviada MTF</option>
+                  {batchNfType === 'RETORNO' && <option value="Enviada MTF">Enviada MTF</option>}
                   <option value="Documento anexado">Documento anexado</option>
                   <option value="Emitida">Emitida</option>
-                  <option value="Recolhido">Recolhido</option>
+                  {batchNfType === 'RETORNO' && <option value="Recolhido">Recolhido</option>}
                 </select>
               </div>
 
@@ -866,7 +894,11 @@ export const BatchFiscalLinkerView: React.FC<BatchFiscalLinkerViewProps> = ({
                   type="text"
                   value={batchNotes}
                   onChange={(e) => setBatchNotes(e.target.value)}
-                  placeholder="Ex.: Lote retorno enviado por e-mail para Metalfrio..."
+                  placeholder={
+                    batchNfType === 'ARMAZENAGEM'
+                      ? 'Ex.: Remessa de armazenagem vinculada em lote...'
+                      : 'Ex.: Lote retorno enviado por e-mail para Metalfrio...'
+                  }
                   className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
                 />
               </div>

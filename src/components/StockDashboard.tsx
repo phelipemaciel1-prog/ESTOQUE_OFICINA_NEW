@@ -66,6 +66,7 @@ import { BarcodeLabelModal } from './BarcodeLabelModal';
 import { BatchFiscalLinkerView } from './BatchFiscalLinkerView';
 import { BatchFiscalModal } from './BatchFiscalModal';
 import { ColumnConfiguratorModal } from './ColumnConfiguratorModal';
+import { FiscalFilesDownloadMenu } from './FiscalFilesDownloadMenu';
 import { ReturnNfManagerView } from './ReturnNfManagerView';
 import { SegregatedStockView } from './SegregatedStockView';
 
@@ -130,7 +131,13 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [logomarca, setLogomarca] = useState('TODOS');
   const [tagFilter, setTagFilter] = useState('TODOS');
   const [nfRetornoFilter, setNfRetornoFilter] = useState<
-    'TODOS' | 'ENVIADA' | 'RECOLHIDO' | 'PENDENTE' | 'QUALQUER_NF'
+    | 'TODOS'
+    | 'ENVIADA'
+    | 'RECOLHIDO'
+    | 'PENDENTE'
+    | 'SEM_NF_ARMAZENAGEM'
+    | 'COM_NF_ARMAZENAGEM'
+    | 'QUALQUER_NF'
   >('TODOS');
   const [nfRetornoDateFrom, setNfRetornoDateFrom] = useState('');
   const [nfRetornoDateTo, setNfRetornoDateTo] = useState('');
@@ -277,6 +284,14 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     loadEquipments(!isSyncOnly);
   }, [loadEquipments, syncTrigger]);
 
+  const prevStockSectionRef = useRef(stockSection);
+  useEffect(() => {
+    if (prevStockSectionRef.current !== stockSection && stockSection === 'PADRAO') {
+      loadEquipments(false);
+    }
+    prevStockSectionRef.current = stockSection;
+  }, [stockSection, loadEquipments]);
+
   useEffect(() => {
     let cancelled = false;
     apiFetch<{ summary?: { total?: number } }>('/api/segregated')
@@ -363,11 +378,12 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   );
   const mergedTagOptions = useMemo(() => {
     const dynamicTags = catalogs.filter((c) => c.catalog_type === 'MARCACAO_ESTOQUE');
-    const seen = new Set(EQUIPMENT_TAG_OPTIONS.map((t) => t.value.toLowerCase()));
+    const seen = new Set(EQUIPMENT_TAG_OPTIONS.map((t) => t.value.trim().toLowerCase()));
     const list = EQUIPMENT_TAG_OPTIONS.map((t) => ({ ...t }));
     for (const d of dynamicTags) {
-      if (!seen.has(d.name.toLowerCase())) {
-        seen.add(d.name.toLowerCase());
+      const key = d.name.trim().toLowerCase();
+      if (key && !seen.has(key)) {
+        seen.add(key);
         list.push({
           value: d.name,
           label: d.name,
@@ -376,8 +392,21 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
         });
       }
     }
+    for (const eq of data?.items || []) {
+      const rawTag = String(eq.tag_type || '').trim();
+      const key = rawTag.toLowerCase();
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        list.push({
+          value: rawTag,
+          label: rawTag,
+          rowClass: 'bg-cyan-50/80 dark:bg-cyan-950/30 hover:bg-cyan-100/70 dark:hover:bg-cyan-950/45 border-l-4 border-l-cyan-500',
+          badgeClass: 'bg-cyan-100 text-cyan-900 border-cyan-300 dark:bg-cyan-950/60 dark:text-cyan-200 dark:border-cyan-700',
+        });
+      }
+    }
     return list;
-  }, [catalogs]);
+  }, [catalogs, data?.items]);
 
   const statusColorMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -610,15 +639,17 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
     setQuickNfSaving(true);
     setError('');
     try {
+      const isNoNfStage =
+        quickNfStage === 'PENDENTE' || quickNfStage === 'SEM_NF_ARMAZENAGEM';
       await apiFetch('/api/equipments/quick-nf-retorno', {
         method: 'POST',
         body: JSON.stringify({
           rgs: quickNfRgs,
           stage: quickNfStage,
-          marked: quickNfStage !== 'PENDENTE',
-          nf_number: quickNfNumber.trim(),
-          sent_date: quickNfSentDate,
-          issue_date: quickNfSentDate,
+          marked: !isNoNfStage,
+          nf_number: isNoNfStage ? '' : quickNfNumber.trim(),
+          sent_date: isNoNfStage ? '' : quickNfSentDate,
+          issue_date: isNoNfStage ? '' : quickNfSentDate,
           collected_date: quickNfStage === 'RECOLHIDO' ? quickNfCollectedDate : '',
           collected_by: quickNfStage === 'RECOLHIDO' ? quickNfCollectedBy.trim() : '',
           collected_notes: quickNfStage === 'RECOLHIDO' ? quickNfNotes.trim() : '',
@@ -632,6 +663,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           ? `${count} equipamento(s) marcado(s) como Recolhido pela Metalfrio${quickNfRecordExit ? ' (com saída registrada no estoque)' : ''}.`
           : quickNfStage === 'ENVIADA_MTF'
           ? `NF de Retorno marcada como enviada p/ Metalfrio (${formatIsoDateBr(quickNfSentDate)}) para ${count} equipamento(s).`
+          : quickNfStage === 'SEM_NF_ARMAZENAGEM'
+          ? `${count} equipamento(s) marcado(s) como Sem NF de Armazenagem.`
           : `NF de Retorno retornada para Pendente em ${count} equipamento(s).`
       );
       setQuickNfRgs(null);
@@ -1200,22 +1233,35 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             value={nfRetornoFilter}
             onChange={(e) => {
               setNfRetornoFilter(
-                e.target.value as 'TODOS' | 'ENVIADA' | 'RECOLHIDO' | 'PENDENTE' | 'QUALQUER_NF'
+                e.target.value as
+                  | 'TODOS'
+                  | 'ENVIADA'
+                  | 'RECOLHIDO'
+                  | 'PENDENTE'
+                  | 'SEM_NF_ARMAZENAGEM'
+                  | 'COM_NF_ARMAZENAGEM'
+                  | 'QUALQUER_NF'
               );
               setPage(1);
             }}
             className={`px-2.5 py-2 text-xs font-semibold rounded-lg border bg-white dark:bg-slate-800 ${
               nfRetornoFilter === 'ENVIADA' || nfRetornoFilter === 'QUALQUER_NF'
                 ? 'border-blue-400 text-blue-800 dark:text-blue-300'
+                : nfRetornoFilter === 'COM_NF_ARMAZENAGEM'
+                ? 'border-indigo-400 text-indigo-800 dark:text-indigo-300'
                 : nfRetornoFilter === 'RECOLHIDO'
                 ? 'border-emerald-400 text-emerald-800 dark:text-emerald-300'
+                : nfRetornoFilter === 'SEM_NF_ARMAZENAGEM'
+                ? 'border-rose-400 text-rose-800 dark:text-rose-300'
                 : nfRetornoFilter === 'PENDENTE'
                 ? 'border-amber-400 text-amber-800 dark:text-amber-300'
                 : 'border-slate-300 dark:border-slate-700'
             }`}
           >
-            <option value="TODOS">NF Retorno: Todas</option>
-            <option value="ENVIADA">NF Enviada p/ Metalfrio</option>
+            <option value="TODOS">NF Retorno / Remessa: Todas</option>
+            <option value="ENVIADA">Enviado p/ MTF</option>
+            <option value="SEM_NF_ARMAZENAGEM">Sem NF de Armazenagem</option>
+            <option value="COM_NF_ARMAZENAGEM">Com NF de Armazenagem (Remessa)</option>
             <option value="RECOLHIDO">Recolhido p/ Metalfrio</option>
             <option value="PENDENTE">Aguardando NF (Sucata/Retido)</option>
             <option value="QUALQUER_NF">Qualquer NF Retorno</option>
@@ -1233,6 +1279,70 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             <ClipboardList className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
             <span>Filtrar RGs em Lote (NF Retorno)</span>
           </button>
+        </div>
+
+        {/* Row 2b: Atalhos rápidos de Marcações de NF no Estoque */}
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="font-semibold text-slate-500 dark:text-slate-400 mr-0.5">
+            Marcações NF:
+          </span>
+          {(
+            [
+              {
+                id: 'TODOS',
+                label: 'Todas',
+                active: 'bg-slate-800 text-white border-slate-800 dark:bg-slate-200 dark:text-slate-900',
+                idle: 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800',
+              },
+              {
+                id: 'ENVIADA',
+                label: 'Enviado p/ MTF',
+                active: 'bg-blue-600 text-white border-blue-600',
+                idle: 'border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 bg-blue-50/50 dark:bg-blue-950/30 hover:bg-blue-100 dark:hover:bg-blue-950/60',
+              },
+              {
+                id: 'SEM_NF_ARMAZENAGEM',
+                label: 'Sem NF de Armazenagem',
+                active: 'bg-rose-600 text-white border-rose-600',
+                idle: 'border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 bg-rose-50/50 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60',
+              },
+              {
+                id: 'COM_NF_ARMAZENAGEM',
+                label: 'Com NF Remessa (Armaz.)',
+                active: 'bg-indigo-600 text-white border-indigo-600',
+                idle: 'border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-950/60',
+              },
+              {
+                id: 'RECOLHIDO',
+                label: 'Recolhido MTF',
+                active: 'bg-emerald-600 text-white border-emerald-600',
+                idle: 'border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 bg-emerald-50/50 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-950/60',
+              },
+              {
+                id: 'PENDENTE',
+                label: 'Aguardando NF',
+                active: 'bg-amber-600 text-white border-amber-600',
+                idle: 'border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 bg-amber-50/50 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-950/60',
+              },
+            ] as const
+          ).map((chip) => {
+            const isActive = nfRetornoFilter === chip.id;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => {
+                  setNfRetornoFilter(isActive && chip.id !== 'TODOS' ? 'TODOS' : chip.id);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1 rounded-md border font-semibold transition-colors whitespace-nowrap ${
+                  isActive ? chip.active : chip.idle
+                }`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
         </div>
 
         {/* Row 3: Data de Envio de NF Retorno p/ MTF */}
@@ -1447,6 +1557,18 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                     Anexar NF em Lote ({selectedRgs.length})
                   </button>
                 )}
+                <FiscalFilesDownloadMenu
+                  rgs={selectedRgs}
+                  label={`Baixar XML/PDF (${selectedRgs.length})`}
+                  defaultNfType="ALL"
+                  variant="primary"
+                  align="left"
+                  onSuccess={(msg) => {
+                    setError('');
+                    setBatchFeedback(msg);
+                  }}
+                  onError={(msg) => setError(msg)}
+                />
                 <button
                   type="button"
                   onClick={() => handleOpenBatchLabels('BARCODE')}
@@ -1587,8 +1709,21 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                   const blocked = isBlockedEquipment(eq);
                   const isSelected = selectedRgs.includes(eq.rg);
                   const stColor = statusColorMap.get(eq.status) || '#475569';
-                  const tagMeta = mergedTagOptions.find((t) => t.value === eq.tag_type);
+                  const rawTag = String(eq.tag_type || '').trim();
+                  const tagMeta = rawTag
+                    ? mergedTagOptions.find(
+                        (t) => t.value.trim().toLowerCase() === rawTag.toLowerCase()
+                      ) || {
+                        value: rawTag,
+                        label: rawTag,
+                        rowClass:
+                          'bg-cyan-50/80 dark:bg-cyan-950/30 hover:bg-cyan-100/70 dark:hover:bg-cyan-950/45 border-l-4 border-l-cyan-500',
+                        badgeClass:
+                          'bg-cyan-100 text-cyan-900 border-cyan-300 dark:bg-cyan-950/60 dark:text-cyan-200 dark:border-cyan-700',
+                      }
+                    : undefined;
                   const useTagRowColor = Boolean(tagMeta && eq.tag_highlight === 1);
+                  const rowNfStage = getEquipmentNfRetornoStage(eq);
                   return (
                     <tr
                       key={eq.rg}
@@ -1599,6 +1734,10 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                           ? 'bg-red-50/70 dark:bg-red-950/25 hover:bg-red-100/70 dark:hover:bg-red-950/40'
                           : isSelected
                           ? 'bg-blue-50/60 dark:bg-blue-950/25'
+                          : rowNfStage === 'SEM_NF_ARMAZENAGEM'
+                          ? 'bg-rose-50/60 dark:bg-rose-950/20 hover:bg-rose-100/60 dark:hover:bg-rose-950/35 border-l-4 border-l-rose-500'
+                          : rowNfStage === 'ENVIADA_MTF'
+                          ? 'bg-blue-50/45 dark:bg-blue-950/15 hover:bg-blue-100/50 dark:hover:bg-blue-950/30 border-l-4 border-l-blue-500'
                           : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
                       }`}
                     >
@@ -1619,9 +1758,15 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                       {orderedVisibleColumns.map((col) => {
                         const val = getEquipmentCellValue(eq, col.key);
                         if (col.key === 'rg') {
-                          const nfStage = getEquipmentNfRetornoStage(eq);
+                          const nfStage = rowNfStage;
                           const sentDateBr = formatIsoDateBr(eq.nf_retorno_date);
                           const collectedDateBr = formatIsoDateBr(eq.nf_retorno_collected_date);
+                          const hasRetDocs = Boolean(eq.nf_retorno_has_xml || eq.nf_retorno_has_pdf);
+                          const hasArmInfo = Boolean(
+                            String(eq.nf_armazenagem_num || '').trim() ||
+                              eq.nf_armazenagem_has_xml ||
+                              eq.nf_armazenagem_has_pdf
+                          );
                           return (
                             <td key={col.key} className="px-3 py-2.5 whitespace-nowrap">
                               <div className="flex flex-col gap-0.5">
@@ -1648,14 +1793,33 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                     <button
                                       type="button"
                                       onClick={() => canQuickNfRetorno && openQuickNfRetornoModal([eq.rg], eq)}
-                                      title={`NF de Retorno enviada p/ Metalfrio${sentDateBr ? ` em ${sentDateBr}` : ''}${eq.nf_retorno_num ? ` · NF #${eq.nf_retorno_num}` : ''} — clique para atualizar ou marcar recolhimento`}
+                                      title={`Enviado p/ MTF${sentDateBr ? ` em ${sentDateBr}` : ''}${eq.nf_retorno_num ? ` · NF #${eq.nf_retorno_num}` : ''} — clique para atualizar`}
                                       className="inline-flex items-center gap-1 rounded-md border border-blue-300 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold leading-none text-blue-800 dark:border-blue-700 dark:bg-blue-950/60 dark:text-blue-200 hover:bg-blue-100 transition"
                                     >
                                       <Receipt className="h-3 w-3 shrink-0" />
                                       <span>
-                                        NF Retorno enviada{sentDateBr ? ` · ${sentDateBr}` : ''}
+                                        Enviado p/ MTF{sentDateBr ? ` · ${sentDateBr}` : ''}
                                         {eq.nf_retorno_num ? ` · #${eq.nf_retorno_num}` : ''}
+                                        {hasRetDocs
+                                          ? ` (${[
+                                              eq.nf_retorno_has_xml ? 'XML' : '',
+                                              eq.nf_retorno_has_pdf ? 'PDF' : '',
+                                            ]
+                                              .filter(Boolean)
+                                              .join('+')})`
+                                          : ''}
                                       </span>
+                                    </button>
+                                  )}
+                                  {nfStage === 'SEM_NF_ARMAZENAGEM' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => canQuickNfRetorno && openQuickNfRetornoModal([eq.rg], eq)}
+                                      title="Sem NF de Armazenagem — clique para editar"
+                                      className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold leading-none text-rose-800 dark:border-rose-700 dark:bg-rose-950/60 dark:text-rose-200 hover:bg-rose-100 transition"
+                                    >
+                                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                                      <span>Sem NF de Armazenagem</span>
                                     </button>
                                   )}
                                   {nfStage === 'RECOLHIDO' && (
@@ -1669,6 +1833,27 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                       <span>
                                         Recolhido MTF{collectedDateBr ? ` · ${collectedDateBr}` : ''}
                                         {eq.nf_retorno_num ? ` · #${eq.nf_retorno_num}` : ''}
+                                      </span>
+                                    </button>
+                                  )}
+                                  {hasArmInfo && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onOpenEquipment(eq.rg)}
+                                      title={`NF de Armazenagem / Remessa${eq.nf_armazenagem_num ? ` #${eq.nf_armazenagem_num}` : ''} — clique para abrir a ficha`}
+                                      className="inline-flex items-center gap-1 rounded-md border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold leading-none text-indigo-800 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200 hover:bg-indigo-100 transition"
+                                    >
+                                      <FileCode2 className="h-3 w-3 shrink-0" />
+                                      <span>
+                                        NF Remessa{eq.nf_armazenagem_num ? ` #${eq.nf_armazenagem_num}` : ''}
+                                        {eq.nf_armazenagem_has_xml || eq.nf_armazenagem_has_pdf
+                                          ? ` (${[
+                                              eq.nf_armazenagem_has_xml ? 'XML' : '',
+                                              eq.nf_armazenagem_has_pdf ? 'PDF' : '',
+                                            ]
+                                              .filter(Boolean)
+                                              .join('+')})`
+                                          : ''}
                                       </span>
                                     </button>
                                   )}
@@ -1736,6 +1921,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                     ? `Recolhido pela Metalfrio (${formatIsoDateBr(eq.nf_retorno_collected_date) || 'confirmado'}) — clique para editar`
                                     : rowNfStage === 'ENVIADA_MTF'
                                     ? `NF Retorno enviada p/ Metalfrio (${formatIsoDateBr(eq.nf_retorno_date) || 'enviada'}) — clique para marcar Recolhido ou editar`
+                                    : rowNfStage === 'SEM_NF_ARMAZENAGEM'
+                                    ? 'Sem NF de Armazenagem — clique para editar'
                                     : `Marcar NF de Retorno enviada p/ Metalfrio (${rowCat})`
                                 }
                                 className={`inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-md border transition ${
@@ -1743,6 +1930,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                     ? 'border-emerald-300 text-emerald-800 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100'
                                     : rowNfStage === 'ENVIADA_MTF'
                                     ? 'border-blue-300 text-blue-800 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100'
+                                    : rowNfStage === 'SEM_NF_ARMAZENAGEM'
+                                    ? 'border-rose-300 text-rose-800 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100'
                                     : 'border-amber-300 text-amber-800 dark:text-amber-200 bg-amber-50/70 dark:bg-amber-950/40 hover:bg-amber-100'
                                 }`}
                               >
@@ -1756,6 +1945,8 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                                     ? 'Recolhido'
                                     : rowNfStage === 'ENVIADA_MTF'
                                     ? 'NF Enviada'
+                                    : rowNfStage === 'SEM_NF_ARMAZENAGEM'
+                                    ? 'Sem NF Armaz.'
                                     : 'NF Retorno'}
                                 </span>
                               </button>
@@ -2277,7 +2468,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                 <label className="block font-medium mb-1.5 text-slate-600 dark:text-slate-300">
                   Etapa do Retorno para Metalfrio
                 </label>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={() => setQuickNfStage('ENVIADA_MTF')}
@@ -2292,7 +2483,24 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                       NF Enviada p/ MTF
                     </span>
                     <span className={`text-[10px] font-normal ${quickNfStage === 'ENVIADA_MTF' ? 'text-blue-100' : 'text-slate-500'}`}>
-                      Aguardando coleta
+                      Com data de envio
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuickNfStage('SEM_NF_ARMAZENAGEM')}
+                    className={`p-2.5 rounded-lg border font-semibold text-left transition flex flex-col gap-0.5 ${
+                      quickNfStage === 'SEM_NF_ARMAZENAGEM'
+                        ? 'bg-rose-600 text-white border-rose-700'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Sem NF Armazenagem
+                    </span>
+                    <span className={`text-[10px] font-normal ${quickNfStage === 'SEM_NF_ARMAZENAGEM' ? 'text-rose-100' : 'text-slate-500'}`}>
+                      Faltando NF armazenagem
                     </span>
                   </button>
                   <button
@@ -2329,7 +2537,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
                 </div>
               </div>
 
-              {quickNfStage !== 'PENDENTE' && (
+              {quickNfStage !== 'PENDENTE' && quickNfStage !== 'SEM_NF_ARMAZENAGEM' && (
                 <div className="space-y-3 pt-1">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
