@@ -295,9 +295,13 @@ export function buildBatchRgPriorityPlan(params: {
   };
 }
 
+export type BatchRgIntent = 'PRIORITY' | 'BLOCK';
+
 export interface ApplyBatchRgPriorityParams {
   existingOrders: readonly ServiceOrder[];
   plan: BatchRgPriorityPlan;
+  intent?: BatchRgIntent;
+  blockReason?: string;
   dayIso: string;
   mode: 'AGENDA' | TechPrioritySeal;
   chosenUser?: TechnicianUserOption | null;
@@ -317,7 +321,8 @@ export interface ApplyBatchRgPriorityResult {
 }
 
 /**
- * Aplica o lote de RGs preservando 100% das OS existentes (nunca apaga nada nem altera Situação/Status existentes).
+ * Aplica o lote de RGs (enviar para Prioridade do Técnico OU Bloquear na aba Bloqueados)
+ * preservando 100% das OS existentes (nunca apaga nada nem altera Situação/Status existentes).
  */
 export function applyBatchRgPriorityPlan(
   params: ApplyBatchRgPriorityParams
@@ -325,6 +330,8 @@ export function applyBatchRgPriorityPlan(
   const {
     existingOrders,
     plan,
+    intent = 'PRIORITY',
+    blockReason = '',
     dayIso,
     mode,
     chosenUser,
@@ -336,6 +343,8 @@ export function applyBatchRgPriorityPlan(
     baseTimestamp = Date.now(),
   } = params;
 
+  const isBlockIntent = intent === 'BLOCK';
+  const cleanBlockReason = String(blockReason || '').trim() || 'Bloqueado em lote na Oficina';
   const cleanDayIso = String(dayIso || '').trim().slice(0, 10);
   const isPrioritySeal = mode !== 'AGENDA';
   const sealMeta = isPrioritySeal
@@ -344,69 +353,89 @@ export function applyBatchRgPriorityPlan(
   const dateBr = formatIsoDateBr(cleanDayIso);
   const cleanObs = String(obs || '').trim();
 
-  const schedulePatch: Partial<ServiceOrder> = {
-    prioridadeDiaData: cleanDayIso,
-    prioridadeTecnicoObs: cleanObs,
-    prioridadeTecnicoPor: actorName,
-    prioridadeTecnicoEm: stamp,
-    autorizadoTecnico: true,
-    autorizadoPor: actorName,
-    autorizadoEm: stamp,
-    // Garante que a OS fique aberta, destravada e visível na Prioridade/Agenda do Técnico
-    concluidoManual: false,
-    bloqueado: false,
-    bloqueadoMotivo: '',
-    bloqueadoPor: '',
-    bloqueadoEm: '',
-    avaliacaoAntiga: false,
-    avaliacaoAntigaPor: '',
-    avaliacaoAntigaEm: '',
-    conferido: false,
-    conferidoEm: '',
-    conferidoPor: '',
-    aguardandoConferenciaPor: '',
-    aguardandoConferenciaEm: '',
-    aguardandoConferenciaObs: '',
-    aguardandoConferenciaOrigem: '',
-    solicitacaoAbertura: false,
-    solicitacaoAberturaPor: '',
-    solicitacaoAberturaEm: '',
-    solicitacaoAberturaMotivo: '',
-    solicitacaoReabertura: false,
-    solicitacaoReaberturaPor: '',
-    solicitacaoReaberturaEm: '',
-    solicitacaoReaberturaMotivo: '',
-    ...(chosenUser
-      ? {
-          prioridadeTecnicoUserId: chosenUser.id,
-          prioridadeTecnicoUsername: chosenUser.username,
-          prioridadeTecnicoNome: chosenUser.full_name,
-          tecnicoResponsavel: chosenUser.full_name,
-        }
-      : {
-          prioridadeTecnicoUserId: null,
-          prioridadeTecnicoUsername: '',
-          prioridadeTecnicoNome: '',
-        }),
-    ...(isPrioritySeal && sealMeta
-      ? {
-          prioridade: sealMeta.defaultOrderPriority as OrderPriority,
-          prioridadeTecnico: true,
-          prioridadeTecnicoSelo: sealMeta.value,
-        }
-      : {
-          prioridadeTecnico: false,
-          prioridadeTecnicoSelo: '',
-        }),
-  };
+  const patchToApply: Partial<ServiceOrder> = isBlockIntent
+    ? {
+        bloqueado: true,
+        bloqueadoMotivo: cleanBlockReason,
+        bloqueadoPor: actorName,
+        bloqueadoEm: stamp,
+        customTabId: '',
+        pinnedTabId: 'segregated' as const,
+        concluidoManual: false,
+        autorizadoTecnico: false,
+        prioridadeTecnico: false,
+        prioridadeTecnicoSelo: '',
+        prioridadeDiaData: '',
+        prioridadeTecnicoObs: '',
+        prioridadeTecnicoUserId: null,
+        prioridadeTecnicoUsername: '',
+        prioridadeTecnicoNome: '',
+      }
+    : {
+        prioridadeDiaData: cleanDayIso,
+        prioridadeTecnicoObs: cleanObs,
+        prioridadeTecnicoPor: actorName,
+        prioridadeTecnicoEm: stamp,
+        autorizadoTecnico: true,
+        autorizadoPor: actorName,
+        autorizadoEm: stamp,
+        // Garante que a OS fique aberta, destravada e visível na Prioridade/Agenda do Técnico
+        concluidoManual: false,
+        bloqueado: false,
+        bloqueadoMotivo: '',
+        bloqueadoPor: '',
+        bloqueadoEm: '',
+        avaliacaoAntiga: false,
+        avaliacaoAntigaPor: '',
+        avaliacaoAntigaEm: '',
+        conferido: false,
+        conferidoEm: '',
+        conferidoPor: '',
+        aguardandoConferenciaPor: '',
+        aguardandoConferenciaEm: '',
+        aguardandoConferenciaObs: '',
+        aguardandoConferenciaOrigem: '',
+        solicitacaoAbertura: false,
+        solicitacaoAberturaPor: '',
+        solicitacaoAberturaEm: '',
+        solicitacaoAberturaMotivo: '',
+        solicitacaoReabertura: false,
+        solicitacaoReaberturaPor: '',
+        solicitacaoReaberturaEm: '',
+        solicitacaoReaberturaMotivo: '',
+        ...(chosenUser
+          ? {
+              prioridadeTecnicoUserId: chosenUser.id,
+              prioridadeTecnicoUsername: chosenUser.username,
+              prioridadeTecnicoNome: chosenUser.full_name,
+              tecnicoResponsavel: chosenUser.full_name,
+            }
+          : {
+              prioridadeTecnicoUserId: null,
+              prioridadeTecnicoUsername: '',
+              prioridadeTecnicoNome: '',
+            }),
+        ...(isPrioritySeal && sealMeta
+          ? {
+              prioridade: sealMeta.defaultOrderPriority as OrderPriority,
+              prioridadeTecnico: true,
+              prioridadeTecnicoSelo: sealMeta.value,
+            }
+          : {
+              prioridadeTecnico: false,
+              prioridadeTecnicoSelo: '',
+            }),
+      };
 
-  const actionLabel = [
-    dateBr ? `Lote RG agendado para ${dateBr}` : 'Lote RG enviado ao técnico',
-    chosenUser ? `(${chosenUser.full_name})` : '(todos os técnicos)',
-    isPrioritySeal && sealMeta ? `· Selo ${sealMeta.label}` : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const actionLabel = isBlockIntent
+    ? `OS Bloqueada em lote por ${actorName}`
+    : [
+        dateBr ? `Lote RG agendado para ${dateBr}` : 'Lote RG enviado ao técnico',
+        chosenUser ? `(${chosenUser.full_name})` : '(todos os técnicos)',
+        isPrioritySeal && sealMeta ? `· Selo ${sealMeta.label}` : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
 
   const updatesByOrderId = new Map<string, BatchRgPlanItem>();
   const createdOrders: ServiceOrder[] = [];
@@ -450,20 +479,21 @@ export function applyBatchRgPriorityPlan(
       resumoPecas: '',
       situacaoAtual: 'PENDENTE',
       anexos: [],
-      tecnicoResponsavel: chosenUser ? chosenUser.full_name : '',
+      tecnicoResponsavel: !isBlockIntent && chosenUser ? chosenUser.full_name : '',
       checklistTecnico: [],
       temperaturaFinal: '',
       avaliado: false,
       concluidoManual: false,
       enviadoMetalfrio: false,
       estoqueBaixado: [],
-      ...schedulePatch,
+      ...patchToApply,
       historico: [
         {
           at: stamp,
-          action: `${actionLabel} por ${actorName}`,
-          detail:
-            item.action === 'CREATE_FROM_STOCK'
+          action: isBlockIntent ? actionLabel : `${actionLabel} por ${actorName}`,
+          detail: isBlockIntent
+            ? `Motivo: ${cleanBlockReason} · OS genérica ${item.assignedOs} criada e bloqueada (RG ${item.cleanedRg})`
+            : item.action === 'CREATE_FROM_STOCK'
               ? `OS genérica ${item.assignedOs} criada a partir do Estoque Manut. (RG ${item.cleanedRg})`
               : `OS genérica ${item.assignedOs} criada em lote (RG ${item.cleanedRg})`,
         },
@@ -480,13 +510,14 @@ export function applyBatchRgPriorityPlan(
     updatedCount += 1;
 
     const shouldResetTab =
-      isOrderCompleted(o) ||
-      isOrderSegregatedInOficina(o, customOficinaTabs) ||
-      isOrderCheckedInOficina(o, customOficinaTabs);
+      !isBlockIntent &&
+      (isOrderCompleted(o) ||
+        isOrderSegregatedInOficina(o, customOficinaTabs) ||
+        isOrderCheckedInOficina(o, customOficinaTabs));
 
     return {
       ...o,
-      ...schedulePatch,
+      ...patchToApply,
       // Preserva a OS original se já existir; só preenche GENxxxx se estava em branco
       osOrcamento: String(o.osOrcamento || '').trim() || updateItem.assignedOs,
       ...(shouldResetTab ? { customTabId: '', pinnedTabId: '' as const } : {}),
@@ -494,10 +525,12 @@ export function applyBatchRgPriorityPlan(
         ...(o.historico || []),
         {
           at: stamp,
-          action: `${actionLabel} por ${actorName}`,
-          detail: updateItem.generatedGenericOs
-            ? `OS existente reaproveitada sem perda de dados · OS genérica ${updateItem.assignedOs} atribuída`
-            : `OS existente ${updateItem.assignedOs} reaproveitada sem perda de dados`,
+          action: isBlockIntent ? actionLabel : `${actionLabel} por ${actorName}`,
+          detail: isBlockIntent
+            ? `Motivo: ${cleanBlockReason} · OS existente ${updateItem.assignedOs} bloqueada sem perda de dados`
+            : updateItem.generatedGenericOs
+              ? `OS existente reaproveitada sem perda de dados · OS genérica ${updateItem.assignedOs} atribuída`
+              : `OS existente ${updateItem.assignedOs} reaproveitada sem perda de dados`,
         },
       ],
     };

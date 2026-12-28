@@ -4,6 +4,7 @@ import {
   Calendar,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Download,
   Edit3,
   FileDown,
@@ -37,6 +38,7 @@ import {
   exportReturnManagerExcel,
 } from '../lib/returnCollectionPdf';
 import { BatchReturnDatesModal } from './BatchReturnDatesModal';
+import { BatchReturnNfCheckPanel } from './BatchReturnNfCheckPanel';
 import { ReturnCollectionModal } from './ReturnCollectionModal';
 
 interface ReturnNfManagerViewProps {
@@ -44,12 +46,13 @@ interface ReturnNfManagerViewProps {
   catalogs: CatalogItem[];
   company: CompanySettings;
   syncTrigger: number;
+  openBatchCheckTrigger?: number;
   onOpenEquipment?: (rg: string) => void;
   onCountChange?: (count: number) => void;
   onDataChanged?: () => void;
 }
 
-type ManagerSubTab = 'DASHBOARD' | 'COLETAS' | 'BASE';
+type ManagerSubTab = 'DASHBOARD' | 'COLETAS' | 'BASE' | 'CONFERIR_LOTE';
 type PeriodPreset = 'DIA' | 'HOJE' | '7D' | 'MES' | 'PERSONALIZADO' | 'TODOS';
 
 function isoDaysAgo(days: number): string {
@@ -68,6 +71,7 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
   catalogs,
   company,
   syncTrigger,
+  openBatchCheckTrigger,
   onOpenEquipment,
   onCountChange,
   onDataChanged,
@@ -77,10 +81,20 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
     user.permissions.includes('manage_fiscal') || user.permissions.includes('manage_scrap');
   const canEditDates = canManage || user.permissions.includes('edit_stock');
 
-  const [subTab, setSubTab] = useState<ManagerSubTab>('DASHBOARD');
+  const [subTab, setSubTab] = useState<ManagerSubTab>(() =>
+    openBatchCheckTrigger && openBatchCheckTrigger > 0 ? 'CONFERIR_LOTE' : 'DASHBOARD'
+  );
+  const [batchRgText, setBatchRgText] = useState('');
+  const [batchDatesOverrideRgs, setBatchDatesOverrideRgs] = useState<string[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [feedback, setFeedback] = useState('');
+
+  useEffect(() => {
+    if (openBatchCheckTrigger && openBatchCheckTrigger > 0) {
+      setSubTab('CONFERIR_LOTE');
+    }
+  }, [openBatchCheckTrigger]);
 
   // Data
   const [returnEquipments, setReturnEquipments] = useState<Equipment[]>([]);
@@ -551,6 +565,19 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
             <span>Excel Gerencial</span>
           </button>
 
+          <button
+            type="button"
+            onClick={() => setSubTab('CONFERIR_LOTE')}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'CONFERIR_LOTE'
+                ? 'bg-amber-500 text-white shadow-xs'
+                : 'border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-amber-800 dark:text-amber-200'
+            }`}
+          >
+            <ClipboardList className="w-3.5 h-3.5" />
+            <span>Conferir RGs em Lote</span>
+          </button>
+
           {canManage && (
             <button
               type="button"
@@ -731,6 +758,18 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
               }`}
             >
               Base de Retornos ({filteredReturnEquipments.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab('CONFERIR_LOTE')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                subTab === 'CONFERIR_LOTE'
+                  ? 'bg-amber-500 text-white shadow-sm'
+                  : 'text-amber-800 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-950/40'
+              }`}
+            >
+              <ClipboardList className="w-3.5 h-3.5" />
+              <span>Conferir RGs em Lote</span>
             </button>
           </div>
 
@@ -1634,6 +1673,32 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
         </div>
       )}
 
+      {/* ================================================================ */}
+      {/* TAB 4: CONFERIR E EDITAR RGS EM LOTE (COM NF / SEM NF)           */}
+      {/* ================================================================ */}
+      {subTab === 'CONFERIR_LOTE' && (
+        <BatchReturnNfCheckPanel
+          rawText={batchRgText}
+          onChangeRawText={setBatchRgText}
+          allStockEquipments={
+            allStockEquipments.length > 0 ? allStockEquipments : returnEquipments
+          }
+          canEditNf={canEditDates}
+          canManageManifest={canManage}
+          onOpenEquipment={onOpenEquipment}
+          onOpenBatchDates={(rgs) => {
+            setBatchDatesOverrideRgs(rgs);
+            setBatchDatesOpen(true);
+          }}
+          onOpenManifest={(rgs) => openNewManifest(rgs)}
+          onDataUpdated={async (msg) => {
+            setFeedback(msg);
+            await loadData();
+            onDataChanged?.();
+          }}
+        />
+      )}
+
       {/* Create / Edit Romaneio Modal */}
       <ReturnCollectionModal
         open={modalOpen}
@@ -1653,18 +1718,26 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
           );
           await loadData();
           onDataChanged?.();
-          setSubTab('COLETAS');
-          setExpandedManifestIds((prev) => ({ ...prev, [saved.id]: true }));
+          if (subTab !== 'CONFERIR_LOTE') {
+            setSubTab('COLETAS');
+            setExpandedManifestIds((prev) => ({ ...prev, [saved.id]: true }));
+          }
         }}
       />
       {/* Batch Return Dates Modal (Envio MTF / Recolha) */}
       <BatchReturnDatesModal
         open={batchDatesOpen}
-        selectedRgs={selectedRgs}
-        onClose={() => setBatchDatesOpen(false)}
+        selectedRgs={batchDatesOverrideRgs ?? selectedRgs}
+        onClose={() => {
+          setBatchDatesOpen(false);
+          setBatchDatesOverrideRgs(null);
+        }}
         onSuccess={async ({ updatedCount, sentDateLabel, collectedDateLabel }) => {
           setBatchDatesOpen(false);
-          setSelectedRgs([]);
+          setBatchDatesOverrideRgs(null);
+          if (subTab !== 'CONFERIR_LOTE') {
+            setSelectedRgs([]);
+          }
           const parts = [sentDateLabel, collectedDateLabel].filter(Boolean).join(' · ');
           setFeedback(
             `Datas atualizadas em lote para ${updatedCount} equipamento(s)${parts ? ` (${parts})` : ''}.`

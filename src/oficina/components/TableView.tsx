@@ -1494,13 +1494,13 @@ export const TableView: React.FC<TableViewProps> = ({
             {tableMode === 'segregated' && (() => {
               const blkCount = activeOrders.filter((o) => isOrderBlocked(o)).length;
               const legCount = activeOrders.filter((o) => isLegacyEvaluationOrder(o)).length;
-              const subItems: Array<{ id: 'ALL' | 'BLOCKED' | 'LEGACY'; label: string; count: number }> = [
-                { id: 'ALL', label: 'Todos Segregados', count: activeOrders.length },
-                { id: 'BLOCKED', label: 'Bloqueadas', count: blkCount },
+              const subItems: Array<{ id: 'ALL' | 'BLOCKED' | 'LEGACY'; label: string; count: number; isRed?: boolean }> = [
+                { id: 'ALL', label: 'Todos', count: activeOrders.length },
+                { id: 'BLOCKED', label: 'Bloqueados', count: blkCount, isRed: true },
                 { id: 'LEGACY', label: 'Antigas / Outro Téc.', count: legCount },
               ];
               return (
-                <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-red-50/80 dark:bg-red-950/35 border border-red-200 dark:border-red-800/70">
                   {subItems.map((it) => (
                     <button
                       key={it.id}
@@ -1509,13 +1509,20 @@ export const TableView: React.FC<TableViewProps> = ({
                         setSegregatedSubFilter(it.id);
                         setCurrentPage(1);
                       }}
-                      className={`px-2.5 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap tabular-nums ${
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold transition whitespace-nowrap tabular-nums ${
                         segregatedSubFilter === it.id
-                          ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          ? it.isRed
+                            ? 'bg-red-600 text-white shadow-xs'
+                            : 'bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-xs'
+                          : it.isRed
+                          ? 'text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-950/60'
                           : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
-                      {it.label} ({it.count})
+                      {it.isRed && <Lock className="w-3 h-3" />}
+                      <span>
+                        {it.label} ({it.count})
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -2092,19 +2099,26 @@ export const TableView: React.FC<TableViewProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const restoreIds = selectedOrders
-                      .filter((o) => !o.id.startsWith('stock-virtual-') && (isOrderBlocked(o) || o.avaliacaoAntiga))
-                      .map((o) => o.id);
-                    if (restoreIds.length > 0) {
-                      onBulkUpdate(restoreIds, { bloqueado: false, avaliacaoAntiga: false });
+                    const restoreOrders = selectedOrders.filter(
+                      (o) => !o.id.startsWith('stock-virtual-') && (isOrderBlocked(o) || o.avaliacaoAntiga)
+                    );
+                    if (restoreOrders.length > 0) {
+                      if (onUnblockOrders) {
+                        onUnblockOrders(restoreOrders);
+                      } else {
+                        onBulkUpdate(
+                          restoreOrders.map((o) => o.id),
+                          { bloqueado: false, avaliacaoAntiga: false, pinnedTabId: '' }
+                        );
+                      }
                     }
                     setSelectedIds([]);
                   }}
-                  className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold flex items-center space-x-1 transition whitespace-nowrap"
-                  title="Remover de Segregados (desbloquear / restaurar) e devolver as OS selecionadas para a fila ativa"
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold flex items-center space-x-1 transition shadow-sm whitespace-nowrap"
+                  title="Desbloquear / liberar as OS selecionadas da aba Bloqueados e devolver para a fila ativa"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>Voltar p/ Fila Ativa</span>
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>Desbloquear / Liberar</span>
                 </button>
               ) : (
                 <button
@@ -2383,13 +2397,22 @@ export const TableView: React.FC<TableViewProps> = ({
 
             const dueOverdueDays = getOrderOverdueDays(order);
             const isOverdue = isOrderOverdueEffective(order, slaCrit);
+            const blockedRow = isOrderBlocked(order);
 
             return (
               <div
                 key={order.id}
-                style={style.cardStyle}
+                style={
+                  blockedRow
+                    ? { backgroundColor: '#fee2e2', borderColor: '#dc2626', color: '#7f1d1d' }
+                    : style.cardStyle
+                }
                 className={`rounded-2xl p-4 shadow-sm border space-y-3 ${
-                  dueOverdueDays > 0 ? 'ring-1 ring-rose-400' : ''
+                  blockedRow
+                    ? 'border-l-4 border-l-red-600 ring-1 ring-red-400'
+                    : dueOverdueDays > 0
+                    ? 'ring-1 ring-rose-400'
+                    : ''
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
@@ -3807,6 +3830,7 @@ export const TableView: React.FC<TableViewProps> = ({
           const fabInfo = order.checklistPdfData?.fabricante || '';
           const isVirtual = order.id.startsWith('stock-virtual-');
           const openMenuUp = idx >= Math.max(1, currentOrders.length - 2);
+          const blockedRow = isOrderBlocked(order);
 
           return (
             <tr
@@ -3814,8 +3838,18 @@ export const TableView: React.FC<TableViewProps> = ({
               draggable={Boolean(canEdit && !isVirtual && editingCell?.id !== order.id)}
               onDragStart={(e) => handleRowDragStart(e, order)}
               onDragEnd={handleRowDragEnd}
-              style={rowStyle.rowStyle}
-              className={`transition ${isChecked ? 'ring-2 ring-inset ring-amber-400' : ''}`}
+              style={
+                blockedRow
+                  ? {
+                      ...rowStyle.rowStyle,
+                      backgroundColor: '#fee2e2',
+                      borderLeft: '4px solid #dc2626',
+                    }
+                  : rowStyle.rowStyle
+              }
+              className={`transition ${
+                blockedRow ? 'text-red-950' : ''
+              } ${isChecked ? 'ring-2 ring-inset ring-amber-400' : ''}`}
             >
               {/* 1. Checkbox + Alça de Arrastar */}
               <td
@@ -4898,6 +4932,7 @@ export const TableView: React.FC<TableViewProps> = ({
                   }
 
                   const openMenuUp = idx >= Math.max(1, currentOrders.length - 2);
+                  const blockedRow = isOrderBlocked(order);
 
                   return (
                     <tr
@@ -4905,8 +4940,18 @@ export const TableView: React.FC<TableViewProps> = ({
                       draggable={Boolean(canEdit && !order.id.startsWith('stock-virtual-') && editingCell?.id !== order.id)}
                       onDragStart={(e) => handleRowDragStart(e, order)}
                       onDragEnd={handleRowDragEnd}
-                      style={rowStyle.rowStyle}
+                      style={
+                        blockedRow
+                          ? {
+                              ...rowStyle.rowStyle,
+                              backgroundColor: '#fee2e2',
+                              borderLeft: '4px solid #dc2626',
+                            }
+                          : rowStyle.rowStyle
+                      }
                       className={`transition ${
+                        blockedRow ? 'text-red-950' : ''
+                      } ${
                         isChecked ? 'ring-2 ring-inset ring-amber-400' : ''
                       }`}
                     >

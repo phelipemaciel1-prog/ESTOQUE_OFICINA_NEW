@@ -176,6 +176,7 @@ import { QuickConferenceDrawer } from './components/QuickConferenceDrawer';
 import { BatchRgPriorityModal } from './components/BatchRgPriorityModal';
 import {
   applyBatchRgPriorityPlan,
+  type BatchRgIntent,
   type BatchRgPriorityPlan,
 } from './utils/batchRgPriority';
 
@@ -980,6 +981,10 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     [hydratedOrders]
   );
   const segregatedOrdersCount = segregatedOrders.length;
+  const blockedOrdersCount = useMemo(
+    () => segregatedOrders.filter((o) => isOrderBlocked(o)).length,
+    [segregatedOrders]
+  );
   const metalfrioPendingCount = useMemo(
     () =>
       hydratedOrders.filter(
@@ -2593,6 +2598,7 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       window.clearTimeout(pushTimerRef.current);
       pushTimerRef.current = null;
     }
+    localMutationSeqRef.current += 1;
     isApplyingRemoteRef.current = true;
     setOrders(nextOrders);
     if (nextConfigOverride) {
@@ -2884,8 +2890,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     pushOrdersImmediately(
       nextList,
       idSet.size === 1
-        ? 'OS bloqueada e movida para a aba Segregados!'
-        : `${idSet.size} OS bloqueadas e movidas para a aba Segregados!`
+        ? 'OS bloqueada e movida para a aba Bloqueados!'
+        : `${idSet.size} OS bloqueadas e movidas para a aba Bloqueados!`
     );
   };
 
@@ -3375,19 +3381,22 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
 
   const handleConfirmBatchRgPriority = (payload: {
     plan: BatchRgPriorityPlan;
+    intent: BatchRgIntent;
+    blockReason: string;
     dayIso: string;
     mode: 'AGENDA' | TechPrioritySeal;
     technicianUserId: string;
     obs: string;
   }) => {
     if (!canManageTechRequests) {
-      setToastMsg('Sem permissão para enviar lote de RGs ao técnico.');
+      setToastMsg('Sem permissão para processar lote de RGs.');
       return;
     }
-    const { plan, dayIso, mode, technicianUserId, obs } = payload;
+    const { plan, intent, blockReason, dayIso, mode, technicianUserId, obs } = payload;
     if (!plan || plan.items.length === 0) return;
 
-    const chosenUser = technicianUserId
+    const isBlockIntent = intent === 'BLOCK';
+    const chosenUser = !isBlockIntent && technicianUserId
       ? technicianUsers.find((u) => String(u.id) === String(technicianUserId)) || null
       : null;
 
@@ -3395,6 +3404,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
       applyBatchRgPriorityPlan({
         existingOrders: orders,
         plan,
+        intent,
+        blockReason,
         dayIso,
         mode,
         chosenUser,
@@ -3412,7 +3423,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
     isApplyingRemoteRef.current = true;
     setOrders(updatedOrders);
     if (updatedConfig !== config) setConfig(updatedConfig);
-    if (dayIso) {
+    if (isBlockIntent) {
+      setSubTab('segregated');
+      setKpiQuickFilter(null);
+      setOnlyWithoutOs(false);
+    } else if (dayIso) {
       setPcAgendaDate(dayIso);
     }
 
@@ -3425,16 +3440,25 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
           ? `${generatedOsNumbers[0]} a ${generatedOsNumbers[generatedOsNumbers.length - 1]}`
           : '';
 
-    const partsSummary = [
-      `${totalProcessed} RG(s) enviado(s) para Prioridade do Técnico`,
-      dateBr ? `em ${dateBr}` : '',
-      chosenUser ? `(${chosenUser.full_name})` : '(todos os técnicos)',
-      createdCount > 0 ? `· ${createdCount} OS genérica(s) criada(s)` : '',
-      genRange ? `(${genRange})` : '',
-      updatedCount > 0 ? `· ${updatedCount} OS existente(s) preservada(s)` : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
+    const partsSummary = isBlockIntent
+      ? [
+          `${totalProcessed} RG(s) bloqueado(s) na aba Bloqueados`,
+          createdCount > 0 ? `· ${createdCount} OS genérica(s) criada(s)` : '',
+          genRange ? `(${genRange})` : '',
+          updatedCount > 0 ? `· ${updatedCount} OS existente(s) preservada(s)` : '',
+        ]
+          .filter(Boolean)
+          .join(' ')
+      : [
+          `${totalProcessed} RG(s) enviado(s) para Prioridade do Técnico`,
+          dateBr ? `em ${dateBr}` : '',
+          chosenUser ? `(${chosenUser.full_name})` : '(todos os técnicos)',
+          createdCount > 0 ? `· ${createdCount} OS genérica(s) criada(s)` : '',
+          genRange ? `(${genRange})` : '',
+          updatedCount > 0 ? `· ${updatedCount} OS existente(s) preservada(s)` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
 
     setToastMsg(`${partsSummary}.`);
     setIsBatchRgModalOpen(false);
@@ -4142,12 +4166,14 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                 },
                 {
                   id: 'segregated' as OficinaSubTab,
-                  label: 'Segregados',
+                  label: 'Bloqueados',
                   count: segregatedOrdersCount,
-                  title: 'OS bloqueadas e avaliações antigas / outro técnico separadas da fila ativa (solte OS aqui para segregar)',
-                  accentDot: false,
-                  dotClass: '',
-                  activeBg: undefined as string | undefined,
+                  title:
+                    'OS bloqueadas (em destaque vermelho) e segregadas da fila ativa — clique para visualizar ou desbloquear (solte OS aqui para bloquear/segregar)',
+                  accentDot: blockedOrdersCount > 0,
+                  dotClass: 'bg-red-600 dark:bg-red-400',
+                  activeBg: '#dc2626',
+                  isDangerTab: true,
                   droppable: true,
                 },
               ]
@@ -4156,6 +4182,8 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               const isDragActive = draggingOrderIds.length > 0;
               const canDropHere = tab.droppable && canEditOs && tab.id !== subTab;
               const isDropHover = dragOverTabId === tab.id && canDropHere;
+              const isDangerTab = 'isDangerTab' in tab && Boolean(tab.isDangerTab);
+              const highlightRedInactive = isDangerTab && !active && !isDropHover && blockedOrdersCount > 0;
 
               return (
                 <button
@@ -4222,16 +4250,26 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
                       ? 'bg-white/95 dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-dashed border-blue-400 dark:border-blue-500 hover:bg-blue-50 dark:hover:bg-blue-950/40'
                       : isDragActive && !tab.droppable
                       ? 'opacity-45 text-slate-500 dark:text-slate-500 cursor-not-allowed'
+                      : highlightRedInactive
+                      ? 'bg-red-50 dark:bg-red-950/50 text-red-700 dark:text-red-300 border border-red-300 dark:border-red-800 hover:bg-red-100 dark:hover:bg-red-950/75 font-bold'
                       : 'text-slate-700 dark:text-slate-200 hover:bg-white/80 dark:hover:bg-slate-700/70'
                   }`}
                 >
-                  {(tab.accentDot || tab.dotClass) && !active && !isDropHover && (
-                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dotClass || 'bg-purple-600 dark:bg-purple-400'}`} />
+                  {isDangerTab ? (
+                    <Lock className={`w-3 h-3 shrink-0 ${active || isDropHover ? 'text-white' : 'text-red-600 dark:text-red-400'}`} />
+                  ) : (
+                    (tab.accentDot || tab.dotClass) && !active && !isDropHover && (
+                      <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tab.dotClass || 'bg-purple-600 dark:bg-purple-400'}`} />
+                    )
                   )}
                   <span>{tab.label}</span>
                   <span
                     className={`font-mono tabular-nums text-[11px] ${
-                      active || isDropHover ? 'text-white/90' : 'text-slate-500 dark:text-slate-400'
+                      active || isDropHover
+                        ? 'text-white/90'
+                        : highlightRedInactive
+                        ? 'text-red-700 dark:text-red-300 font-extrabold'
+                        : 'text-slate-500 dark:text-slate-400'
                     }`}
                   >
                     ({tab.count})
@@ -4277,11 +4315,11 @@ export const OficinaView: React.FC<OficinaViewProps> = ({
               <button
                 type="button"
                 onClick={() => setIsBatchRgModalOpen(true)}
-                title="Colar vários RGs (ignorando apóstrofo/crase inicial), gerar OS genérica GENxxxx e mandar em lote para Prioridade do Dia do Técnico sem apagar dados"
+                title="Colar vários RGs (ignorando apóstrofo/crase inicial), gerar OS genérica GENxxxx e mandar em lote para Prioridade do Técnico OU Bloquear em destaque vermelho sem apagar dados"
                 className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 min-h-[40px] md:min-h-0 px-3 py-2 md:px-2.5 md:py-1.5 rounded-lg text-xs font-semibold border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-amber-800 dark:text-amber-200 whitespace-nowrap transition-colors"
               >
                 <Flame className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                <span>Lote RGs → Prioridade</span>
+                <span>Lote RGs · Priorid. / Bloq.</span>
               </button>
             )}
 

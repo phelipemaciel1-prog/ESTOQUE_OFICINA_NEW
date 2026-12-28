@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardList,
   Columns3,
   Cog,
   Edit3,
@@ -109,6 +110,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
   const [mountedXmlLinker, setMountedXmlLinker] = useState(false);
   const [segregatedCount, setSegregatedCount] = useState<number | null>(null);
   const [retornosCount, setRetornosCount] = useState<number | null>(null);
+  const [returnNfBatchTrigger, setReturnNfBatchTrigger] = useState<number>(0);
   const [xmlQueueCount, setXmlQueueCount] = useState<number>(0);
   const [data, setData] = useState<EquipmentsResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1025,6 +1027,7 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
           catalogs={catalogs}
           company={company}
           syncTrigger={syncTrigger}
+          openBatchCheckTrigger={returnNfBatchTrigger}
           onOpenEquipment={onOpenEquipment}
           onCountChange={setRetornosCount}
           onDataChanged={() => {
@@ -1217,6 +1220,19 @@ export const StockDashboard: React.FC<StockDashboardProps> = ({
             <option value="PENDENTE">Aguardando NF (Sucata/Retido)</option>
             <option value="QUALQUER_NF">Qualquer NF Retorno</option>
           </select>
+
+          <button
+            type="button"
+            onClick={() => {
+              setStockSection('RETORNOS_NF');
+              setReturnNfBatchTrigger((n) => n + 1);
+            }}
+            title="Colar vários RGs em lote para ver o que tem NF de Retorno e o que não tem, podendo editar sem sair do filtro"
+            className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-bold rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-amber-800 dark:text-amber-200 whitespace-nowrap transition-colors"
+          >
+            <ClipboardList className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+            <span>Filtrar RGs em Lote (NF Retorno)</span>
+          </button>
         </div>
 
         {/* Row 3: Data de Envio de NF Retorno p/ MTF */}

@@ -231,3 +231,66 @@ test('buildBatchRgPriorityPlan and applyBatchRgPriorityPlan preserve existing or
   assert.equal(createdNew.prioridadeTecnico, true);
   assert.equal(createdNew.autorizadoTecnico, true);
 });
+
+test('applyBatchRgPriorityPlan with intent BLOCK blocks existing and new RGs into Bloqueados tab without losing existing fields', () => {
+  const existingOpen = makeOrder({
+    id: 'os-open-block-1',
+    rg: '777888',
+    osOrcamento: 'OS-777',
+    situacaoAtual: 'EM ANÁLISE',
+    statusOS: 'EM ANDAMENTO',
+    parecerTecnico: 'MANTER PARECER',
+    observacoes: 'NAO APAGAR OBS',
+    prioridadeTecnico: true,
+    prioridadeDiaData: '2026-12-28',
+    autorizadoTecnico: true,
+  });
+
+  const plan = buildBatchRgPriorityPlan({
+    rawText: "'777888\n`999111",
+    existingOrders: [existingOpen],
+    stockMaintenance: [],
+  });
+
+  const blockedResult = applyBatchRgPriorityPlan({
+    existingOrders: [existingOpen],
+    plan,
+    intent: 'BLOCK',
+    blockReason: 'Equipamento retido pela diretoria',
+    dayIso: '',
+    mode: 'AGENDA',
+    actorName: 'ADM Master',
+    stamp: '28/12/2026 09:30',
+    todayBr: '28/12/2026',
+    baseTimestamp: 1700000100000,
+  });
+
+  assert.equal(blockedResult.updatedCount, 1);
+  assert.equal(blockedResult.createdCount, 1);
+  assert.equal(blockedResult.nextOrders.length, 2);
+  assert.deepEqual(blockedResult.generatedOsNumbers, ['GEN0001']);
+
+  const blockedExisting = blockedResult.nextOrders.find((o) => o.id === 'os-open-block-1');
+  assert.ok(blockedExisting);
+  assert.equal(blockedExisting.bloqueado, true);
+  assert.equal(blockedExisting.bloqueadoMotivo, 'Equipamento retido pela diretoria');
+  assert.equal(blockedExisting.bloqueadoPor, 'ADM Master');
+  assert.equal(blockedExisting.pinnedTabId, 'segregated');
+  assert.equal(blockedExisting.autorizadoTecnico, false);
+  assert.equal(blockedExisting.prioridadeTecnico, false);
+  assert.equal(blockedExisting.prioridadeDiaData, '');
+  // Preserved existing fields untouched
+  assert.equal(blockedExisting.osOrcamento, 'OS-777');
+  assert.equal(blockedExisting.situacaoAtual, 'EM ANÁLISE');
+  assert.equal(blockedExisting.statusOS, 'EM ANDAMENTO');
+  assert.equal(blockedExisting.parecerTecnico, 'MANTER PARECER');
+  assert.equal(blockedExisting.observacoes, 'NAO APAGAR OBS');
+
+  const blockedNew = blockedResult.nextOrders.find((o) => o.rg === '999111');
+  assert.ok(blockedNew);
+  assert.equal(blockedNew.osOrcamento, 'GEN0001');
+  assert.equal(blockedNew.bloqueado, true);
+  assert.equal(blockedNew.bloqueadoMotivo, 'Equipamento retido pela diretoria');
+  assert.equal(blockedNew.pinnedTabId, 'segregated');
+  assert.equal(blockedNew.autorizadoTecnico, false);
+});
