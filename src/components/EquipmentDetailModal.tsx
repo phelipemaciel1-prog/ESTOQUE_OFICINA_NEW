@@ -249,6 +249,18 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
     [detail?.fiscalRecords]
   );
 
+  const latestArmazenagemNfNumber = useMemo(() => {
+    const rec = (detail?.fiscalRecords || []).find(
+      (f) => f.nf_type === 'ARMAZENAGEM' && String(f.nf_number || '').trim()
+    );
+    return String(rec?.nf_number || detail?.equipment?.nf_armazenagem_num || '').trim();
+  }, [detail]);
+
+  const fiscalReferenceCopyText = useMemo(
+    () => buildFiscalReturnReferenceText(latestArmazenagemNfNumber),
+    [latestArmazenagemNfNumber]
+  );
+
   if (!rg) return null;
 
   const handleSaveData = async (e: React.FormEvent) => {
@@ -585,18 +597,6 @@ export const EquipmentDetailModal: React.FC<EquipmentDetailModalProps> = ({
   const collectedDateLabel = formatIsoDateBr(latestRetornoRecord?.collected_date);
   const showQuickNfRetorno = Boolean(
     eq && (isEligibleForNfRetorno(eq) || Boolean(latestRetornoRecord))
-  );
-
-  const latestArmazenagemNfNumber = useMemo(() => {
-    const rec = (detail?.fiscalRecords || []).find(
-      (f) => f.nf_type === 'ARMAZENAGEM' && String(f.nf_number || '').trim()
-    );
-    return String(rec?.nf_number || detail?.equipment?.nf_armazenagem_num || '').trim();
-  }, [detail]);
-
-  const fiscalReferenceCopyText = useMemo(
-    () => buildFiscalReturnReferenceText(latestArmazenagemNfNumber),
-    [latestArmazenagemNfNumber]
   );
 
   const handleCopyFiscalBox = async (box: 'nature' | 'reference', text: string) => {
