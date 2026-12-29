@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildFiscalDownloadFilename, resolveFiscalTypeLabel } from './fiscalFilename.ts';
-import { getFiscalPairStatus } from './nfRetorno.ts';
+import {
+  FISCAL_RETURN_NATURE_TEXT,
+  buildFiscalDownloadFilename,
+  buildFiscalReturnReferenceText,
+  isInternalDanfeMirrorPdf,
+  resolveFiscalTypeLabel,
+} from './fiscalFilename.ts';
+import { getFiscalPairStatus, getNfRetornoStageFromStatus } from './nfRetorno.ts';
 
 test('buildFiscalDownloadFilename formats RETORNO PDF and XML correctly', () => {
   assert.equal(
@@ -114,4 +120,52 @@ test('getFiscalPairStatus distinguishes REMESSA_ONLY, BOTH_OK, RETORNO_ONLY, and
   assert.equal(none.hasRemessa, false);
   assert.equal(none.hasRetorno, false);
 });
+
+test('getNfRetornoStageFromStatus only treats explicit Enviada MTF as ENVIADA_MTF', () => {
+  assert.equal(getNfRetornoStageFromStatus('Documento anexado'), 'PENDENTE');
+  assert.equal(getNfRetornoStageFromStatus('Emitida'), 'PENDENTE');
+  assert.equal(getNfRetornoStageFromStatus('Conferida'), 'PENDENTE');
+  assert.equal(getNfRetornoStageFromStatus('Pendente'), 'PENDENTE');
+  assert.equal(getNfRetornoStageFromStatus('Enviada MTF'), 'ENVIADA_MTF');
+  assert.equal(getNfRetornoStageFromStatus('Enviada'), 'ENVIADA_MTF');
+  assert.equal(getNfRetornoStageFromStatus('Recolhido'), 'RECOLHIDO');
+  assert.equal(getNfRetornoStageFromStatus('Sem NF Armazenagem'), 'SEM_NF_ARMAZENAGEM');
+});
+
+test('isInternalDanfeMirrorPdf identifies internal mirror PDFs and allows real attached PDFs', () => {
+  assert.equal(isInternalDanfeMirrorPdf('DANFE_NF_12345_87654321.pdf'), true);
+  assert.equal(isInternalDanfeMirrorPdf('DANFE_NF_SN_XML.pdf'), true);
+  assert.equal(
+    isInternalDanfeMirrorPdf('nota.pdf', '%PDF-1.3 /Subject (TEC_ESPELHO_DANFE_INTERNO)'),
+    true
+  );
+  assert.equal(
+    isInternalDanfeMirrorPdf('nota.pdf', '%PDF-1.3 Espelho DANFE gerado localmente'),
+    true
+  );
+  assert.equal(
+    isInternalDanfeMirrorPdf('NF_12345_METALFRIO.pdf', '%PDF-1.4 /Producer (NFePHP)'),
+    false
+  );
+  assert.equal(
+    isInternalDanfeMirrorPdf('DANFE_12345.pdf', '%PDF-1.4 /Producer (ACBrNFe)'),
+    false
+  );
+});
+
+test('fiscal copyable return texts format natureza and NF armazenagem reference accurately', () => {
+  assert.equal(
+    FISCAL_RETURN_NATURE_TEXT,
+    'RETORNO DE MERCADORIA DEPOSITADO EM DEPOSITO'
+  );
+  assert.equal(
+    buildFiscalReturnReferenceText('123456'),
+    'REFERENTE A NF 123456 - DEVOLUCAO DE MERCADORIA DEPOSITADA EM DEPOSITO FECHADO (SUCATA/RECAP), CONFORME NF DE ARMAZENAGEM DE ORIGEM.'
+  );
+  assert.equal(
+    buildFiscalReturnReferenceText(''),
+    'REFERENTE A NF ______ - DEVOLUCAO DE MERCADORIA DEPOSITADA EM DEPOSITO FECHADO (SUCATA/RECAP), CONFORME NF DE ARMAZENAGEM DE ORIGEM.'
+  );
+});
+
 

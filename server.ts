@@ -12,7 +12,7 @@ import multer from 'multer';
 import QRCode from 'qrcode';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
-import { buildFiscalDownloadFilename } from './src/lib/fiscalFilename.ts';
+import { buildFiscalDownloadFilename, isInternalDanfeMirrorPdf } from './src/lib/fiscalFilename.ts';
 import {
   ALL_PERMISSIONS,
   auditorMayAccessPath,
@@ -1066,7 +1066,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
     if (filterKey === 'ENVIADA' || filterKey === 'EMITIDA') {
       return `(
         (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
-        IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado')
+        IN ('Enviada MTF', 'Enviada')
         AND TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) = ''
       )`;
     }
@@ -1079,7 +1079,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
     if (filterKey === 'QUALQUER_NF') {
       return `(
         (SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1)
-        IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido')
+        IN ('Enviada MTF', 'Enviada', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido')
       )`;
     }
     if (filterKey === 'SEM_NF_ARMAZENAGEM') {
@@ -1108,7 +1108,7 @@ app.get('/api/equipments', authenticateMiddleware, requirePermission('view_stock
       return `(
         ${returnEligibleSql}
         AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente')
-        NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica', 'Sem NF Armazenagem', 'Sem NF de Armazenagem')
+        NOT IN ('Enviada MTF', 'Enviada', 'Recolhido', 'Não se aplica', 'Sem NF Armazenagem', 'Sem NF de Armazenagem')
       )`;
     }
     return null;
@@ -3414,14 +3414,21 @@ app.post(
             }
           }
         } else if (resolvedStage === 'SEM_NF_ARMAZENAGEM') {
+          const hasExplicitSentDate = Object.prototype.hasOwnProperty.call(body, 'sent_date');
+          const finalSent = hasExplicitSentDate
+            ? sentDate
+            : String(existing?.sent_date || '').trim();
+          const finalNum = nfNumber || String(existing?.nf_number || '').trim();
+          const finalAccessKey = accessKey || String(existing?.access_key || '').trim();
+          const finalIssue = issueDate || String(existing?.issue_date || '').trim();
           const finalNotes = notes || String(existing?.notes || '').trim();
           if (existing) {
             updateFiscal.run(
               'Sem NF Armazenagem',
-              '',
-              '',
-              '',
-              '',
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
               '',
               '',
               '',
@@ -3433,10 +3440,10 @@ app.post(
           } else {
             insertFiscal.run(
               rg,
-              '',
-              '',
-              '',
-              '',
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
               '',
               '',
               '',
@@ -3450,32 +3457,56 @@ app.post(
           insertLog.run(
             rg,
             'Equipamento marcado como Sem NF de Armazenagem',
-            JSON.stringify({ stage: 'SEM_NF_ARMAZENAGEM', notes: finalNotes }),
+            JSON.stringify({ stage: 'SEM_NF_ARMAZENAGEM', sent_date: finalSent, notes: finalNotes }),
             req.user!.id,
             req.user!.full_name,
             now
           );
         } else {
+          const hasExplicitSentDate = Object.prototype.hasOwnProperty.call(body, 'sent_date');
+          const finalSent = hasExplicitSentDate
+            ? sentDate
+            : String(existing?.sent_date || '').trim();
+          const finalNum = nfNumber || String(existing?.nf_number || '').trim();
+          const finalAccessKey = accessKey || String(existing?.access_key || '').trim();
+          const finalIssue = issueDate || String(existing?.issue_date || '').trim();
+          const finalNotes = notes || String(existing?.notes || '').trim();
           if (existing) {
             updateFiscal.run(
               'Pendente',
-              String(existing.nf_number || ''),
-              accessKey || String(existing.access_key || ''),
-              String(existing.issue_date || ''),
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
               '',
               '',
               '',
-              '',
-              notes || String(existing.notes || ''),
+              finalNotes,
               req.user!.full_name,
               now,
               existing.id
+            );
+          } else if (finalSent || finalNum || finalNotes) {
+            insertFiscal.run(
+              rg,
+              finalNum,
+              finalAccessKey,
+              finalIssue,
+              finalSent,
+              '',
+              '',
+              '',
+              'Pendente',
+              finalNotes,
+              req.user!.full_name,
+              now,
+              now
             );
           }
           insertLog.run(
             rg,
             'NF de Retorno retornada para Pendente',
-            JSON.stringify({ stage: 'PENDENTE' }),
+            JSON.stringify({ stage: 'PENDENTE', sent_date: finalSent }),
             req.user!.id,
             req.user!.full_name,
             now
@@ -3673,7 +3704,15 @@ app.post(
         } else if ((updateSentDate && sentDate) || (updateCollectedDate && collectedDate)) {
           const nextSent = updateSentDate ? sentDate : '';
           const nextCollected = updateCollectedDate ? collectedDate : '';
-          const nextStatus = nextCollected ? 'Recolhido' : nextSent ? 'Enviada MTF' : 'Pendente';
+          const nextStatus = syncStage
+            ? nextCollected
+              ? 'Recolhido'
+              : nextSent
+              ? 'Enviada MTF'
+              : 'Pendente'
+            : nextCollected
+            ? 'Recolhido'
+            : 'Pendente';
           insertFiscalDates.run(
             rg,
             nextSent,
@@ -3968,6 +4007,11 @@ app.post(
       try {
         buf = fs.readFileSync(absPath);
       } catch {
+        continue;
+      }
+
+      // Never include auto-generated internal DANFE mirror PDFs in batch downloads
+      if (c.kind === 'PDF' && isInternalDanfeMirrorPdf(c.originalName, buf)) {
         continue;
       }
 
@@ -4731,10 +4775,12 @@ app.post(
           const nfNumber = String(item.nf_number || '').trim();
           const accessKey = String(item.access_key || '').replace(/\D/g, '').slice(0, 44);
           const issueDate = String(item.issue_date || '').trim();
-          const sentDate = String(item.sent_date || '').trim() || todayIso;
-          const defaultStatus = itemNfType === 'ARMAZENAGEM' ? 'Documento anexado' : 'Enviada MTF';
+          const defaultStatus = 'Documento anexado';
           const rawStatus = String(item.status || defaultStatus).trim();
           const finalStatus = ALLOWED_STATUSES.has(rawStatus) ? rawStatus : defaultStatus;
+          const sentDate =
+            String(item.sent_date || '').trim() ||
+            (finalStatus === 'Enviada MTF' ? todayIso : '');
           const notes = String(item.notes || '').trim();
 
           let itemLinkedAny = false;
@@ -4818,10 +4864,12 @@ app.post(
 
             const finalIssue = issueDate || String(existing?.issue_date || '').trim() || sentDate;
             const finalSent =
-              itemNfType === 'ARMAZENAGEM' || finalStatus === 'Pendente' ? '' : sentDate;
+              itemNfType === 'ARMAZENAGEM'
+                ? ''
+                : sentDate || String(existing?.sent_date || '').trim();
             const finalCollected =
               itemNfType === 'RETORNO' && finalStatus === 'Recolhido'
-                ? String(existing?.collected_date || '').trim() || sentDate
+                ? String(existing?.collected_date || '').trim() || sentDate || todayIso
                 : '';
             const finalPdfId = pdfId ?? existing?.pdf_attachment_id ?? null;
             const finalXmlId = xmlId ?? existing?.xml_attachment_id ?? null;

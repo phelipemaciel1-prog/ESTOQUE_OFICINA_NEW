@@ -882,7 +882,7 @@ def list_equipments(
     nf_filter_clause: Optional[str] = None
     if nf_ret_norm in ("ENVIADA", "EMITIDA"):
         nf_filter_clause = (
-            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado') "
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Enviada MTF', 'Enviada') "
             "AND TRIM(COALESCE((SELECT collected_date FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), '')) = '')"
         )
     elif nf_ret_norm == "RECOLHIDO":
@@ -892,7 +892,7 @@ def list_equipments(
         )
     elif nf_ret_norm == "QUALQUER_NF":
         nf_filter_clause = (
-            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido'))"
+            "((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1) IN ('Enviada MTF', 'Enviada', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido'))"
         )
     elif nf_ret_norm == "SEM_NF_ARMAZENAGEM":
         nf_filter_clause = (
@@ -907,7 +907,7 @@ def list_equipments(
         )
     elif nf_ret_norm == "PENDENTE":
         nf_filter_clause = (
-            f"({return_eligible_sql} AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Enviada MTF', 'Emitida', 'Conferida', 'Documento anexado', 'Recolhido', 'Não se aplica', 'Sem NF Armazenagem', 'Sem NF de Armazenagem'))"
+            f"({return_eligible_sql} AND COALESCE((SELECT status FROM fiscal_records fr_ret WHERE fr_ret.equipment_rg = e.rg AND fr_ret.nf_type = 'RETORNO' ORDER BY fr_ret.id DESC LIMIT 1), 'Pendente') NOT IN ('Enviada MTF', 'Enviada', 'Recolhido', 'Não se aplica', 'Sem NF Armazenagem', 'Sem NF de Armazenagem'))"
         )
     if nf_filter_clause:
         where.append(nf_filter_clause)
@@ -2398,30 +2398,46 @@ async def quick_nf_retorno(
                         (rg, eq_row["cdd"] or "", eq_row["logomarca"] or "", eq_row["modelo"] or "", final_col, final_col_by, f"Recolhido Metalfrio{f' (NF Retorno {final_num})' if final_num else ''}", final_col_notes or final_notes, user["full_name"], now),
                     )
         elif resolved_stage == "SEM_NF_ARMAZENAGEM":
+            has_explicit_sent = "sent_date" in payload
+            final_sent = sent_date if has_explicit_sent else str((existing["sent_date"] if existing else "") or "").strip()
+            final_num = nf_number or str((existing["nf_number"] if existing else "") or "").strip()
+            final_access_key = access_key or str((existing["access_key"] if existing else "") or "").strip()
+            final_issue = issue_date or str((existing["issue_date"] if existing else "") or "").strip()
             final_notes = notes or str((existing["notes"] if existing else "") or "").strip()
             if existing:
                 conn.execute(
-                    "UPDATE fiscal_records SET status = ?, nf_number = '', access_key = '', issue_date = '', sent_date = '', collected_date = '', collected_by = '', collected_notes = '', notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
-                    ("Sem NF Armazenagem", final_notes, user["full_name"], now, existing["id"]),
+                    "UPDATE fiscal_records SET status = ?, nf_number = ?, access_key = ?, issue_date = ?, sent_date = ?, collected_date = '', collected_by = '', collected_notes = '', notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Sem NF Armazenagem", final_num, final_access_key, final_issue, final_sent, final_notes, user["full_name"], now, existing["id"]),
                 )
             else:
                 conn.execute(
-                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', '', '', '', '', '', '', '', 'Sem NF Armazenagem', ?, NULL, NULL, ?, ?, ?)",
-                    (rg, final_notes, user["full_name"], now, now),
+                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, ?, ?, ?, '', '', '', 'Sem NF Armazenagem', ?, NULL, NULL, ?, ?, ?)",
+                    (rg, final_num, final_access_key, final_issue, final_sent, final_notes, user["full_name"], now, now),
                 )
             conn.execute(
                 "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
-                (rg, "Equipamento marcado como Sem NF de Armazenagem", json.dumps({"stage": "SEM_NF_ARMAZENAGEM", "notes": final_notes}), user["id"], user["full_name"], now),
+                (rg, "Equipamento marcado como Sem NF de Armazenagem", json.dumps({"stage": "SEM_NF_ARMAZENAGEM", "sent_date": final_sent, "notes": final_notes}), user["id"], user["full_name"], now),
             )
         else:
+            has_explicit_sent = "sent_date" in payload
+            final_sent = sent_date if has_explicit_sent else str((existing["sent_date"] if existing else "") or "").strip()
+            final_num = nf_number or str((existing["nf_number"] if existing else "") or "").strip()
+            final_access_key = access_key or str((existing["access_key"] if existing else "") or "").strip()
+            final_issue = issue_date or str((existing["issue_date"] if existing else "") or "").strip()
+            final_notes = notes or str((existing["notes"] if existing else "") or "").strip()
             if existing:
                 conn.execute(
-                    "UPDATE fiscal_records SET status = ?, nf_number = ?, access_key = ?, issue_date = ?, sent_date = '', collected_date = '', collected_by = '', collected_notes = '', notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
-                    ("Pendente", str(existing["nf_number"] or ""), access_key or str(existing["access_key"] or ""), str(existing["issue_date"] or ""), notes or str(existing["notes"] or ""), user["full_name"], now, existing["id"]),
+                    "UPDATE fiscal_records SET status = ?, nf_number = ?, access_key = ?, issue_date = ?, sent_date = ?, collected_date = '', collected_by = '', collected_notes = '', notes = ?, updated_by = ?, updated_at = ? WHERE id = ?",
+                    ("Pendente", final_num, final_access_key, final_issue, final_sent, final_notes, user["full_name"], now, existing["id"]),
+                )
+            elif final_sent or final_num or final_notes:
+                conn.execute(
+                    "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', ?, ?, ?, ?, '', '', '', 'Pendente', ?, NULL, NULL, ?, ?, ?)",
+                    (rg, final_num, final_access_key, final_issue, final_sent, final_notes, user["full_name"], now, now),
                 )
             conn.execute(
                 "INSERT INTO movement_logs (equipment_rg, action_type, summary, details_json, user_id, user_name, created_at) VALUES (?, 'FISCAL_RETORNO', ?, ?, ?, ?, ?)",
-                (rg, "NF de Retorno retornada para Pendente", json.dumps({"stage": "PENDENTE"}), user["id"], user["full_name"], now),
+                (rg, "NF de Retorno retornada para Pendente", json.dumps({"stage": "PENDENTE", "sent_date": final_sent}), user["id"], user["full_name"], now),
             )
 
     audit_action = (
@@ -2562,7 +2578,10 @@ async def batch_update_return_dates(
         elif (update_sent_date and sent_date) or (update_collected_date and collected_date):
             next_sent = sent_date if update_sent_date else ""
             next_col = collected_date if update_collected_date else ""
-            next_status = "Recolhido" if next_col else ("Enviada MTF" if next_sent else "Pendente")
+            if sync_stage:
+                next_status = "Recolhido" if next_col else ("Enviada MTF" if next_sent else "Pendente")
+            else:
+                next_status = "Recolhido" if next_col else "Pendente"
             conn.execute(
                 "INSERT INTO fiscal_records (equipment_rg, nf_type, nf_number, access_key, issue_date, sent_date, collected_date, collected_by, collected_notes, status, notes, pdf_attachment_id, xml_attachment_id, updated_by, created_at, updated_at) VALUES (?, 'RETORNO', '', '', ?, ?, ?, '', '', ?, '', NULL, NULL, ?, ?, ?)",
                 (rg, next_sent, next_sent, next_col, next_status, user["full_name"], now, now),
@@ -2603,6 +2622,21 @@ async def batch_update_return_dates(
         await ws_manager.broadcast("fiscal", "batch_dates", rg_list[0], user["full_name"])
         await ws_manager.broadcast("equipments", "batch_dates", rg_list[0], user["full_name"])
     return {"ok": True, "updatedCount": updated_count, "missingRgs": missing_rgs}
+
+
+def _is_internal_danfe_mirror_pdf(original_name: str, pdf_bytes: Optional[bytes] = None) -> bool:
+    name = str(original_name or "").strip()
+    if re.match(r"^DANFE_NF_[a-zA-Z0-9_-]+_(?:[0-9]{8}|XML)\.pdf$", name, re.I):
+        return True
+    if pdf_bytes:
+        raw_text = pdf_bytes[:512 * 1024].decode("latin1", errors="ignore")
+        if "TEC_ESPELHO_DANFE_INTERNO" in raw_text:
+            return True
+        if "Espelho DANFE gerado localmente" in raw_text:
+            return True
+        if "jsPDF" in raw_text and ("CONTROLE INTERNO" in raw_text or re.match(r"^DANFE_NF_", name, re.I)):
+            return True
+    return False
 
 
 @app.post("/api/fiscal/download-batch")
@@ -2787,6 +2821,10 @@ async def download_fiscal_batch(
         try:
             data = abs_path.read_bytes()
         except Exception:
+            continue
+
+        # Never include auto-generated internal DANFE mirror PDFs in batch downloads
+        if c["kind"] == "PDF" and _is_internal_danfe_mirror_pdf(str(c.get("original_name") or ""), data):
             continue
 
         sha = hashlib.sha256(data).hexdigest()
@@ -3373,10 +3411,10 @@ async def commit_xml_batch(
             nf_number = str(item.get("nf_number") or "").strip()
             access_key = re.sub(r"\D", "", str(item.get("access_key") or ""))[:44]
             issue_date = str(item.get("issue_date") or "").strip()
-            sent_date = str(item.get("sent_date") or "").strip() or today_iso
-            default_status = "Documento anexado" if item_nf_type == "ARMAZENAGEM" else "Enviada MTF"
+            default_status = "Documento anexado"
             raw_status = str(item.get("status") or default_status).strip()
             final_status = raw_status if raw_status in ALLOWED_STATUSES else default_status
+            sent_date = str(item.get("sent_date") or "").strip() or (today_iso if final_status == "Enviada MTF" else "")
             notes = str(item.get("notes") or "").strip()
 
             item_linked_any = False
@@ -3430,9 +3468,13 @@ async def commit_xml_batch(
                 ).fetchone()
 
                 final_issue = issue_date or (str(existing["issue_date"] or "").strip() if existing else "") or sent_date
-                final_sent = "" if (item_nf_type == "ARMAZENAGEM" or final_status == "Pendente") else sent_date
+                final_sent = (
+                    ""
+                    if item_nf_type == "ARMAZENAGEM"
+                    else (sent_date or (str(existing["sent_date"] or "").strip() if existing else ""))
+                )
                 final_collected = (
-                    (str(existing["collected_date"] or "").strip() if existing else "") or sent_date
+                    (str(existing["collected_date"] or "").strip() if existing else "") or sent_date or today_iso
                     if (item_nf_type == "RETORNO" and final_status == "Recolhido")
                     else ""
                 )

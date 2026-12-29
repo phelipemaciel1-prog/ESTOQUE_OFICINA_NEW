@@ -553,6 +553,7 @@ export function generateDanfeMirrorPdf(
   options?: { equipmentRg?: string; nfType?: 'RETORNO' | 'ARMAZENAGEM' }
 ): { blob: Blob; file: File | null; filename: string } {
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  doc.setProperties({ subject: 'TEC_ESPELHO_DANFE_INTERNO' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const margin = 12;
   const contentWidth = pageWidth - margin * 2;

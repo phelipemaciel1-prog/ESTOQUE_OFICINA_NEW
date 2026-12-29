@@ -52,3 +52,55 @@ export function buildFiscalDownloadFilename(params: {
   const safeExt = sanitizeFiscalExtension(params.ext);
   return `${safeRg}_${safeLogo}_${safeNf}_${typeLabel}.${safeExt}`;
 }
+
+export const FISCAL_RETURN_NATURE_TEXT =
+  'RETORNO DE MERCADORIA DEPOSITADO EM DEPOSITO';
+
+export function buildFiscalReturnReferenceText(
+  nfArmazenagemNum?: string | null
+): string {
+  const cleanNum = String(nfArmazenagemNum || '').trim();
+  const ref = cleanNum || '______';
+  return `REFERENTE A NF ${ref} - DEVOLUCAO DE MERCADORIA DEPOSITADA EM DEPOSITO FECHADO (SUCATA/RECAP), CONFORME NF DE ARMAZENAGEM DE ORIGEM.`;
+}
+
+/**
+ * Detects auto-generated internal DANFE mirror PDFs created from XML
+ * (by `generateDanfeMirrorPdf`), so batch downloads only include real attached PDFs.
+ */
+export function isInternalDanfeMirrorPdf(
+  originalName?: string | null,
+  pdfContent?: Uint8Array | string | null
+): boolean {
+  const name = String(originalName || '').trim();
+  if (/^DANFE_NF_[a-zA-Z0-9_-]+_(?:[0-9]{8}|XML)\.pdf$/i.test(name)) {
+    return true;
+  }
+
+  if (pdfContent) {
+    let rawText = '';
+    if (typeof pdfContent === 'string') {
+      rawText = pdfContent;
+    } else {
+      // Inspect raw ASCII/latin1 markers in PDF metadata and streams (fast & safe)
+      const len = Math.min(pdfContent.length, 512 * 1024);
+      const chunks: string[] = [];
+      for (let i = 0; i < len; i += 8192) {
+        const slice = pdfContent.subarray(i, Math.min(i + 8192, len));
+        chunks.push(String.fromCharCode(...slice));
+      }
+      rawText = chunks.join('');
+    }
+    if (rawText.includes('TEC_ESPELHO_DANFE_INTERNO')) return true;
+    if (rawText.includes('Espelho DANFE gerado localmente')) return true;
+    if (
+      rawText.includes('jsPDF') &&
+      (rawText.includes('CONTROLE INTERNO') || /^DANFE_NF_/i.test(name))
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+

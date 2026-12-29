@@ -37,7 +37,7 @@ export const BatchReturnDatesModal: React.FC<BatchReturnDatesModalProps> = ({
   const [sentDate, setSentDate] = useState('');
   const [updateCollectedDate, setUpdateCollectedDate] = useState(false);
   const [collectedDate, setCollectedDate] = useState('');
-  const [syncStage, setSyncStage] = useState(true);
+  const [syncStage, setSyncStage] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -48,7 +48,7 @@ export const BatchReturnDatesModal: React.FC<BatchReturnDatesModalProps> = ({
     setSentDate(today);
     setUpdateCollectedDate(false);
     setCollectedDate(today);
-    setSyncStage(true);
+    setSyncStage(false);
     setSaving(false);
     setError('');
   }, [open]);

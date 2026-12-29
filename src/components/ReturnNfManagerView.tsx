@@ -642,8 +642,8 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
           rgs: quickNfRgs,
           stage: quickNfStage,
           marked: !isNoNfStage,
-          nf_number: isNoNfStage ? '' : quickNfNumber.trim(),
-          sent_date: isNoNfStage ? '' : quickNfSentDate,
+          nf_number: quickNfNumber.trim(),
+          sent_date: quickNfSentDate,
           issue_date: isNoNfStage ? '' : quickNfSentDate,
           collected_date: quickNfStage === 'RECOLHIDO' ? quickNfCollectedDate : '',
           collected_by: quickNfStage === 'RECOLHIDO' ? quickNfCollectedBy.trim() : '',
@@ -2145,33 +2145,33 @@ export const ReturnNfManagerView: React.FC<ReturnNfManagerViewProps> = ({
                 </div>
               </div>
 
-              {quickNfStage !== 'PENDENTE' && quickNfStage !== 'SEM_NF_ARMAZENAGEM' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                      Data de Envio p/ MTF
-                    </label>
-                    <input
-                      type="date"
-                      value={quickNfSentDate}
-                      onChange={(e) => setQuickNfSentDate(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                      Nº da NF de Retorno (opcional)
-                    </label>
-                    <input
-                      type="text"
-                      value={quickNfNumber}
-                      onChange={(e) => setQuickNfNumber(e.target.value)}
-                      placeholder="Ex.: 123456"
-                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
-                    />
-                  </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    {quickNfStage === 'PENDENTE' || quickNfStage === 'SEM_NF_ARMAZENAGEM'
+                      ? 'Data de Envio p/ MTF (referência)'
+                      : 'Data de Envio p/ MTF'}
+                  </label>
+                  <input
+                    type="date"
+                    value={quickNfSentDate}
+                    onChange={(e) => setQuickNfSentDate(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
+                  />
                 </div>
-              )}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    Nº da NF de Retorno (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={quickNfNumber}
+                    onChange={(e) => setQuickNfNumber(e.target.value)}
+                    placeholder="Ex.: 123456"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
 
               {quickNfStage === 'RECOLHIDO' && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -97,13 +97,7 @@ export function getNfRetornoStageFromStatus(status?: string | null): NfRetornoSt
   if (isSemNfArmazenagemStatus(norm)) {
     return 'SEM_NF_ARMAZENAGEM';
   }
-  if (
-    norm === 'ENVIADA MTF' ||
-    norm === 'ENVIADA' ||
-    norm === 'EMITIDA' ||
-    norm === 'CONFERIDA' ||
-    norm === 'DOCUMENTO ANEXADO'
-  ) {
+  if (norm === 'ENVIADA MTF' || norm === 'ENVIADA') {
     return 'ENVIADA_MTF';
   }
   return 'PENDENTE';
